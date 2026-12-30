@@ -1,3 +1,6 @@
+#ifndef _WIN32
+#define _GNU_SOURCE
+#endif
 #include "br_core.h"
 
 #include <ctype.h>
@@ -20,6 +23,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #endif
 
 /* ---- Stdout / stderr FFI helpers ---- */
@@ -735,19 +742,57 @@ bool br_copy_file_fast(const char *src, const char *dst, bool try_hardlink) {
     if (fstat(in_fd, &st) != 0) { close(in_fd); return false; }
     int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
     if (out_fd < 0) { close(in_fd); return false; }
-    char buf[65536];
-    ssize_t n;
     bool ok = true;
-    while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
-        ssize_t off = 0;
-        while (off < n) {
-            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
-            if (w <= 0) { ok = false; break; }
-            off += w;
+    bool done = false;
+#ifdef __linux__
+#ifdef FICLONE
+    /* Fast path 1: O(1) CoW reflink on Btrfs/XFS/overlayfs */
+    if (ioctl(out_fd, FICLONE, in_fd) == 0) done = true;
+#endif
+    /* Fast path 2: in-kernel zero-copy copy_file_range() */
+    if (!done && st.st_size > 0) {
+        size_t rem = (size_t)st.st_size;
+        bool cfr_ok = true;
+        while (rem > 0) {
+            ssize_t copied = copy_file_range(in_fd, NULL, out_fd, NULL, rem, 0);
+            if (copied > 0) {
+                rem -= (size_t)copied;
+            } else if (copied == 0) {
+                break;
+            } else {
+                if (errno == EINTR) continue;
+                /* EXDEV / ENOSYS / EINVAL: fall back to userspace copy from start */
+                cfr_ok = false;
+                break;
+            }
         }
-        if (!ok) break;
+        if (cfr_ok) {
+            done = true;
+        } else {
+            lseek(in_fd, 0, SEEK_SET);
+            lseek(out_fd, 0, SEEK_SET);
+            if (ftruncate(out_fd, 0) != 0) {}
+        }
+    } else if (!done && st.st_size == 0) {
+        done = true;
     }
-    if (n < 0) ok = false;
+#endif
+    if (!done) {
+        char *buf = (char *)malloc(262144);
+        if (!buf) { close(in_fd); close(out_fd); return false; }
+        ssize_t n;
+        while ((n = read(in_fd, buf, 262144)) > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+                if (w <= 0) { ok = false; break; }
+                off += w;
+            }
+            if (!ok) break;
+        }
+        if (n < 0) ok = false;
+        free(buf);
+    }
     close(in_fd);
     close(out_fd);
     return ok;

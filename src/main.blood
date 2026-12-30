@@ -22,7 +22,7 @@ pub shareable extern service BrCore {
     fn cli_bench(args_json: [u8]) -> i32 = "br_cli_bench"
 }
 
-const APP_VERSION: str = "0.3.0"
+const APP_VERSION: str = "0.4.0"
 
 priv fn write_out(s: str) needs { BrCore } {
     let b = std.bytes.of_str(s)
@@ -82,7 +82,8 @@ priv fn print_help() needs { BrCore } {
     write_out("  -j, --job <id>              Run a specific job (plus its `needs:` dependencies)\n")
     write_out("  -W, --workers <N>           Parallel worker threads (default: CPU count)\n")
     write_out("  -C, --workdir <dir>         Repository root directory (default: cwd)\n")
-    write_out("  --cache                     Enable content-addressed SHA-256 step caching\n")
+    write_out("  --cache                     Enable content-addressed SHA-256 step & artifact caching\n")
+    write_out("  --no-smart-cache            Hash entire repo per step (disable subtree scope inference)\n")
     write_out("  --cache-dir <dir>           Custom cache directory\n")
     write_out("  --sandbox                   Enable OS isolation (Linux namespaces / Win Job Objects)\n")
     write_out("  --dry-run                   Parse, expand matrix & evaluate conditions without executing\n")
@@ -108,6 +109,7 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
     let cache_dir: str = ""
     let workers: str = "0"
     let use_cache: bool = false
+    let smart_cache: bool = true
     let sandbox: bool = false
     let dry_run: bool = false
     let json_out: bool = false
@@ -139,6 +141,8 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
             cache_dir = args[i].clone()
         } else if a == "--cache" {
             use_cache = true
+        } else if a == "--no-smart-cache" {
+            smart_cache = false
         } else if a == "--sandbox" {
             sandbox = true
         } else if a == "--dry-run" {
@@ -204,6 +208,7 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
     }
     let eq = json_quote(event)
     let c_s = if use_cache { "true" } else { "false" }
+    let sc_s = if smart_cache { "true" } else { "false" }
     let s_s = if sandbox { "true" } else { "false" }
     let d_s = if dry_run { "true" } else { "false" }
     let j_s = if json_out { "true" } else { "false" }
@@ -211,7 +216,7 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
     let n_s = if native_actions { "true" } else { "false" }
     let u_s = if allow_unsupported { "true" } else { "false" }
     let i_s = if isolate_jobs { "true" } else { "false" }
-    js = "${js}\"event\":${eq},\"workers\":${workers},\"cache\":${c_s},\"sandbox\":${s_s},\"dry_run\":${d_s},\"json\":${j_s},\"quiet\":${q_s},\"native_actions\":${n_s},\"allow_unsupported\":${u_s},\"isolate_jobs\":${i_s},\"secrets\":{${secrets_kv}},\"vars\":{${vars_kv}},\"inputs\":{${inputs_kv}}}"
+    js = "${js}\"event\":${eq},\"workers\":${workers},\"cache\":${c_s},\"smart_cache\":${sc_s},\"sandbox\":${s_s},\"dry_run\":${d_s},\"json\":${j_s},\"quiet\":${q_s},\"native_actions\":${n_s},\"allow_unsupported\":${u_s},\"isolate_jobs\":${i_s},\"secrets\":{${secrets_kv}},\"vars\":{${vars_kv}},\"inputs\":{${inputs_kv}}}"
     js
 }
 

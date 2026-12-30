@@ -35,10 +35,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.3.0');
+  assert.equal(v.stdout.trim(), '0.4.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.3\.0/);
+  assert.match(h.stdout, /bloodrun 0\.4\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -925,4 +925,189 @@ jobs:
   const jobA3 = rep3.workflows[0].jobs.find(j => j.id === 'a');
   assert.equal(jobA3.steps[0].cached, true);
   assert.equal(jobA3.steps[1].cached, false);
+});
+
+test('20. Tier 3 subtree-scoped --cache isolates python/js/docs invalidation & --no-smart-cache overrides', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'python'), { recursive: true });
+  await mkdir(join(dir, 'packages', 'core'), { recursive: true });
+  await mkdir(join(dir, 'docs'), { recursive: true });
+  await writeFile(join(dir, 'python', 'mod.py'), 'print("py-v1")\n');
+  await writeFile(join(dir, 'packages', 'core', 'index.js'), 'console.log("js-v1");\n');
+  await writeFile(join(dir, 'docs', 'guide.md'), '# Guide v1\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'monorepo.yml');
+  await writeFile(wf, `name: Monorepo Scoped Cache
+on: push
+jobs:
+  py:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? 'Get-Content python\\mod.py' : 'cat python/mod.py'}
+  js:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/core
+    steps:
+      - shell: ${SHELL}
+        run: node index.js
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? 'Get-Content docs\\guide.md' : 'cat docs/guide.md'}
+`);
+
+  // Cold run populates all 3 jobs
+  const r1 = await runBr(['run', wf, '-C', dir, '-W', '3', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const rep1 = JSON.parse(r1.stdout);
+  assert.equal(rep1.workflows[0].cached_steps, 0);
+
+  // Edit ONLY docs/guide.md -> py & js MUST hit cache, docs MUST re-run!
+  await writeFile(join(dir, 'docs', 'guide.md'), '# Guide v2\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '-W', '3', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const rep2 = JSON.parse(r2.stdout);
+  assert.equal(rep2.workflows[0].jobs.find(j => j.id === 'py').steps[0].cached, true);
+  assert.equal(rep2.workflows[0].jobs.find(j => j.id === 'js').steps[0].cached, true);
+  assert.equal(rep2.workflows[0].jobs.find(j => j.id === 'docs').steps[0].cached, false);
+
+  // Edit ONLY python/mod.py -> js & docs MUST hit cache, py MUST re-run!
+  await writeFile(join(dir, 'python', 'mod.py'), 'print("py-v2")\n');
+  const r3 = await runBr(['run', wf, '-C', dir, '-W', '3', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  const rep3 = JSON.parse(r3.stdout);
+  assert.equal(rep3.workflows[0].jobs.find(j => j.id === 'py').steps[0].cached, false);
+  assert.equal(rep3.workflows[0].jobs.find(j => j.id === 'js').steps[0].cached, true);
+  assert.equal(rep3.workflows[0].jobs.find(j => j.id === 'docs').steps[0].cached, true);
+
+  // --no-smart-cache forces full-repo hash (cold key -> all 3 miss)
+  const r4 = await runBr(['run', wf, '-C', dir, '-W', '3', '--cache', '--no-smart-cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r4.code, 0, r4.stderr + r4.stdout);
+  assert.equal(JSON.parse(r4.stdout).workflows[0].cached_steps, 0);
+});
+
+test('21. Tier 3 build-artifact cache captures & restores produced executable across isolated jobs', async (t) => {
+  if (isWin) return; // Linux/POSIX executable mode + bash artifact test
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'driver'), { recursive: true });
+  await mkdir(join(dir, 'packages', 'app'), { recursive: true });
+  await writeFile(join(dir, 'driver', 'src.txt'), 'DRIVER_BUILD_42');
+  await writeFile(join(dir, 'packages', 'app', 'test.mjs'), `import { execFileSync } from 'node:child_process';
+const out = execFileSync('../../driver/tool', [], { encoding: 'utf8' }).trim();
+if (out !== 'DRIVER_BUILD_42') process.exit(1);
+console.log('tool-ok:' + out);
+`);
+  await writeFile(join(dir, '.gitignore'), 'driver/tool\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'build-art.yml');
+  await writeFile(wf, `name: Build Artifact Cache
+on: push
+jobs:
+  main:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/app
+    steps:
+      - name: Build driver binary
+        working-directory: driver
+        shell: bash
+        run: |
+          printf '#!/bin/sh\\ncat "$(dirname "$0")/src.txt"\\n' > ./tool
+          chmod 0755 ./tool
+      - name: Run app test using driver binary
+        shell: bash
+        run: node test.mjs
+  sibling:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo sibling-ok
+`);
+
+  // Cold parallel run (-W 2 -> isolated workspaces!) builds driver/tool and captures artifact blob
+  const r1 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const m1 = JSON.parse(r1.stdout).workflows[0].jobs.find(j => j.id === 'main');
+  assert.equal(m1.steps[0].cached, false);
+  assert.equal(m1.steps[1].cached, false);
+
+  // Edit packages/app/test.mjs ONLY (driver/ untouched!) -> Build step HITS cache & restores executable ./tool!
+  await writeFile(join(dir, 'packages', 'app', 'test.mjs'), `import { execFileSync } from 'node:child_process';
+const out = execFileSync('../../driver/tool', [], { encoding: 'utf8' }).trim();
+if (out !== 'DRIVER_BUILD_42') process.exit(1);
+console.log('tool-v2-ok:' + out);
+`);
+  const r2 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const m2 = JSON.parse(r2.stdout).workflows[0].jobs.find(j => j.id === 'main');
+  assert.equal(m2.steps[0].cached, true);
+  assert.equal(m2.steps[1].cached, false);
+
+  // Edit driver/src.txt -> BOTH Build step AND downstream app test MUST invalidate and re-run!
+  await writeFile(join(dir, 'driver', 'src.txt'), 'DRIVER_BUILD_99');
+  await writeFile(join(dir, 'packages', 'app', 'test.mjs'), `import { execFileSync } from 'node:child_process';
+const out = execFileSync('../../driver/tool', [], { encoding: 'utf8' }).trim();
+if (out !== 'DRIVER_BUILD_99') process.exit(1);
+`);
+  const r3 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  const m3 = JSON.parse(r3.stdout).workflows[0].jobs.find(j => j.id === 'main');
+  assert.equal(m3.steps[0].cached, false);
+  assert.equal(m3.steps[1].cached, false);
+});
+
+test('22. Tier 3 step cache replays GITHUB_PATH delta when earlier step hits and later step misses', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const binDir = join(dir, 'custom-bin');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(join(dir, 'src'), { recursive: true });
+  await writeFile(join(binDir, 'my-custom-tool'), '#!/bin/sh\necho CUSTOM_TOOL_OK\n', { mode: 0o755 });
+  await writeFile(join(dir, 'src', 'a.txt'), 'v1');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'path-replay.yml');
+  await writeFile(wf, `name: Path Replay
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "${binDir}" >> "$GITHUB_PATH"
+      - shell: bash
+        run: test "$(my-custom-tool)" = "CUSTOM_TOOL_OK" && cat src/a.txt
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+
+  // Edit src/a.txt -> step 1 (GITHUB_PATH echo) HITS cache & replays PATH; step 2 misses and MUST find my-custom-tool!
+  await writeFile(join(dir, 'src', 'a.txt'), 'v2');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.steps[0].cached, true);
+  assert.equal(j2.steps[1].cached, false);
 });

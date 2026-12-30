@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BR_VERSION "0.3.0"
+#define BR_VERSION "0.4.0"
 
 /* ---- Dynamic string buffer ---- */
 typedef struct {
@@ -334,14 +334,32 @@ bool br_npm_ci_has_slot(const char *cache_dir, const char key[65]);
 bool br_npm_ci_restore_slot(const char *cache_dir, const char key[65], const char *dst_pkg_dir, double *out_ms);
 void br_npm_ci_save(const char *cmd, const char *workdir, const char *cache_dir, const char key[65]);
 
-/* ---- Content-Addressed Step Cache (br_cache.c) ---- */
+/* ---- Content-Addressed Step & Artifact Cache (br_cache.c) ---- */
 typedef struct {
-    bool      hit;
-    char      key[65];
-    int       exit_code;
-    br_kvmap  env_delta;
-    br_kvmap  outputs;
-    br_strbuf log;
+    char    *rel_path;
+    char     sha256[65];
+    uint32_t mode;
+} br_artifact_rec;
+
+typedef struct {
+    br_artifact_rec *items;
+    size_t           len;
+    size_t           cap;
+} br_artifact_list;
+
+void br_art_init(br_artifact_list *al);
+void br_art_free(br_artifact_list *al);
+bool br_art_push(br_artifact_list *al, const char *rel_path, const char sha256[65], uint32_t mode);
+
+typedef struct {
+    bool             hit;
+    char             key[65];
+    int              exit_code;
+    br_kvmap         env_delta;
+    br_strlist       path_delta;
+    br_kvmap         outputs;
+    br_artifact_list artifacts;
+    br_strbuf        log;
 } br_cache_entry;
 
 void br_cache_entry_init(br_cache_entry *e);
@@ -351,7 +369,11 @@ void br_cache_compute_key(const char *job_id, const char *step_name, const char 
                           const char *repo_tree_hash, char out_key[65]);
 bool br_cache_lookup(const char *cache_dir, const char key[65], br_cache_entry *out);
 bool br_cache_store(const char *cache_dir, const char key[65], int exit_code,
-                    const br_kvmap *env_delta, const br_kvmap *outputs, const br_strbuf *log);
+                    const br_kvmap *env_delta, const br_strlist *path_delta,
+                    const br_kvmap *outputs, const br_artifact_list *artifacts,
+                    const br_strbuf *log);
+bool br_cache_store_blob(const char *cache_dir, const char *src_path, char out_sha[65]);
+bool br_cache_restore_blob(const char *cache_dir, const char sha[65], const char *dst_path, uint32_t mode);
 bool br_cache_stats(const char *cache_dir, size_t *out_entries, uint64_t *out_bytes);
 bool br_cache_clear(const char *cache_dir);
 
@@ -364,6 +386,7 @@ typedef struct {
     const char *cache_dir;     /* NULL -> default */
     int         workers;       /* <= 0 -> auto CPU count */
     bool        use_cache;
+    bool        smart_cache;   /* default true: subtree-scoped cache + build artifact capture */
     bool        sandbox;
     bool        dry_run;
     bool        json_out;
