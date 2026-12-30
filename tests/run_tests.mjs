@@ -1320,7 +1320,7 @@ test('26. Tier 5 deterministic job workspace + intra-job disjoint build & tsc sp
   }));
   await writeFile(join(dir, 'pkg', 'idx.ts'), 'export const a = 1;\n');
   const overlapLog = join(logDir, 'overlap.log');
-  await writeFile(join(dir, 'pkg', 'node_modules', '.bin', 'tsc'), `#!/bin/sh
+  await writeFile(join(dir, 'stub-tsc'), `#!/bin/sh
 echo "TSC_START $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
 sleep 0.25
 echo "TSC_END $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
@@ -1353,6 +1353,8 @@ jobs:
       run:
         working-directory: pkg
     steps:
+      - shell: bash
+        run: mkdir -p node_modules/.bin && cp ../stub-tsc node_modules/.bin/tsc
       - shell: bash
         working-directory: driver
         run: ./fake-blood build -o ./outbin
