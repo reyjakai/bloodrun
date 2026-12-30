@@ -846,13 +846,14 @@ static int detect_auto_shards(void) {
 #ifdef _WIN32
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    int n = (int)si.dwNumberOfProcessors;
+    int cpus = (int)si.dwNumberOfProcessors;
 #else
     long n_l = sysconf(_SC_NPROCESSORS_ONLN);
-    int n = (n_l > 0) ? (int)n_l : 4;
+    int cpus = (n_l > 0) ? (int)n_l : 4;
 #endif
+    int n = (cpus / 2) + 1;
     if (n < 2) n = 2;
-    if (n > 8) n = 8;
+    if (n > 6) n = 6;
     return n;
 }
 

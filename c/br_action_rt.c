@@ -1091,7 +1091,14 @@ void br_npm_ci_save(const char *cmd, const char *workdir, const char *cache_dir,
         br_rm_rf(stage);
         br_mkdir_p(stage);
         br_path_join(stage_nm, sizeof(stage_nm), stage, "node_modules");
-        if (br_copy_tree_fast(nm_src, stage_nm, false, false)) {
+#ifdef _WIN32
+        bool save_hl = false;
+#else
+        /* On POSIX (same-FS ext4/xfs/btrfs), hardlinking freshly-installed node_modules into the
+         * read-only npm-ci-v2 cache avoids copying ~100 MiB synchronously on the critical path! */
+        bool save_hl = true;
+#endif
+        if (br_copy_tree_fast(nm_src, stage_nm, save_hl, false)) {
 #ifndef _WIN32
             if (!chmod_tree_files_ro(stage_nm, 0)) {
                 br_rm_rf(stage);

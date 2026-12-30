@@ -815,6 +815,12 @@ bool br_copy_file_fast(const char *src, const char *dst, bool try_hardlink) {
             free(buf);
         }
     }
+#ifdef __linux__
+    if (ok) {
+        struct timespec ts[2] = { st.st_atim, st.st_mtim };
+        (void)futimens(out_fd, ts);
+    }
+#endif
     close(in_fd);
     if (close(out_fd) != 0) ok = false;
     if (!ok) unlink(dst);

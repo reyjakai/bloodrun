@@ -2437,7 +2437,15 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                                                 const char *n_tree = s->repo_hash;
                                                 char n_sh[65] = {0};
                                                 if (s->opts->smart_cache && s->repo_idx.valid) {
-                                                    infer_step_scope(&s->repo_idx, ncmd_str, nwd_log, &n_step_env, &job_scopes, &n_scopes, &n_use_full);
+                                                    /* Match exact job_scopes state of sequential execution (including step si's scopes!)
+                                                     * so warm runs hit step si+1's cache key 100% identically! */
+                                                    br_strlist n_eff_job_scopes; br_sl_init(&n_eff_job_scopes);
+                                                    for (size_t is = 0; is < job_scopes.len; is++) sl_push_unique(&n_eff_job_scopes, job_scopes.items[is]);
+                                                    if (!use_full) {
+                                                        for (size_t is = 0; is < inferred_scopes.len; is++) sl_push_unique(&n_eff_job_scopes, inferred_scopes.items[is]);
+                                                    }
+                                                    infer_step_scope(&s->repo_idx, ncmd_str, nwd_log, &n_step_env, &n_eff_job_scopes, &n_scopes, &n_use_full);
+                                                    br_sl_free(&n_eff_job_scopes);
                                                     if (!n_use_full) {
                                                         repo_scope_hash(&s->repo_idx, &n_scopes, n_sh);
                                                         n_tree = n_sh;
@@ -2940,9 +2948,10 @@ static void parse_opts_from_json(const uint8_t *args_json, size_t args_len, br_r
     opts->workers       = (isfinite(wn) && wn > 0.0) ? (wn > 1024.0 ? 1024 : (int)wn) : 0;
     double sn = br_json_num(doc, "shard_tests", 0);
     if (isfinite(sn) && sn < 0.0) {
-        int auto_s = detect_cpus();
+        int cpus = detect_cpus();
+        int auto_s = (cpus / 2) + 1;
         if (auto_s < 2) auto_s = 2;
-        if (auto_s > 8) auto_s = 8;
+        if (auto_s > 6) auto_s = 6;
         opts->shard_tests = auto_s;
     } else {
         opts->shard_tests = (isfinite(sn) && sn > 0.0) ? (sn > 1024.0 ? 1024 : (int)sn) : 0;
