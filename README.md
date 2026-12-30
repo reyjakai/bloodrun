@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/reyjakai/bloodrun/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0-e11d48?style=flat-square" alt="v0.1.0"></a>
-  <img src="https://img.shields.io/badge/binary-277%20KiB%20Win%20%7C%20394%20KiB%20Linux-0284c7?style=flat-square" alt="Binary size">
+  <a href="https://github.com/reyjakai/bloodrun/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-e11d48?style=flat-square" alt="v0.2.0"></a>
+  <img src="https://img.shields.io/badge/binary-283%20KiB%20Win%20%7C%20398%20KiB%20Linux-0284c7?style=flat-square" alt="Binary size">
   <img src="https://img.shields.io/badge/runtime%20deps-libc%20%2B%20libm-10b981?style=flat-square" alt="Zero deps">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License"></a>
 </p>
@@ -42,6 +42,16 @@ Measured on Orthanc (`Linux 6.8 x86_64`, Intel Core i7-4790K, Docker Engine `29.
 | **Live 7-Job Execution (`--cache` vs Warm-Cache `act`)** | **`1.76 ms`** | `5,784.75 ms` | **3,287×** | **`2.25 MiB`** vs `36.53 MiB` (**16.2× less**) |
 | **Live 7-Job Execution (Cold vs Cold-Toolcache `act` 1st run)** | **`5.24 ms`** | `40,000.00 ms` | **7,634×** | **`2.50 MiB`** vs `36.12 MiB` (**14.4× less**) |
 | **Self-Hosted Agent: 6 Concurrent Jobs E2E** | **`14.49 ms`** | `~52,000 ms`* | **3,589×** | **`~2.5 MiB`** (6 slots in 1 process) |
+
+### Real Production Pipeline Dogfood (`reyjakai/bloodwright` `.github/workflows/ci.yml` on Orthanc)
+
+Tested live on all 6 Linux CI jobs (`repo-hygiene`, `javascript` 145 tests, `python` 30 tests, `parity-eval` 19/19, `benchmark-smoke` 9/9, `secret-scan` + skipped `windows-daemon`):
+
+| Runner / Mode | Wall Time | Speedup vs GitHub Actions | Notes |
+| :--- | ---: | ---: | :--- |
+| Official GitHub `.NET actions/runner` (run `#52750524477`) | `213.0 s` (`3m 33s`) | `1.0×` | 6 jobs queued serially on 1 runner slot |
+| **`bloodrun v0.2.0` (`-W 6` cold, isolated workspaces)** | **`116.0 s`** (`1m 56s`) | **1.84×** | All 5 sibling jobs hidden under `javascript`; zero `npm ci` races |
+| **`bloodrun v0.2.0` (`-W 6 --cache` warm re-run)** | **`105.0 ms`** (`0.105 s`) | **2,028×** | **15/15** `run:` steps cached; git-content hash catches nested file edits (`docs/ARCHITECTURE.md` invalidated in `26.9 ms`) |
 
 ### Head-to-Head on Windows 11 (`x86_64`)
 
