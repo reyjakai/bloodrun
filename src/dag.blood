@@ -538,7 +538,7 @@ pub fn discover_workflows(workflow_path: str, repo_root: str) -> Vec<str> needs 
         std.path.join(std.path.join(repo_root, ".github"), "workflows")
     }
 
-    let st = try std.sys.Fs.stat(target)
+    let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))
     if st is .Ok(meta) {
         if meta.kind == .File {
             out.push(target)

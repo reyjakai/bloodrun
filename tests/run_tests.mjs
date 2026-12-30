@@ -1611,3 +1611,36 @@ jobs:
   assert.equal(j2.steps[0].cached, true);
   assert.equal(j2.steps[1].cached, false);
 });
+
+test('32. Native actions/setup-python resolves symlinked python3 executables on PATH', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const binDir = join(dir, 'fakebin');
+  await mkdir(binDir, { recursive: true });
+  const realPy = join(binDir, 'python3.12');
+  const symPy = join(binDir, 'python3');
+  await writeFile(realPy, '#!/bin/sh\necho Python 3.12.9\n', { mode: 0o755 });
+  const { symlink } = await import('node:fs/promises');
+  await symlink('python3.12', symPy);
+
+  const wf = join(dir, 'py-sym.yml');
+  await writeFile(wf, `name: Py Symlink
+on: push
+jobs:
+  py:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: bash
+        run: python3 --version
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json'], {
+    env: { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` },
+  });
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const rep = JSON.parse(r.stdout);
+  assert.equal(rep.workflows[0].passed, 1);
+  assert.equal(rep.workflows[0].jobs[0].steps[0].native, true);
+});

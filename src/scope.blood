@@ -47,7 +47,7 @@ priv fn trim_cr_lf_space(s: str) -> str {
 // Read git HEAD commit SHA directly in Pure Blood (<0.1 ms, zero subprocess! Supports worktrees)
 pub fn read_git_head_sha_fast(repo_root: str) -> Option<str> needs { std.sys.Fs } {
     let git_dir = std.path.join(repo_root, ".git")
-    let st = try std.sys.Fs.stat(git_dir)
+    let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(git_dir))
     if st is .Ok(meta) {
         if meta.kind == .File {
             let gd = std.sys.Fs.read_text(git_dir) catch { _ => return .None }
@@ -61,7 +61,7 @@ pub fn read_git_head_sha_fast(repo_root: str) -> Option<str> needs { std.sys.Fs 
     } else {
         return .None
     }
-    let st2 = try std.sys.Fs.stat(git_dir)
+    let st2 = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(git_dir))
     let .Ok(m2) = st2 else { return .None }
     if m2.kind != .Dir { return .None }
 
