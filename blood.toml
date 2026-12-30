@@ -1,0 +1,4 @@
+[driver]
+name = "bloodrun"
+toolchain = "0.0.26"
+manifest = "package.blood"

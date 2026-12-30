@@ -1,0 +1,29 @@
+name: CI
+
+'on':
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test (Linux)
+    runs-on: [self-hosted, linux, bloodwright]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check & test Blood driver
+        run: |
+          /home/poppy/.blood/bin/blood check
+          /home/poppy/.blood/bin/blood test
+      - name: Build release binary
+        run: /home/poppy/.blood/bin/blood build bloodrun.main --release --opt=3 --lto=thin -o ./bloodrun
+      - name: Run end-to-end test suite
+        run: node --test tests/run_tests.mjs
+      - name: Run self-validation on own CI workflow
+        run: |
+          ./bloodrun validate .github/workflows/ci.yml
+          ./bloodrun run .github/workflows/ci.yml --dry-run --json

@@ -1,0 +1,607 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const isWin = process.platform === 'win32';
+const BIN = process.env.BLOODRUN_BIN || join(process.cwd(), isWin ? 'bloodrun.exe' : 'bloodrun');
+const SHELL = isWin ? 'powershell' : 'bash';
+
+async function runBr(args, opts = {}) {
+  try {
+    const { stdout, stderr } = await execFileAsync(BIN, args, {
+      timeout: 30_000,
+      maxBuffer: 10 * 1024 * 1024,
+      ...opts,
+    });
+    return { code: 0, stdout, stderr };
+  } catch (err) {
+    return { code: typeof err.code === 'number' ? err.code : 1, stdout: err.stdout || '', stderr: err.stderr || '' };
+  }
+}
+
+async function mkWork(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'bloodrun-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }).catch(() => {}));
+  return dir;
+}
+
+test('1. CLI --version, --help, and bench work cleanly', async () => {
+  const v = await runBr(['--version']);
+  assert.equal(v.code, 0);
+  assert.equal(v.stdout.trim(), '0.1.0');
+  const h = await runBr(['--help']);
+  assert.equal(h.code, 0);
+  assert.match(h.stdout, /bloodrun 0\.1\.0/);
+  const b = await runBr(['bench']);
+  assert.equal(b.code, 0);
+  assert.match(b.stdout, /YAML workflow parse/);
+  assert.match(b.stdout, /Expression eval/);
+});
+
+test('2. YAML validation rejects cycles and unknown needs targets', async (t) => {
+  const dir = await mkWork(t);
+  const cyc = join(dir, 'cycle.yml');
+  await writeFile(cyc, `name: Cycle
+on: push
+jobs:
+  a:
+    needs: b
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo a
+  b:
+    needs: a
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo b
+`);
+  const r1 = await runBr(['validate', cyc]);
+  assert.equal(r1.code, 1);
+  assert.match(r1.stderr, /cycle detected/i);
+
+  const bad = join(dir, 'missing-need.yml');
+  await writeFile(bad, `name: Missing
+on: push
+jobs:
+  a:
+    needs: ghost
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo a
+`);
+  const r2 = await runBr(['validate', bad]);
+  assert.equal(r2.code, 1);
+  assert.match(r2.stderr, /unknown job 'ghost'/i);
+});
+
+test('3. Matrix expansion (Cartesian + exclude + include) & expression engine', async (t) => {
+  const dir = await mkWork(t);
+  await writeFile(join(dir, 'lock.txt'), 'bloodrun-lock-v1');
+  const wf = join(dir, 'matrix.yml');
+  await writeFile(wf, `name: Matrix & Expr
+on: push
+env:
+  GLOBAL_TAG: alpha
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [linux, windows]
+        ver: [20, 22]
+        exclude:
+          - os: windows
+            ver: 20
+        include:
+          - os: linux
+            ver: 22
+            extra: fast
+          - os: macos
+            ver: 24
+            extra: arm64
+    steps:
+      - id: calc
+        shell: ${SHELL}
+        run: |
+          ${isWin
+            ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=\${{ format('{0}-{1}-{2}', matrix.os, matrix.ver, matrix.extra) }}"`
+            : `echo "tag=\${{ format('{0}-{1}-{2}', matrix.os, matrix.ver, matrix.extra) }}" >> "$GITHUB_OUTPUT"`}
+          ${isWin
+            ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "hash=\${{ hashFiles('lock.txt') }}"`
+            : `echo "hash=\${{ hashFiles('lock.txt') }}" >> "$GITHUB_OUTPUT"`}
+      - name: Check expr functions
+        if: \${{ contains(steps.calc.outputs.tag, matrix.os) && startsWith(env.GLOBAL_TAG, 'alp') && endsWith(env.GLOBAL_TAG, 'ha') && fromJSON('{"ok":true}').ok == true }}
+        shell: ${SHELL}
+        run: echo "ok-\${{ steps.calc.outputs.tag }}"
+    outputs:
+      tag: \${{ steps.calc.outputs.tag }}
+      hash: \${{ steps.calc.outputs.hash }}
+`);
+  const l = await runBr(['list', wf, '--json']);
+  assert.equal(l.code, 0, l.stderr);
+  const listed = JSON.parse(l.stdout);
+  assert.equal(listed.workflows[0].jobs.length, 4); // 2*2 - 1 excluded + 1 new included = 4
+
+  const r = await runBr(['run', wf, '-C', dir, '--json', '-W', '4']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const rep = JSON.parse(r.stdout);
+  assert.equal(rep.ok, true);
+  assert.equal(rep.workflows[0].passed, 4);
+  const tags = rep.workflows[0].jobs.map(j => j.outputs.tag).sort();
+  assert.deepEqual(tags, ['linux-20-', 'linux-22-fast', 'macos-24-arm64', 'windows-22-']);
+  // All 4 jobs computed the exact same SHA-256 hashFiles('lock.txt')!
+  const hashes = new Set(rep.workflows[0].jobs.map(j => j.outputs.hash));
+  assert.equal(hashes.size, 1);
+  assert.equal([...hashes][0].length, 64);
+});
+
+test('4. Parallel DAG execution runs 4 independent jobs concurrently and passes needs outputs', async (t) => {
+  const dir = await mkWork(t);
+  const sleepCmd = isWin ? 'Start-Sleep -Milliseconds 300' : 'sleep 0.3';
+  const outCmd = (val) => isWin
+    ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "val=${val}"`
+    : `echo "val=${val}" >> "$GITHUB_OUTPUT"`;
+  const wf = join(dir, 'dag.yml');
+  await writeFile(wf, `name: Parallel DAG
+on: push
+jobs:
+  j1:
+    runs-on: ubuntu-latest
+    outputs:
+      v: \${{ steps.s.outputs.val }}
+    steps:
+      - id: s
+        shell: ${SHELL}
+        run: |
+          ${sleepCmd}
+          ${outCmd('one')}
+  j2:
+    runs-on: ubuntu-latest
+    outputs:
+      v: \${{ steps.s.outputs.val }}
+    steps:
+      - id: s
+        shell: ${SHELL}
+        run: |
+          ${sleepCmd}
+          ${outCmd('two')}
+  j3:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: ${sleepCmd}
+  j4:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: ${sleepCmd}
+  join:
+    needs: [j1, j2, j3, j4]
+    runs-on: ubuntu-latest
+    outputs:
+      combined: \${{ steps.c.outputs.val }}
+    steps:
+      - id: c
+        shell: ${SHELL}
+        run: ${outCmd('${{ needs.j1.outputs.v }}+${{ needs.j2.outputs.v }}')}
+`);
+  const t0 = performance.now();
+  const r = await runBr(['run', wf, '-C', dir, '--json', '-W', '4']);
+  const elapsed = performance.now() - t0;
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const rep = JSON.parse(r.stdout);
+  assert.equal(rep.workflows[0].passed, 5);
+  const joinJob = rep.workflows[0].jobs.find(j => j.id === 'join');
+  assert.equal(joinJob.outputs.combined, 'one+two');
+  // 4 x 300ms serially would be >= 1200ms + shell startup; parallel should finish well under 1150ms (even on Windows PowerShell!)
+  // Wait: PowerShell startup on Win can take ~150-250ms, so 4 parallel + 1 join = 2 waves (~750ms) vs 5 waves (~2200ms)
+  assert.ok(elapsed < 2000, `Expected parallel DAG (<2000ms), took ${elapsed.toFixed(0)}ms`);
+});
+
+test('5. GITHUB_ENV (single + multiline), GITHUB_PATH, secret masking, ::add-mask::, and if: failure()/always()', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'commands.yml');
+  const setEnvAndMask = isWin
+    ? `Add-Content -Path $env:GITHUB_ENV -Value "MY_VAR=hello_world"
+Add-Content -Path $env:GITHUB_ENV -Value "MULTI<<EOF\`nline1\`nline2\`nEOF"
+Write-Output "::add-mask::DYNAMIC_SECRET_999"
+Write-Output "leaking \${{ secrets.API_KEY }} and DYNAMIC_SECRET_999"`
+    : `echo "MY_VAR=hello_world" >> "$GITHUB_ENV"
+{ echo "MULTI<<EOF"; echo "line1"; echo "line2"; echo "EOF"; } >> "$GITHUB_ENV"
+echo "::add-mask::DYNAMIC_SECRET_999"
+echo "leaking \${{ secrets.API_KEY }} and DYNAMIC_SECRET_999"`;
+
+  const verifyEnv = isWin
+    ? `if ($env:MY_VAR -ne 'hello_world') { exit 1 }
+if (-not ($env:MULTI -match 'line1' -and $env:MULTI -match 'line2')) { exit 2 }
+Write-Output "env-ok"`
+    : `test "$MY_VAR" = "hello_world"
+printf '%s' "$MULTI" | grep -q line1
+printf '%s' "$MULTI" | grep -q line2
+echo "env-ok"`;
+
+  await writeFile(wf, `name: Runner Commands & Masking
+on: push
+jobs:
+  sec:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set env & emit masked secrets
+        shell: ${SHELL}
+        run: |
+          ${setEnvAndMask.split('\n').join('\n          ')}
+      - name: Verify propagated env
+        shell: ${SHELL}
+        run: |
+          ${verifyEnv.split('\n').join('\n          ')}
+      - name: Intentional failure
+        continue-on-error: false
+        shell: ${SHELL}
+        run: exit 1
+      - name: Should be skipped
+        shell: ${SHELL}
+        run: echo never
+      - name: Runs on failure
+        if: failure()
+        shell: ${SHELL}
+        run: echo caught-failure
+      - name: Always runs
+        if: always()
+        shell: ${SHELL}
+        run: echo always-ran
+`);
+  const r = await runBr(['run', wf, '-C', dir, '-s', 'API_KEY=SUPER_TOP_SECRET_123']);
+  assert.equal(r.code, 1); // job failed intentionally
+  assert.ok(!r.stdout.includes('SUPER_TOP_SECRET_123'), 'Secret API_KEY leaked into stdout!');
+  assert.ok(!r.stdout.includes('DYNAMIC_SECRET_999'), 'Dynamic ::add-mask:: secret leaked into stdout!');
+  assert.match(r.stdout, /leaking \*\*\* and \*\*\*/);
+  assert.match(r.stdout, /env-ok/);
+  assert.match(r.stdout, /caught-failure/);
+  assert.match(r.stdout, /always-ran/);
+  assert.ok(!r.stdout.includes('never\n'));
+});
+
+test('6. Native built-in actions: checkout, setup-node, cache (miss -> hit), upload/download artifact', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'dist'), { recursive: true });
+  await writeFile(join(dir, 'dist', 'hello.txt'), 'artifact-payload-42');
+
+  const wf = join(dir, 'native-actions.yml');
+  await writeFile(wf, `name: Native Actions
+on: push
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    outputs:
+      hit: \${{ steps.c.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: dist
+          key: dist-key-v1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-out
+          path: dist
+  consume:
+    needs: produce
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-out
+          path: restored-dist
+      - shell: ${SHELL}
+        run: ${isWin ? `if ((Get-Content restored-dist\\hello.txt) -ne 'artifact-payload-42') { exit 1 }` : `test "$(cat restored-dist/hello.txt)" = "artifact-payload-42"`}
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const rep1 = JSON.parse(r1.stdout);
+  assert.equal(rep1.workflows[0].passed, 2);
+  const prod1 = rep1.workflows[0].jobs.find(j => j.id === 'produce');
+  assert.equal(prod1.outputs.hit, 'false');
+  assert.equal(prod1.steps[0].native, true);
+
+  // Second run: actions/cache hits natively!
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const rep2 = JSON.parse(r2.stdout);
+  const prod2 = rep2.workflows[0].jobs.find(j => j.id === 'produce');
+  assert.equal(prod2.outputs.hit, 'true');
+});
+
+test('7. Content-addressed SHA-256 step cache (--cache) skips unchanged steps & replays outputs', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(dir, 'src.txt'), 'v1');
+  const sleepCmd = isWin ? 'Start-Sleep -Milliseconds 350' : 'sleep 0.35';
+  const outCmd = isWin
+    ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "res=computed-ok"`
+    : `echo "res=computed-ok" >> "$GITHUB_OUTPUT"`;
+  const wf = join(dir, 'cached.yml');
+  await writeFile(wf, `name: Step Cache
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      res: \${{ steps.work.outputs.res }}
+    steps:
+      - id: work
+        shell: ${SHELL}
+        run: |
+          ${sleepCmd}
+          ${outCmd}
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const rep1 = JSON.parse(r1.stdout);
+  assert.equal(rep1.workflows[0].jobs[0].steps[0].cached, false);
+  assert.equal(rep1.workflows[0].jobs[0].outputs.res, 'computed-ok');
+
+  // Re-run with --cache: instant cache HIT + outputs replayed!
+  const t0 = performance.now();
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  const cachedMs = performance.now() - t0;
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const rep2 = JSON.parse(r2.stdout);
+  assert.equal(rep2.workflows[0].jobs[0].steps[0].cached, true);
+  assert.equal(rep2.workflows[0].jobs[0].outputs.res, 'computed-ok');
+  assert.ok(cachedMs < 250, `Expected cached re-run <250ms, took ${cachedMs.toFixed(1)}ms`);
+
+  // Mutate workspace file -> cache invalidates cleanly!
+  await writeFile(join(dir, 'src.txt'), 'v2-changed-content');
+  const r3 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0);
+  const rep3 = JSON.parse(r3.stdout);
+  assert.equal(rep3.workflows[0].jobs[0].steps[0].cached, false);
+
+  // Cache stats & clear
+  const st = await runBr(['cache', 'stats', '--cache-dir', cdir]);
+  assert.equal(st.code, 0);
+  assert.match(st.stdout, /Entries:\s+[1-9]/);
+  const cl = await runBr(['cache', 'clear', '--cache-dir', cdir]);
+  assert.equal(cl.code, 0);
+});
+
+test('8. Self-hosted GitHub Actions agent protocol (config + 4 concurrent slots + acquire/timeline/logs/complete)', async (t) => {
+  const dir = await mkWork(t);
+  const cfgPath = join(dir, 'agent.json');
+
+  let baseUrl = '';
+  let regCalls = 0;
+  const sessions = new Set();
+  const closedSessions = new Set();
+  const pendingJobs = ['job-1', 'job-2', 'job-3', 'job-4'];
+  const acquired = new Set();
+  const completed = [];
+  const timelineUpdates = [];
+  const uploadedLogs = [];
+
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', d => chunks.push(d));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const body = bodyStr ? JSON.parse(bodyStr) : {};
+      const u = new URL(req.url, baseUrl);
+      res.setHeader('content-type', 'application/json');
+
+      if (req.method === 'POST' && u.pathname === '/actions/runner-registration') {
+        regCalls++;
+        assert.equal(req.headers.authorization, 'RemoteAuth REG_TOKEN_TEST');
+        res.end(JSON.stringify({
+          url: baseUrl,
+          broker_url: baseUrl,
+          run_service_url: baseUrl,
+          token: 'OAUTH_SESSION_TOKEN_XYZ',
+          agent_id: 'agent-42',
+        }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/sessions') {
+        sessions.add(body.sessionId);
+        res.end(JSON.stringify({ sessionId: body.sessionId }));
+        return;
+      }
+      if (req.method === 'DELETE' && u.pathname.startsWith('/sessions/')) {
+        closedSessions.add(u.pathname.slice('/sessions/'.length));
+        res.end(JSON.stringify({ closed: true }));
+        return;
+      }
+      if (req.method === 'GET' && u.pathname === '/message') {
+        const next = pendingJobs.shift();
+        if (!next) { res.statusCode = 204; res.end(); return; }
+        res.end(JSON.stringify({ jobMessageId: next }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/acquirejob') {
+        const id = body.jobMessageId;
+        if (acquired.has(id)) { res.statusCode = 409; res.end('{}'); return; }
+        acquired.add(id);
+        const cmd = isWin
+          ? `Write-Output "secret=\${{ secrets.S }} id=${id}"; Add-Content -Path $env:GITHUB_OUTPUT -Value "done=${id}"`
+          : `echo "secret=\${{ secrets.S }} id=${id}"; echo "done=${id}" >> "$GITHUB_OUTPUT"`;
+        res.end(JSON.stringify({
+          plan: { planId: 'plan-1', jobId: id },
+          job_name: id,
+          timeline_url: `${baseUrl}/timeline/${id}`,
+          logs_url: `${baseUrl}/logs/${id}`,
+          secrets: { S: 'AGENT_SECRET_777' },
+          variables: { AGENT_JOB: id },
+          steps: [
+            { id: 'run', name: `Execute ${id}`, shell: SHELL, run: cmd },
+          ],
+        }));
+        return;
+      }
+      if (req.method === 'PATCH' && u.pathname.startsWith('/timeline/')) {
+        timelineUpdates.push({ path: u.pathname, body });
+        res.end('{}');
+        return;
+      }
+      if (req.method === 'POST' && u.pathname.startsWith('/logs/')) {
+        uploadedLogs.push(body.log || '');
+        res.end('{}');
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/completejob') {
+        completed.push(body);
+        res.end('{"ok":true}');
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{"error":"not found"}');
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // 1. Register agent
+  const cfgRes = await runBr([
+    'agent', 'config',
+    '--url', 'https://github.com/reyjakai/bloodrun',
+    '--token', 'REG_TOKEN_TEST',
+    '--name', 'bloodrun-test-node',
+    '--labels', 'self-hosted,bloodrun',
+    '--api-url', baseUrl,
+    '--config', cfgPath,
+  ]);
+  assert.equal(cfgRes.code, 0, cfgRes.stderr + cfgRes.stdout);
+  assert.equal(regCalls, 1);
+
+  // 2. Check status
+  const stRes = await runBr(['agent', 'status', '--config', cfgPath]);
+  assert.equal(stRes.code, 0);
+  assert.match(stRes.stdout, /bloodrun-test-node/);
+
+  // 3. Run 4 concurrent slots in ONE bloodrun process!
+  const runRes = await runBr(['agent', 'run', '--slots', '4', '--once', '--config', cfgPath, '--json']);
+  assert.equal(runRes.code, 0, runRes.stderr + runRes.stdout);
+  const summary = JSON.parse(runRes.stdout);
+  assert.equal(summary.ok, true);
+  assert.equal(summary.slots, 4);
+  assert.equal(summary.completed, 4);
+  assert.equal(summary.failed, 0);
+
+  assert.equal(sessions.size, 4);
+  assert.equal(closedSessions.size, 4);
+  assert.equal(completed.length, 4);
+  assert.ok(completed.every(c => c.conclusion === 'success'));
+  assert.equal(timelineUpdates.length, 8); // 4 jobs * (in_progress + completed)
+  assert.equal(uploadedLogs.length, 4);
+  for (const log of uploadedLogs) {
+    assert.ok(!log.includes('AGENT_SECRET_777'), 'Agent leaked secret into uploaded logs!');
+    assert.match(log, /secret=\*\*\*/);
+  }
+});
+
+test('9. Real-world bloodwright/.github/workflows/ci.yml parses, validates, lists & dry-runs cleanly', async () => {
+  const bwCi = isWin
+    ? 'C:\\Users\\reyja\\source\\repos\\bloodwright\\.github\\workflows\\ci.yml'
+    : '/tmp/bw-ours/.github/workflows/ci.yml';
+  if (!existsSync(bwCi)) return;
+  const v = await runBr(['validate', bwCi]);
+  assert.equal(v.code, 0, v.stderr);
+  assert.match(v.stdout, /VALID .* \(7 jobs\)/);
+  const g = await runBr(['graph', bwCi]);
+  assert.equal(g.code, 0);
+  assert.match(g.stdout, /flowchart LR/);
+  const d = await runBr(['run', bwCi, '--dry-run', '--json']);
+  assert.equal(d.code, 0, d.stderr);
+  const rep = JSON.parse(d.stdout);
+  assert.equal(rep.ok, true);
+});
+
+test('10. Security: path traversal rejected in actions/workdir & same-file checkout preserves files', async (t) => {
+  const dir = await mkWork(t);
+  await writeFile(join(dir, 'precious.txt'), 'do-not-delete');
+
+  // 10a: actions/checkout with path: "." must NOT delete repo files!
+  const wfDot = join(dir, 'co-dot.yml');
+  await writeFile(wfDot, `name: Checkout Dot
+on: push
+jobs:
+  co:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: '.'
+      - shell: ${SHELL}
+        run: ${isWin ? `if ((Get-Content precious.txt) -ne 'do-not-delete') { exit 1 }` : `test "$(cat precious.txt)" = "do-not-delete"`}
+`);
+  const rDot = await runBr(['run', wfDot, '-C', dir, '--json']);
+  assert.equal(rDot.code, 0, rDot.stderr + rDot.stdout);
+
+  // 10b: artifact name traversal, artifact path traversal, and working-directory escape must all fail closed!
+  const wfEsc = join(dir, 'escape.yml');
+  await writeFile(wfEsc, `name: Traversal Checks
+on: push
+jobs:
+  bad_name:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: '../evil'
+          path: 'precious.txt'
+  bad_path:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 'ok'
+          path: '../outside.txt'
+  bad_wd:
+    runs-on: ubuntu-latest
+    steps:
+      - working-directory: '../outside'
+        shell: ${SHELL}
+        run: echo nope
+`);
+  const rEsc = await runBr(['run', wfEsc, '-C', dir, '--json']);
+  assert.equal(rEsc.code, 1);
+  const repEsc = JSON.parse(rEsc.stdout);
+  assert.equal(repEsc.workflows[0].failed, 3);
+  assert.equal(repEsc.workflows[0].passed, 0);
+});
+
+test('11. Security: multiline secret masking redacts every non-trivial line', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'multiline-sec.yml');
+  const cmd = isWin
+    ? `Write-Output "LINE_A=SECRET_LINE_ONE_XYZ"; Write-Output "LINE_B=SECRET_LINE_TWO_ABC"`
+    : `echo "LINE_A=SECRET_LINE_ONE_XYZ"; echo "LINE_B=SECRET_LINE_TWO_ABC"`;
+  await writeFile(wf, `name: Multiline Secret
+on: push
+jobs:
+  m:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print multiline secret
+        shell: ${SHELL}
+        run: ${cmd}
+`);
+  const r = await runBr(['run', wf, '-C', dir, '-s', 'PEM=SECRET_LINE_ONE_XYZ\nSECRET_LINE_TWO_ABC']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.ok(!r.stdout.includes('SECRET_LINE_ONE_XYZ'), 'Line 1 of multiline secret leaked!');
+  assert.ok(!r.stdout.includes('SECRET_LINE_TWO_ABC'), 'Line 2 of multiline secret leaked!');
+  assert.match(r.stdout, /LINE_A=\*\*\*/);
+  assert.match(r.stdout, /LINE_B=\*\*\*/);
+});

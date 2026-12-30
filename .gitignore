@@ -1,0 +1,10 @@
+bloodrun
+bloodrun.exe
+*.pdb
+*.obj
+*.o
+.bloodrun/
+.bloodrun-agent.json
+.blood-cache/
+node_modules/
+tmp/
