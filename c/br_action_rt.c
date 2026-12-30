@@ -129,9 +129,10 @@ static bool resolve_action_dir(const char *uses, const char *workspace, const ch
                                char *out_dir, size_t out_cap, char *err, size_t err_cap) {
     if (!uses || !*uses) return false;
 
-    /* 1. Local action: `./path/to/action` */
-    if (uses[0] == '.' && (uses[1] == '/' || uses[1] == '\\')) {
-        if (!br_resolve_confined_path(workspace, uses, out_dir, out_cap)) {
+    /* 1. Local action: `./path/to/action` or GitHub's `$/path/to/action` repo-root syntax */
+    if ((uses[0] == '.' || uses[0] == '$') && (uses[1] == '/' || uses[1] == '\\')) {
+        const char *rel = (uses[0] == '$') ? (uses + 2) : uses;
+        if (!br_resolve_confined_path(workspace, rel, out_dir, out_cap)) {
             snprintf(err, err_cap, "local action path escapes workspace: '%s'", uses);
             return false;
         }
@@ -471,6 +472,9 @@ static bool run_composite_action(const char *action_dir, const br_ynode *steps_n
         for (size_t i = 0; i < req->extra_path->len; i++) br_sl_push(&cur_path, req->extra_path->items[i]);
     }
 
+    struct { char path[2048]; char key[512]; } post_caches[8];
+    size_t post_caches_len = 0;
+
     bool all_ok = true;
     for (size_t i = 0; i < steps_node->len; i++) {
         const br_ynode *sn = steps_node->vals[i];
@@ -547,6 +551,16 @@ static bool run_composite_action(const char *action_dir, const br_ynode *steps_n
             nreq.out_outputs = &step_out; nreq.out_log = req->out_log;
             double ams = 0;
             int handled = br_action_try_native(&nreq, &step_ok, &ams, err, err_cap);
+            if (handled == 1 && step_ok && strncmp(suses, "actions/cache@", 14) == 0 && post_caches_len < 8) {
+                const char *hit = br_kv_get_ci(&step_out, "cache-hit");
+                const char *cp = br_kv_get_ci(&swith, "path");
+                const char *ck = br_kv_get_ci(&swith, "key");
+                if ((!hit || strcmp(hit, "true") != 0) && cp && *cp && ck && *ck) {
+                    snprintf(post_caches[post_caches_len].path, sizeof(post_caches[0].path), "%s", cp);
+                    snprintf(post_caches[post_caches_len].key, sizeof(post_caches[0].key), "%s", ck);
+                    post_caches_len++;
+                }
+            }
             if (handled == 0) {
                 br_ext_action_req sub = *req;
                 sub.uses = suses; sub.with = &swith; sub.env = &senv;
@@ -607,6 +621,27 @@ static bool run_composite_action(const char *action_dir, const br_ynode *steps_n
         }
         if (!step_ok) { all_ok = false; act_ctx.job_failed = true; }
         br_kv_free(&senv); br_kv_free(&step_env_out); br_kv_free(&step_out); br_kv_free(&step_state);
+    }
+
+    /* Post-save missed `actions/cache` slots created by subsequent steps in this composite action! */
+    if (all_ok && post_caches_len > 0) {
+        for (size_t ci = 0; ci < post_caches_len; ci++) {
+            br_kvmap swith; br_kv_init(&swith);
+            br_kv_set(&swith, "path", post_caches[ci].path);
+            br_kv_set(&swith, "key", post_caches[ci].key);
+            br_kvmap dummy_env, dummy_out; br_kv_init(&dummy_env); br_kv_init(&dummy_out);
+            br_action_req sreq;
+            memset(&sreq, 0, sizeof(sreq));
+            sreq.uses = "actions/cache/save@v4"; sreq.with = &swith; sreq.env = &act_ctx.env;
+            sreq.repo_root = req->repo_root; sreq.workspace = req->workspace;
+            sreq.cache_dir = req->cache_dir; sreq.artifact_dir = req->artifact_dir;
+            sreq.allow_native = true;
+            sreq.out_env = &dummy_env; sreq.out_path = &cur_path;
+            sreq.out_outputs = &dummy_out; sreq.out_log = req->out_log;
+            bool sok = false; double sms = 0; char serr[256] = {0};
+            (void)br_action_try_native(&sreq, &sok, &sms, serr, sizeof(serr));
+            br_kv_free(&dummy_env); br_kv_free(&dummy_out); br_kv_free(&swith);
+        }
     }
 
     /* Propagate newly added PATH entries to parent job */

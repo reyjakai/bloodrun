@@ -1386,3 +1386,52 @@ jobs:
   assert.equal(wsLines.length, 2);
   assert.equal(wsLines[0], wsLines[1], `Deterministic workspace path must match across runs: ${wsLines.join(' vs ')}`);
 });
+
+test('27. GitHub $/ local composite action + actions/cache post-save hits on second run', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const logDir = await mkWork(t);
+  await mkdir(join(dir, '.github', 'actions', 'setup'), { recursive: true });
+  await writeFile(join(dir, 'lock.txt'), 'v1\n');
+  const installLog = join(logDir, 'installs.log');
+  await writeFile(join(dir, '.github', 'actions', 'setup', 'action.yml'), `name: Setup
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache@v6.1.0
+      with:
+        path: vendor_dir
+        key: vendor-\${{ hashFiles('lock.txt') }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        echo "INSTALLED" >> ${JSON.stringify(installLog)}
+        mkdir -p vendor_dir
+        echo "cached-payload" > vendor_dir/data.txt
+`);
+  const wf = join(dir, 'dollar.yml');
+  await writeFile(wf, `name: DollarLocal
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: $/.github/actions/setup
+      - shell: bash
+        run: test "$(cat vendor_dir/data.txt)" = "cached-payload"
+`);
+
+  // Run 1: cache MISS -> installs vendor_dir -> post-saves vendor_dir into action-cache!
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache-dir', cdir]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal((await readFile(installLog, 'utf8')).trim().split('\n').length, 1);
+
+  // Remove local vendor_dir and Run 2: actions/cache MUST HIT & skip install step!
+  await rm(join(dir, 'vendor_dir'), { recursive: true, force: true });
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache-dir', cdir]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.equal((await readFile(installLog, 'utf8')).trim().split('\n').length, 1, 'Second run must hit actions/cache and skip install');
+});
