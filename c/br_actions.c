@@ -7,8 +7,75 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <unistd.h>
 #endif
+
+/* Process-wide memoization for setup-node / setup-python (~0.01 ms on jobs 2..N!) */
+typedef struct {
+    char key[128];
+    char dir[2048];
+    bool matched;
+} tool_memo_entry;
+
+static tool_memo_entry g_tool_memo[16];
+static size_t g_tool_memo_len = 0;
+
+#ifdef _WIN32
+static INIT_ONCE g_memo_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_memo_cs;
+static BOOL CALLBACK init_memo_cs(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_memo_cs);
+    return TRUE;
+}
+static void memo_lock(void) { InitOnceExecuteOnce(&g_memo_once, init_memo_cs, NULL, NULL); EnterCriticalSection(&g_memo_cs); }
+static void memo_unlock(void) { LeaveCriticalSection(&g_memo_cs); }
+#else
+static pthread_mutex_t g_memo_mu = PTHREAD_MUTEX_INITIALIZER;
+static void memo_lock(void) { pthread_mutex_lock(&g_memo_mu); }
+static void memo_unlock(void) { pthread_mutex_unlock(&g_memo_mu); }
+#endif
+
+static bool tool_memo_get(const char *key, char *out_dir, size_t cap, bool *out_matched) {
+    memo_lock();
+    for (size_t i = 0; i < g_tool_memo_len; i++) {
+        if (strcmp(g_tool_memo[i].key, key) == 0) {
+            snprintf(out_dir, cap, "%s", g_tool_memo[i].dir);
+            if (out_matched) *out_matched = g_tool_memo[i].matched;
+            memo_unlock();
+            return true;
+        }
+    }
+    memo_unlock();
+    return false;
+}
+
+static void tool_memo_put(const char *key, const char *dir, bool matched) {
+    memo_lock();
+    for (size_t i = 0; i < g_tool_memo_len; i++) {
+        if (strcmp(g_tool_memo[i].key, key) == 0) {
+            snprintf(g_tool_memo[i].dir, sizeof(g_tool_memo[0].dir), "%s", dir);
+            g_tool_memo[i].matched = matched;
+            memo_unlock();
+            return;
+        }
+    }
+    if (g_tool_memo_len < 16) {
+        snprintf(g_tool_memo[g_tool_memo_len].key, sizeof(g_tool_memo[0].key), "%s", key);
+        snprintf(g_tool_memo[g_tool_memo_len].dir, sizeof(g_tool_memo[0].dir), "%s", dir);
+        g_tool_memo[g_tool_memo_len].matched = matched;
+        g_tool_memo_len++;
+    }
+    memo_unlock();
+}
+
+static void tool_memo_key(const char *prefix, const char *ver, char out[128]) {
+    const char *path = getenv("PATH");
+    char ph[65] = "0";
+    if (path && *path) br_sha256_hex(path, strlen(path), ph);
+    snprintf(out, 128, "%s:%s:%.16s", prefix, (ver && *ver) ? ver : "*", ph);
+}
 
 /* ============================================================================
  * Built-in Zero-Overhead Native GitHub Actions (br_actions.c)
@@ -202,6 +269,18 @@ static bool check_node_major(const char *exe_path, const char *want_ver) {
 
 static bool native_setup_node(const br_action_req *req, char *err, size_t err_cap) {
     const char *ver = br_kv_get_ci(req->with, "node-version");
+    char mkey[128];
+    tool_memo_key("node", ver, mkey);
+    char cached_dir[2048] = {0};
+    bool cached_match = true;
+    if (tool_memo_get(mkey, cached_dir, sizeof(cached_dir), &cached_match)) {
+        br_sl_push(req->out_path, cached_dir);
+        br_kv_set(req->out_outputs, "node-version", ver ? ver : "host");
+        br_sb_append_fmt(req->out_log, "[bloodrun/setup-node] resolved node at %s (requested=%s, memo)\n",
+                         cached_dir, ver ? ver : "default");
+        return true;
+    }
+
     char first_dir[2048] = {0};
     char matched_dir[2048] = {0};
     const char *path = getenv("PATH");
@@ -241,6 +320,7 @@ static bool native_setup_node(const br_action_req *req, char *err, size_t err_ca
         snprintf(err, err_cap, "actions/setup-node: node executable not found on PATH");
         return false;
     }
+    tool_memo_put(mkey, chosen, matched_dir[0] != '\0');
     br_sl_push(req->out_path, chosen);
     br_kv_set(req->out_outputs, "node-version", ver ? ver : "host");
     br_sb_append_fmt(req->out_log, "[bloodrun/setup-node] resolved node at %s (requested=%s%s)\n",
@@ -250,18 +330,23 @@ static bool native_setup_node(const br_action_req *req, char *err, size_t err_ca
 }
 
 static bool native_setup_python(const br_action_req *req, char *err, size_t err_cap) {
+    const char *ver = br_kv_get_ci(req->with, "python-version");
+    char mkey[128];
+    tool_memo_key("py", ver, mkey);
     char dir[2048] = {0};
+    if (!tool_memo_get(mkey, dir, sizeof(dir), NULL)) {
 #ifdef _WIN32
-    bool found = find_exe_on_path("python.exe", dir, sizeof(dir)) || find_exe_on_path("python3.exe", dir, sizeof(dir));
+        bool found = find_exe_on_path("python.exe", dir, sizeof(dir)) || find_exe_on_path("python3.exe", dir, sizeof(dir));
 #else
-    bool found = find_exe_on_path("python3", dir, sizeof(dir)) || find_exe_on_path("python", dir, sizeof(dir));
+        bool found = find_exe_on_path("python3", dir, sizeof(dir)) || find_exe_on_path("python", dir, sizeof(dir));
 #endif
-    if (!found) {
-        snprintf(err, err_cap, "actions/setup-python: python executable not found on PATH");
-        return false;
+        if (!found) {
+            snprintf(err, err_cap, "actions/setup-python: python executable not found on PATH");
+            return false;
+        }
+        tool_memo_put(mkey, dir, true);
     }
     br_sl_push(req->out_path, dir);
-    const char *ver = br_kv_get_ci(req->with, "python-version");
     br_kv_set(req->out_outputs, "python-version", ver ? ver : "host");
     br_sb_append_fmt(req->out_log, "[bloodrun/setup-python] resolved host python at %s (requested=%s)\n", dir, ver ? ver : "default");
     return true;

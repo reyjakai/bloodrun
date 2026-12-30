@@ -450,6 +450,74 @@ bool br_is_safe_artifact_name(const char *name) {
     return true;
 }
 
+static bool br_canonical_prefix_inside(const char *base_dir, const char *candidate) {
+#ifdef _WIN32
+    char base_abs[4096], cand_abs[4096];
+    if (!_fullpath(base_abs, base_dir, sizeof(base_abs))) return false;
+    if (!_fullpath(cand_abs, candidate, sizeof(cand_abs))) return false;
+    /* Check if any existing prefix of candidate is a reparse point (symlink/junction) escaping base */
+    char probe[4096];
+    snprintf(probe, sizeof(probe), "%s", cand_abs);
+    size_t blen = strlen(base_abs);
+    while (blen > 1 && (base_abs[blen - 1] == '\\' || base_abs[blen - 1] == '/')) base_abs[--blen] = '\0';
+    for (;;) {
+        DWORD attr = GetFileAttributesA(probe);
+        if (attr != INVALID_FILE_ATTRIBUTES) {
+            HANDLE h = CreateFileA(probe, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                char final_p[4096];
+                DWORD n = GetFinalPathNameByHandleA(h, final_p, sizeof(final_p), FILE_NAME_NORMALIZED);
+                CloseHandle(h);
+                if (n > 0 && n < sizeof(final_p)) {
+                    const char *fp = final_p;
+                    if (strncmp(fp, "\\\\?\\", 4) == 0) fp += 4;
+                    HANDLE hb = CreateFileA(base_abs, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                    if (hb != INVALID_HANDLE_VALUE) {
+                        char base_final[4096];
+                        DWORD bn = GetFinalPathNameByHandleA(hb, base_final, sizeof(base_final), FILE_NAME_NORMALIZED);
+                        CloseHandle(hb);
+                        if (bn > 0 && bn < sizeof(base_final)) {
+                            const char *bp = base_final;
+                            if (strncmp(bp, "\\\\?\\", 4) == 0) bp += 4;
+                            size_t bpl = strlen(bp);
+                            while (bpl > 1 && bp[bpl - 1] == '\\') bpl--;
+                            if (br_strncasecmp(fp, bp, bpl) != 0) return false;
+                            if (fp[bpl] != '\0' && fp[bpl] != '\\' && fp[bpl] != '/') return false;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        char *sep = strrchr(probe, '\\');
+        if (!sep || (size_t)(sep - probe) < blen) break;
+        *sep = '\0';
+    }
+    return true;
+#else
+    char base_real[4096];
+    if (!realpath(base_dir, base_real)) return true; /* base not yet created */
+    size_t blen = strlen(base_real);
+    while (blen > 1 && base_real[blen - 1] == '/') base_real[--blen] = '\0';
+    char probe[4096];
+    snprintf(probe, sizeof(probe), "%s", candidate);
+    for (;;) {
+        char p_real[4096];
+        if (realpath(probe, p_real)) {
+            if (strncmp(p_real, base_real, blen) != 0) return false;
+            if (p_real[blen] != '\0' && p_real[blen] != '/') return false;
+            return true;
+        }
+        char *sep = strrchr(probe, '/');
+        if (!sep || sep == probe) break;
+        *sep = '\0';
+    }
+    return true;
+#endif
+}
+
 bool br_resolve_confined_path(const char *base_dir, const char *rel_path, char *out, size_t cap) {
     if (!base_dir || !*base_dir || !out || cap == 0) return false;
     if (!rel_path || !*rel_path || strcmp(rel_path, ".") == 0) {
@@ -495,7 +563,10 @@ bool br_resolve_confined_path(const char *base_dir, const char *rel_path, char *
         br_sb_append_str(&joined, segs.items[i]);
     }
     bool fits = joined.len < cap;
-    if (fits) memcpy(out, joined.data, joined.len + 1);
+    if (fits) {
+        memcpy(out, joined.data, joined.len + 1);
+        if (!br_canonical_prefix_inside(base_dir, out)) fits = false;
+    }
     br_sb_free(&joined);
     br_sl_free(&segs);
     return fits;
@@ -683,6 +754,30 @@ bool br_copy_file_fast(const char *src, const char *dst, bool try_hardlink) {
 #endif
 }
 
+#ifndef _WIN32
+/* Verify a relative symlink target stays within `depth` parent hops from the copied tree root */
+static bool is_safe_rel_symlink(const char *target, int depth) {
+    if (!target || !*target || target[0] == '/') return false;
+    int cur = depth;
+    const char *p = target;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != '/') p++;
+        size_t n = (size_t)(p - s);
+        if (n == 1 && s[0] == '.') continue;
+        if (n == 2 && s[0] == '.' && s[1] == '.') {
+            cur--;
+            if (cur < 0) return false;
+        } else {
+            cur++;
+        }
+    }
+    return true;
+}
+#endif
+
 static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardlink, bool skip_git_and_cache, int depth) {
     if (depth > 128) return false;
     if (br_same_file(src, dst)) return true;
@@ -735,6 +830,16 @@ static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardli
         if (lstat(s, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
                 if (!br_copy_tree_depth(s, d, try_hardlink, skip_git_and_cache, depth + 1)) ok = false;
+            } else if (S_ISLNK(st.st_mode)) {
+                char target[4096];
+                ssize_t ln = readlink(s, target, sizeof(target) - 1);
+                if (ln > 0) {
+                    target[ln] = '\0';
+                    if (is_safe_rel_symlink(target, depth)) {
+                        unlink(d);
+                        if (symlink(target, d) != 0) ok = false;
+                    }
+                }
             } else if (S_ISREG(st.st_mode)) {
                 if (!br_copy_file_fast(s, d, try_hardlink)) ok = false;
             }
@@ -748,6 +853,156 @@ static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardli
 
 bool br_copy_tree_fast(const char *src, const char *dst, bool try_hardlink, bool skip_git_and_cache) {
     return br_copy_tree_depth(src, dst, try_hardlink, skip_git_and_cache, 0);
+}
+
+/* Safe isolated workspace creator:
+ * - Copies (never hardlinks) writable working-tree files so concurrent jobs cannot mutate host repo
+ * - Preserves safe relative symlinks on POSIX
+ * - Isolates `.git` by hardlinking immutable `.git/objects/` (O(1) zero-copy!) and copying
+ *   mutable HEAD/refs/config/index so git & Docker-mounted tools (like TruffleHog) work cleanly! */
+static bool br_copy_ws_depth(const char *src, const char *dst, int depth) {
+    if (depth > 128) return false;
+    if (br_same_file(src, dst)) return true;
+    if (!br_mkdir_p(dst)) return false;
+#ifdef _WIN32
+    size_t slen = strlen(src), dlen = strlen(dst);
+    char *pattern = (char *)malloc(slen + 4);
+    if (!pattern) return false;
+    snprintf(pattern, slen + 4, "%s\\*", src);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    bool ok = true;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (strcmp(fd.cFileName, ".git") == 0 || strcmp(fd.cFileName, ".bloodrun") == 0 ||
+            strcmp(fd.cFileName, "node_modules") == 0) continue;
+        size_t fn = strlen(fd.cFileName);
+        char *s = (char *)malloc(slen + fn + 2);
+        char *d = (char *)malloc(dlen + fn + 2);
+        if (!s || !d) { free(s); free(d); ok = false; continue; }
+        snprintf(s, slen + fn + 2, "%s\\%s", src, fd.cFileName);
+        snprintf(d, dlen + fn + 2, "%s\\%s", dst, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!br_copy_ws_depth(s, d, depth + 1)) ok = false;
+        } else {
+            if (!br_copy_file_fast(s, d, false)) ok = false;
+        }
+        free(s); free(d);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return ok;
+#else
+    DIR *dir = opendir(src);
+    if (!dir) return false;
+    size_t slen = strlen(src), dlen = strlen(dst);
+    struct dirent *de;
+    bool ok = true;
+    while ((de = readdir(dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".bloodrun") == 0 ||
+            strcmp(de->d_name, "node_modules") == 0) continue;
+        size_t fn = strlen(de->d_name);
+        char *s = (char *)malloc(slen + fn + 2);
+        char *d = (char *)malloc(dlen + fn + 2);
+        if (!s || !d) { free(s); free(d); ok = false; continue; }
+        snprintf(s, slen + fn + 2, "%s/%s", src, de->d_name);
+        snprintf(d, dlen + fn + 2, "%s/%s", dst, de->d_name);
+        struct stat st;
+        if (lstat(s, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                if (!br_copy_ws_depth(s, d, depth + 1)) ok = false;
+            } else if (S_ISLNK(st.st_mode)) {
+                char target[4096];
+                ssize_t ln = readlink(s, target, sizeof(target) - 1);
+                if (ln > 0) {
+                    target[ln] = '\0';
+                    if (is_safe_rel_symlink(target, depth)) {
+                        unlink(d);
+                        if (symlink(target, d) != 0) ok = false;
+                    }
+                }
+            } else if (S_ISREG(st.st_mode)) {
+                if (!br_copy_file_fast(s, d, false)) ok = false;
+            }
+        }
+        free(s); free(d);
+    }
+    closedir(dir);
+    return ok;
+#endif
+}
+
+static bool copy_git_dir_isolated(const char *src_git, const char *dst_git) {
+    if (!br_mkdir_p(dst_git)) return false;
+#ifdef _WIN32
+    char pat[4096];
+    snprintf(pat, sizeof(pat), "%s\\*", src_git);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    bool ok = true;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        char s[4096], d[4096];
+        snprintf(s, sizeof(s), "%s\\%s", src_git, fd.cFileName);
+        snprintf(d, sizeof(d), "%s\\%s", dst_git, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            /* Immutable git objects can be hardlinked in O(1); mutable refs/logs are copied! */
+            bool immut = (strcmp(fd.cFileName, "objects") == 0);
+            if (!br_copy_tree_fast(s, d, immut, false)) ok = false;
+        } else {
+            if (!br_copy_file_fast(s, d, false)) ok = false;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return ok;
+#else
+    DIR *dir = opendir(src_git);
+    if (!dir) return false;
+    struct dirent *de;
+    bool ok = true;
+    while ((de = readdir(dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char s[4096], d[4096];
+        snprintf(s, sizeof(s), "%s/%s", src_git, de->d_name);
+        snprintf(d, sizeof(d), "%s/%s", dst_git, de->d_name);
+        struct stat st;
+        if (lstat(s, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            bool immut = (strcmp(de->d_name, "objects") == 0);
+            if (!br_copy_tree_fast(s, d, immut, false)) ok = false;
+        } else if (S_ISREG(st.st_mode)) {
+            if (!br_copy_file_fast(s, d, false)) ok = false;
+        }
+    }
+    closedir(dir);
+    return ok;
+#endif
+}
+
+bool br_copy_tree_workspace(const char *src, const char *dst) {
+    if (!br_copy_ws_depth(src, dst, 0)) return false;
+    char src_git[4096], dst_git[4096];
+    br_path_join(src_git, sizeof(src_git), src, ".git");
+    br_path_join(dst_git, sizeof(dst_git), dst, ".git");
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(src_git);
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) copy_git_dir_isolated(src_git, dst_git);
+        else br_copy_file_fast(src_git, dst_git, false);
+    }
+#else
+    struct stat st;
+    if (lstat(src_git, &st) == 0 && !S_ISLNK(st.st_mode)) {
+        if (S_ISDIR(st.st_mode)) copy_git_dir_isolated(src_git, dst_git);
+        else if (S_ISREG(st.st_mode)) br_copy_file_fast(src_git, dst_git, false);
+    }
+#endif
+    return true;
 }
 
 void br_path_join(char *out, size_t cap, const char *a, const char *b) {

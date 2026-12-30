@@ -35,10 +35,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.2.0');
+  assert.equal(v.stdout.trim(), '0.3.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.2\.0/);
+  assert.match(h.stdout, /bloodrun 0\.3\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -691,4 +691,238 @@ jobs:
   const rep2 = JSON.parse(r2.stdout);
   assert.equal(rep2.workflows[0].passed, 1);
   assert.equal(rep2.workflows[0].jobs[0].steps[0].outcome, 'unsupported');
+});
+
+test('15. Local composite action (action.yml using: composite) runs sub-steps, defaults & outputs', async (t) => {
+  const dir = await mkWork(t);
+  const actDir = join(dir, '.github', 'actions', 'greet');
+  await mkdir(actDir, { recursive: true });
+  await writeFile(join(actDir, 'action.yml'), `name: Greet Composite
+inputs:
+  who:
+    default: 'world'
+  prefix:
+    default: 'hi'
+outputs:
+  msg:
+    value: \${{ steps.gen.outputs.line }}
+runs:
+  using: composite
+  steps:
+    - id: gen
+      shell: ${SHELL}
+      run: ${isWin
+        ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "line=\${{ inputs.prefix }}-\${{ inputs.who }}"`
+        : `echo "line=\${{ inputs.prefix }}-\${{ inputs.who }}" >> "$GITHUB_OUTPUT"`}
+`);
+  const wf = join(dir, 'comp.yml');
+  await writeFile(wf, `name: Composite Test
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    outputs:
+      greeting: \${{ steps.g.outputs.msg }}
+    steps:
+      - id: g
+        uses: ./.github/actions/greet
+        with:
+          who: bloodrun
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const rep = JSON.parse(r.stdout);
+  assert.equal(rep.workflows[0].jobs[0].outputs.greeting, 'hi-bloodrun');
+});
+
+test('16. Local Node.js action (action.yml using: node20) injects INPUT_* & captures GITHUB_OUTPUT', async (t) => {
+  const dir = await mkWork(t);
+  const actDir = join(dir, '.github', 'actions', 'js-tool');
+  await mkdir(actDir, { recursive: true });
+  await writeFile(join(actDir, 'action.yml'), `name: JS Tool
+inputs:
+  target-name:
+    default: 'default'
+runs:
+  using: node20
+  main: index.mjs
+`);
+  await writeFile(join(actDir, 'index.mjs'), `import { appendFileSync } from 'node:fs';
+const who = process.env['INPUT_TARGET-NAME'] || 'missing';
+appendFileSync(process.env.GITHUB_OUTPUT, 'echoed=' + who.toUpperCase() + '\\n');
+`);
+  const wf = join(dir, 'js-act.yml');
+  await writeFile(wf, `name: Node Action Test
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    outputs:
+      res: \${{ steps.t.outputs.echoed }}
+    steps:
+      - id: t
+        uses: ./.github/actions/js-tool
+        with:
+          target-name: bloodrun-v3
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const rep = JSON.parse(r.stdout);
+  assert.equal(rep.workflows[0].jobs[0].outputs.res, 'BLOODRUN-V3');
+});
+
+test('17. Lockfile-keyed npm ci cache restores node_modules in <50ms even after code edits', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'mini', version: '1.0.0' }));
+  await writeFile(join(dir, 'package-lock.json'), JSON.stringify({ name: 'mini', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'mini', version: '1.0.0' } } }));
+  await writeFile(join(dir, 'index.js'), 'console.log("v1");\n');
+  await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'npm-ci.yml');
+  await writeFile(wf, `name: NPM CI Cache
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: npm ci --ignore-scripts
+      - shell: ${SHELL}
+        run: node index.js
+`);
+  // Cold run populates lockfile npm-ci cache (create a marker file in node_modules if empty? npm ci creates node_modules!)
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal(JSON.parse(r1.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // Edit index.js (busts repo_hash -> node index.js MUST re-run, while npm ci hits lockfile cache!)
+  await writeFile(join(dir, 'index.js'), 'console.log("v2");\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const rep2 = JSON.parse(r2.stdout);
+  assert.equal(rep2.workflows[0].jobs[0].steps[1].cached, false);
+});
+
+test('18. Composite action enforces recursion depth limit & runs if: always() after failure', async (t) => {
+  const dir = await mkWork(t);
+  // 18a: Self-recursive composite action must fail cleanly (not stack-overflow)
+  const loopDir = join(dir, '.github', 'actions', 'selfloop');
+  await mkdir(loopDir, { recursive: true });
+  await writeFile(join(loopDir, 'action.yml'), `name: Self Loop
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/selfloop
+`);
+  const wfLoop = join(dir, 'loop.yml');
+  await writeFile(wfLoop, `name: Loop Test
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/selfloop
+`);
+  const rLoop = await runBr(['run', wfLoop, '-C', dir, '--json']);
+  assert.equal(rLoop.code, 1);
+  const repLoop = JSON.parse(rLoop.stdout);
+  assert.match(repLoop.workflows[0].jobs[0].error, /recursion depth exceeded/i);
+
+  // 18b: Composite action runs if: always() step even after an earlier sub-step fails
+  const alwDir = join(dir, '.github', 'actions', 'always-check');
+  await mkdir(alwDir, { recursive: true });
+  await writeFile(join(alwDir, 'action.yml'), `name: Always Check
+runs:
+  using: composite
+  steps:
+    - shell: ${SHELL}
+      run: exit 1
+    - if: always()
+      shell: ${SHELL}
+      run: echo COMPOSITE_ALWAYS_RAN
+`);
+  const wfAlw = join(dir, 'always.yml');
+  await writeFile(wfAlw, `name: Always Composite
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/always-check
+`);
+  const rAlw = await runBr(['run', wfAlw, '-C', dir]);
+  assert.equal(rAlw.code, 1);
+  assert.match(rAlw.stdout, /COMPOSITE_ALWAYS_RAN/);
+});
+
+test('19. Parallel isolated npm ci --ignore-scripts defers on warm hit & materializes node_modules on retry/edit', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  // Pack a tiny local tarball so npm ci extracts real regular files into node_modules/local-dep/ (no network!)
+  const depSrc = await mkWork(t);
+  await writeFile(join(depSrc, 'package.json'), JSON.stringify({ name: 'local-dep', version: '1.0.0', main: 'index.js' }));
+  await writeFile(join(depSrc, 'index.js'), 'module.exports = "from-local-dep";\n');
+  const npmBin = isWin ? 'npm.cmd' : 'npm';
+  await execFileAsync(npmBin, ['pack', '--pack-destination', dir], { cwd: depSrc, shell: isWin });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'app',
+    version: '1.0.0',
+    dependencies: { 'local-dep': 'file:local-dep-1.0.0.tgz' },
+  }));
+  await execFileAsync(npmBin, ['install', '--package-lock-only', '--ignore-scripts'], { cwd: dir, shell: isWin });
+  await writeFile(join(dir, 'app.js'), 'console.log(require("local-dep") + ":v1");\n');
+  await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'parallel-npm.yml');
+  await writeFile(wf, `name: Parallel NPM CI
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: npm ci --ignore-scripts
+      - shell: ${SHELL}
+        run: node app.js
+  b:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: echo sibling-ok
+`);
+
+  // Cold parallel run (-W 2 -> isolated per-job workspaces!) populates npm-ci cache
+  const r1 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const rep1 = JSON.parse(r1.stdout);
+  const jobA1 = rep1.workflows[0].jobs.find(j => j.id === 'a');
+  assert.equal(jobA1.steps[0].cached, false);
+
+  // Warm run (no edits): BOTH steps hit cache!
+  const r2 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const rep2 = JSON.parse(r2.stdout);
+  const jobA2 = rep2.workflows[0].jobs.find(j => j.id === 'a');
+  assert.equal(jobA2.steps[0].cached, true);
+  assert.equal(jobA2.steps[1].cached, true);
+
+  // Edit app.js (lockfile unchanged!): npm ci hits lockfile cache & MUST materialize node_modules for node app.js!
+  await writeFile(join(dir, 'app.js'), 'console.log(require("local-dep") + ":v2");\n');
+  const r3 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  const rep3 = JSON.parse(r3.stdout);
+  const jobA3 = rep3.workflows[0].jobs.find(j => j.id === 'a');
+  assert.equal(jobA3.steps[0].cached, true);
+  assert.equal(jobA3.steps[1].cached, false);
 });

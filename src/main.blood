@@ -22,7 +22,7 @@ pub shareable extern service BrCore {
     fn cli_bench(args_json: [u8]) -> i32 = "br_cli_bench"
 }
 
-const APP_VERSION: str = "0.2.0"
+const APP_VERSION: str = "0.3.0"
 
 priv fn write_out(s: str) needs { BrCore } {
     let b = std.bytes.of_str(s)

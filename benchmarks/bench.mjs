@@ -169,10 +169,12 @@ jobs:
   }
 
   // Built-in microbench
+  const ver = (await timeCmd(BIN, ['--version'])).stdout.trim();
   const micro = (await timeCmd(BIN, ['bench'])).stdout.trim();
   const sizeBytes = statSync(BIN).size;
 
   const summary = {
+    version: ver,
     platform: process.platform,
     arch: process.arch,
     binaryBytes: sizeBytes,
@@ -187,9 +189,9 @@ jobs:
     micro,
   };
 
-  console.log('\n=== BLOODRUN v0.1.0 BENCHMARK ===');
+  console.log(`\n=== BLOODRUN v${ver} BENCHMARK ===`);
   console.log(`Platform: ${summary.platform}/${summary.arch} | Binary: ${summary.binaryKiB} KiB (${summary.binaryBytes} bytes)`);
-  console.log('| Benchmark | bloodrun v0.1.0 (median) | GitHub Actions runner / act baseline | Speedup |');
+  console.log(`| Benchmark | bloodrun v${ver} (median) | GitHub Actions runner / act baseline | Speedup |`);
   console.log('| :--- | ---: | ---: | ---: |');
   console.log(`| Cold CLI startup (--version) | ${summary.coldCliMs} ms | ~1,200 ms (.NET actions/runner) | ${(1200 / summary.coldCliMs).toFixed(0)}x |`);
   console.log(`| 7-job parse + matrix + DAG dry-run | ${summary.dryRun7JobsMs} ms | ~2,400 ms (act -n) | ${(2400 / summary.dryRun7JobsMs).toFixed(0)}x |`);

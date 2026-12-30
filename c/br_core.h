@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BR_VERSION "0.2.0"
+#define BR_VERSION "0.3.0"
 
 /* ---- Dynamic string buffer ---- */
 typedef struct {
@@ -83,6 +83,7 @@ bool br_resolve_confined_path(const char *base_dir, const char *rel_path, char *
 bool br_rm_rf(const char *path);
 bool br_copy_file_fast(const char *src, const char *dst, bool try_hardlink);
 bool br_copy_tree_fast(const char *src, const char *dst, bool try_hardlink, bool skip_git_and_cache);
+bool br_copy_tree_workspace(const char *src, const char *dst);
 void br_path_join(char *out, size_t cap, const char *a, const char *b);
 bool br_get_cwd(char *out, size_t cap);
 void br_default_cache_dir(char *out, size_t cap);
@@ -296,6 +297,42 @@ typedef struct {
 
 /* Returns 1 if handled natively (check *out_ok), 0 if unknown action (caller falls back) */
 int br_action_try_native(const br_action_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
+
+/* ---- External & Local Action Runtime (composite / node / docker) & Lockfile Cache (br_action_rt.c) ---- */
+typedef struct {
+    const char *uses;
+    const br_kvmap *with;
+    const br_kvmap *env;
+    const br_expr_ctx *parent_ctx;
+    const br_strlist *extra_path;
+    const br_strlist *masks;
+    const char *repo_root;
+    const char *workspace;
+    const char *cache_dir;
+    const char *artifact_dir;
+    int64_t     timeout_ms;
+    int         depth;
+    bool        sandbox;
+    bool        stream_live;
+    const char *log_prefix;
+    br_kvmap   *out_env;
+    br_strlist *out_path;
+    br_kvmap   *out_outputs;
+    br_kvmap   *out_state;
+    br_strbuf  *out_summary;
+    br_strlist *out_masks;
+    br_strbuf  *out_log;
+} br_ext_action_req;
+
+/* Returns 1 if executed (check *out_ok), 0 if unrecognized/unfetchable */
+int br_action_run_external(const br_ext_action_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
+
+/* Instant lockfile-keyed `npm ci --ignore-scripts` cache */
+bool br_npm_ci_compute_key(const char *cmd, const char *workdir, const br_kvmap *env,
+                           const br_strlist *extra_path, char out_pkg_rel[4096], char out_key[65]);
+bool br_npm_ci_has_slot(const char *cache_dir, const char key[65]);
+bool br_npm_ci_restore_slot(const char *cache_dir, const char key[65], const char *dst_pkg_dir, double *out_ms);
+void br_npm_ci_save(const char *cmd, const char *workdir, const char *cache_dir, const char key[65]);
 
 /* ---- Content-Addressed Step Cache (br_cache.c) ---- */
 typedef struct {
