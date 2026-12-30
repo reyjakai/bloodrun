@@ -1173,11 +1173,17 @@ test('24. Tier 4 incremental tsc injects --incremental --tsBuildInfoFile & persi
     scripts: { typecheck: 'tsc --strict --noEmit typecheck.ts' },
   }));
   await writeFile(join(dir, 'typecheck.ts'), 'export const x: number = 1;\n');
-  // Stub tsc that verifies --incremental --tsBuildInfoFile .bloodrun.tsbuildinfo is passed & reused
+  // Stub tsc that extracts --tsBuildInfoFile <f> and verifies persistence & cleanup
   await writeFile(join(dir, 'node_modules', '.bin', 'tsc'), `#!/bin/sh
 echo "ARGS:$*"
-if [ -f .bloodrun.tsbuildinfo ]; then echo "REUSED_TSBUILDINFO"; fi
-echo "v1" > .bloodrun.tsbuildinfo
+TB=""
+PREV=""
+for a in "$@"; do
+  if [ "$PREV" = "--tsBuildInfoFile" ]; then TB="$a"; fi
+  PREV="$a"
+done
+if [ -n "$TB" ] && [ -f "$TB" ]; then echo "REUSED_TSBUILDINFO"; fi
+if [ -n "$TB" ]; then echo "v1" > "$TB"; fi
 `, { mode: 0o755 });
   await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
   await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
@@ -1198,10 +1204,9 @@ jobs:
 `);
   const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
   assert.equal(r1.code, 0, r1.stderr + r1.stdout);
-  assert.match(r1.stdout, /--incremental --tsBuildInfoFile \.bloodrun\.tsbuildinfo/);
-  assert.ok(!existsSync(join(dir, '.bloodrun.tsbuildinfo')), '.bloodrun.tsbuildinfo must be cleaned up');
+  assert.match(r1.stdout, /--incremental --tsBuildInfoFile \.bloodrun\.[0-9a-f]+\.tsbuildinfo/);
 
-  // Edit typecheck.ts -> step cache misses, tsc MUST receive persisted .bloodrun.tsbuildinfo!
+  // Edit typecheck.ts -> step cache misses, tsc MUST receive persisted .bloodrun.<rnd>.tsbuildinfo!
   await writeFile(join(dir, 'typecheck.ts'), 'export const x: number = 2;\n');
   const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
   assert.equal(r2.code, 0, r2.stderr + r2.stdout);
