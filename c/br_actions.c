@@ -175,21 +175,77 @@ static bool native_cache(const br_action_req *req, bool restore_only, bool save_
     return true;
 }
 
-static bool native_setup_node(const br_action_req *req, char *err, size_t err_cap) {
-    char dir[2048] = {0};
+static bool check_node_major(const char *exe_path, const char *want_ver) {
+    if (!want_ver || !*want_ver) return true;
+    int want_major = atoi(want_ver);
+    if (want_major <= 0) return true;
+    char cmd[2200];
 #ifdef _WIN32
-    bool found = find_exe_on_path("node.exe", dir, sizeof(dir));
+    snprintf(cmd, sizeof(cmd), "\"%s\" -v", exe_path);
+    FILE *p = _popen(cmd, "r");
 #else
-    bool found = find_exe_on_path("node", dir, sizeof(dir));
+    snprintf(cmd, sizeof(cmd), "'%s' -v 2>/dev/null", exe_path);
+    FILE *p = popen(cmd, "r");
 #endif
-    if (!found) {
+    if (!p) return false;
+    char buf[64] = {0};
+    (void)fgets(buf, sizeof(buf), p);
+#ifdef _WIN32
+    _pclose(p);
+#else
+    pclose(p);
+#endif
+    const char *s = buf;
+    if (*s == 'v' || *s == 'V') s++;
+    return atoi(s) == want_major;
+}
+
+static bool native_setup_node(const br_action_req *req, char *err, size_t err_cap) {
+    const char *ver = br_kv_get_ci(req->with, "node-version");
+    char first_dir[2048] = {0};
+    char matched_dir[2048] = {0};
+    const char *path = getenv("PATH");
+#ifdef _WIN32
+    const char *exe_name = "node.exe";
+    char sep = ';';
+#else
+    const char *exe_name = "node";
+    char sep = ':';
+#endif
+    if (path) {
+        const char *p = path;
+        while (*p) {
+            const char *next = strchr(p, sep);
+            size_t len = next ? (size_t)(next - p) : strlen(p);
+            if (len > 0 && len < sizeof(first_dir) - 64) {
+                char dir[2048];
+                memcpy(dir, p, len);
+                dir[len] = '\0';
+                char full[4096];
+                br_path_join(full, sizeof(full), dir, exe_name);
+                if (br_file_exists(full)) {
+                    if (!first_dir[0]) snprintf(first_dir, sizeof(first_dir), "%s", dir);
+                    if (ver && *ver && check_node_major(full, ver)) {
+                        snprintf(matched_dir, sizeof(matched_dir), "%s", dir);
+                        break;
+                    }
+                    if (!ver || !*ver) break;
+                }
+            }
+            if (!next) break;
+            p = next + 1;
+        }
+    }
+    const char *chosen = matched_dir[0] ? matched_dir : first_dir;
+    if (!chosen[0]) {
         snprintf(err, err_cap, "actions/setup-node: node executable not found on PATH");
         return false;
     }
-    br_sl_push(req->out_path, dir);
-    const char *ver = br_kv_get_ci(req->with, "node-version");
+    br_sl_push(req->out_path, chosen);
     br_kv_set(req->out_outputs, "node-version", ver ? ver : "host");
-    br_sb_append_fmt(req->out_log, "[bloodrun/setup-node] resolved host node at %s (requested=%s)\n", dir, ver ? ver : "default");
+    br_sb_append_fmt(req->out_log, "[bloodrun/setup-node] resolved node at %s (requested=%s%s)\n",
+                     chosen, ver ? ver : "default",
+                     (ver && *ver && !matched_dir[0]) ? ", major version fallback" : "");
     return true;
 }
 

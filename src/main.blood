@@ -22,7 +22,7 @@ pub shareable extern service BrCore {
     fn cli_bench(args_json: [u8]) -> i32 = "br_cli_bench"
 }
 
-const APP_VERSION: str = "0.1.0"
+const APP_VERSION: str = "0.2.0"
 
 priv fn write_out(s: str) needs { BrCore } {
     let b = std.bytes.of_str(s)
@@ -87,6 +87,9 @@ priv fn print_help() needs { BrCore } {
     write_out("  --sandbox                   Enable OS isolation (Linux namespaces / Win Job Objects)\n")
     write_out("  --dry-run                   Parse, expand matrix & evaluate conditions without executing\n")
     write_out("  --no-native-actions         Disable built-in native checkout/cache/setup-* fast paths\n")
+    write_out("  --allow-unsupported-actions Warn & skip unknown third-party `uses:` instead of failing\n")
+    write_out("  --isolate-jobs              Isolate each parallel job in its own hardlink workspace\n")
+    write_out("  --shared-workdir            Share repo root across parallel jobs (disable auto isolation)\n")
     write_out("  -s, --secret KEY=VAL        Pass a masked secret into `secrets.*`\n")
     write_out("  --var KEY=VAL               Pass a variable into `vars.*`\n")
     write_out("  --input KEY=VAL             Pass an input into `inputs.*`\n")
@@ -110,6 +113,8 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
     let json_out: bool = false
     let quiet: bool = false
     let native_actions: bool = true
+    let allow_unsupported: bool = false
+    let isolate_jobs: bool = true
     let secrets_kv: str = ""
     let vars_kv: str = ""
     let inputs_kv: str = ""
@@ -144,6 +149,12 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
             quiet = true
         } else if a == "--no-native-actions" {
             native_actions = false
+        } else if a == "--allow-unsupported-actions" {
+            allow_unsupported = true
+        } else if a == "--isolate-jobs" {
+            isolate_jobs = true
+        } else if a == "--shared-workdir" {
+            isolate_jobs = false
         } else if (a == "-s" || a == "--secret") && i + 1u64 < args.len() {
             i += 1u64
             if find_eq(args[i]) is .Some(eq) {
@@ -198,7 +209,9 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
     let j_s = if json_out { "true" } else { "false" }
     let q_s = if quiet { "true" } else { "false" }
     let n_s = if native_actions { "true" } else { "false" }
-    js = "${js}\"event\":${eq},\"workers\":${workers},\"cache\":${c_s},\"sandbox\":${s_s},\"dry_run\":${d_s},\"json\":${j_s},\"quiet\":${q_s},\"native_actions\":${n_s},\"secrets\":{${secrets_kv}},\"vars\":{${vars_kv}},\"inputs\":{${inputs_kv}}}"
+    let u_s = if allow_unsupported { "true" } else { "false" }
+    let i_s = if isolate_jobs { "true" } else { "false" }
+    js = "${js}\"event\":${eq},\"workers\":${workers},\"cache\":${c_s},\"sandbox\":${s_s},\"dry_run\":${d_s},\"json\":${j_s},\"quiet\":${q_s},\"native_actions\":${n_s},\"allow_unsupported\":${u_s},\"isolate_jobs\":${i_s},\"secrets\":{${secrets_kv}},\"vars\":{${vars_kv}},\"inputs\":{${inputs_kv}}}"
     js
 }
 

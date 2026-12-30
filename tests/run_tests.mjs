@@ -35,10 +35,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.1.0');
+  assert.equal(v.stdout.trim(), '0.2.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.1\.0/);
+  assert.match(h.stdout, /bloodrun 0\.2\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -604,4 +604,91 @@ jobs:
   assert.ok(!r.stdout.includes('SECRET_LINE_TWO_ABC'), 'Line 2 of multiline secret leaked!');
   assert.match(r.stdout, /LINE_A=\*\*\*/);
   assert.match(r.stdout, /LINE_B=\*\*\*/);
+});
+
+test('12. -C/--workdir resolves relative workflow paths against workdir', async (t) => {
+  const dir = await mkWork(t);
+  await mkdir(join(dir, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(dir, '.github', 'workflows', 'rel.yml'), `name: RelWorkdir
+on: push
+jobs:
+  only_here:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: echo rel-ok
+`);
+  const v = await runBr(['validate', '.github/workflows/rel.yml', '-C', dir]);
+  assert.equal(v.code, 0, v.stderr + v.stdout);
+  const l = await runBr(['list', '.github/workflows/rel.yml', '-C', dir, '--json']);
+  assert.equal(l.code, 0, l.stderr);
+  const parsed = JSON.parse(l.stdout);
+  assert.equal(parsed.workflows[0].name, 'RelWorkdir');
+  assert.equal(parsed.workflows[0].jobs[0].id, 'only_here');
+});
+
+test('13. --cache detects deeply nested file edits and avoids self-poisoning on ignored build outputs', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'docs', 'sub'), { recursive: true });
+  await writeFile(join(dir, '.gitignore'), 'build-out.bin\n');
+  await writeFile(join(dir, 'docs', 'sub', 'nested.txt'), 'v1');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'nested-cache.yml');
+  const cmd = isWin
+    ? `Set-Content -Path build-out.bin -Value "artifact"; Get-Content docs\\sub\\nested.txt`
+    : `echo artifact > build-out.bin; cat docs/sub/nested.txt`;
+  await writeFile(wf, `name: Nested Cache
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: ${cmd}
+`);
+
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal(JSON.parse(r1.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // Re-run immediately after build-out.bin (gitignored) was created -> MUST HIT CACHE!
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.equal(JSON.parse(r2.stdout).workflows[0].jobs[0].steps[0].cached, true);
+
+  // Mutate deeply nested tracked file -> MUST INVALIDATE CACHE!
+  await writeFile(join(dir, 'docs', 'sub', 'nested.txt'), 'v2-changed');
+  const r3 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  assert.equal(JSON.parse(r3.stdout).workflows[0].jobs[0].steps[0].cached, false);
+});
+
+test('14. Unsupported third-party uses: fails closed by default and marks unsupported with --allow-unsupported-actions', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'thirdparty.yml');
+  await writeFile(wf, `name: Third Party
+on: push
+jobs:
+  sec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: nonexistent-org/nonexistent-action@v999
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(r1.code, 1);
+  const rep1 = JSON.parse(r1.stdout);
+  assert.equal(rep1.workflows[0].failed, 1);
+  assert.match(rep1.workflows[0].jobs[0].error, /unsupported third-party action/i);
+
+  const r2 = await runBr(['run', wf, '-C', dir, '--allow-unsupported-actions', '--json']);
+  assert.equal(r2.code, 0);
+  const rep2 = JSON.parse(r2.stdout);
+  assert.equal(rep2.workflows[0].passed, 1);
+  assert.equal(rep2.workflows[0].jobs[0].steps[0].outcome, 'unsupported');
 });

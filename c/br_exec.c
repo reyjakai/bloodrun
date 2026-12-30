@@ -423,7 +423,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     } else if (br_strcasecmp(shell, "sh") == 0) {
         br_sb_append_str(&script_body, "set -e\n");
     } else if (br_strcasecmp(shell, "pwsh") == 0 || br_strcasecmp(shell, "powershell") == 0) {
-        br_sb_append_str(&script_body, "$ErrorActionPreference = 'Stop'\n");
+        br_sb_append_str(&script_body, "$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n");
     } else if (br_strcasecmp(shell, "cmd") == 0) {
         br_sb_append_str(&script_body, "@echo off\r\n");
     }
@@ -468,11 +468,11 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
             br_sb_append_fmt(&cmdbuf, "bash --noprofile --norc \"%s\"", script_path);
         }
     } else if (br_strcasecmp(shell, "pwsh") == 0) {
-        if (ps_encoded) br_sb_append_fmt(&cmdbuf, "pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand %s", ps_encoded);
-        else br_sb_append_fmt(&cmdbuf, "pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%s\"", script_path);
+        if (ps_encoded) br_sb_append_fmt(&cmdbuf, "pwsh -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand %s", ps_encoded);
+        else br_sb_append_fmt(&cmdbuf, "pwsh -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -File \"%s\"", script_path);
     } else if (br_strcasecmp(shell, "powershell") == 0) {
-        if (ps_encoded) br_sb_append_fmt(&cmdbuf, "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand %s", ps_encoded);
-        else br_sb_append_fmt(&cmdbuf, "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%s\"", script_path);
+        if (ps_encoded) br_sb_append_fmt(&cmdbuf, "powershell.exe -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand %s", ps_encoded);
+        else br_sb_append_fmt(&cmdbuf, "powershell.exe -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -File \"%s\"", script_path);
     } else if (br_strcasecmp(shell, "cmd") == 0) {
         br_sb_append_fmt(&cmdbuf, "cmd.exe /D /E:ON /V:OFF /S /C \"\"%s\"\"", script_path);
     } else if (br_strcasecmp(shell, "python") == 0) {

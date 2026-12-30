@@ -471,51 +471,142 @@ static bool validate_dag(const br_workflow *wf, char *err, size_t err_cap) {
     return !has_cycle;
 }
 
-/* Compute fast workspace fingerprint (git HEAD + status hash or file metadata hash) for step cache */
+/* Compute content-addressed workspace fingerprint:
+ *   - For Git repos: SHA-256(HEAD + `git diff HEAD` + untracked non-ignored files).
+ *     Ignores .gitignore'd build outputs (no cache self-poisoning!) while catching
+ *     edits at ANY directory depth!
+ *   - For non-Git dirs: recursive SHA-256 of regular files (skipping .git/.bloodrun/node_modules). */
+static void hash_tree_recursive(const char *dir, br_sha256_ctx *ctx, int depth) {
+    if (depth > 64) return;
+#ifdef _WIN32
+    size_t dlen = strlen(dir);
+    char *pat = (char *)malloc(dlen + 4);
+    if (!pat) return;
+    snprintf(pat, dlen + 4, "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (strcmp(fd.cFileName, ".git") == 0 || strcmp(fd.cFileName, ".bloodrun") == 0 ||
+            strcmp(fd.cFileName, "node_modules") == 0) continue;
+        size_t cl = dlen + strlen(fd.cFileName) + 2;
+        char *child = (char *)malloc(cl);
+        if (!child) continue;
+        snprintf(child, cl, "%s\\%s", dir, fd.cFileName);
+        br_sha256_update(ctx, fd.cFileName, strlen(fd.cFileName) + 1);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            hash_tree_recursive(child, ctx, depth + 1);
+        } else {
+            char fh[65];
+            if (br_sha256_file(child, fh)) br_sha256_update(ctx, fh, 64);
+        }
+        free(child);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    if (!d) return;
+    size_t dlen = strlen(dir);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".bloodrun") == 0 ||
+            strcmp(de->d_name, "node_modules") == 0) continue;
+        size_t cl = dlen + strlen(de->d_name) + 2;
+        char *child = (char *)malloc(cl);
+        if (!child) continue;
+        snprintf(child, cl, "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (lstat(child, &st) == 0) {
+            br_sha256_update(ctx, de->d_name, strlen(de->d_name) + 1);
+            if (S_ISDIR(st.st_mode)) hash_tree_recursive(child, ctx, depth + 1);
+            else if (S_ISREG(st.st_mode)) {
+                char fh[65];
+                if (br_sha256_file(child, fh)) br_sha256_update(ctx, fh, 64);
+            }
+        }
+        free(child);
+    }
+    closedir(d);
+#endif
+}
+
+static bool run_capture_git(const char *repo_root, const char *git_args, br_strbuf *out) {
+    char cmd[4096];
+#ifdef _WIN32
+    snprintf(cmd, sizeof(cmd), "git -C \"%s\" %s", repo_root, git_args);
+    FILE *p = _popen(cmd, "rb");
+#else
+    snprintf(cmd, sizeof(cmd), "git -C '%s' %s 2>/dev/null", repo_root, git_args);
+    FILE *p = popen(cmd, "r");
+#endif
+    if (!p) return false;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), p)) > 0) {
+        br_sb_append(out, buf, n);
+    }
+#ifdef _WIN32
+    int rc = _pclose(p);
+#else
+    int rc = pclose(p);
+#endif
+    return rc == 0;
+}
+
 static void compute_repo_fingerprint(const char *repo_root, char out_hex[65]) {
     br_sha256_ctx ctx;
     br_sha256_init(&ctx);
-    char head_path[4096];
-    br_path_join(head_path, sizeof(head_path), repo_root, ".git/HEAD");
-    size_t hlen = 0;
-    char *head = br_read_file(head_path, &hlen);
-    if (head) {
-        br_sha256_update(&ctx, head, hlen);
-        free(head);
-    }
-    /* Hash top-level file sizes + mtimes (fast <0.5 ms check) */
-#ifdef _WIN32
-    char pat[4096];
-    snprintf(pat, sizeof(pat), "%s\\*", repo_root);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (fd.cFileName[0] == '.') continue;
-            br_sha256_update(&ctx, fd.cFileName, strlen(fd.cFileName));
-            br_sha256_update(&ctx, &fd.nFileSizeLow, sizeof(fd.nFileSizeLow));
-            br_sha256_update(&ctx, &fd.ftLastWriteTime, sizeof(fd.ftLastWriteTime));
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
-#else
-    DIR *d = opendir(repo_root);
-    if (d) {
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (de->d_name[0] == '.') continue;
-            char child[4096];
-            snprintf(child, sizeof(child), "%s/%s", repo_root, de->d_name);
-            struct stat st;
-            if (stat(child, &st) == 0) {
-                br_sha256_update(&ctx, de->d_name, strlen(de->d_name));
-                br_sha256_update(&ctx, &st.st_size, sizeof(st.st_size));
-                br_sha256_update(&ctx, &st.st_mtime, sizeof(st.st_mtime));
+
+    char git_dir[4096];
+    br_path_join(git_dir, sizeof(git_dir), repo_root, ".git");
+    bool used_git = false;
+    if ((br_dir_exists(git_dir) || br_file_exists(git_dir)) && strchr(repo_root, '\'') == NULL && strchr(repo_root, '"') == NULL) {
+        br_strbuf head; br_sb_init(&head);
+        if (run_capture_git(repo_root, "rev-parse HEAD", &head) && head.len >= 40) {
+            used_git = true;
+            br_sha256_update(&ctx, "git-v2\n", 7);
+            br_sha256_update(&ctx, head.data, head.len);
+
+            br_strbuf diff; br_sb_init(&diff);
+            (void)run_capture_git(repo_root, "diff HEAD", &diff);
+            br_sha256_update(&ctx, "diff:\n", 6);
+            if (diff.len > 0) br_sha256_update(&ctx, diff.data, diff.len);
+            br_sb_free(&diff);
+
+            br_strbuf untracked; br_sb_init(&untracked);
+            if (run_capture_git(repo_root, "ls-files --others --exclude-standard", &untracked) && untracked.len > 0) {
+                br_sha256_update(&ctx, "untracked:\n", 11);
+                size_t pos = 0;
+                while (pos < untracked.len) {
+                    size_t s = pos;
+                    while (pos < untracked.len && untracked.data[pos] != '\n') pos++;
+                    size_t ln = pos - s;
+                    if (ln > 0 && untracked.data[s + ln - 1] == '\r') ln--;
+                    if (pos < untracked.len) pos++;
+                    if (ln == 0) continue;
+                    char *rel = br_strndup(untracked.data + s, ln);
+                    char full[4096];
+                    if (br_resolve_confined_path(repo_root, rel, full, sizeof(full))) {
+                        br_sha256_update(&ctx, rel, ln + 1);
+                        char fh[65];
+                        if (br_sha256_file(full, fh)) br_sha256_update(&ctx, fh, 64);
+                    }
+                    free(rel);
+                }
             }
+            br_sb_free(&untracked);
         }
-        closedir(d);
+        br_sb_free(&head);
     }
-#endif
+
+    if (!used_git) {
+        br_sha256_update(&ctx, "fs-v2\n", 6);
+        hash_tree_recursive(repo_root, &ctx, 0);
+    }
     uint8_t digest[32];
     br_sha256_final(&ctx, digest);
     br_hex_encode(digest, 32, out_hex);
@@ -556,6 +647,7 @@ typedef struct {
     char               repo_hash[65];
     job_run_result    *results;
     bool              *selected;
+    bool               isolate_this_run;
     size_t             remaining;
     bool               abort_all;
 #ifdef _WIN32
@@ -659,6 +751,15 @@ static void init_expr_context(br_expr_ctx *ectx, const dag_sched *s, const br_jo
     }
 }
 
+static bool str_contains_ci(const char *hay, const char *ned) {
+    if (!hay || !ned || !*ned) return false;
+    size_t hl = strlen(hay), nl = strlen(ned);
+    for (size_t i = 0; i + nl <= hl; i++) {
+        if (br_strncasecmp(hay + i, ned, nl) == 0) return true;
+    }
+    return false;
+}
+
 static job_state execute_single_job(dag_sched *s, size_t idx) {
     const br_job *job = &s->wf->jobs[idx];
     job_run_result *jres = &s->results[idx];
@@ -676,10 +777,25 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
         }
     }
 
+    char isolated_ws[4096] = {0};
+    bool isolated_materialized = false;
     const char *workspace = s->repo_root;
+    if (s->isolate_this_run && !s->opts->dry_run) {
+        char tmp_root[2048], rnd[17];
+        br_temp_dir(tmp_root, sizeof(tmp_root));
+        br_random_hex(rnd, 8);
+        snprintf(isolated_ws, sizeof(isolated_ws), "%s%sbr-ws-%s", tmp_root,
+#ifdef _WIN32
+            "\\",
+#else
+            "/",
+#endif
+            rnd);
+        workspace = isolated_ws;
+    }
 
     br_expr_ctx ectx;
-    init_expr_context(&ectx, s, job, workspace);
+    init_expr_context(&ectx, s, job, s->repo_root);
     ectx.job_failed = dep_failed;
 
     /* Evaluate job-level `if:` */
@@ -807,15 +923,31 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
 
         const char *shell = st->shell ? st->shell :
                             (job->defaults_shell ? job->defaults_shell : s->wf->defaults_shell);
+#ifdef _WIN32
+        /* On Windows, if a job targets linux/ubuntu/macos and no shell was specified, default to bash! */
+        if ((!shell || !*shell) && job->runs_on &&
+            (str_contains_ci(job->runs_on, "linux") || str_contains_ci(job->runs_on, "ubuntu") || str_contains_ci(job->runs_on, "macos")) &&
+            !str_contains_ci(job->runs_on, "windows")) {
+            shell = "bash";
+        }
+#endif
 
         br_kvmap out_env; br_kv_init(&out_env);
         br_kvmap out_outputs; br_kv_init(&out_outputs);
         br_kvmap out_state; br_kv_init(&out_state);
         br_strbuf step_log; br_sb_init(&step_log);
         bool step_ok = true;
+        bool step_unsupported = false;
         double st0 = br_now_ms();
 
         if (st->uses && *st->uses) {
+            /* Materialize isolated workspace before native actions that touch workspace */
+            if (isolated_ws[0] && !isolated_materialized && !s->opts->use_cache) {
+                br_copy_tree_fast(s->repo_root, isolated_ws, true, true);
+                isolated_materialized = true;
+                free(ectx.workspace);
+                ectx.workspace = br_strdup(isolated_ws);
+            }
             /* Interpolate `with:` map */
             br_kvmap with_resolved; br_kv_init(&with_resolved);
             for (size_t k = 0; k < st->with.len; k++) {
@@ -830,7 +962,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
             areq.with = &with_resolved;
             areq.env = &step_env;
             areq.repo_root = s->repo_root;
-            areq.workspace = workspace;
+            areq.workspace = (isolated_ws[0] && isolated_materialized) ? isolated_ws : s->repo_root;
             areq.cache_dir = s->cache_dir;
             areq.artifact_dir = s->artifact_dir;
             areq.allow_native = s->opts->native_actions;
@@ -846,10 +978,18 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                 sr->ms = ams;
                 if (!step_ok) snprintf(jres->error, sizeof(jres->error), "%s", err);
             } else {
-                /* Unrecognized third-party action: log cleanly as skipped/stub in local mode unless local composite */
                 sr->ms = br_now_ms() - st0;
-                br_sb_append_fmt(&step_log, "[bloodrun] third-party action '%s' not built-in (skipped locally)\n", st->uses);
-                step_ok = true;
+                step_unsupported = true;
+                if (s->opts->allow_unsupported) {
+                    if (!s->opts->quiet && !s->opts->json_out) {
+                        fprintf(stderr, "bloodrun: warning: unsupported action '%s' skipped (--allow-unsupported-actions)\n", st->uses);
+                    }
+                    step_ok = true;
+                } else {
+                    step_ok = false;
+                    snprintf(jres->error, sizeof(jres->error),
+                             "unsupported third-party action '%s' (pass --allow-unsupported-actions to skip)", st->uses);
+                }
             }
             br_kv_free(&with_resolved);
         } else if (st->run && *st->run) {
@@ -858,14 +998,15 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                 step_ok = false;
                 snprintf(jres->error, sizeof(jres->error), "step '%s' expr error: %s", sr->name, err);
             } else {
-                /* Check content-addressed step cache if --cache enabled */
+                /* Check content-addressed step cache if --cache enabled (use logical relative workdir so isolated ws path doesn't bust cache!) */
                 char ckey[65] = {0};
                 br_cache_entry centry;
                 br_cache_entry_init(&centry);
                 bool cache_hit = false;
                 if (s->opts->use_cache) {
+                    const char *logical_wd = wd_tmpl ? wd_tmpl : ".";
                     br_cache_compute_key(job->instance_id, sr->name, cmd.data ? cmd.data : "",
-                                         shell, workdir, &step_env, s->repo_hash, ckey);
+                                         shell, logical_wd, &step_env, s->repo_hash, ckey);
                     cache_hit = br_cache_lookup(s->cache_dir, ckey, &centry);
                 }
                 if (cache_hit) {
@@ -876,6 +1017,13 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                     br_kv_copy(&out_outputs, &centry.outputs);
                     if (centry.log.len > 0) br_sb_append(&step_log, centry.log.data, centry.log.len);
                 } else {
+                    /* Lazily materialize isolated workspace on first cache miss! */
+                    if (isolated_ws[0] && !isolated_materialized) {
+                        br_copy_tree_fast(s->repo_root, isolated_ws, true, true);
+                        isolated_materialized = true;
+                        free(ectx.workspace);
+                        ectx.workspace = br_strdup(isolated_ws);
+                    }
                     char prefix[128];
                     snprintf(prefix, sizeof(prefix), "[%s] ", job->instance_id);
                     br_exec_req ereq;
@@ -937,6 +1085,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
         }
 
         if (sr->cached) sr->outcome = br_strdup("cached");
+        else if (step_unsupported && step_ok) sr->outcome = br_strdup("unsupported");
         else sr->outcome = br_strdup(step_ok ? "success" : (st->continue_on_error ? "continued" : "failure"));
 
         if (!step_ok && !st->continue_on_error) {
@@ -967,6 +1116,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
     br_sl_free(&extra_path);
     br_sl_free(&masks);
     br_expr_ctx_free(&ectx);
+    if (isolated_ws[0] && isolated_materialized) br_rm_rf(isolated_ws);
     return final_state;
 }
 
@@ -1021,15 +1171,28 @@ static void *worker_thread(void *arg)
 #endif
 }
 
-/* Discover workflow files if path is directory or NULL */
+/* Discover workflow files if path is directory or NULL; resolve relative paths against repo_root first! */
 static void discover_workflows(const char *path, const char *repo_root, br_strlist *out) {
     char target[4096];
     if (path && *path) {
+        if (strcmp(path, "-") == 0) { br_sl_push(out, path); return; }
+#ifdef _WIN32
+        bool is_abs = (strlen(path) >= 2 && path[1] == ':') || path[0] == '\\' || path[0] == '/';
+#else
+        bool is_abs = (path[0] == '/');
+#endif
+        if (!is_abs && repo_root && *repo_root) {
+            char cand[4096];
+            br_path_join(cand, sizeof(cand), repo_root, path);
+            if (br_file_exists(cand)) { br_sl_push(out, cand); return; }
+            if (br_dir_exists(cand)) { snprintf(target, sizeof(target), "%s", cand); goto scan_dir; }
+        }
         if (br_file_exists(path)) { br_sl_push(out, path); return; }
         snprintf(target, sizeof(target), "%s", path);
     } else {
         br_path_join(target, sizeof(target), repo_root, ".github/workflows");
     }
+scan_dir:
     if (!br_dir_exists(target)) return;
 #ifdef _WIN32
     char pat[4096];
@@ -1118,6 +1281,8 @@ static void parse_opts_from_json(const uint8_t *args_json, size_t args_len, br_r
     opts->json_out      = br_json_bool(doc, "json", false);
     opts->quiet         = br_json_bool(doc, "quiet", false);
     opts->native_actions = br_json_bool(doc, "native_actions", true);
+    opts->allow_unsupported = br_json_bool(doc, "allow_unsupported", false);
+    opts->isolate_jobs = br_json_bool(doc, "isolate_jobs", true);
 
     const br_jval *sec = br_json_get(doc, "secrets");
     if (sec && sec->type == BR_J_OBJ) {
@@ -1215,6 +1380,8 @@ int32_t br_cli_run(const uint8_t *args_json, size_t args_len) {
             int nworkers = opts.workers > 0 ? opts.workers : detect_cpus();
             if ((size_t)nworkers > sched.remaining) nworkers = (int)sched.remaining;
             if (nworkers < 1) nworkers = 1;
+            /* Automatically isolate per-job workspaces when multiple jobs execute concurrently! */
+            sched.isolate_this_run = (opts.isolate_jobs && nworkers > 1 && sched.remaining > 1 && !opts.dry_run);
 
 #ifdef _WIN32
             InitializeCriticalSection(&sched.mu);

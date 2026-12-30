@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BR_VERSION "0.1.0"
+#define BR_VERSION "0.2.0"
 
 /* ---- Dynamic string buffer ---- */
 typedef struct {
@@ -332,6 +332,8 @@ typedef struct {
     bool        json_out;
     bool        quiet;
     bool        native_actions; /* default true */
+    bool        allow_unsupported; /* default false: fail closed on unknown uses: */
+    bool        isolate_jobs;   /* per-job hardlink/copy workspaces when parallel */
     br_kvmap    secrets;
     br_kvmap    vars;
     br_kvmap    inputs;

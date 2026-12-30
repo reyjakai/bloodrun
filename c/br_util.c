@@ -350,19 +350,36 @@ int br_strncasecmp(const char *a, const char *b, size_t n) {
 
 char *br_read_file(const char *path, size_t *out_len) {
     if (out_len) *out_len = 0;
-    FILE *f = fopen(path, "rb");
+    bool is_stdin = (path && strcmp(path, "-") == 0);
+    FILE *f = is_stdin ? stdin : fopen(path, "rb");
     if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return NULL; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return NULL; }
-    size_t rd = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
-    fclose(f);
-    buf[rd] = '\0';
-    if (out_len) *out_len = rd;
-    return buf;
+    if (!is_stdin && fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+            char *buf = (char *)malloc((size_t)sz + 1);
+            if (!buf) { fclose(f); return NULL; }
+            size_t rd = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+            fclose(f);
+            buf[rd] = '\0';
+            if (out_len) *out_len = rd;
+            return buf;
+        }
+        rewind(f);
+    }
+    /* Stream-read fallback for pipes, /dev/stdin, /proc, FIFOs */
+    br_strbuf sb; br_sb_init(&sb);
+    char chunk[8192];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (!br_sb_append(&sb, chunk, n)) {
+            br_sb_free(&sb);
+            if (!is_stdin) fclose(f);
+            return NULL;
+        }
+    }
+    if (!is_stdin) fclose(f);
+    if (out_len) *out_len = sb.len;
+    return br_sb_take(&sb);
 }
 
 bool br_write_file(const char *path, const void *data, size_t len) {
@@ -486,12 +503,13 @@ bool br_resolve_confined_path(const char *base_dir, const char *rel_path, char *
 
 bool br_file_exists(const char *path) {
     if (!path || !*path) return false;
+    if (strcmp(path, "-") == 0) return true;
 #ifdef _WIN32
     DWORD attr = GetFileAttributesA(path);
     return (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 #else
     struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    return stat(path, &st) == 0 && !S_ISDIR(st.st_mode);
 #endif
 }
 

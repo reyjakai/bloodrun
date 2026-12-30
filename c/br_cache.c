@@ -59,6 +59,7 @@ void br_cache_compute_key(const char *job_id, const char *step_name, const char 
             memcpy(sorted, env->items, env->len * sizeof(br_kv));
             qsort(sorted, env->len, sizeof(br_kv), cmp_kv_key);
             for (size_t i = 0; i < env->len; i++) {
+                if (strcmp(sorted[i].key, "GITHUB_WORKSPACE") == 0) continue;
                 br_sha256_update(&ctx, sorted[i].key, strlen(sorted[i].key) + 1);
                 br_sha256_update(&ctx, sorted[i].val, strlen(sorted[i].val) + 1);
             }
