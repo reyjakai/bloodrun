@@ -132,7 +132,10 @@ pub fn cache_compute_key(
         while ki < keys.len() {
             let k = keys[ki]
             if k == "GITHUB_WORKSPACE" { ki += 1u64; continue }
-            if exclude_default_github_sha && k == "GITHUB_SHA" { ki += 1u64; continue }
+            if k == "GITHUB_RUN_ID" && !run_or_uses.contains("GITHUB_RUN_ID") { ki += 1u64; continue }
+            if k == "GITHUB_RUN_NUMBER" && !run_or_uses.contains("GITHUB_RUN_NUMBER") { ki += 1u64; continue }
+            if k == "GITHUB_ACTOR" && !run_or_uses.contains("GITHUB_ACTOR") { ki += 1u64; continue }
+            if exclude_default_github_sha && k == "GITHUB_SHA" && !run_or_uses.contains("GITHUB_SHA") { ki += 1u64; continue }
             let v = kv_get(env, k) ?? ""
             sha_update_cstr(mut h, k)
             sha_update_cstr(mut h, v)
