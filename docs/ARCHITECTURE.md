@@ -1,10 +1,10 @@
-# Bloodrun Architecture
+# Bloodrun Architecture (`v0.7.0` — Pure Blood `0.0.28`)
 
 <p align="center">
-  <img src="assets/architecture.png" alt="Bloodrun v0.6.0 Architecture" width="100%">
+  <img src="assets/architecture.png" alt="Bloodrun v0.7.0 Pure-Blood Architecture" width="100%">
 </p>
 
-Bloodrun compiles into a single **494 KiB** Linux `x86_64` executable (`blood 0.0.26` + C23, linking only `libc` and `libm`) that replaces both local Docker-heavy workflow runners (`act`, `wrkflw`, `forgejo-runner`, `gitea-runner`) and `.NET actions/runner` self-hosted fleets.
+Bloodrun compiles into a single **1.54 MiB** Linux `x86_64` executable (`blood 0.0.28 --release --opt=3 --lto=thin`, linking only `libc.so.6` and `libm.so.6`) where **61.1% of the codebase (`8,296` lines across 10 modules)** is Pure Blood `0.0.28`, backed by 5 slim C23 OS/kernel/accelerator FFI shims (`5,289` lines).
 
 ---
 
@@ -12,42 +12,41 @@ Bloodrun compiles into a single **494 KiB** Linux `x86_64` executable (`blood 0.
 
 ```mermaid
 flowchart LR
-    A["Workflow YAML<br/>(6.3 us parse)"] --> B["Matrix + Expr Engine<br/>(0.85 us / eval)"]
-    B --> C["LPT DAG Scheduler<br/>(-W N parallel jobs)"]
+    A["yaml.blood<br/>(Arena AST, 6.7 us)"] --> B["expr.blood + dag.blood<br/>(1.7 us eval, Matrix + 3-color DFS)"]
+    B --> C["runner.blood<br/>(PoolTasks LPT DAG Scheduler)"]
     C --> D["Deterministic flock WS<br/>(/tmp/br-uUID/ws-tag-slot)"]
-    D --> E["Subtree Git Tree Index<br/>(ls-tree + status -z)"]
-    E --> F{"Step / Artifact / npm-ci<br/>Cache Hit?"}
-    F -- "Hit" --> G["Replay env/path/outputs<br/>& 0.08 ms Blobs / 15 ms RO npm"]
-    F -- "Miss" --> H["Speculative Build+tsc Overlap<br/>& Sub-File Test Sharding"]
-    H --> I["Store Private 0600 Cache<br/>& Dep Graph"]
+    D --> E["scope.blood<br/>(ls-tree -z + status -z)"]
+    E --> F{"cache.blood / actions.blood<br/>Cache Hit?"}
+    F -- "Hit" --> G["Replay env/path/outputs,<br/>0.08 ms Blobs & 0.8 ms RO npm"]
+    F -- "Miss" --> H["Blood fork Build+tsc Overlap<br/>& FNV-1a Sub-File Test Shards"]
+    H --> I["Store Private 0600 Cache<br/>(Secret-Guarded) & Dep Graph"]
 ```
 
 ---
 
-## Core Subsystems
+## Pure-Blood `0.0.28` Core Modules (`src/`, 8,296 lines)
 
-### 1. Blood Frontend + Zero-Overhead C23 Engine
-- [`src/main.blood`](../src/main.blood): CLI parsing (`run`, `validate`, `list`, `graph`, `cache`, `agent`, `bench`), JSON argument marshaling, and native Blood unit tests.
-- [`c/br_yaml.c`](../c/br_yaml.c) & [`c/br_expr.c`](../c/br_expr.c): Depth-bounded YAML 1.2 parser (`6.3 µs/workflow`) and full `${{ ... }}` expression evaluator with `hashFiles()` (`0.85 µs/eval`, 1.18M evals/s).
+| Module | Responsibilities |
+| :--- | :--- |
+| [`src/yaml.blood`](../src/yaml.blood) | Arena-backed YAML 1.2 parser (`6.70 µs/workflow`), block scalars preserving `#`-prefixed comments & shebangs, inline flow maps/lists, `yaml_to_json`. |
+| [`src/expr.blood`](../src/expr.blood) | Full `${{ ... }}` expression engine (`1.74 µs/eval`), `eval_if`, `interpolate`, `hashFiles()` (with `./` normalization), `fromJSON`/`toJSON`, case-insensitive property lookup, glob matching. |
+| [`src/dag.blood`](../src/dag.blood) | Workflow/Job/Step loader, `strategy.matrix` Cartesian product + `exclude`/`include`, 3-color DFS cycle detection, `validate`, `list`, `graph`, `cache`, and `bench` commands. |
+| [`src/cache.blood`](../src/cache.blood) | Pure-Blood `std.crypto.Sha256` + `std.enc.hex_32` step/artifact/lockfile cache, `0600` `O_NOFOLLOW` private storage, and `cache stats` / `cache clear`. |
+| [`src/scope.blood`](../src/scope.blood) | Zero-subprocess `.git/HEAD` reader, `git ls-tree -r -z HEAD` + `git status --porcelain=v1 -z -uall`, `lstat`/symlink hashing, ignores `.coverage`/`site/`, and Tier 3 subtree scope inference (`BLOODRUN_CACHE_PATHS` override). |
+| [`src/actions.blood`](../src/actions.blood) | Native `actions/checkout`, per-key singleflight `actions/cache` (first-writer-wins), `setup-node` / `setup-python` (symlink-following `stat_follow_os`), `upload`/`download-artifact`, local (`./`, `$/`) & remote `action.yml` runtime (`composite`, `node16`/`20`/`24` with `STATE_*`, `docker`), and all-flags singleflight RO hardlink `npm ci` cache. |
+| [`src/runner.blood`](../src/runner.blood) | LPT parallel DAG scheduler on `std.tasks.PoolTasks`, `strategy.fail-fast` + `max-parallel`, deterministic `flock` workspaces, deferred materialization + local composite replay, build artifact capture/restore, speculative intra-job `build` + `tsc` overlap via `scope { fork { ... } }`, secret-in-delta cache guard, and job-level `post_caches`. |
+| [`src/agent.blood`](../src/agent.blood) | Multi-slot self-hosted GitHub Actions runner agent (`config`, `status`, `remove`, `run --slots N`) on `PoolTasks`, speaking broker/session/`acquirejob`/timeline/logs/`completejob` with fail-closed external action fallback and poll-error backoff. |
+| [`src/ffi.blood`](../src/ffi.blood) | Typed `extern "C"` bridge with handle + `copy_free` UTF-8-safe JSON marshaling. |
+| [`src/main.blood`](../src/main.blood) | Pure-Blood CLI argument parser, secret masking, and 12 native Blood unit tests (`blood test`). |
 
-### 2. Git Subtree Index & Smart Step Scoping ([`c/br_engine.c`](../c/br_engine.c))
-Instead of hashing the entire repository for every step, Bloodrun builds a single in-memory index from `git ls-tree -r -z HEAD` + `git status --porcelain=v1 -z -uall` and infers the exact watched directory/file scope for each step:
-- Editing `docs/` only invalidates `repo-hygiene` + `secret-scan` (**87.7 ms** total across 6 jobs).
-- Editing `python/` skips JS, parity, and benchmark jobs (**11.32 s** total).
-- Editing a single JS file skips `blood build`, `python`, and `repo-hygiene` — restoring compiled artifacts in **0.08 ms** via `<cache>/blobs/<sha256>`.
-- Custom steps can override inferred scopes explicitly with `BLOODRUN_CACHE_PATHS`.
+---
 
-### 3. Singleflight Read-Only Hardlinked `npm ci` ([`c/br_action_rt.c`](../c/br_action_rt.c))
-When multiple parallel jobs invoke `npm ci --ignore-scripts` against the same `package-lock.json` SHA-256 on a cold run:
-1. `br_npm_ci_begin()` elects **one leader** via an in-process singleflight table (`pthread_cond_t` / Win32 `CONDITION_VARIABLE`).
-2. The leader runs `npm ci --ignore-scripts`, hardlinks `node_modules` into `<cache>/npm-ci-v2/<sha256>`, strips write bits (`0444`/`0555`, dirs `0755`, depth cap 128), and publishes atomically.
-3. Waiting sibling jobs wake up and restore `node_modules` via same-filesystem hardlinks in **`11–27 ms`** with zero extra disk blocks — even on `ext4` without `FICLONE`.
+## Slim C23 OS / Accelerator FFI Shims (`c/`, 5,289 lines)
 
-### 4. Deterministic Workspaces & Intra-Job Speculative Parallelism ([`c/br_engine.c`](../c/br_engine.c))
-- Each `(repo_root, job_id)` acquires a deterministic `flock`-guarded directory `/tmp/br-u<uid>/ws-<tag12>-<slot>` (`O_CLOEXEC | O_NOFOLLOW`, `0700`) and preserves source file `mtime`s via `futimens` ([`c/br_util.c`](../c/br_util.c)) so path- and mtime-keyed incremental compilers (`blood`, `cargo`, `ccache`, `go`, `cmake`) stay warm across runs.
-- When a standalone build step in a subdirectory (e.g., `driver/`) is immediately followed by a disjoint read-only `tsc --noEmit` step (e.g., `packages/bloodwright/`), Bloodrun executes them concurrently on a dedicated thread while preserving exact GitHub Actions step ordering, cache key parity, and failure-skip semantics.
+Seven obsolete C engine files (`br_yaml.c`, `br_expr.c`, `br_cache.c`, `br_actions.c`, `br_action_rt.c`, `br_engine.c`, `br_agent.c`) were deleted in `v0.7.0`. Only thin platform primitives remain:
 
-### 5. Per-File Runtime Tracing, Incremental `tsc` & Sub-File Sharding ([`c/br_test_accel.c`](../c/br_test_accel.c))
-- **Portable incremental `tsc`:** Copies `<cache>/tsbuild/<key>.tsbuildinfo` into `<workdir>/.bloodrun.<8hex>.tsbuildinfo`, injects `--incremental --tsBuildInfoFile`, and persists the updated graph atomically (**3–4.7×** faster repeated typechecks).
-- **Per-file runtime dependency tracing:** Injects a tiny `--import` preload using `module.registerHooks`, `Module._resolveFilename`, `fs`/`fs.promises`/`child_process` wrappers + `module.syncBuiltinESMExports()` to record exact `'F'` (file), `'D'` (directory listing), and `'M'` (negative `ENOENT`) dependencies per test file.
-- **FNV-1a sub-file test-case sharding (`--shard-tests auto|<N>`):** Slices large `node:test` files (`>= 16 KiB` or `>= 8 s`) deterministically by `fnv1a(testName + "#" + occ) % total` inside a unified LPT work-stealing pool (seeded by file byte size on cold runs). If a file invokes `before`/`after`/`beforeEach`/`afterEach` hooks or fails under sharding, Bloodrun automatically retries the full file serially and persists `"no_subshard": true` until the test file itself is edited.
+- [`c/br_util.c`](../c/br_util.c): `copy_file_range` / `FICLONE` / hardlink tree copy (`0444`/`0555` RO cache trees), `futimens` mtime preservation, `flock` workspace leases (`O_CLOEXEC | O_NOFOLLOW`, `0700`), `br_write_file_private` (`0600`), and UTF-8-sanitized JSON string escaping.
+- [`c/br_exec.c`](../c/br_exec.c): Subprocess execution, Linux `unshare` namespace sandboxing (`--sandbox`), Windows Job Objects, and `GITHUB_ENV` / `GITHUB_PATH` / `GITHUB_OUTPUT` / `GITHUB_STATE` capture.
+- [`c/br_test_accel.c`](../c/br_test_accel.c): Portable incremental `tsc` (`.bloodrun.<8hex>.tsbuildinfo`), Node `--import` runtime dependency tracer (`module.registerHooks`, `'F'`/`'D'`/`'M'` tracking), and FNV-1a sub-file `node:test` sharding (`--shard-tests auto|<N>`) with automatic serial fallback & hook learning.
+- [`c/br_http.c`](../c/br_http.c): Minimal verified HTTPS client (dynamic `libssl`/`libcrypto` on Linux, WinHTTP on Windows, RFC 9110 method validation, 64 MiB response cap) for the self-hosted runner agent.
+- [`c/br_ffi.c`](../c/br_ffi.c) & [`c/br_core.h`](../c/br_core.h): C ABI exports for `src/ffi.blood`.

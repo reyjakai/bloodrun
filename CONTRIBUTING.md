@@ -8,24 +8,25 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (`Don't suck.`).
 
 ## Building & Testing Locally (Linux `x86_64`)
 
-Bloodrun is written in [Blood](https://github.com/blood-lang/blood) (`0.0.26`) + C23 (`libc` + `libm` only at runtime).
+Bloodrun's core engine is written in Pure [Blood](https://github.com/blood-lang/blood) (`0.0.28`, `61.1%` of the codebase across 10 modules) with slim C23 OS/kernel/accelerator FFI shims (`libc` + `libm` only at runtime).
 
 ```bash
-# Typecheck Blood driver
+# Typecheck Pure-Blood codebase
 blood check
 
-# Run Blood unit tests (3/3)
+# Run Pure-Blood unit tests (12/12)
 blood test
 
-# Build release binary (--opt=3 --lto=thin -> ~494 KiB)
+# Build release binary (--opt=3 --lto=thin -> ~1.54 MiB)
 blood build bloodrun.main --release --opt=3 --lto=thin -o bloodrun
 
-# Run full integration test suite (26/26, Node 22+)
+# Run full integration test suite (32/32, Node 22+)
 BLOODRUN_BIN=./bloodrun node --test tests/run_tests.mjs
 ```
 
 ## Pull Request Expectations
 
-1. **Zero new runtime dependencies.** Keep `ldd ./bloodrun` strictly `libc` + `libm` on Linux.
-2. **Fail closed on security & correctness.** Every caching or sharding optimization must prove identical pass/fail semantics to vanilla GitHub Actions (negative `ENOENT` tracking, symlink confinement, automatic serial fallback on hooks/flakes).
-3. **Include tests and benchmarks.** Add regression coverage in `tests/run_tests.mjs` and before/after measurements on real workflows when changing performance-critical paths.
+1. **Zero new runtime dependencies.** Keep `ldd ./bloodrun` strictly `libc.so.6` + `libm.so.6` on Linux.
+2. **Keep core logic in Pure Blood `0.0.28`.** Only add C FFI shims for direct OS/kernel syscalls (`unshare`, `flock`, `copy_file_range`, TLS) or runtime preload instrumentation.
+3. **Fail closed on security & correctness.** Every caching or sharding optimization must prove identical pass/fail semantics to vanilla GitHub Actions (negative `ENOENT` tracking, pre- and post-materialization symlink confinement, `0600` secret-guarded cache files, automatic serial fallback on hooks/flakes).
+4. **Include tests and benchmarks.** Add regression coverage in `tests/run_tests.mjs` (and `blood test` unit tests in `src/`) plus before/after measurements on real workflows when changing performance-critical paths.

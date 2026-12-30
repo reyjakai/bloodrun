@@ -1,67 +1,64 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="Bloodrun — Native Blood + C23 GitHub Actions Runner & Local CI Engine" width="100%">
+  <img src="docs/assets/banner.png" alt="Bloodrun — Pure-Blood 0.0.28 GitHub Actions Runner & Local CI Engine" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/reyjakai/bloodrun/releases/tag/v0.6.0"><img src="https://img.shields.io/badge/release-v0.6.0-e11d48?style=flat-square" alt="v0.6.0"></a>
-  <img src="https://img.shields.io/badge/binary-494%20KiB%20Linux%20x86__64-0284c7?style=flat-square" alt="Binary size">
+  <a href="https://github.com/reyjakai/bloodrun/releases/tag/v0.7.0"><img src="https://img.shields.io/badge/release-v0.7.0-e11d48?style=flat-square" alt="v0.7.0"></a>
+  <img src="https://img.shields.io/badge/Pure%20Blood-61.1%25%20(Blood%200.0.28)-dc2626?style=flat-square" alt="61.1% Pure Blood 0.0.28">
+  <img src="https://img.shields.io/badge/binary-1.54%20MiB%20Linux%20x86__64-0284c7?style=flat-square" alt="Binary size">
   <img src="https://img.shields.io/badge/runtime%20deps-libc%20%2B%20libm-10b981?style=flat-square" alt="Zero deps">
   <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/docs-Architecture-8b5cf6?style=flat-square" alt="Architecture"></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/security-Fail--Closed-059669?style=flat-square" alt="Security"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License"></a>
 </p>
 
-**Bloodrun** is a native [Blood](https://github.com/anomalyco/blood) + C23 GitHub Actions workflow runner and multi-slot self-hosted runner agent in a single **494 KiB (Linux `x86_64`)** executable — **35.7×–43.4× smaller** and faster than **`wrkflw` (Rust)**, **`gitea-runner` (Go)**, **`forgejo-runner` (Go)**, **`nektos/act` (Go)**, and GitHub's `.NET` **`actions/runner`** on every single benchmark.
+**Bloodrun** is a **Pure-[Blood `0.0.28`](https://github.com/blood-lang/blood)** GitHub Actions workflow runner and multi-slot self-hosted runner agent in a single **1.54 MiB (Linux `x86_64`)** executable — **11.2×–13.6× smaller** than **`wrkflw` (Rust)**, **`gitea-runner` (Go)**, **`forgejo-runner` (Go)**, and **`nektos/act` (Go)**, with **zero external runtime dependencies** (`libc` + `libm` only).
 
-- **Zero .NET runtime. Zero Docker daemon required for native jobs.** (`ldd` on Linux links only `libc` and `libm`.)
-- **Sub-file test-case sharding + per-file runtime-traced `node --test` caching (`--shard-tests auto|<N>`)** — deterministically slices large `node:test` files (`runner.test.js`, `native-parity.test.js`, `daemon-cli.test.js`) via FNV-1a test-name hashing across a unified work-stealing pool with automatic serial fallback & hook learning (`before`/`after`). Cuts 100% cold 6-job CI to **`57.69 s`** (**3.69×** vs GHA; **`71 s` live GitHub Actions E2E**) and a 48-test `runner.js` edit to **`26.65 s`** (**8.0×** vs GHA)!
-- **Singleflight read-only hardlinked `npm ci` cache (`npm-ci-v2`)** — coalesces simultaneous cold `npm ci --ignore-scripts` calls across parallel jobs and restores `0444`/`0555` hardlinked `node_modules` in **`11–27 ms`** even on `ext4` (zero extra disk blocks, mutation-proof).
-- **Intra-job speculative parallelism + deterministic `flock`-guarded workspaces** — automatically overlaps disjoint standalone builds (e.g. `driver/` build) with read-only `tsc --noEmit` in `packages/`, preserves source `mtime`s via `futimens` for incremental compilers, and persists `.tsbuildinfo` across runs (**3–4.7×** faster `tsc`: `4.2–6.4 s` → **`1.3–1.5 s`**).
-- **Subtree-scoped content-addressed caching (`--cache`) + build-artifact blobs** — builds an in-memory Git tree index (`git ls-tree -r -z` + `git status -z`) so docs edits run full 6-job CI in **`87.7 ms`** (**2,428×**), Python edits in **`11.32 s`** (**18.8×**), and unchanged warm runs in **`9.1 ms`** (**23,407×** engine / **`11 s`** live GitHub Actions E2E)!
-- **Real `action.yml` runtime (`composite`, `node16`/`node20`/`node24`, `docker` / `docker://`)** — executes local and remote marketplace actions (`owner/repo@ref`, cloned with `-c core.symlinks=false`), including live **`trufflesecurity/trufflehog`** with zero skipped checks!
-- **Multi-slot self-hosted runner agent (`bloodrun agent`)** — replaces `N × 402 MiB` `.NET actions/runner` installs with `N` concurrent slots in **one** `494 KiB` binary speaking the GitHub Actions broker/session/`acquirejob`/timeline/logs/`completejob` protocol.
+In **`v0.7.0`**, the entire core CI engine — YAML 1.2 arena parser, `${{ }}` expression evaluator, matrix & 3-color DFS DAG engine, `std.crypto.Sha256` content-addressed cache, Git subtree index, `action.yml` runtime, `PoolTasks` parallel DAG scheduler, and multi-slot GitHub runner agent — was rewritten in **8,296 lines of Pure Blood `0.0.28` across 10 modules (`61.1%` Pure Blood)**, deleting 7 obsolete C files and leaving only slim OS/kernel/accelerator shims (`unshare` namespaces, `flock`/`copy_file_range`, Node test tracer, TLS).
+
+- **Zero .NET runtime. Zero Docker daemon required for native jobs.** (`ldd` on Linux links only `libc.so.6` and `libm.so.6`.)
+- **Proven on 4 real-world GitHub Actions pipelines verbatim** — `reyjakai/bloodwright` (6 jobs, live TruffleHog + 145 JS + 30 Python tests), `syntaqx/syntaqx.com` (Next.js 16 + **10,875 Vitest tests** + live Docker Compose Redis), `markedjs/marked` (4 parallel matrix jobs + `npm ci --allow-remote=all`), and `encode/httpx` (Python 3.12, 1,417 tests, 100% coverage).
+- **Per-key singleflight `actions/cache` + all-flags lockfile `npm ci` cache** — eliminates multi-GB parallel write storms (`syntaqx.com` cold cut from `145 s` 2/3 to **`81.2 s` 3/3**) and restores sibling `npm ci` matrix jobs (`marked`) in **`331–386 ms` cold** and **`0.8 ms` warm**.
+- **Sub-file test-case sharding + per-file runtime-traced `node --test` caching (`--shard-tests auto|<N>`)** — deterministically slices large `node:test` files via FNV-1a test-name hashing across a unified work-stealing pool with automatic serial fallback & hook learning. Cuts a `bloodwright` `snapshot.js` edit across 6 jobs to **`14.67 s`** (**14.5×** vs `213 s` GHA)!
+- **Intra-job speculative parallelism + deterministic `flock`-guarded workspaces** — overlaps disjoint standalone builds with read-only `tsc --noEmit` via Blood `scope { fork { ... } }`, preserves source `mtime`s via `futimens`, and persists incremental `.tsbuildinfo` across runs (`tsc` in **`1.1–1.4 s`**).
+- **Real `action.yml` runtime (`composite`, `./` & `$/` local actions, `node16`/`node20`/`node24` with `STATE_*`, `docker` / `docker://`)** — executes local and remote marketplace actions (`owner/repo@ref`, cloned with `-c core.symlinks=false`), including live **`trufflesecurity/trufflehog`**.
+- **Multi-slot self-hosted runner agent (`bloodrun agent`)** — replaces `N × 402 MiB` `.NET actions/runner` installs with `N` concurrent `PoolTasks` slots in **one** `1.54 MiB` binary speaking the GitHub Actions broker/session/`acquirejob`/timeline/logs/`completejob` protocol.
 
 ---
 
 ## Benchmarks
 
 <p align="center">
-  <img src="docs/assets/benchmarks.png" alt="Bloodrun v0.6.0 5-Way OSS Runner Showdown & Live GitHub Actions Benchmarks" width="100%">
+  <img src="docs/assets/benchmarks.png" alt="Bloodrun v0.7.0 Real-World OSS Pipelines & Pure-Blood Engine Benchmarks" width="100%">
 </p>
 
-### 5-Way Open-Source GitHub Actions Runner Showdown (Orthanc Linux `x86_64`)
+### 4 Real-World External & Production GitHub Actions Pipelines (`v0.7.0`, Orthanc Linux `x86_64`)
 
-Measured head-to-head on the exact same machine (Intel Core i7-4790K 4C/8T, `ext4`, Docker `29.9.2`), median of 5 runs (3 for Docker), with verified exit `0` and verified step outputs on every run:
+Measured on an Intel Core i7-4790K (4C/8T, `ext4`, Docker `29.9.2`) running upstream `.github/workflows/*.yml` verbatim against real GitHub Actions run times:
 
-| Benchmark | **`bloodrun v0.6.0`** *(Blood+C23)* | `wrkflw v0.9.0` *(Rust)* | `gitea v6.2.1` *(Go)* | `forgejo v12.13` *(Go)* | `nektos/act v0.2.99` *(Go)* | `bloodrun` Advantage |
+| Repository & Workflow | GHA Baseline | **`bloodrun v0.7.0` Cold** | **`bloodrun v0.7.0` 1-File Edit** | **`bloodrun v0.7.0` Warm (0 edits)** | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`reyjakai/bloodwright`** *(6 jobs: TruffleHog + 145 JS + 30 Py + parity)* | `213.0 s` | **`77.7 s`** *(2.74×)* | **`14.67 s`** (**14.5×**) | **`39.0 ms`** (**5,462×**) | `snapshot.js` edit: `python` `0.3 ms`, `blood build` `0.0 ms`, incr `tsc` `1.36 s`, 9/15 test files cached + 6 sub-sharded (`13.2 s`) |
+| **`syntaqx/syntaqx.com`** *(Next.js 16 + 10,875 Vitest + Docker Compose Redis)* | `80.0 s` | **`81.2 s`** *(3/3 PASS)* | **`51.28 s`** (**1.56×**) | **`5.30 s`** *(15.1×)\** | Per-key singleflight `actions/cache` fixed `145 s` write storm; `lib/cn.ts` edit runs all 10,875 tests (`typecheck` `1.1 s`) |
+| **`markedjs/marked`** *(4 parallel matrix jobs + gated Release skip)* | `55.0 s` | **`37.6 s`** (**1.46×**) | **`30.61 s`** (**1.80×**) | **`17.3 ms`** (**3,179×**) | All-flags `npm ci --allow-remote=all` restored 3 sibling jobs in `331–386 ms` cold & `0.8 ms` warm (`src/defaults.ts` edit) |
+| **`encode/httpx`** *(Python 3.12 + 1,417 tests + 100% coverage)* | `70.0 s` | **`67.8 s`** *(1.03×)* | **`22.63 s`** (**3.09×**) | **`4.7 ms`** (**14,894×**) | `.coverage` & `site/` ignored in Git scope → 5/5 jobs hit steady-state cache cleanly |
+
+<sub>*In `syntaqx/syntaqx.com` warm runs, `lint` (`0.2 ms`), `typecheck` (`0.2 ms`), and `npm test` (`0.1 ms`) all hit cache; the `docker compose up` Redis connectivity check is intentionally never step-cached (`~1.1 s` live container check).</sub>
+
+### Pure-Blood `v0.7.0` Core Engine & 5-Way OSS Runner Comparison (Orthanc Linux `x86_64`)
+
+Median of 5 runs on the same machine (`32/32` Linux integration tests + `12/12` Pure-Blood unit tests verified):
+
+| Benchmark | **`bloodrun v0.7.0`** *(Pure Blood 0.0.28)* | `wrkflw v0.9.0` *(Rust)* | `gitea v6.2.1` *(Go)* | `forgejo v12.13` *(Go)* | `nektos/act v0.2.99` *(Go)* | `bloodrun` Advantage |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **Binary Size** | **`0.48 MiB`** (`494 KiB`) | `19.42 MiB` | `17.22 MiB` | `17.82 MiB` | `20.94 MiB` | **35.7×–43.4× smaller** |
-| **Cold CLI (`--version`)** | **`0.69 ms`** | `2.50 ms` | `5.00 ms` | `4.89 ms` | `5.05 ms` | **3.6×–7.3× faster** |
-| **Workflow List / Validate** | **`0.69 ms`** | `2.70 ms` | `5.68 ms` | `6.74 ms` | `240.54 ms` | **3.9×–348.6× faster** |
-| **4-Job DAG Dry-Run / Plan** | **`4.53 ms`** | `29.60 ms` | `21.06 ms` | `937.34 ms` | `349.19 ms` | **4.6×–206.9× faster** |
-| **4-Job Parallel Host CI (Cold)** | **`157.40 ms`** | `211.30 ms` | `224.68 ms` | `393.67 ms` | `331.40 ms` | **1.34×–2.50× faster** |
-| **4-Job Parallel Host CI (Warm)** | **`4.59 ms`** | `211.30 ms` | `224.68 ms` | `393.67 ms` | `331.40 ms` | **46.0×–85.8× faster** |
-| **Docker `alpine:latest` (Cold)** | **`1,382.28 ms`** | `1,797.10 ms`* | `2,954.41 ms` | `2,588.50 ms` | `2,379.30 ms` | **1.30×–2.14× faster** |
-| **Docker `alpine:latest` (Warm)** | **`4.57 ms`** | `1,797.10 ms`* | `2,954.41 ms` | `2,588.50 ms` | `2,379.30 ms` | **393×–647× faster** |
-| **Real `bloodwright` `repo-hygiene` (Cold)** | **`30.23 ms`** | `74.40 ms` | `75.10 ms` | `139.87 ms` | `322.11 ms` | **2.46×–10.66× faster** |
-| **Real `bloodwright` `repo-hygiene` (Warm)** | **`4.85 ms`** | `74.40 ms` | `75.10 ms` | `139.87 ms` | `322.11 ms` | **15.3×–66.4× faster** |
-
-<sub>*`wrkflw` Docker measured on the 4-job parallel DAG (`1,797.1 ms`; 1-job Docker `733.1 ms`); `bloodrun`, `act`, `forgejo`, and `gitea` measured on the 2-job sequential `alpine:latest` container workflow.</sub>
-
-### Live Production GitHub Actions Pipeline (`reyjakai/bloodwright`, 6 Linux Jobs)
-
-Running **all 6 Linux jobs verbatim** (live `trufflesecurity/trufflehog` Docker scan, `repo-hygiene`, `javascript` 15 test files / 145 tests + Blood build + `tsc`, `python` 30 tests, `parity-eval` 19/19, `benchmark-smoke` 9/9) live on `orthanc-bloodwright`:
-
-| Real-World Scenario | Vanilla GitHub Actions (`#52750524477`) | **`bloodrun v0.6.0`** | Speedup vs GHA | Notes |
-| :--- | ---: | ---: | ---: | :--- |
-| **Live GitHub Actions UI — Hot Run** ([`#52824030313`](https://github.com/reyjakai/bloodwright/actions/runs/52824030313)) | `213 s` (`3m 33s`) | **`11 s` E2E** *(7 s job / **`9.1 ms`** engine)* | **19.4× E2E** / **23,407×** | ~10.99 s is GHA dispatch + `actions/checkout` |
-| **Live GitHub Actions UI — 100% Cold** ([`#52823685103`](https://github.com/reyjakai/bloodwright/actions/runs/52823685103)) | `213 s` (`3m 33s`) | **`71 s` E2E** *(67 s job / **`58.99 s`** engine)* | **3.00× E2E** / **3.61×** | Empty cache (`clear_cache=true`), sub-sharded `npm test` `38.6 s` |
-| **Engine Warm (0 edits, 16/16 cached)** | `213.0 s` | **`10.6 ms`** | **20,094×** | 16/16 non-native steps `[cached]` |
-| **Docs edit (`docs/ARCHITECTURE.md`)** | `213.0 s` | **`87.7 ms`** | **2,428×** | 14/16 cached; only `repo-hygiene` + TruffleHog ran |
-| **Python edit (`python/bloodwright/__init__.py`)** | `213.0 s` | **`11.32 s`** | **18.8×** | 13/16 cached |
-| **JS edit (`packages/bloodwright/runner.js`)** | `213.0 s` | **`26.65 s`** | **7.99×** | 12/15 test files cached; 3 affected files sub-sharded (`25.2 s`) |
-| **JS edit (`packages/bloodwright/snapshot.js`)** | `213.0 s` | **`29.97 s`** | **7.11×** | 8/15 test files cached; 7 affected files sub-sharded (`28.6 s`) |
-| **100% Cold Engine (`-W 6 --cache --shard-tests auto`)** | `213.0 s` | **`57.69 s`** | **3.69×** | `npm test` `37.1 s`, sibling `npm ci` `11–27 ms [cached]` |
+| **Binary Size (Linux `x86_64`)** | **`1.54 MiB`** (`1,574 KiB`) | `19.42 MiB` | `17.22 MiB` | `17.82 MiB` | `20.94 MiB` | **11.2×–13.6× smaller** |
+| **Cold CLI (`--version`)** | **`1.68 ms`** | `2.50 ms` | `5.00 ms` | `4.89 ms` | `5.05 ms` | **1.49×–3.01× faster** |
+| **DAG Dry-Run / Plan** | **`7.73 ms`** *(7 jobs)* | `29.60 ms` *(4 jobs)* | `21.06 ms` *(4 jobs)* | `937.34 ms` *(4 jobs)* | `349.19 ms` *(4 jobs)* | **2.7×–121× faster** |
+| **Parallel Host DAG (Cold)** | **`10.99 ms`** *(7 jobs)* | `211.30 ms` *(4 jobs)* | `224.68 ms` *(4 jobs)* | `393.67 ms` *(4 jobs)* | `331.40 ms` *(4 jobs)* | **19.2×–35.8× faster** |
+| **Parallel Host DAG (Warm)** | **`8.29 ms`** *(7 jobs)* | `211.30 ms` *(4 jobs)* | `224.68 ms` *(4 jobs)* | `393.67 ms` *(4 jobs)* | `331.40 ms` *(4 jobs)* | **25.5×–47.5× faster** |
+| **Self-Hosted Agent (6 Jobs E2E)** | **`18.92 ms`** | n/a | n/a | n/a | n/a | `PoolTasks` multi-slot |
+| **Pure-Blood YAML Parse (`2000×`)** | **`6.70 µs/op`** *(Win `4.08 µs`)* | — | — | — | — | Arena AST in `yaml.blood` |
+| **Pure-Blood `${{ }}` Eval (`10000×`)** | **`1.74 µs/op`** *(Win `1.08 µs`)* | — | — | — | — | Native evaluator in `expr.blood` |
 
 ---
 
@@ -69,7 +66,7 @@ Running **all 6 Linux jobs verbatim** (live `trufflesecurity/trufflehog` Docker 
 
 ### Download Prebuilt Binary
 
-Grab `bloodrun-linux-x86_64` from [Releases](https://github.com/reyjakai/bloodrun/releases/tag/v0.6.0), or build from source with [Blood `0.0.26`](https://github.com/anomalyco/blood):
+Grab `bloodrun-linux-x86_64` (or `bloodrun.exe`) from [Releases](https://github.com/reyjakai/bloodrun/releases/tag/v0.7.0), or build from source with [Blood `0.0.28`](https://github.com/blood-lang/blood):
 
 ```bash
 blood check
@@ -103,6 +100,9 @@ bloodrun run .github/workflows/ci.yml -j build -s API_TOKEN=supersecret
 # Enable fail-closed Linux namespace isolation
 bloodrun run .github/workflows/ci.yml --sandbox
 
+# Run built-in Pure-Blood YAML + expression micro-benchmarks
+bloodrun bench
+
 # Inspect or clear cache
 bloodrun cache stats
 bloodrun cache clear
@@ -125,7 +125,7 @@ jobs:
 
 ### Multi-Slot GitHub Self-Hosted Runner Agent
 
-Replace multiple 402 MiB `.NET actions/runner` installs on one machine with a single `494 KiB` multi-slot binary:
+Replace multiple 402 MiB `.NET actions/runner` installs on one machine with a single `1.54 MiB` multi-slot binary:
 
 ```bash
 bloodrun agent config \
@@ -144,10 +144,10 @@ bloodrun agent remove
 ## Architecture & Docs
 
 <p align="center">
-  <img src="docs/assets/architecture.png" alt="Bloodrun v0.6.0 Architecture" width="100%">
+  <img src="docs/assets/architecture.png" alt="Bloodrun v0.7.0 Pure-Blood Architecture" width="100%">
 </p>
 
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Execution pipeline, subtree Git index, singleflight RO `npm-ci-v2`, FNV-1a sub-file sharding & speculative build+`tsc` overlap
-- **[SECURITY.md](SECURITY.md)** — Fail-closed security model (`O_NOFOLLOW`, `0600`/`0700`, `O_CLOEXEC`, `0444` hardlinks, secret masking, namespaces)
-- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Build, test (26/26), and PR expectations
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 10-module Pure-Blood `0.0.28` core (`yaml`, `expr`, `dag`, `cache`, `scope`, `actions`, `runner`, `agent`), 5 slim C FFI shims, `PoolTasks` scheduling & fail-closed hardening
+- **[SECURITY.md](SECURITY.md)** — Fail-closed security model (`O_NOFOLLOW`, `0600`/`0700`, `O_CLOEXEC`, `0444` hardlinks, secret-in-delta cache guard, symlink confinement, namespaces)
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Build with Blood `0.0.28`, test (`32/32` integration + `12/12` Blood unit tests), and PR expectations
 - **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)** — `Don't suck.`
