@@ -35,10 +35,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.4.0');
+  assert.equal(v.stdout.trim(), '0.5.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.4\.0/);
+  assert.match(h.stdout, /bloodrun 0\.5\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -1110,4 +1110,100 @@ jobs:
   const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
   assert.equal(j2.steps[0].cached, true);
   assert.equal(j2.steps[1].cached, false);
+});
+
+test('23. Tier 4 per-file runtime-traced node --test cache & --shard-tests skips untouched test files', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'test'), { recursive: true });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 't4-demo',
+    version: '1.0.0',
+    type: 'module',
+    scripts: { test: 'node --test --test-concurrency=1 test/*.test.js' },
+  }));
+  await writeFile(join(dir, 'a.js'), 'export const A = 1;\n');
+  await writeFile(join(dir, 'b.js'), 'export const B = 2;\n');
+  await writeFile(join(dir, 'c.js'), 'export const C = 3;\n');
+  await writeFile(join(dir, 'test', 'a.test.js'), "import assert from 'node:assert/strict'; import { test } from 'node:test'; import { A } from '../a.js'; test('a', () => assert.equal(A, 1));\n");
+  await writeFile(join(dir, 'test', 'b.test.js'), "import assert from 'node:assert/strict'; import { test } from 'node:test'; import { B } from '../b.js'; test('b', () => assert.equal(B, 2));\n");
+  await writeFile(join(dir, 'test', 'c.test.js'), "import assert from 'node:assert/strict'; import { test } from 'node:test'; import { C } from '../c.js'; test('c', () => assert.equal(C, 3));\n");
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 't4.yml');
+  await writeFile(wf, `name: Tier 4 Test Cache
+on: push
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: ${SHELL}
+        run: npm test
+`);
+  // Cold run with --shard-tests 2 populates per-file runtime dependency caches
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--shard-tests', '2', '--cache-dir', cdir]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.match(r1.stdout, /0\/3 test files cached, ran 3 affected/);
+
+  // Edit ONLY b.js (keep B === 2) -> a.test.js & c.test.js HIT per-file cache; ONLY b.test.js runs!
+  await writeFile(join(dir, 'b.js'), '// edited b\nexport const B = 2;\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.match(r2.stdout, /2\/3 test files cached, ran 1 affected/);
+
+  // Break b.js -> b.test.js MUST re-run and FAIL (proving zero false cache hits!)
+  await writeFile(join(dir, 'b.js'), 'export const B = 999;\n');
+  const r3 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r3.code, 1);
+  assert.match(r3.stdout, /2\/3 test files cached, ran 1 affected/);
+});
+
+test('24. Tier 4 incremental tsc injects --incremental --tsBuildInfoFile & persists across runs', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'node_modules', '.bin'), { recursive: true });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'tsc-demo',
+    version: '1.0.0',
+    scripts: { typecheck: 'tsc --strict --noEmit typecheck.ts' },
+  }));
+  await writeFile(join(dir, 'typecheck.ts'), 'export const x: number = 1;\n');
+  // Stub tsc that verifies --incremental --tsBuildInfoFile .bloodrun.tsbuildinfo is passed & reused
+  await writeFile(join(dir, 'node_modules', '.bin', 'tsc'), `#!/bin/sh
+echo "ARGS:$*"
+if [ -f .bloodrun.tsbuildinfo ]; then echo "REUSED_TSBUILDINFO"; fi
+echo "v1" > .bloodrun.tsbuildinfo
+`, { mode: 0o755 });
+  await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'tsc.yml');
+  await writeFile(wf, `name: TSC Incr
+on: push
+jobs:
+  tc:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: npm run typecheck
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.match(r1.stdout, /--incremental --tsBuildInfoFile \.bloodrun\.tsbuildinfo/);
+  assert.ok(!existsSync(join(dir, '.bloodrun.tsbuildinfo')), '.bloodrun.tsbuildinfo must be cleaned up');
+
+  // Edit typecheck.ts -> step cache misses, tsc MUST receive persisted .bloodrun.tsbuildinfo!
+  await writeFile(join(dir, 'typecheck.ts'), 'export const x: number = 2;\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.match(r2.stdout, /REUSED_TSBUILDINFO/);
 });

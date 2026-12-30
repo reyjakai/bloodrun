@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BR_VERSION "0.4.0"
+#define BR_VERSION "0.5.0"
 
 /* ---- Dynamic string buffer ---- */
 typedef struct {
@@ -378,6 +378,37 @@ bool br_cache_restore_blob(const char *cache_dir, const char sha[65], const char
 bool br_cache_stats(const char *cache_dir, size_t *out_entries, uint64_t *out_bytes);
 bool br_cache_clear(const char *cache_dir);
 
+/* ---- Tier 4: Incremental TypeScript & Per-File Node Test Accelerator (br_test_accel.c) ---- */
+typedef struct {
+    const char *job_id;
+    const char *cmd;
+    const char *shell;
+    const char *workspace;
+    const char *workdir;
+    const char *logical_wd;
+    const char *cache_dir;
+    const br_kvmap *env;
+    const br_strlist *extra_path;
+    const br_strlist *masks;
+    int64_t     timeout_ms;
+    bool        use_cache;
+    int         shard_tests;
+    bool        sandbox;
+    bool        stream_live;
+    const char *log_prefix;
+    br_kvmap   *out_env;
+    br_strlist *out_path;
+    br_kvmap   *out_outputs;
+    br_kvmap   *out_state;
+    br_strbuf  *out_summary;
+    br_strlist *out_masks;
+    br_strbuf  *out_log;
+} br_accel_req;
+
+/* Returns 1 if handled (check *out_ok), 0 to fall back to standard step execution */
+int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
+int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
+
 /* ---- Workflow Execution Options & Entry Points (br_engine.c) ---- */
 typedef struct {
     const char *workflow_path; /* file or dir; NULL -> .github/workflows */
@@ -386,6 +417,7 @@ typedef struct {
     const char *job_filter;    /* NULL -> all jobs */
     const char *cache_dir;     /* NULL -> default */
     int         workers;       /* <= 0 -> auto CPU count */
+    int         shard_tests;   /* > 1: parallel test-file sharding with auto serial retry */
     bool        use_cache;
     bool        smart_cache;   /* default true: subtree-scoped cache + build artifact capture */
     bool        sandbox;

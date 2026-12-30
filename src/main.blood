@@ -22,7 +22,7 @@ pub shareable extern service BrCore {
     fn cli_bench(args_json: [u8]) -> i32 = "br_cli_bench"
 }
 
-const APP_VERSION: str = "0.4.0"
+const APP_VERSION: str = "0.5.0"
 
 priv fn write_out(s: str) needs { BrCore } {
     let b = std.bytes.of_str(s)
@@ -81,6 +81,7 @@ priv fn print_help() needs { BrCore } {
     write_out("  -e, --event <name>          Trigger event name (default: push)\n")
     write_out("  -j, --job <id>              Run a specific job (plus its `needs:` dependencies)\n")
     write_out("  -W, --workers <N>           Parallel worker threads (default: CPU count)\n")
+    write_out("  --shard-tests <N>           Parallel test-file shards for node --test (auto serial retry)\n")
     write_out("  -C, --workdir <dir>         Repository root directory (default: cwd)\n")
     write_out("  --cache                     Enable content-addressed SHA-256 step & artifact caching\n")
     write_out("  --no-smart-cache            Hash entire repo per step (disable subtree scope inference)\n")
@@ -108,6 +109,7 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
     let job: str = ""
     let cache_dir: str = ""
     let workers: str = "0"
+    let shard_tests: str = "0"
     let use_cache: bool = false
     let smart_cache: bool = true
     let sandbox: bool = false
@@ -133,6 +135,9 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
         } else if (a == "-W" || a == "--workers") && i + 1u64 < args.len() {
             i += 1u64
             if is_nonneg_int_str(args[i]) { workers = args[i].clone() }
+        } else if a == "--shard-tests" && i + 1u64 < args.len() {
+            i += 1u64
+            if is_nonneg_int_str(args[i]) { shard_tests = args[i].clone() }
         } else if (a == "-C" || a == "--workdir") && i + 1u64 < args.len() {
             i += 1u64
             workdir = args[i].clone()
@@ -216,7 +221,7 @@ priv fn build_run_json(args: [str], start_idx: u64) -> str {
     let n_s = if native_actions { "true" } else { "false" }
     let u_s = if allow_unsupported { "true" } else { "false" }
     let i_s = if isolate_jobs { "true" } else { "false" }
-    js = "${js}\"event\":${eq},\"workers\":${workers},\"cache\":${c_s},\"smart_cache\":${sc_s},\"sandbox\":${s_s},\"dry_run\":${d_s},\"json\":${j_s},\"quiet\":${q_s},\"native_actions\":${n_s},\"allow_unsupported\":${u_s},\"isolate_jobs\":${i_s},\"secrets\":{${secrets_kv}},\"vars\":{${vars_kv}},\"inputs\":{${inputs_kv}}}"
+    js = "${js}\"event\":${eq},\"workers\":${workers},\"shard_tests\":${shard_tests},\"cache\":${c_s},\"smart_cache\":${sc_s},\"sandbox\":${s_s},\"dry_run\":${d_s},\"json\":${j_s},\"quiet\":${q_s},\"native_actions\":${n_s},\"allow_unsupported\":${u_s},\"isolate_jobs\":${i_s},\"secrets\":{${secrets_kv}},\"vars\":{${vars_kv}},\"inputs\":{${inputs_kv}}}"
     js
 }
 
