@@ -191,12 +191,60 @@ priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.s
            t == "--cache-file" || t.starts_with("--cache-file=") ||
            t == "--cache-strategy" || t.starts_with("--cache-strategy=") ||
            t == "-c" || t == "--config" || t.starts_with("--config=") ||
+           t == "-o" || t == "--output-file" || t.starts_with("--output-file=") ||
+           t == "--ignore-path" || t.starts_with("--ignore-path=") ||
            t == "--fix" || t == "--fix-dry-run" || t == "--stdin" || t == "--print-config" || t == "--init" {
             return .None
         }
         i += 1u64
     }
     .Some(args)
+}
+
+priv fn has_flat_eslint_config(workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
+    let cfgs: Vec<str> = [
+        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts",
+    ]
+    let i: u64 = 0u64
+    while i < cfgs.len() {
+        if file_exists(std.path.join(workdir, cfgs[i])) { return true }
+        if workdir != workspace && file_exists(std.path.join(workspace, cfgs[i])) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn eslint_config_uses_cross_file_rules(workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
+    let cfgs: Vec<str> = [
+        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts",
+        ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
+    ]
+    let i: u64 = 0u64
+    while i < cfgs.len() {
+        let paths: Vec<str> = [std.path.join(workdir, cfgs[i])]
+        if workdir != workspace { paths.push(std.path.join(workspace, cfgs[i])) }
+        let pi: u64 = 0u64
+        while pi < paths.len() {
+            if file_exists(paths[pi]) {
+                let txt = std.sys.Fs.read_text(paths[pi]) catch { _ => "" }
+                if txt.contains("projectService") || txt.contains("project:") || txt.contains("\"project\"") ||
+                   txt.contains("TypeChecked") || txt.contains("plugin:import/") || txt.contains("import-x/") ||
+                   txt.contains("import/no-unresolved") || txt.contains("import/named") ||
+                   txt.contains("import/namespace") || txt.contains("import/default") {
+                    return true
+                }
+            }
+            pi += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn accel_is_eslint_cmd(cmd: str, workdir: str) -> bool needs { std.sys.Fs } {
+    if extract_eslint_args(cmd, workdir) is .None { return false }
+    let bin_rel = if is_windows_target() { "node_modules\\.bin\\eslint.cmd" } else { "node_modules/.bin/eslint" }
+    file_exists(std.path.join(workdir, bin_rel))
 }
 
 pub fn accel_try_eslint(
@@ -229,12 +277,20 @@ pub fn accel_try_eslint(
     let bin_abs = std.path.join(workdir, bin_rel)
     if !file_exists(bin_abs) { return unhandled }
 
-    // Ensure ESLint >= 8.15.0 if package.json exists (--cache-strategy content added in 8.15.0)
+    // Ensure ESLint >= 8.15.0 for `--cache-strategy content`; enable `--concurrency=auto` only on flat-config ESLint >= 9.33 / 10.x!
     let epkg = std.path.join(workdir, "node_modules/eslint/package.json")
+    let supports_conc: bool = false
     if file_exists(epkg) {
         let .Some((maj, min_v)) = read_pkg_semver_blood(epkg) else { return unhandled }
         if maj < 8 || (maj == 8 && min_v < 15) { return unhandled }
+        let flat_disabled = (kv_get(env, "ESLINT_USE_FLAT_CONFIG") ?? "") == "false"
+        if !flat_disabled && has_flat_eslint_config(workdir, workspace) && (maj >= 10 || (maj == 9 && min_v >= 33)) {
+            supports_conc = true
+        }
     }
+    let has_conc_arg = args.contains("--concurrency")
+    let use_eslint_cache = !eslint_config_uses_cross_file_rules(workdir, workspace)
+    if !use_eslint_cache && (!supports_conc || has_conc_arg) { return unhandled }
 
     let cfgs: Vec<str> = [
         "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts",
@@ -244,13 +300,17 @@ pub fn accel_try_eslint(
     let ekey = compute_blood_accel_key("eslint-v1", plat, repo_root, job_id, logical_wd, args, workspace, workdir, env, extra_path, cfgs.view_of())
 
     let edir = std.path.join(cache_dir, "eslint")
+    let tmp_dir = std.path.join(cache_dir, "tmp")
+    let _ = try std.sys.Fs.make_dir_all(tmp_dir)
+    let _ = ffi_chmod(tmp_dir, 0o700u32)
     let cached_file = std.path.join(edir, "${ekey}.eslintcache")
     let rnd = ffi_random_hex(4)
-    let local_name = ".bloodrun.${rnd}.eslintcache"
-    let local_file = std.path.join(workdir, local_name)
-    let _ = ffi_rm_rf(local_file)
-    if file_exists(cached_file) {
-        let _ = ffi_copy_file_fast(cached_file, local_file, false)
+    let local_file = std.path.join(tmp_dir, ".bloodrun.${rnd}.eslintcache")
+    if use_eslint_cache {
+        let _ = ffi_rm_rf(local_file)
+        if file_exists(cached_file) {
+            let _ = ffi_copy_file_fast(cached_file, local_file, false)
+        }
     }
 
     let exe_cmd = if is_windows_target() {
@@ -259,28 +319,39 @@ pub fn accel_try_eslint(
     } else {
         "./node_modules/.bin/eslint"
     }
-    let full_cmd = if args.is_empty() {
-        "${exe_cmd} --cache --cache-location ${local_name} --cache-strategy content"
-    } else {
-        "${exe_cmd} --cache --cache-location ${local_name} --cache-strategy content ${args}"
+    let sb_cmd = std.bytes.Bytes.new()
+    sb_cmd.push_str(exe_cmd)
+    if use_eslint_cache {
+        let .Some(q_loc) = shell_quote_arg(local_file) else { return unhandled }
+        sb_cmd.push_str(" --cache --cache-location ${q_loc} --cache-strategy content")
     }
+    if supports_conc && !has_conc_arg {
+        sb_cmd.push_str(" --concurrency=auto")
+    }
+    if !args.is_empty() {
+        sb_cmd.push_byte(32u8)
+        sb_cmd.push_str(args)
+    }
+    let full_cmd = sb_cmd.to_str() ?? exe_cmd
 
     let er = ffi_exec_run(full_cmd, shell, workdir, env, extra_path, masks, timeout_ms, sandbox, stream_live, log_prefix)
     let ok = er.ran && er.exit_code == 0
-    if ok && file_exists(local_file) {
-        if (try std.sys.Fs.make_dir_all(edir)).is_ok() {
-            let tmp = "${cached_file}.${rnd}.tmp"
-            if ffi_copy_file_fast(local_file, tmp, false) {
-                let _ = ffi_chmod(tmp, 0o600u32)
-                if (try std.sys.Fs.rename(tmp, cached_file)).is_err() {
+    if use_eslint_cache {
+        if ok && file_exists(local_file) {
+            if (try std.sys.Fs.make_dir_all(edir)).is_ok() {
+                let tmp = "${cached_file}.${rnd}.tmp"
+                if ffi_copy_file_fast(local_file, tmp, false) {
+                    let _ = ffi_chmod(tmp, 0o600u32)
+                    if (try std.sys.Fs.rename(tmp, cached_file)).is_err() {
+                        let _ = ffi_rm_rf(tmp)
+                    }
+                } else {
                     let _ = ffi_rm_rf(tmp)
                 }
-            } else {
-                let _ = ffi_rm_rf(tmp)
             }
         }
+        let _ = ffi_rm_rf(local_file)
     }
-    let _ = ffi_rm_rf(local_file)
 
     let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "eslint exited with code ${er.exit_code}" }
     AccelOutput {
@@ -331,6 +402,12 @@ priv fn extract_prettier_args(cmd: str, workdir: str) -> Option<str> needs { std
     .Some(args)
 }
 
+pub fn accel_is_prettier_cmd(cmd: str, workdir: str) -> bool needs { std.sys.Fs } {
+    if extract_prettier_args(cmd, workdir) is .None { return false }
+    let bin_rel = if is_windows_target() { "node_modules\\.bin\\prettier.cmd" } else { "node_modules/.bin/prettier" }
+    file_exists(std.path.join(workdir, bin_rel))
+}
+
 pub fn accel_try_prettier(
     plat: str,
     repo_root: str,
@@ -377,10 +454,12 @@ pub fn accel_try_prettier(
     let pkey = compute_blood_accel_key("prettier-v1", plat, repo_root, job_id, logical_wd, args, workspace, workdir, env, extra_path, cfgs.view_of())
 
     let pdir = std.path.join(cache_dir, "prettier")
+    let tmp_dir = std.path.join(cache_dir, "tmp")
+    let _ = try std.sys.Fs.make_dir_all(tmp_dir)
+    let _ = ffi_chmod(tmp_dir, 0o700u32)
     let cached_file = std.path.join(pdir, "${pkey}.prettiercache")
     let rnd = ffi_random_hex(4)
-    let local_name = ".bloodrun.${rnd}.prettiercache"
-    let local_file = std.path.join(workdir, local_name)
+    let local_file = std.path.join(tmp_dir, ".bloodrun.${rnd}.prettiercache")
     let _ = ffi_rm_rf(local_file)
     if file_exists(cached_file) {
         let _ = ffi_copy_file_fast(cached_file, local_file, false)
@@ -392,7 +471,8 @@ pub fn accel_try_prettier(
     } else {
         "./node_modules/.bin/prettier"
     }
-    let full_cmd = "${exe_cmd} --cache --cache-location ${local_name} --cache-strategy content ${args}"
+    let .Some(q_loc) = shell_quote_arg(local_file) else { return unhandled }
+    let full_cmd = "${exe_cmd} --cache --cache-location ${q_loc} --cache-strategy content ${args}"
 
     let er = ffi_exec_run(full_cmd, shell, workdir, env, extra_path, masks, timeout_ms, sandbox, stream_live, log_prefix)
     let ok = er.ran && er.exit_code == 0

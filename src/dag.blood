@@ -25,6 +25,14 @@ pub struct Step {
     pub line: i64
 }
 
+pub struct JobService {
+    pub name: str
+    pub image: str
+    pub ports: Vec<str>
+    pub env: KvMap
+    pub options: str
+}
+
 pub struct Job {
     pub id: str
     pub instance_id: str
@@ -37,6 +45,7 @@ pub struct Job {
     pub env: KvMap
     pub outputs_expr: KvMap
     pub matrix_vals: KvMap
+    pub services: Vec<JobService>
     pub steps: Vec<Step>
     pub timeout_minutes: i64
     pub continue_on_error: bool
@@ -265,6 +274,39 @@ pub fn expand_matrix(doc: YamlDoc, mat_opt: Option<u64>) -> Vec<KvMap> {
     combos
 }
 
+priv fn parse_services_from_yaml(doc: YamlDoc, svc_opt: Option<u64>) -> Vec<JobService> {
+    let out: Vec<JobService> = []
+    let .Some(sid) = svc_opt else { return out }
+    if doc.nodes[sid].kind != .Map { return out }
+    let i: u64 = 0u64
+    while i < doc.nodes[sid].keys.len() {
+        let sname = doc.nodes[sid].keys[i]
+        let sn = doc.nodes[sid].vals[i]
+        if doc.nodes[sn].kind == .Map {
+            let img = yaml_str(doc, sn, "image", "")
+            let opts = yaml_str(doc, sn, "options", "")
+            let env_m = kv_new()
+            copy_yaml_map_to_kv(doc, yaml_get(doc, sn, "env"), mut env_m)
+            let ports: Vec<str> = []
+            if yaml_get(doc, sn, "ports") is .Some(pid) {
+                if doc.nodes[pid].kind == .Seq {
+                    let pi: u64 = 0u64
+                    while pi < doc.nodes[pid].vals.len() {
+                        let pv = ynode_scalar_str(doc, .Some(doc.nodes[pid].vals[pi]))
+                        if !pv.is_empty() { ports.push(pv) }
+                        pi += 1u64
+                    }
+                }
+            }
+            if !img.is_empty() {
+                out.push(JobService { name: sname.clone(), image: img, ports: ports, env: env_m, options: opts })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn parse_steps_from_yaml(doc: YamlDoc, steps_opt: Option<u64>) -> Vec<Step> {
     let out: Vec<Step> = []
     let .Some(sid) = steps_opt else { return out }
@@ -417,6 +459,7 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
             copy_yaml_map_to_kv(doc, yaml_get(doc, jn, "env"), mut jenv)
             let jouts = kv_new()
             copy_yaml_map_to_kv(doc, yaml_get(doc, jn, "outputs"), mut jouts)
+            let services = parse_services_from_yaml(doc, yaml_get(doc, jn, "services"))
             let steps = parse_steps_from_yaml(doc, yaml_get(doc, jn, "steps"))
 
             jobs.push(Job {
@@ -431,6 +474,7 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                 env: jenv,
                 outputs_expr: jouts,
                 matrix_vals: kv_clone(combos[ci]),
+                services: services,
                 steps: steps,
                 timeout_minutes: timeout_m,
                 continue_on_error: cont_err,

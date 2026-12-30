@@ -12,7 +12,7 @@ namespace bloodrun
 //   • Minimal C OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
 // ============================================================================
 
-const APP_VERSION: str = "0.7.1"
+const APP_VERSION: str = "0.8.0"
 
 priv fn is_nonneg_int_str(s: str) -> bool {
     if s.is_empty() { return false }
@@ -49,7 +49,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("  bloodrun list [workflow.yml] [--json]       List workflows, jobs, matrix & DAG deps\n")
     write_stdout_str("  bloodrun validate [workflow.yml]            Validate YAML syntax & job dependency DAG\n")
     write_stdout_str("  bloodrun graph [workflow.yml]               Print Mermaid job dependency graph\n")
-    write_stdout_str("  bloodrun cache <stats|clear>                Inspect or clear step & action cache\n")
+    write_stdout_str("  bloodrun cache <stats|clear|serve>          Inspect, clear, or serve shared HTTP CAS cache\n")
     write_stdout_str("  bloodrun agent <config|run|status|remove>   GitHub self-hosted runner (multi-slot)\n")
     write_stdout_str("  bloodrun bench                              Built-in YAML & expression micro-benchmark\n")
     write_stdout_str("  bloodrun --version | --help\n\n")
@@ -63,6 +63,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("  --cache                     Enable content-addressed SHA-256 step & artifact caching\n")
     write_stdout_str("  --no-smart-cache            Hash entire repo per step (disable subtree scope inference)\n")
     write_stdout_str("  --cache-dir <dir>           Custom cache directory\n")
+    write_stdout_str("  --remote-cache <url>        Shared HTTP/HTTPS remote CAS cache (e.g. http://host:8787)\n")
+    write_stdout_str("  --remote-token <tok>        Bearer auth token for --remote-cache (or BLOODRUN_REMOTE_TOKEN)\n")
     write_stdout_str("  --sandbox                   Enable OS isolation (Linux namespaces / Win Job Objects)\n")
     write_stdout_str("  --dry-run                   Parse, expand matrix & evaluate conditions without executing\n")
     write_stdout_str("  --no-native-actions         Disable built-in native checkout/cache/setup-* fast paths\n")
@@ -86,6 +88,8 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
         event: "push",
         job_filter: "",
         cache_dir: "",
+        remote_cache: "",
+        remote_token: "",
         workers: 0,
         shard_tests: 0,
         no_subshard: false,
@@ -134,6 +138,12 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
         } else if a == "--cache-dir" && i + 1u64 < args.len() {
             i += 1u64
             opts.cache_dir = args[i].clone()
+        } else if a == "--remote-cache" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.remote_cache = args[i].clone()
+        } else if a == "--remote-token" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.remote_token = args[i].clone()
         } else if a == "--cache" {
             opts.use_cache = true
         } else if a == "--no-smart-cache" {
@@ -262,6 +272,8 @@ pub fn main() -> u8
         if cmd == "cache" {
             let action: str = "stats"
             let cache_dir: str = ""
+            let bind_addr: str = "127.0.0.1:8787"
+            let auth_token: str = ""
             let ci: u64 = 1u64
             if ci < raw_args.len() && !raw_args[ci].starts_with("-") {
                 action = raw_args[ci].clone()
@@ -271,8 +283,22 @@ pub fn main() -> u8
                 if raw_args[ci] == "--cache-dir" && ci + 1u64 < raw_args.len() {
                     ci += 1u64
                     cache_dir = raw_args[ci].clone()
+                } else if raw_args[ci] == "--bind" && ci + 1u64 < raw_args.len() {
+                    ci += 1u64
+                    bind_addr = raw_args[ci].clone()
+                } else if raw_args[ci] == "--port" && ci + 1u64 < raw_args.len() {
+                    ci += 1u64
+                    bind_addr = "127.0.0.1:${raw_args[ci]}"
+                } else if (raw_args[ci] == "--token" || raw_args[ci] == "--remote-token") && ci + 1u64 < raw_args.len() {
+                    ci += 1u64
+                    auth_token = raw_args[ci].clone()
                 }
                 ci += 1u64
+            }
+            if action == "serve" {
+                let eff_dir = if !cache_dir.is_empty() { cache_dir } else { default_cache_dir() }
+                let eff_tok = if !auth_token.is_empty() { auth_token } else { std.sys.Env.var("BLOODRUN_REMOTE_TOKEN") ?? "" }
+                return cmd_cache_serve(bind_addr, eff_dir, eff_tok)
             }
             return cmd_cache(action, cache_dir)
         }

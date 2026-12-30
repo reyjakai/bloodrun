@@ -147,28 +147,215 @@ priv fn find_exe_on_path(exe_name: str, host_path: str) -> Option<str> needs { s
     .None
 }
 
-priv fn check_node_major(exe_path: str, want_ver: str) -> bool needs { std.sys.Process } {
+priv fn parse_node_major_req(want_ver: str) -> i64 {
     let t = want_ver.trim()
-    if t.is_empty() { return true }
-    let digits_end: u64 = 0u64
-    while digits_end < t.len() && is_ascii_digit(t.byte(digits_end)) { digits_end += 1u64 }
-    if digits_end == 0u64 { return true }
-    let want_opt: Option<i64> = try std.num.parse_i64(t[0u64..digits_end])
-    let .Some(want_major) = want_opt else { return true }
+    if t.is_empty() { return 0 }
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 118u8 || b == 86u8 || b == 94u8 || b == 126u8 || b == 62u8 || b == 61u8 || b == 32u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let start = i
+    while i < t.len() && is_ascii_digit(t.byte(i)) { i += 1u64 }
+    if i == start { return 0 }
+    let parsed: Option<i64> = try std.num.parse_i64(t[start..i])
+    if parsed is .Some(v) { return v }
+    0
+}
+
+priv fn read_node_version_file(workspace: str, ver_file: str) -> str needs { std.sys.Fs, BrCore } {
+    if ver_file.is_empty() { return "" }
+    let .Some(full) = ffi_resolve_confined(workspace, ver_file) else { return "" }
+    if !file_exists(full) { return "" }
+    if std.text.ascii_lower_str(ver_file).ends_with("package.json") {
+        let raw = std.sys.Fs.read(full) catch { _ => return "" }
+        let c = std.json.Cursor.new(raw.view_of())
+        let re = try c.get_field("engines")
+        if re is .Ok(opt_e) {
+            if opt_e is .Some(ec) {
+                return ec.str_or("node", "") catch { _ => "" }
+            }
+        }
+        return ""
+    }
+    let txt = std.sys.Fs.read_text(full) catch { _ => return "" }
+    let lines = txt.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() && !ln.starts_with("#") { return str_own(ln) }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn check_node_major(exe_path: str, want_ver: str) -> bool needs { std.sys.Process } {
+    let want_major = parse_node_major_req(want_ver)
     if want_major <= 0 { return true }
 
     let cmd = std.sys.command(exe_path)
     cmd.args.push("-v")
     let out_r = try std.sys.Process.run_status(cmd)
     let .Ok(out) = out_r else { return false }
-    let s = out.stdout.trim()
-    let s2 = if s.starts_with("v") || s.starts_with("V") { str_own(s[1u64..s.len()]) } else { str_own(s) }
-    let end: u64 = 0u64
-    while end < s2.len() && is_ascii_digit(s2.byte(end)) { end += 1u64 }
-    if end == 0u64 { return false }
-    let got_opt: Option<i64> = try std.num.parse_i64(s2[0u64..end])
-    if got_opt is .Some(g) { return g == want_major }
-    false
+    let got_major = parse_node_major_req(out.stdout)
+    got_major > 0 && got_major == want_major
+}
+
+priv fn is_safe_tarball_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 || s.contains("..") { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8 || c == 46u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn detect_linux_node_arch_suffix() -> Option<str> needs { std.sys.Process } {
+    if !(std.os.target() is .Linux) { return .None }
+    let cmd = std.sys.command("uname")
+    cmd.args.push("-m")
+    let out_r = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = out_r else { return .None }
+    let m = out.stdout.trim()
+    if m == "x86_64" || m == "amd64" { return .Some("-linux-x64.tar.gz") }
+    if m == "aarch64" || m == "arm64" { return .Some("-linux-arm64.tar.gz") }
+    .None
+}
+
+// Hermetic SHA-256-verified Node.js auto-provisioning on Linux (when host PATH doesn't match requested major)
+priv fn provision_node_toolchain(
+    major: i64,
+    cache_dir: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if major < 16 || major > 40 || cache_dir.is_empty() { return .None }
+    let .Some(arch_suffix) = detect_linux_node_arch_suffix() else { return .None }
+    let tc_root = std.path.join(cache_dir, "toolchains")
+    let dest = std.path.join(tc_root, "node-v${major}")
+    let bin_dir = std.path.join(dest, "bin")
+    let node_bin = std.path.join(bin_dir, "node")
+    let ready = std.path.join(dest, ".bloodrun-tc-ready")
+    if file_exists(ready) && file_exists(node_bin) { return .Some(bin_dir) }
+
+    let lk_key = "node-tc:${major}"
+    let claim: i64 = 1
+    while claim == 1 {
+        claim = std.sync.Shared.with_mutex(locks) { mut st =>
+            if file_exists(ready) && file_exists(node_bin) {
+                0
+            } else if st.cache_inflight.contains(lk_key) {
+                1
+            } else {
+                st.cache_inflight.push(lk_key.clone())
+                2
+            }
+        }
+        if claim == 1 { let _ = BrCore.sleep_ms(30) }
+    }
+    if claim == 0 {
+        return if file_exists(node_bin) { .Some(bin_dir) } else { .None }
+    }
+
+    let sums_url = "https://nodejs.org/dist/latest-v${major}.x/SHASUMS256.txt"
+    let sresp = ffi_http_req(sums_url, "GET", "", "", 15000)
+    let want_sha: str = ""
+    let tar_name: str = ""
+    if sresp.ok && sresp.status == 200 {
+        let lines = sresp.body.lines()
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let ln = lines[i].trim()
+            if ln.len() > 66u64 && ln.ends_with(arch_suffix) {
+                let sha_cand = str_own(ln[0u64..64u64])
+                let fn_cand = str_own(ln[64u64..ln.len()].trim())
+                if is_valid_sha256_hex(sha_cand) && is_safe_tarball_name(fn_cand) && fn_cand.starts_with("node-v${major}.") {
+                    want_sha = sha_cand
+                    tar_name = fn_cand
+                    break
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    let result_opt: Option<str> = .None
+    if !want_sha.is_empty() && !tar_name.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(tc_root)
+        let rnd = ffi_random_hex(4)
+        let tmp_tar = std.path.join(tc_root, ".dl-${rnd}.tar.gz")
+        let stage = std.path.join(tc_root, ".stage-${rnd}")
+        let _ = ffi_rm_rf(tmp_tar)
+        let _ = ffi_rm_rf(stage)
+        let tar_url = "https://nodejs.org/dist/latest-v${major}.x/${tar_name}"
+        let dl_cmd = std.sys.command("curl")
+        dl_cmd.args.push("-fsSLg")
+        dl_cmd.args.push("--proto")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--proto-redir")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--max-filesize")
+        dl_cmd.args.push("104857600")
+        dl_cmd.args.push("--max-time")
+        dl_cmd.args.push("60")
+        dl_cmd.args.push("-o")
+        dl_cmd.args.push(tmp_tar.clone())
+        dl_cmd.args.push(tar_url)
+        let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
+            o.status == (std.sys.Exit.Code { code: 0u8 })
+        } else { false }
+
+        if dl_ok && file_exists(tmp_tar) {
+            // Cap size <= 100 MiB and verify official SHA-256 in Pure Blood before extracting!
+            let sz_ok = if (try std.sys.Fs.lstat(tmp_tar)) is .Ok(meta) {
+                meta.kind == .File && meta.len > 0u64 && meta.len <= 104857600u64
+            } else { false }
+            let sha_ok: bool = if sz_ok {
+                if (try std.sys.Fs.read(tmp_tar)) is .Ok(raw) {
+                    let got_sha = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+                    std.text.eq_ignore_ascii_case(got_sha, want_sha)
+                } else { false }
+            } else { false }
+            if sha_ok {
+                let _ = try std.sys.Fs.make_dir_all(stage)
+                let tar_cmd = std.sys.command("tar")
+                tar_cmd.args.push("-xzf")
+                tar_cmd.args.push(tmp_tar.clone())
+                tar_cmd.args.push("--no-same-owner")
+                tar_cmd.args.push("--no-same-permissions")
+                tar_cmd.args.push("--strip-components=1")
+                tar_cmd.args.push("-C")
+                tar_cmd.args.push(stage.clone())
+                let ex_ok = if (try std.sys.Process.run_status(tar_cmd)) is .Ok(o) {
+                    o.status == (std.sys.Exit.Code { code: 0u8 })
+                } else { false }
+                if ex_ok && file_exists(std.path.join(std.path.join(stage, "bin"), "node")) {
+                    // Atomic rename only (never copy-overwrite a live toolchain dir!)
+                    let one: Vec<u8> = [49u8]
+                    let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
+                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || file_exists(ready) {
+                        let _ = ffi_rm_rf(stage)
+                        result_opt = .Some(bin_dir)
+                    } else {
+                        let _ = ffi_rm_rf(stage)
+                    }
+                } else {
+                    let _ = ffi_rm_rf(stage)
+                }
+            }
+        }
+        let _ = ffi_rm_rf(tmp_tar)
+    }
+
+    std.sync.Shared.with_mutex(locks) { mut st =>
+        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+    }
+    result_opt
 }
 
 pub fn action_try_native(
@@ -373,9 +560,18 @@ pub fn action_try_native(
 
     if uses_matches(uses, "actions/setup-node") {
         let ver = kv_get_ci(with_map, "node-version") ?? ""
+        if ver.is_empty() {
+            let vfile = kv_get_ci(with_map, "node-version-file") ?? ""
+            if !vfile.is_empty() {
+                ver = read_node_version_file(workspace, vfile)
+                if ver.is_empty() && !repo_root.is_empty() && repo_root != workspace {
+                    ver = read_node_version_file(repo_root, vfile)
+                }
+            }
+        }
         let path_env = host_path.clone()
         let ph = sha256_hex_str(path_env)[0u64..16u64]
-        let mkey = "node:${ver}:${ph}"
+        let mkey = "node:${ver}:${ph}:${cache_dir}"
         let memo_hit: Option<str> = std.sync.Shared.with_mutex(locks) { st =>
             if st.tool_memo.lookup(mkey) is .Some(v) { Option<str>.Some(v.clone()) } else { Option<str>.None }
         }
@@ -410,6 +606,13 @@ pub fn action_try_native(
             }
             i += 1u64
         }
+        let req_major = parse_node_major_req(ver)
+        let allow_dl = (kv_get_ci(with_map, "__no_download") ?? "") != "true"
+        if matched_dir.is_empty() && req_major >= 16 && allow_dl {
+            if provision_node_toolchain(req_major, cache_dir, locks) is .Some(prov_dir) {
+                matched_dir = prov_dir
+            }
+        }
         let chosen = if !matched_dir.is_empty() { matched_dir } else { first_dir }
         if chosen.is_empty() {
             return ActionResult {
@@ -418,8 +621,10 @@ pub fn action_try_native(
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
-        std.sync.Shared.with_mutex(locks) { mut st =>
-            st.tool_memo.insert(mkey.clone(), chosen.clone())
+        if !matched_dir.is_empty() || ver.is_empty() {
+            std.sync.Shared.with_mutex(locks) { mut st =>
+                st.tool_memo.insert(mkey.clone(), chosen.clone())
+            }
         }
         out_path.push(chosen.clone())
         kv_set(mut out_outputs, "node-version", if ver.is_empty() { "host" } else { ver })

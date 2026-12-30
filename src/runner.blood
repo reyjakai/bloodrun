@@ -21,6 +21,8 @@ pub struct RunOpts {
     pub event: str
     pub job_filter: str
     pub cache_dir: str
+    pub remote_cache: str
+    pub remote_token: str
     pub workers: i64
     pub shard_tests: i64
     pub no_subshard: bool
@@ -197,6 +199,8 @@ priv fn deltas_contain_secret(masks: [str], env_d: KvMap, path_d: [str], outs: K
 
 priv fn safe_cache_store(
     cache_dir: str,
+    remote_cache: str,
+    remote_token: str,
     key: str,
     isolated_ws: str,
     masks: [str],
@@ -212,6 +216,9 @@ priv fn safe_cache_store(
     let masked_log = mask_text_with(log, masks)
     if cache_store(cache_dir, key, 0, out_env, path_delta, out_outputs, arts, masked_log) {
         let _ = ffi_chmod(cache_step_path(cache_dir, key), 0o600u32)
+        if !remote_cache.is_empty() {
+            remote_cache_push_step(cache_dir, key, arts, masks, remote_cache, remote_token)
+        }
     }
 }
 
@@ -254,6 +261,11 @@ priv fn step_refs_steps_ctx(st: Step) -> bool {
     while i < st.env.items.len() {
         if st.env.items[i].val.contains("steps.") { return true }
         i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < st.with.items.len() {
+        if st.with.items[j].val.contains("steps.") { return true }
+        j += 1u64
     }
     false
 }
@@ -426,6 +438,249 @@ priv struct JobPostCache {
     pub key: str
 }
 
+priv fn is_safe_service_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 || s.byte(0u64) == 45u8 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_service_port(p: str) -> bool {
+    if p.is_empty() || p.len() > 64u64 || p.byte(0u64) == 45u8 { return false }
+    let i: u64 = 0u64
+    while i < p.len() {
+        let c = p.byte(i)
+        if !(is_ascii_digit(c) || c == 58u8 || c == 46u8 || c == 47u8 || c == 116u8 || c == 99u8 || c == 112u8 || c == 117u8 || c == 100u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn compute_services_sig(plat: str, job: Job, ectx: ExprCtx) -> str needs { std.sys.Fs } {
+    let h = std.crypto.Sha256.new()
+    sha_update_cstr(mut h, "job-services-v1-${plat}")
+    let i: u64 = 0u64
+    while i < job.services.len() {
+        let sv = job.services[i]
+        sha_update_cstr(mut h, sv.name)
+        sha_update_cstr(mut h, expr_interpolate(sv.image, ectx) catch { _ => sv.image.clone() })
+        sha_update_cstr(mut h, expr_interpolate(sv.options, ectx) catch { _ => sv.options.clone() })
+        let pi: u64 = 0u64
+        while pi < sv.ports.len() {
+            sha_update_cstr(mut h, expr_interpolate(sv.ports[pi], ectx) catch { _ => sv.ports[pi].clone() })
+            pi += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < sv.env.items.len() {
+            sha_update_cstr(mut h, sv.env.items[ei].key)
+            sha_update_cstr(mut h, expr_interpolate(sv.env.items[ei].val, ectx) catch { _ => sv.env.items[ei].val.clone() })
+            ei += 1u64
+        }
+        i += 1u64
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn stop_job_services(containers: [str]) needs { std.sys.Process } {
+    let i: u64 = 0u64
+    while i < containers.len() {
+        let cmd = std.sys.command("docker")
+        cmd.args.push("rm")
+        cmd.args.push("-f")
+        cmd.args.push(containers[i].clone())
+        let _ = try std.sys.Process.run_status(cmd)
+        i += 1u64
+    }
+}
+
+priv fn tokenize_shell_words(s: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1u64 } else { break }
+        }
+        if i >= n { break }
+        let tok = std.bytes.Bytes.new()
+        let quote: u8 = 0u8
+        while i < n {
+            let b = s.byte(i)
+            if quote == 0u8 {
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+                if b == 34u8 || b == 39u8 { quote = b; i += 1u64; continue }
+                if b == 92u8 && i + 1u64 < n { i += 1u64; tok.push_byte(s.byte(i)); i += 1u64; continue }
+                tok.push_byte(b)
+                i += 1u64
+            } else if b == quote {
+                quote = 0u8
+                i += 1u64
+            } else if quote == 34u8 && b == 92u8 && i + 1u64 < n {
+                i += 1u64
+                tok.push_byte(s.byte(i))
+                i += 1u64
+            } else {
+                tok.push_byte(b)
+                i += 1u64
+            }
+        }
+        if quote != 0u8 { return .Err("unclosed quote in service options") }
+        out.push(tok.to_str() ?? "")
+    }
+    .Ok(out)
+}
+
+priv fn is_allowed_service_opt_flag(f: str) -> bool {
+    f == "--health-cmd" || f == "--health-interval" || f == "--health-timeout" ||
+    f == "--health-retries" || f == "--health-start-period" ||
+    f == "--cpus" || f == "--memory" || f == "--shm-size"
+}
+
+priv fn is_pure_setup_local_composite(uses: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if uses.len() < 2u64 { return false }
+    let b0 = uses.byte(0u64)
+    let b1 = uses.byte(1u64)
+    if !((b0 == 46u8 || b0 == 36u8) && (b1 == 47u8 || b1 == 92u8)) { return false }
+    let rel = if b0 == 36u8 { str_own(uses[2u64..uses.len()]) } else { uses.clone() }
+    let .Some(act_dir) = ffi_resolve_confined(workspace, rel) else { return false }
+    let mf = std.path.join(act_dir, "action.yml")
+    if !file_exists(mf) { mf = std.path.join(act_dir, "action.yaml") }
+    if !file_exists(mf) { return false }
+    let raw = std.sys.Fs.read_text(mf) catch { _ => return false }
+    let doc = yaml_parse(raw) catch { _ => return false }
+    let .Some(runs_id) = yaml_get(doc, doc.root, "runs") else { return false }
+    if !std.text.eq_ignore_ascii_case(yaml_str(doc, runs_id, "using", ""), "composite") { return false }
+    let .Some(steps_id) = yaml_get(doc, runs_id, "steps") else { return false }
+    if doc.nodes[steps_id].kind != .Seq || doc.nodes[steps_id].vals.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < doc.nodes[steps_id].vals.len() {
+        let sn = doc.nodes[steps_id].vals[i]
+        if doc.nodes[sn].kind != .Map { return false }
+        let su = yaml_str(doc, sn, "uses", "")
+        let sr = yaml_str(doc, sn, "run", "").trim()
+        if !su.is_empty() {
+            let ok_u = uses_matches(su, "actions/setup-node") || uses_matches(su, "actions/setup-python") ||
+                       uses_matches(su, "actions/cache") || uses_matches(su, "actions/cache/restore")
+            if !ok_u { return false }
+        } else if !sr.is_empty() {
+            let ok_r = sr == "npm ci" || sr.starts_with("npm ci ") ||
+                       sr == "pnpm install" || sr.starts_with("pnpm install ") ||
+                       sr == "yarn install" || sr.starts_with("yarn install ")
+            if !ok_r { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn start_job_services(
+    job: Job,
+    ectx: ExprCtx,
+    mut started: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let rnd = ffi_random_hex(4)
+    let i: u64 = 0u64
+    while i < job.services.len() {
+        let sv = job.services[i]
+        if !is_safe_service_ident(sv.name) {
+            return .Err("service '${sv.name}': invalid service name")
+        }
+        let img = expr_interpolate(sv.image, ectx) catch { _ => sv.image.clone() }
+        if !is_safe_docker_image(img) {
+            return .Err("service '${sv.name}': unsafe docker image '${img}'")
+        }
+        let cname = "br-svc-${rnd}-${sv.name}"
+        let cmd = std.sys.command("docker")
+        cmd.args.push("run")
+        cmd.args.push("-d")
+        cmd.args.push("--name")
+        cmd.args.push(cname.clone())
+        let pi: u64 = 0u64
+        while pi < sv.ports.len() {
+            let pv = expr_interpolate(sv.ports[pi], ectx) catch { _ => sv.ports[pi].clone() }
+            if !is_safe_service_port(pv) { return .Err("service '${sv.name}': unsafe port '${pv}'") }
+            cmd.args.push("-p")
+            cmd.args.push(pv)
+            pi += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < sv.env.items.len() {
+            let ek = sv.env.items[ei].key
+            let ev = expr_interpolate(sv.env.items[ei].val, ectx) catch { _ => sv.env.items[ei].val.clone() }
+            cmd.args.push("-e")
+            cmd.args.push("${ek}=${ev}")
+            ei += 1u64
+        }
+        let has_hc: bool = false
+        let opt_s = expr_interpolate(sv.options, ectx) catch { _ => sv.options.clone() }
+        if !opt_s.trim().is_empty() {
+            let tok_r = tokenize_shell_words(opt_s)
+            let .Ok(toks) = tok_r else {
+                return .Err("service '${sv.name}': malformed options string")
+            }
+            let ti: u64 = 0u64
+            while ti < toks.len() {
+                let tk = toks[ti]
+                if !tk.starts_with("--") {
+                    return .Err("service '${sv.name}': disallowed docker option '${tk}'")
+                }
+                if (try tk.find("=")) is .Ok(eq) {
+                    let fl = str_own(tk[0u64..eq])
+                    if !is_allowed_service_opt_flag(fl) {
+                        return .Err("service '${sv.name}': disallowed docker option '${fl}'")
+                    }
+                    if fl == "--health-cmd" { has_hc = true }
+                    cmd.args.push(tk.clone())
+                    ti += 1u64
+                } else {
+                    if !is_allowed_service_opt_flag(tk) || ti + 1u64 >= toks.len() {
+                        return .Err("service '${sv.name}': disallowed docker option '${tk}'")
+                    }
+                    if tk == "--health-cmd" { has_hc = true }
+                    cmd.args.push(tk.clone())
+                    cmd.args.push(toks[ti + 1u64].clone())
+                    ti += 2u64
+                }
+            }
+        }
+        cmd.args.push(img)
+        let res = std.sys.Process.run_status(cmd) catch { _ => return .Err("service '${sv.name}': failed to invoke docker") }
+        if res.status != (std.sys.Exit.Code { code: 0u8 }) {
+            return .Err("service '${sv.name}' failed to start: ${res.stderr.trim()}")
+        }
+        started.push(cname.clone())
+        if has_hc {
+            let became_healthy: bool = false
+            let wait_i: u64 = 0u64
+            while wait_i < 60u64 {
+                let icmd = std.sys.command("docker")
+                icmd.args.push("inspect")
+                icmd.args.push("--format={{.State.Health.Status}}")
+                icmd.args.push(cname.clone())
+                if (try std.sys.Process.run_status(icmd)) is .Ok(io) {
+                    let st = io.stdout.trim()
+                    if st == "healthy" { became_healthy = true; break }
+                    if st == "unhealthy" { return .Err("service '${sv.name}' became unhealthy") }
+                }
+                let _ = BrCore.sleep_ms(500)
+                wait_i += 1u64
+            }
+            if !became_healthy {
+                return .Err("service '${sv.name}' healthcheck timed out")
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
 priv struct DeferredDcUp {
     pub cmd: str
     pub shell: str
@@ -579,6 +834,7 @@ priv fn peek_downstream_all_cached(
                     kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "success")
                 }
             } else if opts.native_actions && is_ro_setup {
+                kv_set(mut with_res, "__no_download", "true")
                 let nr = action_try_native(dst.uses, with_res, repo_root, repo_root, cache_dir, artifact_dir, true, host_path, locks)
                 if !nr.handled || !nr.ok { return false }
                 kv_copy(mut sim_ectx.env, nr.out_env)
@@ -607,7 +863,7 @@ priv fn peek_downstream_all_cached(
                     ki += 1u64
                 }
                 let ukey = cache_compute_key(plat, job.instance_id, dsname, uk.to_str() ?? "", "uses", ".", d_step_env, sim_path.view_of(), false, repo_hash)
-                let uce = cache_lookup(cache_dir, ukey)
+                let uce = cache_lookup_with_remote(cache_dir, ukey, opts.remote_cache, opts.remote_token)
                 if !uce.hit || uce.exit_code != 0 { return false }
                 kv_copy(mut sim_ectx.env, uce.env_delta)
                 let pi: u64 = 0u64
@@ -670,7 +926,7 @@ priv fn peek_downstream_all_cached(
                 let d_tree = if !d_sdec.use_full { repo_scope_hash(repo_idx, d_sdec.scopes.view_of()) } else { repo_hash.clone() }
                 let d_excl = !d_sdec.use_full && kv_get(dst.env, "GITHUB_SHA").is_none()
                 let dkey = cache_compute_key(plat, job.instance_id, dsname, dcmd_str, dshell, d_logical_wd, d_step_env, sim_path.view_of(), d_excl, d_tree)
-                let dce = cache_lookup(cache_dir, dkey)
+                let dce = cache_lookup_with_remote(cache_dir, dkey, opts.remote_cache, opts.remote_token)
                 if !dce.hit || dce.exit_code != 0 { return false }
                 kv_copy(mut sim_ectx.env, dce.env_delta)
                 let pi: u64 = 0u64
@@ -879,16 +1135,43 @@ priv fn execute_single_job(
         if opts.secrets.items[mki].val.len() >= 3u64 { masks.push(opts.secrets.items[mki].val.clone()) }
         mki += 1u64
     }
+    if opts.remote_token.len() >= 3u64 { masks.push(opts.remote_token.clone()) }
     let extra_path: Vec<str> = []
     let deferred_npm: Vec<DeferredNpm> = []
     let deferred_arts: Vec<DeferredArt> = []
     let deferred_locals: Vec<u64> = []
     let deferred_dc_up: Vec<DeferredDcUp> = []
+    let started_services: Vec<str> = []
+    let deferred_services: bool = false
+    let svc_sig: str = ""
     let job_post_caches: Vec<JobPostCache> = []
     let job_scopes: Vec<str> = []
     let step_reports: Vec<StepReport> = []
     let job_err: str = ""
     let job_ok: bool = true
+
+    // Start job-level `services:` containers (or skip via fail-closed warm peek-ahead!)
+    if !opts.dry_run && !job.services.is_empty() {
+        svc_sig = compute_services_sig(plat, job, ectx)
+        kv_set(mut ectx.env, "__BLOODRUN_SERVICES_SIG", svc_sig)
+        let can_skip_svcs = opts.use_cache && file_exists(compose_ok_path(cache_dir, svc_sig)) &&
+            peek_downstream_all_cached(
+                wf, job, 0u64, opts, repo_root, workspace, cache_dir, artifact_dir,
+                repo_idx, plat, host_path, host_node_env, event_name, ectx,
+                extra_path.view_of(), job_scopes.view_of(), locks,
+            )
+        if can_skip_svcs {
+            deferred_services = true
+        } else {
+            if start_job_services(job, ectx, mut started_services) is .Err(se) {
+                stop_job_services(started_services.view_of())
+                if !isolated_ws.is_empty() {
+                    let _ = BrCore.release_ws_slot(ws_lock_fd)
+                }
+                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with(se, masks.view_of()) }
+            }
+        }
+    }
 
     let si: u64 = 0u64
     while si < job.steps.len() {
@@ -1018,7 +1301,7 @@ priv fn execute_single_job(
                         ki += 1u64
                     }
                     ckey = cache_compute_key(plat, job.instance_id, sname, uk.to_str() ?? "", "uses", ".", step_env, extra_path.view_of(), false, repo_hash)
-                    centry = cache_lookup(cache_dir, ckey)
+                    centry = cache_lookup_with_remote(cache_dir, ckey, opts.remote_cache, opts.remote_token)
                 }
                 if centry.hit {
                     let is_local_act = st.uses.len() >= 2u64 && (st.uses.byte(0u64) == 46u8 || st.uses.byte(0u64) == 36u8) && (st.uses.byte(1u64) == 47u8 || st.uses.byte(1u64) == 92u8)
@@ -1039,10 +1322,20 @@ priv fn execute_single_job(
                     let pi: u64 = 0u64
                     while pi < centry.path_delta.len() { extra_path.push(centry.path_delta[pi].clone()); pi += 1u64 }
                 } else {
-                    let ext_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                    let ext_mat_ok: bool = true
+                    if deferred_services {
+                        deferred_services = false
+                        if start_job_services(job, ectx, mut started_services) is .Err(se) {
+                            ext_mat_ok = false
+                            job_err = se
+                        }
+                    }
+                    if ext_mat_ok {
+                        ext_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                    }
                     if !ext_mat_ok {
                         step_ok = false
-                        job_err = "deferred setup/service replay failed"
+                        if job_err.is_empty() { job_err = "deferred setup/service replay failed" }
                     } else {
                     let xws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
                     let tmin = if st.timeout_minutes > 0 { st.timeout_minutes } else { job.timeout_minutes }
@@ -1065,7 +1358,7 @@ priv fn execute_single_job(
                         if !xr.ok {
                             job_err = if !xr.err.is_empty() { xr.err } else { "external action failed" }
                         } else if opts.use_cache && !ckey.is_empty() && masks.len() == masks_before {
-                            safe_cache_store(cache_dir, ckey, isolated_ws, masks.view_of(), out_env, xr.out_path.view_of(), out_outputs, [], xr.out_log)
+                            safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, ckey, isolated_ws, masks.view_of(), out_env, xr.out_path.view_of(), out_outputs, [], xr.out_log)
                         }
                     } else {
                         step_ms = now_ms_f64() - st0
@@ -1165,7 +1458,7 @@ priv fn execute_single_job(
                 if opts.use_cache && !is_npm_ci && !is_dc_up && !dc_peek_skipped {
                     let excl_sha = !scope_dec.use_full && kv_get(st.env, "GITHUB_SHA").is_none()
                     ckey = cache_compute_key(plat, job.instance_id, sname, cmd_str, shell, logical_wd, step_env, extra_path.view_of(), excl_sha, step_repo_hash)
-                    centry = cache_lookup(cache_dir, ckey)
+                    centry = cache_lookup_with_remote(cache_dir, ckey, opts.remote_cache, opts.remote_token)
                 }
 
                 if dc_peek_skipped {
@@ -1232,10 +1525,20 @@ priv fn execute_single_job(
                     }
 
                     if !npm_hit_handled {
-                        let mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                        let mat_ok: bool = true
+                        if deferred_services {
+                            deferred_services = false
+                            if start_job_services(job, ectx, mut started_services) is .Err(se) {
+                                mat_ok = false
+                                job_err = se
+                            }
+                        }
+                        if mat_ok {
+                            mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                        }
                         if !mat_ok {
                             step_ok = false
-                            job_err = "deferred setup/service replay failed"
+                            if job_err.is_empty() { job_err = "deferred setup/service replay failed" }
                         }
 
                         let npm_sf_leader: bool = false
@@ -1328,7 +1631,7 @@ priv fn execute_single_job(
                                                             ffi_exec_run(b_cmd, b_sh, b_wd, b_env, b_ep.view_of(), b_mk.view_of(), tms, opts.sandbox, false, log_pfx)
                                                         }
 
-                                                        let n_ce = if opts.use_cache && !n_ckey.is_empty() { cache_lookup(cache_dir, n_ckey) } else { cache_entry_empty() }
+                                                        let n_ce = if opts.use_cache && !n_ckey.is_empty() { cache_lookup_with_remote(cache_dir, n_ckey, opts.remote_cache, opts.remote_token) } else { cache_entry_empty() }
                                                         if n_ce.hit {
                                                             n_cached = true
                                                             n_ok = n_ce.exit_code == 0
@@ -1396,7 +1699,7 @@ priv fn execute_single_job(
                                                         if opts.use_cache && !ckey.is_empty() && masks.len() == masks_before {
                                                             let arts_opt: Option<Vec<CacheArtifact>> = if take_art_snap { capture_changed_artifacts(workdir, pre_snap.view_of(), cache_dir) } else { .Some([]) }
                                                             if arts_opt is .Some(arts) {
-                                                                safe_cache_store(cache_dir, ckey, isolated_ws, masks.view_of(), out_env, br.out_path.view_of(), out_outputs, arts.view_of(), br.out_log)
+                                                                safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, ckey, isolated_ws, masks.view_of(), out_env, br.out_path.view_of(), out_outputs, arts.view_of(), br.out_log)
                                                             }
                                                         }
                                                     }
@@ -1448,7 +1751,7 @@ priv fn execute_single_job(
                                                                 while isc < n_sdec.scopes.len() { vec_push_unique(mut job_scopes, n_sdec.scopes[isc]); isc += 1u64 }
                                                             }
                                                             if !n_cached && opts.use_cache && !n_ckey.is_empty() && n_out_masks.is_empty() {
-                                                                safe_cache_store(cache_dir, n_ckey, isolated_ws, masks.view_of(), n_out_env, n_out_path.view_of(), n_out_outputs, [], n_log)
+                                                                safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, n_ckey, isolated_ws, masks.view_of(), n_out_env, n_out_path.view_of(), n_out_outputs, [], n_log)
                                                             }
                                                         } else {
                                                             job_ok = false
@@ -1465,6 +1768,290 @@ priv fn execute_single_job(
                                                     si += 2u64
                                                     continue
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // v0.8.0 Speculative Overlap Pair A: `docker compose up` (no `--build`) + verified pure-setup local composite (`$/ .github/actions/setup`)!
+                            if !did_spec_pair && is_dc_up && !cmd_str.contains("--build") && !st.continue_on_error && st.id.is_empty() && si + 1u64 < job.steps.len() {
+                                let nst = job.steps[si + 1u64]
+                                let xws2 = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                                let is_safe_setup = !nst.uses.is_empty() && nst.run.is_empty() && nst.if_cond.is_empty() &&
+                                    !nst.continue_on_error && !step_refs_steps_ctx(nst) &&
+                                    is_pure_setup_local_composite(nst.uses, xws2)
+                                if is_safe_setup {
+                                    did_spec_pair = true
+                                    let nsname = step_display_name(nst, si + 1u64, ectx)
+                                    let n_with = kv_new()
+                                    let wi2: u64 = 0u64
+                                    while wi2 < nst.with.items.len() {
+                                        let wv = expr_interpolate(nst.with.items[wi2].val, ectx) catch { _ => nst.with.items[wi2].val.clone() }
+                                        kv_set(mut n_with, nst.with.items[wi2].key, wv)
+                                        wi2 += 1u64
+                                    }
+                                    let n_step_env = build_step_env(ectx, nst, workspace, wf.name, job.id, repo_hash, event_name)
+                                    let uk2 = std.bytes.Bytes.new()
+                                    uk2.push_str(nst.uses)
+                                    let ki2: u64 = 0u64
+                                    while ki2 < n_with.items.len() {
+                                        uk2.push_byte(10u8); uk2.push_str(n_with.items[ki2].key); uk2.push_byte(61u8); uk2.push_str(n_with.items[ki2].val)
+                                        ki2 += 1u64
+                                    }
+                                    let n_ckey = if opts.use_cache {
+                                        cache_compute_key(plat, job.instance_id, nsname, uk2.to_str() ?? "", "uses", ".", n_step_env, extra_path.view_of(), false, repo_hash)
+                                    } else { "" }
+
+                                    let dc_cmd = cmd_str.clone()
+                                    let dc_sh = shell.clone()
+                                    let dc_wd = workdir.clone()
+                                    let dc_env = kv_clone(step_env)
+                                    let dc_ep: Vec<str> = []
+                                    let epi2: u64 = 0u64
+                                    while epi2 < extra_path.len() { dc_ep.push(extra_path[epi2].clone()); epi2 += 1u64 }
+                                    let dc_mk: Vec<str> = []
+                                    let mmi2: u64 = 0u64
+                                    while mmi2 < masks.len() { dc_mk.push(masks[mmi2].clone()); mmi2 += 1u64 }
+
+                                    let dc_res_opt: Option<ExecOutput> = .None
+                                    let ntmin2 = if nst.timeout_minutes > 0 { nst.timeout_minutes } else { job.timeout_minutes }
+                                    let ntms2: i64 = if ntmin2 > 0 { (if ntmin2 > 35000 { 35000 } else { ntmin2 }) * 60000 } else { 0 }
+                                    let xr2 = action_result_unhandled("")
+
+                                    scope {
+                                        let dc_task = fork {
+                                            ffi_exec_run(dc_cmd, dc_sh, dc_wd, dc_env, dc_ep.view_of(), dc_mk.view_of(), tms, opts.sandbox, false, log_pfx)
+                                        }
+                                        xr2 = action_run_external(
+                                            nst.uses, n_with, n_step_env, ectx, extra_path.view_of(), masks.view_of(),
+                                            repo_root, xws2, cache_dir, artifact_dir, ntms2, 0, opts.use_cache, opts.sandbox,
+                                            false, log_pfx, host_path, host_node_env, locks,
+                                        )
+                                        dc_res_opt = .Some(std.tasks.Task.join_ok(move dc_task))
+                                    }
+
+                                    let .Some(dcr) = dc_res_opt else {
+                                        step_ok = false
+                                        si += 1u64
+                                        continue
+                                    }
+                                    let dmi: u64 = 0u64
+                                    while dmi < dcr.out_masks.len() { masks.push(dcr.out_masks[dmi].clone()); dmi += 1u64 }
+                                    if stream_live && !dcr.out_log.is_empty() { write_stdout_str(mask_text_with(dcr.out_log, masks.view_of())) }
+                                    step_ms = dcr.elapsed_ms
+                                    step_ok = dcr.ran && dcr.exit_code == 0
+                                    if step_ok && opts.use_cache && !dc_ok_sig.is_empty() {
+                                        let ok_dir = std.path.join(cache_dir, "compose-ok")
+                                        let _ = try std.sys.Fs.make_dir_all(ok_dir)
+                                        let _ = ffi_write_file_private(compose_ok_path(cache_dir, dc_ok_sig), "1")
+                                    }
+                                    step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false })
+
+                                    if !step_ok {
+                                        job_ok = false
+                                        ectx.job_failed = true
+                                        kv_set(mut ectx.job, "status", "failure")
+                                        job_err = if !dcr.err.is_empty() { dcr.err } else { "step '${sname}' exited with code ${dcr.exit_code}" }
+                                        if !nst.id.is_empty() {
+                                            kv_set(mut ectx.steps, "${nst.id}.outcome", "skipped")
+                                            kv_set(mut ectx.steps, "${nst.id}.conclusion", "skipped")
+                                        }
+                                        step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false })
+                                    } else {
+                                        let nmi2: u64 = 0u64
+                                        while nmi2 < xr2.out_masks.len() { masks.push(xr2.out_masks[nmi2].clone()); nmi2 += 1u64 }
+                                        if stream_live && !xr2.out_log.is_empty() { write_stdout_str(mask_text_with(xr2.out_log, masks.view_of())) }
+                                        let n_ok2 = xr2.handled && xr2.ok
+                                        kv_copy(mut ectx.env, xr2.out_env)
+                                        let npi2: u64 = 0u64
+                                        while npi2 < xr2.out_path.len() { extra_path.push(xr2.out_path[npi2].clone()); npi2 += 1u64 }
+                                        if !nst.id.is_empty() {
+                                            let oi2: u64 = 0u64
+                                            while oi2 < xr2.out_outputs.items.len() {
+                                                kv_set(mut ectx.steps, "${nst.id}.outputs.${xr2.out_outputs.items[oi2].key}", xr2.out_outputs.items[oi2].val)
+                                                oi2 += 1u64
+                                            }
+                                            let oc2 = if n_ok2 { "success" } else { "failure" }
+                                            kv_set(mut ectx.steps, "${nst.id}.outcome", oc2)
+                                            kv_set(mut ectx.steps, "${nst.id}.conclusion", oc2)
+                                        }
+                                        if n_ok2 {
+                                            if opts.use_cache && !n_ckey.is_empty() && xr2.out_masks.is_empty() {
+                                                safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, n_ckey, isolated_ws, masks.view_of(), xr2.out_env, xr2.out_path.view_of(), xr2.out_outputs, [], xr2.out_log)
+                                            }
+                                        } else {
+                                            job_ok = false
+                                            ectx.job_failed = true
+                                            kv_set(mut ectx.job, "status", "failure")
+                                            job_err = if !xr2.err.is_empty() { xr2.err } else { "step '${nsname}' failed" }
+                                        }
+                                        step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: if n_ok2 { "success" } else { "failure" }, ms: xr2.ms, cached: false, native_action: false })
+                                    }
+                                    si += 2u64
+                                    continue
+                                }
+                            }
+
+                            // v0.8.0 Speculative Overlap Pair B: read-only `eslint` + immediately-following `prettier --check`!
+                            if !did_spec_pair && !is_npm_ci && !npm_sf_leader && !st.continue_on_error &&
+                               opts.use_cache && opts.smart_cache && accel_is_eslint_cmd(cmd_str, workdir) &&
+                               si + 1u64 < job.steps.len() {
+                                let nst = job.steps[si + 1u64]
+                                if !nst.run.is_empty() && nst.uses.is_empty() && nst.if_cond.is_empty() && !nst.continue_on_error && !step_refs_steps_ctx(nst) {
+                                    let nwd_raw = if !nst.working_dir.is_empty() { nst.working_dir.clone() }
+                                        else if !job.defaults_workdir.is_empty() { job.defaults_workdir.clone() }
+                                        else { wf.defaults_workdir.clone() }
+                                    let nwd_log = if !nwd_raw.is_empty() { expr_interpolate(nwd_raw, ectx) catch { _ => "." } } else { "." }
+                                    let nwd_abs_opt: Option<str> = if nwd_log != "." { ffi_resolve_confined(workspace, nwd_log) } else { .Some(workspace.clone()) }
+                                    if nwd_abs_opt is .Some(nwd_abs) {
+                                        if (try expr_interpolate(nst.run, ectx)) is .Ok(ncmd_str) {
+                                            if accel_is_prettier_cmd(ncmd_str, nwd_abs) {
+                                                did_spec_pair = true
+                                                let nsname = step_display_name(nst, si + 1u64, ectx)
+                                                let nshell = resolve_effective_shell(nst, job, wf)
+                                                let n_step_env = build_step_env(ectx, nst, workspace, wf.name, job.id, repo_hash, event_name)
+                                                let n_scopes_eff3: Vec<str> = []
+                                                let jsi3: u64 = 0u64
+                                                while jsi3 < job_scopes.len() { vec_push_unique(mut n_scopes_eff3, job_scopes[jsi3]); jsi3 += 1u64 }
+                                                if !scope_dec.use_full {
+                                                    let isc3: u64 = 0u64
+                                                    while isc3 < scope_dec.scopes.len() { vec_push_unique(mut n_scopes_eff3, scope_dec.scopes[isc3]); isc3 += 1u64 }
+                                                }
+                                                let n_sdec = if repo_idx.valid { infer_step_scope(repo_idx, ncmd_str, nwd_log, n_step_env, n_scopes_eff3.view_of()) } else { ScopeDecision { scopes: [], use_full: true } }
+                                                let n_tree = if !n_sdec.use_full { repo_scope_hash(repo_idx, n_sdec.scopes.view_of()) } else { repo_hash.clone() }
+                                                let n_ckey = cache_compute_key(plat, job.instance_id, nsname, ncmd_str, nshell, nwd_log, n_step_env, extra_path.view_of(), !n_sdec.use_full && kv_get(nst.env, "GITHUB_SHA").is_none(), n_tree)
+
+                                                let e_cmd = cmd_str.clone()
+                                                let e_sh = shell.clone()
+                                                let e_wd = workdir.clone()
+                                                let e_lwd = logical_wd.clone()
+                                                let e_env = kv_clone(step_env)
+                                                let e_ep: Vec<str> = []
+                                                let epi3: u64 = 0u64
+                                                while epi3 < extra_path.len() { e_ep.push(extra_path[epi3].clone()); epi3 += 1u64 }
+                                                let e_mk: Vec<str> = []
+                                                let mmi3: u64 = 0u64
+                                                while mmi3 < masks.len() { e_mk.push(masks[mmi3].clone()); mmi3 += 1u64 }
+                                                let ntmin3 = if nst.timeout_minutes > 0 { nst.timeout_minutes } else { job.timeout_minutes }
+                                                let ntms3: i64 = if ntmin3 > 0 { (if ntmin3 > 35000 { 35000 } else { ntmin3 }) * 60000 } else { 0 }
+
+                                                let er_opt: Option<AccelOutput> = .None
+                                                let pr_cached: bool = false
+                                                let pr_ok: bool = false
+                                                let pr_ms: f64 = 0.0
+                                                let pr_err: str = ""
+                                                let pr_log: str = ""
+                                                let pr_out_env = kv_new()
+                                                let pr_out_outputs = kv_new()
+                                                let pr_out_path: Vec<str> = []
+                                                let pr_out_masks: Vec<str> = []
+
+                                                scope {
+                                                    let es_task = fork {
+                                                        let ar_es = accel_try_eslint(plat, repo_root, job.instance_id, e_cmd, e_sh, workspace, e_wd, e_lwd, cache_dir, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, false, log_pfx)
+                                                        if ar_es.handled { ar_es } else {
+                                                            let fx = ffi_exec_run(e_cmd, e_sh, e_wd, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, false, log_pfx)
+                                                            AccelOutput { handled: true, ok: fx.ran && fx.exit_code == 0, ms: fx.elapsed_ms, err: if fx.ran && fx.exit_code == 0 { "" } else { fx.err }, out_env: fx.out_env, out_path: fx.out_path, out_outputs: fx.out_outputs, out_state: fx.out_state, out_masks: fx.out_masks, out_summary: fx.out_summary, out_log: fx.out_log }
+                                                        }
+                                                    }
+                                                    let n_ce3 = cache_lookup_with_remote(cache_dir, n_ckey, opts.remote_cache, opts.remote_token)
+                                                    if n_ce3.hit {
+                                                        pr_cached = true
+                                                        pr_ok = n_ce3.exit_code == 0
+                                                        kv_copy(mut pr_out_env, n_ce3.env_delta)
+                                                        kv_copy(mut pr_out_outputs, n_ce3.outputs)
+                                                        pr_out_path = n_ce3.path_delta
+                                                        pr_log = n_ce3.log
+                                                    } else {
+                                                        let ar_pr = accel_try_prettier(plat, repo_root, job.instance_id, ncmd_str, nshell, workspace, nwd_abs, nwd_log, cache_dir, n_step_env, extra_path.view_of(), masks.view_of(), ntms3, opts.sandbox, false, log_pfx)
+                                                        if ar_pr.handled {
+                                                            pr_ok = ar_pr.ok; pr_ms = ar_pr.ms; pr_err = ar_pr.err; pr_log = ar_pr.out_log
+                                                            pr_out_env = ar_pr.out_env; pr_out_outputs = ar_pr.out_outputs; pr_out_path = ar_pr.out_path; pr_out_masks = ar_pr.out_masks
+                                                        } else {
+                                                            let fx2 = ffi_exec_run(ncmd_str, nshell, nwd_abs, n_step_env, extra_path.view_of(), masks.view_of(), ntms3, opts.sandbox, false, log_pfx)
+                                                            pr_ok = fx2.ran && fx2.exit_code == 0; pr_ms = fx2.elapsed_ms; pr_err = fx2.err; pr_log = fx2.out_log
+                                                            pr_out_env = fx2.out_env; pr_out_outputs = fx2.out_outputs; pr_out_path = fx2.out_path; pr_out_masks = fx2.out_masks
+                                                        }
+                                                    }
+                                                    er_opt = .Some(std.tasks.Task.join_ok(move es_task))
+                                                }
+
+                                                let .Some(esr) = er_opt else { si += 1u64; continue }
+                                                let emi: u64 = 0u64
+                                                while emi < esr.out_masks.len() { masks.push(esr.out_masks[emi].clone()); emi += 1u64 }
+                                                let ep_i: u64 = 0u64
+                                                while ep_i < esr.out_path.len() { extra_path.push(esr.out_path[ep_i].clone()); ep_i += 1u64 }
+                                                if stream_live && !esr.out_log.is_empty() { write_stdout_str(mask_text_with(esr.out_log, masks.view_of())) }
+                                                step_ok = esr.ok
+                                                step_ms = esr.ms
+                                                kv_copy(mut ectx.env, esr.out_env)
+                                                if !st.id.is_empty() {
+                                                    let oi_e: u64 = 0u64
+                                                    while oi_e < esr.out_outputs.items.len() {
+                                                        kv_set(mut ectx.steps, "${st.id}.outputs.${esr.out_outputs.items[oi_e].key}", esr.out_outputs.items[oi_e].val)
+                                                        oi_e += 1u64
+                                                    }
+                                                    let oc_e = if step_ok { "success" } else { "failure" }
+                                                    kv_set(mut ectx.steps, "${st.id}.outcome", oc_e)
+                                                    kv_set(mut ectx.steps, "${st.id}.conclusion", oc_e)
+                                                }
+                                                if step_ok {
+                                                    if !scope_dec.use_full {
+                                                        let isc_e: u64 = 0u64
+                                                        while isc_e < scope_dec.scopes.len() { vec_push_unique(mut job_scopes, scope_dec.scopes[isc_e]); isc_e += 1u64 }
+                                                    }
+                                                    if !ckey.is_empty() && esr.out_masks.is_empty() {
+                                                        safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, ckey, isolated_ws, masks.view_of(), esr.out_env, esr.out_path.view_of(), esr.out_outputs, [], esr.out_log)
+                                                    }
+                                                }
+                                                step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false })
+
+                                                if !step_ok {
+                                                    job_ok = false
+                                                    ectx.job_failed = true
+                                                    kv_set(mut ectx.job, "status", "failure")
+                                                    job_err = if !esr.err.is_empty() { esr.err } else { "step '${sname}' failed" }
+                                                    if !nst.id.is_empty() {
+                                                        kv_set(mut ectx.steps, "${nst.id}.outcome", "skipped")
+                                                        kv_set(mut ectx.steps, "${nst.id}.conclusion", "skipped")
+                                                    }
+                                                    step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false })
+                                                } else {
+                                                    let pmi: u64 = 0u64
+                                                    while pmi < pr_out_masks.len() { masks.push(pr_out_masks[pmi].clone()); pmi += 1u64 }
+                                                    let pp_i: u64 = 0u64
+                                                    while pp_i < pr_out_path.len() { extra_path.push(pr_out_path[pp_i].clone()); pp_i += 1u64 }
+                                                    if stream_live && !pr_log.is_empty() { write_stdout_str(mask_text_with(pr_log, masks.view_of())) }
+                                                    kv_copy(mut ectx.env, pr_out_env)
+                                                    if !nst.id.is_empty() {
+                                                        let oi_p: u64 = 0u64
+                                                        while oi_p < pr_out_outputs.items.len() {
+                                                            kv_set(mut ectx.steps, "${nst.id}.outputs.${pr_out_outputs.items[oi_p].key}", pr_out_outputs.items[oi_p].val)
+                                                            oi_p += 1u64
+                                                        }
+                                                        let oc_p = if pr_ok { "success" } else { "failure" }
+                                                        kv_set(mut ectx.steps, "${nst.id}.outcome", oc_p)
+                                                        kv_set(mut ectx.steps, "${nst.id}.conclusion", oc_p)
+                                                    }
+                                                    if pr_ok {
+                                                        if !n_sdec.use_full {
+                                                            let isc_p: u64 = 0u64
+                                                            while isc_p < n_sdec.scopes.len() { vec_push_unique(mut job_scopes, n_sdec.scopes[isc_p]); isc_p += 1u64 }
+                                                        }
+                                                        if !pr_cached && !n_ckey.is_empty() && pr_out_masks.is_empty() {
+                                                            safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, n_ckey, isolated_ws, masks.view_of(), pr_out_env, pr_out_path.view_of(), pr_out_outputs, [], pr_log)
+                                                        }
+                                                    } else {
+                                                        job_ok = false
+                                                        ectx.job_failed = true
+                                                        kv_set(mut ectx.job, "status", "failure")
+                                                        job_err = if !pr_err.is_empty() { pr_err } else { "step '${nsname}' failed" }
+                                                    }
+                                                    step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: if pr_cached { "cached" } else if pr_ok { "success" } else { "failure" }, ms: pr_ms, cached: pr_cached, native_action: false })
+                                                }
+                                                si += 2u64
+                                                continue
                                             }
                                         }
                                     }
@@ -1549,7 +2136,7 @@ priv fn execute_single_job(
                                     if opts.use_cache && !is_npm_ci && !is_dc_up && !ckey.is_empty() && masks.len() == masks_before {
                                         let arts_opt: Option<Vec<CacheArtifact>> = if take_art_snap { capture_changed_artifacts(workdir, pre_snap.view_of(), cache_dir) } else { .Some([]) }
                                         if arts_opt is .Some(arts) {
-                                            safe_cache_store(cache_dir, ckey, isolated_ws, masks.view_of(), out_env, step_path_delta.view_of(), out_outputs, arts.view_of(), step_log)
+                                            safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, ckey, isolated_ws, masks.view_of(), out_env, step_path_delta.view_of(), out_outputs, arts.view_of(), step_log)
                                         }
                                     }
                                 }
@@ -1606,6 +2193,15 @@ priv fn execute_single_job(
             kv_set(mut job_outputs, job.outputs_expr.items[oi].key, mask_text_with(ov, masks.view_of()))
             oi += 1u64
         }
+    }
+
+    if !started_services.is_empty() {
+        if job_ok && opts.use_cache && !svc_sig.is_empty() {
+            let ok_dir = std.path.join(cache_dir, "compose-ok")
+            let _ = try std.sys.Fs.make_dir_all(ok_dir)
+            let _ = ffi_write_file_private(compose_ok_path(cache_dir, svc_sig), "1")
+        }
+        stop_job_services(started_services.view_of())
     }
 
     if !isolated_ws.is_empty() {
@@ -1726,12 +2322,22 @@ priv fn clone_workflow(wf: Workflow) -> Workflow {
             })
             si += 1u64
         }
+        let svcs_c: Vec<JobService> = []
+        let svi: u64 = 0u64
+        while svi < j.services.len() {
+            let sv = j.services[svi]
+            let ps_c: Vec<str> = []
+            let pi: u64 = 0u64
+            while pi < sv.ports.len() { ps_c.push(sv.ports[pi].clone()); pi += 1u64 }
+            svcs_c.push(JobService { name: sv.name.clone(), image: sv.image.clone(), ports: ps_c, env: kv_clone(sv.env), options: sv.options.clone() })
+            svi += 1u64
+        }
         jobs.push(Job {
             id: j.id.clone(), instance_id: j.instance_id.clone(), name: j.name.clone(),
             runs_on: j.runs_on.clone(), if_cond: j.if_cond.clone(),
             defaults_shell: j.defaults_shell.clone(), defaults_workdir: j.defaults_workdir.clone(),
             needs: needs, env: kv_clone(j.env), outputs_expr: kv_clone(j.outputs_expr),
-            matrix_vals: kv_clone(j.matrix_vals), steps: steps,
+            matrix_vals: kv_clone(j.matrix_vals), services: svcs_c, steps: steps,
             timeout_minutes: j.timeout_minutes, continue_on_error: j.continue_on_error,
             fail_fast: j.fail_fast, max_parallel: j.max_parallel, line: j.line,
         })
@@ -1751,6 +2357,7 @@ priv fn clone_run_opts(o: RunOpts) -> RunOpts {
     RunOpts {
         workflow_path: o.workflow_path.clone(), repo_root: o.repo_root.clone(), event: o.event.clone(),
         job_filter: o.job_filter.clone(), cache_dir: o.cache_dir.clone(),
+        remote_cache: o.remote_cache.clone(), remote_token: o.remote_token.clone(),
         workers: o.workers, shard_tests: o.shard_tests, no_subshard: o.no_subshard,
         use_cache: o.use_cache, smart_cache: o.smart_cache, sandbox: o.sandbox,
         dry_run: o.dry_run, json_out: o.json_out, quiet: o.quiet,
@@ -1789,6 +2396,9 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     let repo_root = ffi_realpath(opts.repo_root)
     let host_path = std.sys.Env.var("PATH") ?? ""
     let host_node_env = std.sys.Env.var("NODE_ENV") ?? ""
+    if opts.remote_token.is_empty() && !opts.remote_cache.is_empty() {
+        opts.remote_token = std.sys.Env.var("BLOODRUN_REMOTE_TOKEN") ?? ""
+    }
     let wfs = discover_workflows(opts.workflow_path, repo_root)
     if wfs.is_empty() {
         write_stderr_str("bloodrun: no workflow files found")

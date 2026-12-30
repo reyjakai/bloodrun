@@ -35,10 +35,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.7.1');
+  assert.equal(v.stdout.trim(), '0.8.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.7\.1/);
+  assert.match(h.stdout, /bloodrun 0\.8\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -1872,8 +1872,8 @@ jobs:
 `);
   const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
   assert.equal(r1.code, 0, r1.stderr + r1.stdout);
-  assert.match(r1.stdout, /ESLINT_ARGS:--cache --cache-location \.bloodrun\.[0-9a-f]+\.eslintcache --cache-strategy content/);
-  assert.match(r1.stdout, /PRETTIER_ARGS:--cache --cache-location \.bloodrun\.[0-9a-f]+\.prettiercache --cache-strategy content --check \./);
+  assert.match(r1.stdout, /ESLINT_ARGS:--cache --cache-location .*\.bloodrun\.[0-9a-f]+\.eslintcache --cache-strategy content/);
+  assert.match(r1.stdout, /PRETTIER_ARGS:--cache --cache-location .*\.bloodrun\.[0-9a-f]+\.prettiercache --cache-strategy content --check \./);
 
   // Edit a.ts -> both eslint & prettier MUST reuse persisted cache files!
   await writeFile(join(dir, 'a.ts'), 'export const a = 2;\n');
@@ -1944,4 +1944,305 @@ jobs:
   const r4 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
   assert.equal(r4.code, 1);
   assert.match(r4.stdout, /VITEST_ARGV:related lib\/cn\.ts --run/);
+});
+
+test('38. Pure-Blood remote CAS server (bloodrun cache serve) hydrates Machine B from Machine A + enforces auth & SHA-256', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const srvCache = await mkWork(t);
+  const cacheA = await mkWork(t);
+  const cacheB = await mkWork(t);
+  const runLog = join(await mkWork(t), 'exec.log');
+
+  await mkdir(join(dir, 'sub'), { recursive: true });
+  await writeFile(join(dir, 'sub', 'in.txt'), 'hello-remote-cas\n');
+  await writeFile(join(dir, '.gitignore'), 'sub/out.bin\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  // Spawn Pure-Blood `bloodrun cache serve` on ephemeral port 127.0.0.1:0 with Bearer token
+  const srv = spawn(BIN, ['cache', 'serve', '--bind', '127.0.0.1:0', '--cache-dir', srvCache, '--token', 'SECRET_CAS_TOK'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { try { srv.kill('SIGTERM'); } catch {} });
+
+  const srvUrl = await new Promise((resolve, reject) => {
+    let buf = '';
+    const to = setTimeout(() => reject(new Error('cache serve startup timeout: ' + buf)), 5000);
+    srv.stdout.on('data', (d) => {
+      buf += d.toString('utf8');
+      const m = buf.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+      if (m) { clearTimeout(to); resolve(m[1]); }
+    });
+    srv.on('exit', (c) => { clearTimeout(to); reject(new Error('cache serve exited early: ' + c)); });
+  });
+
+  // 1. Health endpoint works; unauthorized GET returns 401; tampered blob SHA returns 400
+  const health = await fetch(`${srvUrl}/v1/health`);
+  assert.equal(health.status, 200);
+  const hj = await health.json();
+  assert.equal(hj.ok, true);
+  const fakeSha = 'a'.repeat(64);
+  const unauth = await fetch(`${srvUrl}/v1/steps/${fakeSha}`);
+  assert.equal(unauth.status, 401);
+  const badBlob = await fetch(`${srvUrl}/v1/blobs/${fakeSha}`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer SECRET_CAS_TOK' },
+    body: Buffer.from('not-matching-hash').toString('base64'),
+  });
+  assert.equal(badBlob.status, 400);
+
+  const wf = join(dir, 'cas.yml');
+  await writeFile(wf, `name: RemoteCAS
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - working-directory: sub
+        shell: bash
+        run: |
+          echo "RAN" >> ${JSON.stringify(runLog)}
+          cat in.txt > out.bin
+`);
+
+  // 2. Machine A (empty cacheA) executes & pushes step + blob to remote CAS
+  const rA = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cacheA, '--remote-cache', srvUrl, '--remote-token', 'SECRET_CAS_TOK', '--json']);
+  assert.equal(rA.code, 0, rA.stderr + rA.stdout);
+  assert.equal(JSON.parse(rA.stdout).workflows[0].jobs[0].steps[0].cached, false);
+  assert.equal((await readFile(runLog, 'utf8')).trim().split('\n').length, 1);
+
+  // 3. Machine B (brand new empty cacheB!) hits remote CAS -> step skipped cleanly!
+  const rB = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cacheB, '--remote-cache', srvUrl, '--remote-token', 'SECRET_CAS_TOK', '--json']);
+  assert.equal(rB.code, 0, rB.stderr + rB.stdout);
+  assert.equal(JSON.parse(rB.stdout).workflows[0].jobs[0].steps[0].cached, true);
+  assert.equal((await readFile(runLog, 'utf8')).trim().split('\n').length, 1, 'Machine B must hit remote CAS without executing');
+});
+
+test('39. Speculative overlap runs docker compose up & local setup composite concurrently', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const logDir = await mkWork(t);
+  const tsLog = join(logDir, 'ts.log');
+  const binDir = join(dir, 'fakebin');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(join(dir, '.github', 'actions', 'setup'), { recursive: true });
+  await writeFile(join(binDir, 'docker'), `#!/bin/sh
+echo "DC_START $(date +%s%3N)" >> ${JSON.stringify(tsLog)}
+sleep 0.30
+echo "DC_END $(date +%s%3N)" >> ${JSON.stringify(tsLog)}
+`, { mode: 0o755 });
+  await writeFile(join(binDir, 'npm'), `#!/bin/sh
+echo "SETUP_START $(date +%s%3N)" >> ${JSON.stringify(tsLog)}
+sleep 0.25
+echo "SETUP_END $(date +%s%3N)" >> ${JSON.stringify(tsLog)}
+`, { mode: 0o755 });
+  await writeFile(join(dir, '.github', 'actions', 'setup', 'action.yml'), `name: Setup
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: npm ci
+`);
+  await writeFile(join(dir, '.gitignore'), 'fakebin/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'dc-ov.yml');
+  await writeFile(wf, `name: ComposeOverlap
+on: push
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker compose up -d --wait
+        shell: bash
+      - uses: $/.github/actions/setup
+      - shell: bash
+        run: echo done
+`);
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+  const r = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json'], { env });
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const evs = {};
+  for (const ln of (await readFile(tsLog, 'utf8')).trim().split('\n')) {
+    const [k, v] = ln.split(' ');
+    evs[k] = Number(v);
+  }
+  assert.ok(evs.SETUP_START && evs.DC_END && evs.SETUP_START < evs.DC_END,
+    `Expected compose+setup overlap (SETUP_START < DC_END), got ${JSON.stringify(evs)}`);
+});
+
+test('40. Speculative eslint (--concurrency=auto) + prettier overlap & type-aware ESLint soundness guard', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const logDir = await mkWork(t);
+  const tsLog = join(logDir, 'lp.log');
+  await mkdir(join(dir, 'node_modules', '.bin'), { recursive: true });
+  await mkdir(join(dir, 'node_modules', 'eslint'), { recursive: true });
+  await mkdir(join(dir, 'node_modules', 'prettier'), { recursive: true });
+  await writeFile(join(dir, 'node_modules', 'eslint', 'package.json'), JSON.stringify({ name: 'eslint', version: '10.17.0' }));
+  await writeFile(join(dir, 'node_modules', 'prettier', 'package.json'), JSON.stringify({ name: 'prettier', version: '3.10.3' }));
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'lp-demo',
+    version: '1.0.0',
+    scripts: { lint: 'eslint', 'format:check': 'prettier --check .' },
+  }));
+  await writeFile(join(dir, 'node_modules', '.bin', 'eslint'), `#!/bin/sh
+echo "ESLINT_START $(date +%s%3N)" >> ${JSON.stringify(tsLog)}
+echo "ESLINT_ARGS:$*"
+sleep 0.30
+echo "ESLINT_END $(date +%s%3N)" >> ${JSON.stringify(tsLog)}
+`, { mode: 0o755 });
+  await writeFile(join(dir, 'node_modules', '.bin', 'prettier'), `#!/bin/sh
+echo "PRETTIER_START $(date +%s%3N)" >> ${JSON.stringify(tsLog)}
+sleep 0.25
+echo "PRETTIER_END $(date +%s%3N)" >> ${JSON.stringify(tsLog)}
+`, { mode: 0o755 });
+  await writeFile(join(dir, 'eslint.config.mjs'), 'export default [{ rules: {} }];\n');
+  await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'lp.yml');
+  await writeFile(wf, `name: LintPrettierOverlap
+on: push
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: npm run lint
+      - shell: bash
+        run: npm run format:check
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.match(r1.stdout, /--concurrency=auto/);
+  assert.match(r1.stdout, /--cache-strategy content/);
+  const evs = {};
+  for (const ln of (await readFile(tsLog, 'utf8')).trim().split('\n')) {
+    const [k, v] = ln.split(' ');
+    evs[k] = Number(v);
+  }
+  assert.ok(evs.PRETTIER_START && evs.ESLINT_END && evs.PRETTIER_START < evs.ESLINT_END,
+    `Expected eslint+prettier overlap (PRETTIER_START < ESLINT_END), got ${JSON.stringify(evs)}`);
+
+  // Now switch eslint.config.mjs to type-aware `projectService: true` -> MUST disable `--cache` while keeping `--concurrency=auto`!
+  await writeFile(join(dir, 'eslint.config.mjs'), 'export default [{ languageOptions: { parserOptions: { projectService: true } } }];\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.match(r2.stdout, /ESLINT_ARGS:--concurrency=auto/);
+  assert.ok(!r2.stdout.includes('--cache-strategy content'), 'Type-aware ESLint must disable --cache for soundness');
+});
+
+test('41. Native jobs.<id>.services starts/stops Docker containers & skips via warm peek-ahead', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const logDir = await mkWork(t);
+  const dlog = join(logDir, 'svc.log');
+  const binDir = join(dir, 'fakebin');
+  await mkdir(binDir, { recursive: true });
+  await writeFile(join(binDir, 'docker'), `#!/bin/sh
+echo "SVC_DOCKER:$*" >> ${JSON.stringify(dlog)}
+exit 0
+`, { mode: 0o755 });
+  await writeFile(join(dir, 'app.txt'), 'v1\n');
+  await writeFile(join(dir, '.gitignore'), 'fakebin/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'svc.yml');
+  await writeFile(wf, `name: JobServices
+on: push
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        env:
+          ALLOW_EMPTY_PASSWORD: "yes"
+    steps:
+      - shell: bash
+        run: cat app.txt
+`);
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+  // Run 1 (cold): starts & removes redis service container
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json'], { env });
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const log1 = (await readFile(dlog, 'utf8')).trim().split('\n');
+  assert.equal(log1.length, 2);
+  assert.match(log1[0], /run -d --name br-svc-[0-9a-f]+-redis -p 6379:6379 -e ALLOW_EMPTY_PASSWORD=yes redis:7-alpine/);
+  assert.match(log1[1], /rm -f br-svc-[0-9a-f]+-redis/);
+
+  // Run 2 (warm, 0 edits): skips spinning up redis service container completely!
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json'], { env });
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.equal(JSON.parse(r2.stdout).workflows[0].jobs[0].steps[0].cached, true);
+  assert.equal((await readFile(dlog, 'utf8')).trim().split('\n').length, 2, 'Warm hit must skip service container startup');
+
+  // Security check: disallowed docker option (--privileged) MUST fail closed!
+  const badWf = join(dir, 'svc-bad.yml');
+  await writeFile(badWf, `name: BadService
+on: push
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      evil:
+        image: redis:7-alpine
+        options: --privileged -v /:/host
+    steps:
+      - shell: bash
+        run: echo nope
+`);
+  const rBad = await runBr(['run', badWf, '-C', dir, '--json'], { env });
+  assert.equal(rBad.code, 1);
+  assert.match(rBad.stdout, /disallowed docker option/i);
+});
+
+test('42. actions/setup-node resolves node-version-file (.nvmrc) from cached toolchains', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const tcBin = join(cdir, 'toolchains', 'node-v26', 'bin');
+  await mkdir(tcBin, { recursive: true });
+  await writeFile(join(cdir, 'toolchains', 'node-v26', '.bloodrun-tc-ready'), '1');
+  await writeFile(join(tcBin, 'node'), '#!/bin/sh\necho v26.9.0-hermetic\n', { mode: 0o755 });
+  await writeFile(join(dir, '.nvmrc'), '26\n');
+
+  const wf = join(dir, 'nvmrc.yml');
+  await writeFile(wf, `name: NvmrcToolchain
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - shell: bash
+        run: test "$(node -v)" = "v26.9.0-hermetic"
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.equal(JSON.parse(r.stdout).workflows[0].passed, 1);
 });
