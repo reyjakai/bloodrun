@@ -3,7 +3,8 @@ bloodrun.exe
 *.pdb
 *.obj
 *.o
-.bloodrun/
+.bloodrun/*
+!.bloodrun/workflows/
 .bloodrun-agent.json
 .blood-cache/
 node_modules/

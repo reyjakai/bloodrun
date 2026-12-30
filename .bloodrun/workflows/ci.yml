@@ -1,0 +1,36 @@
+name: Bloodrun CI
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+  pull_request:
+    branches: [main]
+jobs:
+  check:
+    name: Blood Check & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Typecheck Pure Blood 0.0.28
+        shell: bash
+        run: blood check
+      - name: Pure-Blood Unit Tests (16/16)
+        shell: bash
+        run: blood test
+  verify:
+    name: Release Build & CLI Smoke
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release Binary
+        shell: bash
+        run: blood build bloodrun.main --release --opt=3 --lto=thin -o ./bloodrun-ci-bin
+      - name: Verify Binary & Built-in Bench
+        shell: bash
+        run: |
+          ./bloodrun-ci-bin --version
+          ./bloodrun-ci-bin bench
+          rm -f ./bloodrun-ci-bin
