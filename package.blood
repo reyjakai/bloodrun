@@ -2,21 +2,16 @@ Package {
     name: "bloodrun"
     src: "src"
     entry: "bloodrun.main"
-    caps: [.Fs, .Env, .Process, .Net, .Clock, .Random, .Stdio]
+    caps: [.Fs, .Env, .Process, .Net, .Clock, .Random, .Stdio, .Scheduler]
     ffi: .Some { value: Ffi {
         symbols: ["br_*"]
         windows: Link {
             c_sources: [
                 "c/br_util.c",
-                "c/br_yaml.c",
-                "c/br_expr.c",
-                "c/br_actions.c",
-                "c/br_action_rt.c",
                 "c/br_exec.c",
-                "c/br_cache.c",
                 "c/br_test_accel.c",
-                "c/br_engine.c",
-                "c/br_agent.c"
+                "c/br_http.c",
+                "c/br_ffi.c"
             ]
             include_dirs: ["c"]
             c_flags: [
@@ -31,15 +26,10 @@ Package {
         linux: Link {
             c_sources: [
                 "c/br_util.c",
-                "c/br_yaml.c",
-                "c/br_expr.c",
-                "c/br_actions.c",
-                "c/br_action_rt.c",
                 "c/br_exec.c",
-                "c/br_cache.c",
                 "c/br_test_accel.c",
-                "c/br_engine.c",
-                "c/br_agent.c"
+                "c/br_http.c",
+                "c/br_ffi.c"
             ]
             include_dirs: ["c"]
             c_flags: [

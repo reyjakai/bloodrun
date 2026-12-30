@@ -1,0 +1,1029 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 GitHub Actions Expression Engine (${{ ... }})
+// Supports:
+//   - Literals: null, true, false, numbers (int/float), 'single-quoted' ('' escape)
+//   - Contexts: github, env, vars, secrets, runner, inputs, matrix, strategy, job, steps, needs
+//   - Property & index access: a.b.c, a['b'], a[0], fromJSON(...).ok
+//   - Operators: !, <, <=, >, >=, ==, !=, &&, ||, (...)
+//   - Functions: contains, startsWith, endsWith, format, join, toJSON, fromJSON,
+//                hashFiles (std.crypto.Sha256 + std.enc.hex_32), success, failure, always, cancelled
+// ============================================================================
+
+pub struct KvEntry {
+    pub key: str
+    pub val: str
+}
+
+pub struct KvMap {
+    pub items: Vec<KvEntry>
+}
+
+pub fn kv_new() -> KvMap {
+    KvMap { items: [] }
+}
+
+pub fn kv_clone(m: KvMap) -> KvMap {
+    let out: Vec<KvEntry> = []
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        out.push(KvEntry { key: m.items[i].key.clone(), val: m.items[i].val.clone() })
+        i += 1u64
+    }
+    KvMap { items: out }
+}
+
+pub fn kv_set(mut m: KvMap, key: str, val: str) {
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        if m.items[i].key == key {
+            m.items[i].val = val.clone()
+            return
+        }
+        i += 1u64
+    }
+    m.items.push(KvEntry { key: key.clone(), val: val.clone() })
+}
+
+pub fn kv_set_ci(mut m: KvMap, key: str, val: str) {
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        if std.text.eq_ignore_ascii_case(m.items[i].key, key) {
+            m.items[i].val = val.clone()
+            return
+        }
+        i += 1u64
+    }
+    m.items.push(KvEntry { key: key.clone(), val: val.clone() })
+}
+
+pub fn kv_get(m: KvMap, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        if m.items[i].key == key {
+            return .Some(m.items[i].val.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn kv_get_ci(m: KvMap, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        if std.text.eq_ignore_ascii_case(m.items[i].key, key) {
+            return .Some(m.items[i].val.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn kv_copy(mut dst: KvMap, src: KvMap) {
+    let i: u64 = 0u64
+    while i < src.items.len() {
+        kv_set(mut dst, src.items[i].key, src.items[i].val)
+        i += 1u64
+    }
+}
+
+pub fn kv_to_json(m: KvMap) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode<str>(m.items[i].key))
+        out.push_byte(58u8)
+        out.push_str(std.json.encode<str>(m.items[i].val))
+        i += 1u64
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+pub struct ExprCtx {
+    pub github: KvMap
+    pub env: KvMap
+    pub vars: KvMap
+    pub secrets: KvMap
+    pub runner: KvMap
+    pub inputs: KvMap
+    pub matrix: KvMap
+    pub strategy: KvMap
+    pub job: KvMap
+    pub steps: KvMap
+    pub needs: KvMap
+    pub workspace: str
+    pub job_failed: bool
+    pub job_cancelled: bool
+}
+
+pub fn expr_ctx_new() -> ExprCtx {
+    ExprCtx {
+        github: kv_new(),
+        env: kv_new(),
+        vars: kv_new(),
+        secrets: kv_new(),
+        runner: kv_new(),
+        inputs: kv_new(),
+        matrix: kv_new(),
+        strategy: kv_new(),
+        job: kv_new(),
+        steps: kv_new(),
+        needs: kv_new(),
+        workspace: "",
+        job_failed: false,
+        job_cancelled: false,
+    }
+}
+
+pub struct ExprError {
+    pub message: str
+}
+
+pub struct ExprResult {
+    pub text: str
+    pub truthy: bool
+    pub has_status: bool
+}
+
+@derive(std.Eq, Copy)
+priv enum EvKind {
+    Null
+    Bool
+    Num
+    Str
+    Json
+}
+
+priv struct EvalVal {
+    pub kind: EvKind
+    pub bval: bool
+    pub nval: f64
+    pub sval: str
+}
+
+priv fn ev_null() -> EvalVal { EvalVal { kind: .Null, bval: false, nval: 0.0, sval: "" } }
+priv fn ev_bool(b: bool) -> EvalVal { EvalVal { kind: .Bool, bval: b, nval: 0.0, sval: "" } }
+priv fn ev_num(d: f64) -> EvalVal { EvalVal { kind: .Num, bval: false, nval: d, sval: "" } }
+priv fn ev_str(s: str) -> EvalVal { EvalVal { kind: .Str, bval: false, nval: 0.0, sval: s.clone() } }
+priv fn ev_json(s: str) -> EvalVal { EvalVal { kind: .Json, bval: false, nval: 0.0, sval: s.clone() } }
+
+priv fn is_nan_f64(x: f64) -> bool {
+    x != x
+}
+
+priv fn f64_to_compact_str(x: f64) -> str {
+    if is_nan_f64(x) { return "NaN" }
+    let iv = x.to_i64()
+    if iv.to_f64() == x && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        return "${iv}"
+    }
+    "${x}"
+}
+
+priv fn ev_truthy(v: EvalVal) -> bool {
+    if v.kind == .Null { return false }
+    if v.kind == .Bool { return v.bval }
+    if v.kind == .Num { return v.nval != 0.0 && !is_nan_f64(v.nval) }
+    if v.kind == .Str { return !v.sval.is_empty() }
+    !v.sval.is_empty() && v.sval != "null" && v.sval != "false"
+}
+
+priv fn ev_to_str(v: EvalVal) -> str {
+    if v.kind == .Null { return "" }
+    if v.kind == .Bool { return if v.bval { "true" } else { "false" } }
+    if v.kind == .Num { return f64_to_compact_str(v.nval) }
+    v.sval.clone()
+}
+
+priv fn ev_to_num(v: EvalVal) -> Option<f64> {
+    if v.kind == .Null { return .Some(0.0) }
+    if v.kind == .Bool { return .Some(if v.bval { 1.0 } else { 0.0 }) }
+    if v.kind == .Num {
+        if is_nan_f64(v.nval) { return .None }
+        return .Some(v.nval)
+    }
+    if v.kind == .Str {
+        let t = v.sval.trim()
+        if t.is_empty() { return .Some(0.0) }
+        let parsed = try std.num.parse_f64(t)
+        if parsed is .Ok(d) {
+            if !is_nan_f64(d) { return .Some(d) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn ascii_cmp_ci(a: str, b: str) -> i64 {
+    let al = std.text.ascii_lower_str(a)
+    let bl = std.text.ascii_lower_str(b)
+    let min_len = if al.len() < bl.len() { al.len() } else { bl.len() }
+    let i: u64 = 0u64
+    while i < min_len {
+        let ba = al.byte(i)
+        let bb = bl.byte(i)
+        if ba < bb { return -1 }
+        if ba > bb { return 1 }
+        i += 1u64
+    }
+    if al.len() < bl.len() { return -1 }
+    if al.len() > bl.len() { return 1 }
+    0
+}
+
+priv fn ev_equal(a: EvalVal, b: EvalVal) -> bool {
+    if a.kind == .Str && b.kind == .Str {
+        return std.text.eq_ignore_ascii_case(a.sval, b.sval)
+    }
+    if a.kind == .Null && b.kind == .Null { return true }
+    if a.kind == .Bool && b.kind == .Bool { return a.bval == b.bval }
+    if a.kind == .Num && b.kind == .Num { return a.nval == b.nval }
+    if a.kind == .Str && b.kind == .Bool {
+        if std.text.eq_ignore_ascii_case(a.sval, "true") { return b.bval == true }
+        if std.text.eq_ignore_ascii_case(a.sval, "false") { return b.bval == false }
+    }
+    if a.kind == .Bool && b.kind == .Str {
+        if std.text.eq_ignore_ascii_case(b.sval, "true") { return a.bval == true }
+        if std.text.eq_ignore_ascii_case(b.sval, "false") { return a.bval == false }
+    }
+    if a.kind == .Null {
+        if b.kind == .Str { return b.sval.is_empty() }
+        return false
+    }
+    if b.kind == .Null {
+        if a.kind == .Str { return a.sval.is_empty() }
+        return false
+    }
+    if ev_to_num(a) is .Some(na) {
+        if ev_to_num(b) is .Some(nb) {
+            return na == nb
+        }
+    }
+    std.text.eq_ignore_ascii_case(ev_to_str(a), ev_to_str(b))
+}
+
+priv fn ev_compare(a: EvalVal, b: EvalVal) -> i64 {
+    if a.kind == .Str && b.kind == .Str {
+        return ascii_cmp_ci(a.sval, b.sval)
+    }
+    if ev_to_num(a) is .Some(na) {
+        if ev_to_num(b) is .Some(nb) {
+            if na < nb { return -1 }
+            if na > nb { return 1 }
+            return 0
+        }
+    }
+    ascii_cmp_ci(ev_to_str(a), ev_to_str(b))
+}
+
+// Glob matcher supporting `*`, `**`, `?`
+pub fn glob_match(pat: str, text: str) -> bool {
+    glob_match_at(pat, 0u64, text, 0u64)
+}
+
+priv fn glob_match_at(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let p = pi
+    let t = ti
+    while p < pn {
+        let pc = pat.byte(p)
+        if pc == 42u8 && p + 1u64 < pn && pat.byte(p + 1u64) == 42u8 {
+            p += 2u64
+            if p < pn && (pat.byte(p) == 47u8 || pat.byte(p) == 92u8) { p += 1u64 }
+            if p >= pn { return true }
+            let k = t
+            while k <= tn {
+                if glob_match_at(pat, p, text, k) { return true }
+                k += 1u64
+            }
+            return false
+        } else if pc == 42u8 {
+            p += 1u64
+            if p >= pn {
+                let k = t
+                while k < tn {
+                    if text.byte(k) == 47u8 { return false }
+                    k += 1u64
+                }
+                return true
+            }
+            let k = t
+            while k < tn && text.byte(k) != 47u8 {
+                if glob_match_at(pat, p, text, k) { return true }
+                k += 1u64
+            }
+            return glob_match_at(pat, p, text, k)
+        } else if pc == 63u8 {
+            if t >= tn || text.byte(t) == 47u8 { return false }
+            p += 1u64
+            t += 1u64
+        } else {
+            if t >= tn { return false }
+            let pnorm = if pc == 92u8 { 47u8 } else { pc }
+            let tnorm = if text.byte(t) == 92u8 { 47u8 } else { text.byte(t) }
+            if pnorm != tnorm { return false }
+            p += 1u64
+            t += 1u64
+        }
+    }
+    t == tn
+}
+
+priv fn collect_files_rec(root: str, rel: str, mut out: Vec<str>, depth: i64) needs { std.sys.Fs } {
+    if depth > 32 { return }
+    let full = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(full) catch { _ => return }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        let kind = entries[i].kind
+        if name == "." || name == ".." || name == ".git" || name == "node_modules" || name == ".bloodrun" {
+            i += 1u64
+            continue
+        }
+        let nrel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        if kind == .Dir {
+            collect_files_rec(root, nrel, mut out, depth + 1)
+        } else if kind == .File {
+            out.push(nrel)
+        }
+        i += 1u64
+    }
+}
+
+priv fn fn_hash_files(workspace: str, args: [EvalVal]) -> EvalVal needs { std.sys.Fs } {
+    if workspace.is_empty() || args.is_empty() { return ev_str("") }
+    let all: Vec<str> = []
+    collect_files_rec(workspace, "", mut all, 0)
+    all.sort()
+    let outer = std.crypto.Sha256.new()
+    let matched: u64 = 0u64
+    let i: u64 = 0u64
+    while i < all.len() {
+        let inc: bool = false
+        let a: u64 = 0u64
+        while a < args.len() {
+            let ps = ev_to_str(args[a])
+            let neg = ps.starts_with("!")
+            let pat = if neg { str_own(ps[1u64..ps.len()]) } else { ps.clone() }
+            while pat.starts_with("./") { pat = str_own(pat[2u64..pat.len()]) }
+            if glob_match(pat, all[i]) { inc = !neg }
+            a += 1u64
+        }
+        if inc {
+            let full = std.path.join(workspace, all[i])
+            let rdata = try std.sys.Fs.read(full)
+            if rdata is .Ok(bytes) {
+                let d = std.crypto.sha256(bytes.view_of())
+                outer.update(d)
+                matched += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if matched == 0u64 { return ev_str("") }
+    let final_hash = outer.finish()
+    ev_str(std.enc.hex_32(final_hash))
+}
+
+priv struct EpState {
+    pub s: str
+    pub pos: u64
+    pub has_status: bool
+    pub failed: bool
+    pub err: str
+    pub depth: i64
+}
+
+priv fn ep_err(mut p: EpState, msg: str) {
+    if !p.failed {
+        p.failed = true
+        p.err = "expr error at ${p.pos}: ${msg}"
+    }
+}
+
+priv fn ep_ws(mut p: EpState) {
+    let n = p.s.len()
+    while p.pos < n {
+        let c = p.s.byte(p.pos)
+        if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ep_match(mut p: EpState, tok: str) -> bool {
+    ep_ws(mut p)
+    let tn = tok.len()
+    if p.pos + tn <= p.s.len() && p.s[p.pos..p.pos + tn] == tok {
+        p.pos += tn
+        return true
+    }
+    false
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 45u8
+}
+
+priv fn cursor_to_eval(c: std.json.Cursor) -> EvalVal {
+    let rkind = try c.kind()
+    let .Ok(k) = rkind else { return ev_null() }
+    if k == .Null { return ev_null() }
+    if k == .Bool {
+        let b = c.as_bool() catch { _ => false }
+        return ev_bool(b)
+    }
+    if k == .Number {
+        let d = c.as_f64() catch { _ => 0.0 }
+        return ev_num(d)
+    }
+    if k == .Str {
+        let sv = c.as_str() catch { _ => "" }
+        return ev_str(sv)
+    }
+    let raw_r = try c.raw()
+    let .Ok(raw) = raw_r else { return ev_null() }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    ev_json(b.to_str() ?? "null")
+}
+
+priv fn json_array_contains(json_s: str, needle: str) -> bool {
+    let jb = std.bytes.of_str(json_s)
+    let c = std.json.Cursor.new(jb.view_of())
+    let rk = try c.kind()
+    if rk is .Ok(k) {
+        if k != .Array { return false }
+    } else {
+        return false
+    }
+    while true {
+        let rn = try c.next_elem()
+        let .Ok(opt) = rn else { break }
+        let .Some(el) = opt else { break }
+        let ev = cursor_to_eval(el)
+        if std.text.eq_ignore_ascii_case(ev_to_str(ev), needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn json_array_join(json_s: str, sep: str) -> str {
+    let jb = std.bytes.of_str(json_s)
+    let c = std.json.Cursor.new(jb.view_of())
+    let rk = try c.kind()
+    if rk is .Ok(k) {
+        if k != .Array { return json_s.clone() }
+    } else {
+        return json_s.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let first: bool = true
+    while true {
+        let rn = try c.next_elem()
+        let .Ok(opt) = rn else { break }
+        let .Some(el) = opt else { break }
+        if !first { out.push_str(sep) }
+        first = false
+        let ev = cursor_to_eval(el)
+        out.push_str(ev_to_str(ev))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn json_deref_field(json_s: str, prop: str) -> EvalVal {
+    let jb = std.bytes.of_str(json_s)
+    let c = std.json.Cursor.new(jb.view_of())
+    let rf = try c.get_field(prop)
+    if rf is .Ok(opt) {
+        if opt is .Some(child) {
+            return cursor_to_eval(child)
+        }
+    }
+    // Fallback: case-insensitive property lookup (GitHub Actions semantics)
+    let cm = std.json.Cursor.new(jb.view_of())
+    let rk = try cm.kind()
+    if rk is .Ok(k) {
+        if k == .Object {
+            while true {
+                let rnf = try cm.next_field()
+                let .Ok(opt_f) = rnf else { break }
+                let .Some(f) = opt_f else { break }
+                let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
+                kb.push_bytes(f.key_raw)
+                let kstr = kb.to_str() ?? ""
+                if std.text.eq_ignore_ascii_case(kstr, prop) {
+                    return cursor_to_eval(f.value)
+                }
+            }
+        }
+    }
+    ev_null()
+}
+
+priv fn json_deref_index(json_s: str, idx: u64) -> EvalVal {
+    let jb = std.bytes.of_str(json_s)
+    let c = std.json.Cursor.new(jb.view_of())
+    let ri = try c.index(idx)
+    if ri is .Ok(child) {
+        return cursor_to_eval(child)
+    }
+    ev_null()
+}
+
+priv fn eval_call(mut p: EpState, ctx: ExprCtx, fname: str, args: [EvalVal]) -> EvalVal needs { std.sys.Fs } {
+    if std.text.eq_ignore_ascii_case(fname, "success") {
+        p.has_status = true
+        return ev_bool(!ctx.job_failed && !ctx.job_cancelled)
+    }
+    if std.text.eq_ignore_ascii_case(fname, "failure") {
+        p.has_status = true
+        return ev_bool(ctx.job_failed)
+    }
+    if std.text.eq_ignore_ascii_case(fname, "always") {
+        p.has_status = true
+        return ev_bool(true)
+    }
+    if std.text.eq_ignore_ascii_case(fname, "cancelled") {
+        p.has_status = true
+        return ev_bool(ctx.job_cancelled)
+    }
+    if std.text.eq_ignore_ascii_case(fname, "contains") {
+        if args.len() < 2u64 { return ev_bool(false) }
+        if args[0u64].kind == .Json && args[0u64].sval.starts_with("[") {
+            return ev_bool(json_array_contains(args[0u64].sval, ev_to_str(args[1u64])))
+        }
+        let hay = std.text.ascii_lower_str(ev_to_str(args[0u64]))
+        let ned = std.text.ascii_lower_str(ev_to_str(args[1u64]))
+        return ev_bool(hay.contains(ned))
+    }
+    if std.text.eq_ignore_ascii_case(fname, "startsWith") {
+        if args.len() < 2u64 { return ev_bool(false) }
+        let a = std.text.ascii_lower_str(ev_to_str(args[0u64]))
+        let b = std.text.ascii_lower_str(ev_to_str(args[1u64]))
+        return ev_bool(a.starts_with(b))
+    }
+    if std.text.eq_ignore_ascii_case(fname, "endsWith") {
+        if args.len() < 2u64 { return ev_bool(false) }
+        let a = std.text.ascii_lower_str(ev_to_str(args[0u64]))
+        let b = std.text.ascii_lower_str(ev_to_str(args[1u64]))
+        return ev_bool(a.ends_with(b))
+    }
+    if std.text.eq_ignore_ascii_case(fname, "format") {
+        if args.is_empty() { return ev_str("") }
+        let f = ev_to_str(args[0u64])
+        let out = std.bytes.Bytes.new()
+        let fn_len = f.len()
+        let i: u64 = 0u64
+        while i < fn_len {
+            let c = f.byte(i)
+            if c == 123u8 && i + 1u64 < fn_len && f.byte(i + 1u64) == 123u8 {
+                out.push_byte(123u8)
+                i += 2u64
+                continue
+            }
+            if c == 125u8 && i + 1u64 < fn_len && f.byte(i + 1u64) == 125u8 {
+                out.push_byte(125u8)
+                i += 2u64
+                continue
+            }
+            if c == 123u8 && i + 1u64 < fn_len && is_ascii_digit(f.byte(i + 1u64)) {
+                let j = i + 1u64
+                let idx: u64 = 0u64
+                let overflow: bool = false
+                while j < fn_len && is_ascii_digit(f.byte(j)) {
+                    if idx > 1000000u64 { overflow = true }
+                    else { idx = idx * 10u64 + (f.byte(j) - 48u8).to_u64() }
+                    j += 1u64
+                }
+                if !overflow && j < fn_len && f.byte(j) == 125u8 && idx + 1u64 < args.len() {
+                    out.push_str(ev_to_str(args[idx + 1u64]))
+                    i = j + 1u64
+                    continue
+                }
+            }
+            out.push_byte(c)
+            i += 1u64
+        }
+        return ev_str(out.to_str() ?? "")
+    }
+    if std.text.eq_ignore_ascii_case(fname, "join") {
+        if args.is_empty() { return ev_str("") }
+        let sep = if args.len() >= 2u64 { ev_to_str(args[1u64]) } else { "," }
+        if args[0u64].kind == .Json && args[0u64].sval.starts_with("[") {
+            return ev_str(json_array_join(args[0u64].sval, sep))
+        }
+        return ev_str(ev_to_str(args[0u64]))
+    }
+    if std.text.eq_ignore_ascii_case(fname, "toJSON") {
+        if args.is_empty() { return ev_str("null") }
+        let a = args[0u64]
+        if a.kind == .Json { return ev_str(a.sval) }
+        if a.kind == .Null { return ev_str("null") }
+        if a.kind == .Bool { return ev_str(if a.bval { "true" } else { "false" }) }
+        if a.kind == .Num { return ev_str(f64_to_compact_str(a.nval)) }
+        return ev_str(std.json.encode<str>(a.sval))
+    }
+    if std.text.eq_ignore_ascii_case(fname, "fromJSON") {
+        if args.is_empty() { return ev_null() }
+        let raw = ev_to_str(args[0u64])
+        let jb = std.bytes.of_str(raw)
+        let c = std.json.Cursor.new(jb.view_of())
+        return cursor_to_eval(c)
+    }
+    if std.text.eq_ignore_ascii_case(fname, "hashFiles") {
+        return fn_hash_files(ctx.workspace, args)
+    }
+    ep_err(mut p, "unknown function '${fname}'")
+    ev_null()
+}
+
+priv fn resolve_path_lookup(ctx: ExprCtx, root: str, parts: [str]) -> EvalVal {
+    let kv: Option<KvMap> = if std.text.eq_ignore_ascii_case(root, "github") { .Some(kv_clone(ctx.github)) }
+        else if std.text.eq_ignore_ascii_case(root, "env") { .Some(kv_clone(ctx.env)) }
+        else if std.text.eq_ignore_ascii_case(root, "vars") { .Some(kv_clone(ctx.vars)) }
+        else if std.text.eq_ignore_ascii_case(root, "secrets") { .Some(kv_clone(ctx.secrets)) }
+        else if std.text.eq_ignore_ascii_case(root, "runner") { .Some(kv_clone(ctx.runner)) }
+        else if std.text.eq_ignore_ascii_case(root, "inputs") { .Some(kv_clone(ctx.inputs)) }
+        else if std.text.eq_ignore_ascii_case(root, "matrix") { .Some(kv_clone(ctx.matrix)) }
+        else if std.text.eq_ignore_ascii_case(root, "strategy") { .Some(kv_clone(ctx.strategy)) }
+        else if std.text.eq_ignore_ascii_case(root, "job") { .Some(kv_clone(ctx.job)) }
+        else if std.text.eq_ignore_ascii_case(root, "steps") { .Some(kv_clone(ctx.steps)) }
+        else if std.text.eq_ignore_ascii_case(root, "needs") { .Some(kv_clone(ctx.needs)) }
+        else { .None }
+    let .Some(m) = kv else { return ev_null() }
+    if parts.is_empty() {
+        return ev_json(kv_to_json(m))
+    }
+    let joined = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { joined.push_byte(46u8) }
+        joined.push_str(parts[i])
+        i += 1u64
+    }
+    let key = joined.to_str() ?? ""
+    if kv_get_ci(m, key) is .Some(v) {
+        return ev_str(v)
+    }
+    ev_null()
+}
+
+priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+    if p.failed || p.depth > 48 { return ev_null() }
+    ep_ws(mut p)
+    let n = p.s.len()
+    if p.pos >= n {
+        ep_err(mut p, "unexpected end of expression")
+        return ev_null()
+    }
+    let c = p.s.byte(p.pos)
+
+    // Parenthesized expression
+    if c == 40u8 {
+        p.pos += 1u64
+        p.depth += 1
+        let v = ep_or(mut p, ctx)
+        p.depth -= 1
+        if !ep_match(mut p, ")") { ep_err(mut p, "expected ')'") }
+        return v
+    }
+
+    // Single-quoted string literal ('...' with '' escape)
+    if c == 39u8 {
+        p.pos += 1u64
+        let out = std.bytes.Bytes.new()
+        let closed: bool = false
+        while p.pos < n {
+            if p.s.byte(p.pos) == 39u8 {
+                if p.pos + 1u64 < n && p.s.byte(p.pos + 1u64) == 39u8 {
+                    out.push_byte(39u8)
+                    p.pos += 2u64
+                } else {
+                    p.pos += 1u64
+                    closed = true
+                    break
+                }
+            } else {
+                out.push_byte(p.s.byte(p.pos))
+                p.pos += 1u64
+            }
+        }
+        if !closed {
+            ep_err(mut p, "unterminated string literal")
+            return ev_null()
+        }
+        return ev_str(out.to_str() ?? "")
+    }
+
+    // Number literal
+    if is_ascii_digit(c) || (c == 45u8 && p.pos + 1u64 < n && is_ascii_digit(p.s.byte(p.pos + 1u64))) {
+        let start = p.pos
+        if c == 45u8 { p.pos += 1u64 }
+        while p.pos < n && is_ascii_digit(p.s.byte(p.pos)) { p.pos += 1u64 }
+        if p.pos < n && p.s.byte(p.pos) == 46u8 {
+            p.pos += 1u64
+            while p.pos < n && is_ascii_digit(p.s.byte(p.pos)) { p.pos += 1u64 }
+        }
+        if p.pos < n && (p.s.byte(p.pos) == 101u8 || p.s.byte(p.pos) == 69u8) {
+            p.pos += 1u64
+            if p.pos < n && (p.s.byte(p.pos) == 43u8 || p.s.byte(p.pos) == 45u8) { p.pos += 1u64 }
+            while p.pos < n && is_ascii_digit(p.s.byte(p.pos)) { p.pos += 1u64 }
+        }
+        let num_s = p.s[start..p.pos]
+        let parsed = try std.num.parse_f64(num_s)
+        if parsed is .Ok(d) { return ev_num(d) }
+        ep_err(mut p, "invalid number literal")
+        return ev_null()
+    }
+
+    // Identifier, keyword, function call, or context dereference
+    if is_ascii_alpha(c) || c == 95u8 {
+        let start = p.pos
+        while p.pos < n && is_ident_cont(p.s.byte(p.pos)) { p.pos += 1u64 }
+        let ident = str_own(p.s[start..p.pos])
+        ep_ws(mut p)
+        if p.pos < n && p.s.byte(p.pos) == 40u8 {
+            p.pos += 1u64
+            let args: Vec<EvalVal> = []
+            ep_ws(mut p)
+            if p.pos < n && p.s.byte(p.pos) == 41u8 {
+                p.pos += 1u64
+            } else {
+                while p.pos < n && !p.failed {
+                    p.depth += 1
+                    let av = ep_or(mut p, ctx)
+                    p.depth -= 1
+                    if args.len() < 16u64 { args.push(av) }
+                    ep_ws(mut p)
+                    if p.pos < n && p.s.byte(p.pos) == 44u8 {
+                        p.pos += 1u64
+                        continue
+                    }
+                    if p.pos < n && p.s.byte(p.pos) == 41u8 {
+                        p.pos += 1u64
+                        break
+                    }
+                    ep_err(mut p, "expected ',' or ')' in function call")
+                    break
+                }
+            }
+            let res = if p.failed { ev_null() } else { eval_call(mut p, ctx, ident, args.view_of()) }
+            // Support trailing .prop / [idx] dereference on JSON result (e.g. fromJSON(...).ok)
+            while !p.failed && res.kind == .Json {
+                ep_ws(mut p)
+                if p.pos < n && p.s.byte(p.pos) == 46u8 {
+                    p.pos += 1u64
+                    let ps = p.pos
+                    while p.pos < n && is_ident_cont(p.s.byte(p.pos)) { p.pos += 1u64 }
+                    let prop = str_own(p.s[ps..p.pos])
+                    res = json_deref_field(res.sval, prop)
+                } else if p.pos < n && p.s.byte(p.pos) == 91u8 {
+                    p.pos += 1u64
+                    let idxv = ep_or(mut p, ctx)
+                    if !ep_match(mut p, "]") { ep_err(mut p, "expected ']'"); break }
+                    if idxv.kind == .Num && idxv.nval >= 0.0 {
+                        res = json_deref_index(res.sval, idxv.nval.to_u64())
+                    } else {
+                        res = json_deref_field(res.sval, ev_to_str(idxv))
+                    }
+                } else {
+                    break
+                }
+            }
+            return res
+        }
+        if std.text.eq_ignore_ascii_case(ident, "true") { return ev_bool(true) }
+        if std.text.eq_ignore_ascii_case(ident, "false") { return ev_bool(false) }
+        if std.text.eq_ignore_ascii_case(ident, "null") { return ev_null() }
+
+        let parts: Vec<str> = []
+        while !p.failed {
+            ep_ws(mut p)
+            if p.pos < n && p.s.byte(p.pos) == 46u8 {
+                p.pos += 1u64
+                let ps = p.pos
+                while p.pos < n && (is_ident_cont(p.s.byte(p.pos)) || p.s.byte(p.pos) == 42u8) {
+                    p.pos += 1u64
+                }
+                parts.push(str_own(p.s[ps..p.pos]))
+            } else if p.pos < n && p.s.byte(p.pos) == 91u8 {
+                p.pos += 1u64
+                p.depth += 1
+                let idxv = ep_or(mut p, ctx)
+                p.depth -= 1
+                if !ep_match(mut p, "]") { ep_err(mut p, "expected ']'"); break }
+                parts.push(ev_to_str(idxv))
+            } else {
+                break
+            }
+        }
+        return resolve_path_lookup(ctx, ident, parts.view_of())
+    }
+
+    ep_err(mut p, "unexpected token")
+    ev_null()
+}
+
+priv fn ep_unary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+    if p.failed || p.depth > 48 {
+        ep_err(mut p, "expression nesting depth exceeded")
+        return ev_null()
+    }
+    ep_ws(mut p)
+    if p.pos < p.s.len() && p.s.byte(p.pos) == 33u8 {
+        p.pos += 1u64
+        p.depth += 1
+        let v = ep_unary(mut p, ctx)
+        p.depth -= 1
+        return ev_bool(!ev_truthy(v))
+    }
+    ep_primary(mut p, ctx)
+}
+
+priv fn ep_cmp(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+    let left = ep_unary(mut p, ctx)
+    while !p.failed {
+        let op: i64 = if ep_match(mut p, "<=") { 1 }
+            else if ep_match(mut p, ">=") { 2 }
+            else if ep_match(mut p, "<") { 3 }
+            else if ep_match(mut p, ">") { 4 }
+            else { 0 }
+        if op == 0 { break }
+        let right = ep_unary(mut p, ctx)
+        let c = ev_compare(left, right)
+        let b = if op == 1 { c <= 0 } else if op == 2 { c >= 0 } else if op == 3 { c < 0 } else { c > 0 }
+        left = ev_bool(b)
+    }
+    left
+}
+
+priv fn ep_eq(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+    let left = ep_cmp(mut p, ctx)
+    while !p.failed {
+        let op: i64 = if ep_match(mut p, "==") { 1 }
+            else if ep_match(mut p, "!=") { 2 }
+            else { 0 }
+        if op == 0 { break }
+        let right = ep_cmp(mut p, ctx)
+        let eq = ev_equal(left, right)
+        left = ev_bool(if op == 1 { eq } else { !eq })
+    }
+    left
+}
+
+priv fn ep_and(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+    let left = ep_eq(mut p, ctx)
+    while !p.failed && ep_match(mut p, "&&") {
+        let right = ep_eq(mut p, ctx)
+        if ev_truthy(left) {
+            left = right
+        }
+    }
+    left
+}
+
+priv fn ep_or(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+    let left = ep_and(mut p, ctx)
+    while !p.failed && ep_match(mut p, "||") {
+        let right = ep_and(mut p, ctx)
+        if !ev_truthy(left) {
+            left = right
+        }
+    }
+    left
+}
+
+pub fn expr_eval(expr: str, ctx: ExprCtx) -> ExprResult needs { std.sys.Fs } fails { ExprError } {
+    if expr.is_empty() {
+        return ExprResult { text: "", truthy: false, has_status: false }
+    }
+    let st = EpState { s: expr.clone(), pos: 0u64, has_status: false, failed: false, err: "", depth: 0 }
+    let v = ep_or(mut st, ctx)
+    ep_ws(mut st)
+    if !st.failed && st.pos < st.s.len() {
+        ep_err(mut st, "trailing unexpected tokens")
+    }
+    if st.failed {
+        fail ExprError { message: st.err }
+    }
+    ExprResult { text: ev_to_str(v), truthy: ev_truthy(v), has_status: st.has_status }
+}
+
+pub fn expr_interpolate(tmpl: str, ctx: ExprCtx) -> str needs { std.sys.Fs } fails { ExprError } {
+    if tmpl.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(tmpl.len())
+    let n = tmpl.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 2u64 < n && tmpl.byte(i) == 36u8 && tmpl.byte(i + 1u64) == 123u8 && tmpl.byte(i + 2u64) == 123u8 {
+            let start = i + 3u64
+            let j = start
+            let in_sq: bool = false
+            let found: bool = false
+            while j + 1u64 < n {
+                if in_sq {
+                    if tmpl.byte(j) == 39u8 {
+                        if j + 1u64 < n && tmpl.byte(j + 1u64) == 39u8 {
+                            j += 2u64
+                            continue
+                        }
+                        in_sq = false
+                    }
+                    j += 1u64
+                } else {
+                    if tmpl.byte(j) == 39u8 {
+                        in_sq = true
+                        j += 1u64
+                        continue
+                    }
+                    if tmpl.byte(j) == 125u8 && tmpl.byte(j + 1u64) == 125u8 {
+                        found = true
+                        break
+                    }
+                    j += 1u64
+                }
+            }
+            if !found {
+                fail ExprError { message: r"unclosed '${{' expression" }
+            }
+            let sub = str_own(tmpl[start..j])
+            let r = expr_eval(sub, ctx)?
+            out.push_str(r.text)
+            i = j + 2u64
+        } else {
+            out.push_byte(tmpl.byte(i))
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn expr_eval_if(cond: str, ctx: ExprCtx) -> bool needs { std.sys.Fs } fails { ExprError } {
+    let t = cond.trim()
+    if t.is_empty() {
+        return !ctx.job_failed && !ctx.job_cancelled
+    }
+    let inner = if t.len() >= 5u64 && t.starts_with(r"${{") && t.ends_with("}}") {
+        str_own(t[3u64..t.len() - 2u64])
+    } else {
+        str_own(t)
+    }
+    let r = expr_eval(inner, ctx)?
+    if !r.has_status && (ctx.job_failed || ctx.job_cancelled) {
+        return false
+    }
+    r.truthy
+}
+
+test "expr_eval handles operators, functions, fromJSON, format and status semantics" {
+    provide { std.sys.Fs.Empty } {
+        let ctx = expr_ctx_new()
+        kv_set(mut ctx.env, "GLOBAL_TAG", "alpha")
+        kv_set(mut ctx.matrix, "os", "linux")
+        kv_set(mut ctx.matrix, "ver", "22")
+        kv_set(mut ctx.steps, "calc.outputs.tag", "linux-22-fast")
+
+        let r1 = expr_eval("contains(steps.calc.outputs.tag, matrix.os) && startsWith(env.GLOBAL_TAG, 'alp') && endsWith(env.GLOBAL_TAG, 'ha') && fromJSON('{\"ok\":true}').ok == true", ctx) catch { ExprError { .. } => { assert false; return } }
+        assert r1.truthy
+
+        let s = expr_interpolate(r"tag=${{ format('{0}-{1}-{2}', matrix.os, matrix.ver, matrix.extra) }}", ctx) catch { ExprError { .. } => { assert false; return } }
+        assert s == "tag=linux-22-"
+
+        let j = expr_eval("join(fromJSON('[\"a\",\"b\",\"c\"]'), '-')", ctx) catch { ExprError { .. } => { assert false; return } }
+        assert j.text == "a-b-c"
+
+        ctx.job_failed = true
+        let ok_implicit = expr_eval_if("env.GLOBAL_TAG == 'alpha'", ctx) catch { ExprError { .. } => { assert false; return } }
+        assert !ok_implicit
+        let ok_fail = expr_eval_if("failure()", ctx) catch { ExprError { .. } => { assert false; return } }
+        assert ok_fail
+        let ok_alw = expr_eval_if("always()", ctx) catch { ExprError { .. } => { assert false; return } }
+        assert ok_alw
+    }
+}
+
+test "glob_match supports star, doublestar and question mark" {
+    assert glob_match("*.txt", "lock.txt")
+    assert !glob_match("*.txt", "a/lock.txt")
+    assert glob_match("**/*.txt", "a/b/lock.txt")
+    assert glob_match("pkg/**/package-lock.json", "pkg/core/package-lock.json")
+    assert glob_match("file?.js", "file1.js")
+}

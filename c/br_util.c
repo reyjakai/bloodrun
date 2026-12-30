@@ -140,8 +140,33 @@ bool br_sb_append_json_str(br_strbuf *sb, const char *s, size_t n) {
             default:
                 if (c < 0x20) {
                     if (!br_sb_append_fmt(sb, "\\u%04x", (unsigned)c)) return false;
-                } else {
+                } else if (c < 0x80) {
                     if (!br_sb_append_char(sb, (char)c)) return false;
+                } else {
+                    /* Validate UTF-8 sequence; emit \uFFFD for ill-formed bytes so Blood UTF-8 decode never fails */
+                    size_t need = 0;
+                    uint32_t cp = 0;
+                    if ((c & 0xE0) == 0xC0 && c >= 0xC2) { need = 2; cp = c & 0x1F; }
+                    else if ((c & 0xF0) == 0xE0) { need = 3; cp = c & 0x0F; }
+                    else if ((c & 0xF8) == 0xF0 && c <= 0xF4) { need = 4; cp = c & 0x07; }
+                    bool valid = (need > 0 && i + need <= n);
+                    for (size_t k = 1; valid && k < need; k++) {
+                        unsigned char b = (unsigned char)s[i + k];
+                        if ((b & 0xC0) != 0x80) valid = false;
+                        cp = (cp << 6) | (b & 0x3F);
+                    }
+                    if (valid) {
+                        if ((need == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) ||
+                            (need == 4 && (cp < 0x10000 || cp > 0x10FFFF))) {
+                            valid = false;
+                        }
+                    }
+                    if (valid) {
+                        if (!br_sb_append(sb, s + i, need)) return false;
+                        i += need - 1;
+                    } else {
+                        if (!br_sb_append(sb, "\\ufffd", 6)) return false;
+                    }
                 }
                 break;
         }
@@ -417,8 +442,9 @@ bool br_write_file_private(const char *path, const void *data, size_t len) {
 #ifdef _WIN32
     return br_write_file(path, data, len);
 #else
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
+    (void)fchmod(fd, 0600);
     const uint8_t *p = (const uint8_t *)data;
     size_t off = 0;
     bool ok = true;

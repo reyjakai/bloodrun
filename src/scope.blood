@@ -1,0 +1,716 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 Git Tree Index, Subtree Scope Inference & Scoped Hashing
+// - Zero-subprocess .git/HEAD (+ worktree commondir + packed-refs) reader
+// - `git ls-tree -r -z HEAD` + `git status --porcelain=v1 -z -uall` via std.sys.run_bytes
+// - Ignores ephemeral untracked `.coverage` and `site/` outputs (prevents Run 2 self-poisoning)
+// - Sound subtree scope inference (Tier 3) + build-step & docker-compose detection
+// ============================================================================
+
+pub struct RepoFile {
+    pub path: str
+    pub hash: str
+    pub deleted: bool
+    pub dirty: bool
+}
+
+pub struct RepoIndex {
+    pub valid: bool
+    pub head_sha: str
+    pub full_hash: str
+    pub files: Vec<RepoFile>
+}
+
+pub fn repo_index_empty() -> RepoIndex {
+    RepoIndex { valid: false, head_sha: "", full_hash: "", files: [] }
+}
+
+pub fn normalize_slashes(s: str) -> str {
+    s.replace("\\", "/")
+}
+
+priv fn trim_cr_lf_space(s: str) -> str {
+    let n = s.len()
+    let hi = n
+    while hi > 0u64 {
+        let b = s.byte(hi - 1u64)
+        if b == 13u8 || b == 10u8 || b == 32u8 || b == 9u8 {
+            hi -= 1u64
+        } else {
+            break
+        }
+    }
+    str_own(s[0u64..hi])
+}
+
+// Read git HEAD commit SHA directly in Pure Blood (<0.1 ms, zero subprocess! Supports worktrees)
+pub fn read_git_head_sha_fast(repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    let git_dir = std.path.join(repo_root, ".git")
+    let st = try std.sys.Fs.stat(git_dir)
+    if st is .Ok(meta) {
+        if meta.kind == .File {
+            let gd = std.sys.Fs.read_text(git_dir) catch { _ => return .None }
+            if gd.starts_with("gitdir:") {
+                let rest = trim_cr_lf_space(str_own(gd[7u64..gd.len()])).trim()
+                if !rest.is_empty() {
+                    git_dir = if path_is_abs(rest) { str_own(rest) } else { std.path.join(repo_root, rest) }
+                }
+            }
+        }
+    } else {
+        return .None
+    }
+    let st2 = try std.sys.Fs.stat(git_dir)
+    let .Ok(m2) = st2 else { return .None }
+    if m2.kind != .Dir { return .None }
+
+    let common_dir = git_dir.clone()
+    let cd_file = std.path.join(git_dir, "commondir")
+    if std.sys.Fs.exists(cd_file) catch { _ => false } {
+        let cd = trim_cr_lf_space(std.sys.Fs.read_text(cd_file) catch { _ => "" })
+        if !cd.is_empty() {
+            common_dir = if path_is_abs(cd) { cd } else { std.path.join(git_dir, cd) }
+        }
+    }
+
+    let head_path = std.path.join(git_dir, "HEAD")
+    let head = trim_cr_lf_space(std.sys.Fs.read_text(head_path) catch { _ => return .None })
+    if head.starts_with("ref:") {
+        let ref_name = str_own(head[4u64..head.len()].trim())
+        let ref_path = std.path.join(common_dir, ref_name)
+        let rv = trim_cr_lf_space(std.sys.Fs.read_text(ref_path) catch { _ => "" })
+        if rv.len() >= 40u64 { return .Some(str_own(rv[0u64..40u64])) }
+        // Fallback: scan packed-refs
+        let pr_path = std.path.join(common_dir, "packed-refs")
+        let pr = std.sys.Fs.read_text(pr_path) catch { _ => return .None }
+        let lines = pr.lines()
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let ln = trim_cr_lf_space(lines[i])
+            if ln.len() == 41u64 + ref_name.len() && !ln.starts_with("#") && !ln.starts_with("^") && ln.byte(40u64) == 32u8 {
+                if ln[41u64..ln.len()] == ref_name {
+                    return .Some(str_own(ln[0u64..40u64]))
+                }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    if head.len() >= 40u64 {
+        return .Some(str_own(head[0u64..40u64]))
+    }
+    .None
+}
+
+priv fn run_git_bytes(repo_root: str, args: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(repo_root.clone())
+    let i: u64 = 0u64
+    while i < args.len() {
+        cmd.args.push(args[i].clone())
+        i += 1u64
+    }
+    let res = std.sys.run_bytes(cmd, 67108864u64) catch { _ => return .None }
+    if res.status == (std.sys.Exit.Code { code: 0u8 }) {
+        return .Some(res.stdout)
+    }
+    .None
+}
+
+priv fn hash_tree_recursive(dir: str, mut h: std.crypto.Sha256, depth: i64) needs { std.sys.Fs } {
+    if depth > 64 { return }
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    let names: Vec<str> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm != "." && nm != ".." && nm != ".git" && nm != ".bloodrun" && nm != "node_modules" {
+            names.push(nm.clone())
+        }
+        i += 1u64
+    }
+    names.sort()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let nm = names[ni]
+        let child = std.path.join(dir, nm)
+        let st = std.sys.Fs.lstat(child) catch { _ => { ni += 1u64; continue } }
+        let nb = std.bytes.of_str(nm)
+        h.update(nb.view_of())
+        let nul: [u8; 1] = [0u8]
+        h.update(nul)
+        if st.kind == .Dir {
+            hash_tree_recursive(child, mut h, depth + 1)
+        } else if st.kind == .File {
+            let fbytes = std.sys.Fs.read(child) catch { _ => { ni += 1u64; continue } }
+            let fh = std.enc.hex_32(std.crypto.sha256(fbytes.view_of()))
+            let fhb = std.bytes.of_str(fh)
+            h.update(fhb.view_of())
+        }
+        ni += 1u64
+    }
+}
+
+priv fn cmp_repo_files(a: RepoFile, b: RepoFile) -> Ordering {
+    if a.path < b.path { return .Less }
+    if a.path > b.path { return .Greater }
+    // Dirty overrides sort AFTER clean HEAD entries so dedup keeps dirty!
+    if !a.dirty && b.dirty { return .Less }
+    if a.dirty && !b.dirty { return .Greater }
+    .Equal
+}
+
+priv fn bytes_slice_str(data: [u8], lo: u64, hi: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        b.push_byte(data[i])
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn is_ephemeral_untracked(rel: str) -> bool {
+    rel == ".coverage" || rel == "site" || rel.starts_with("site/")
+}
+
+pub fn build_repo_index(repo_root: str) -> RepoIndex needs { std.sys.Fs, std.sys.Process } {
+    let ctx = std.crypto.Sha256.new()
+    let files: Vec<RepoFile> = []
+    let valid: bool = false
+    let head_sha: str = ""
+    let used_git: bool = false
+
+    if read_git_head_sha_fast(repo_root) is .Some(hsha) {
+        head_sha = hsha
+        let st_args: Vec<str> = ["status", "--porcelain=v1", "-z", "-uall"]
+        if run_git_bytes(repo_root, st_args) is .Some(st_bytes) {
+            used_git = true
+            let hdr = std.bytes.of_str("git-v3\n")
+            ctx.update(hdr.view_of())
+            let hsb = std.bytes.of_str(head_sha)
+            ctx.update(hsb.view_of())
+
+            let ls_args: Vec<str> = ["ls-tree", "-r", "-z", "HEAD"]
+            if run_git_bytes(repo_root, ls_args) is .Some(ls_bytes) {
+                let n = ls_bytes.len()
+                let p: u64 = 0u64
+                while p < n {
+                    let e = p
+                    while e < n && ls_bytes[e] != 0u8 { e += 1u64 }
+                    let tab = p
+                    while tab < e && ls_bytes[tab] != 9u8 { tab += 1u64 }
+                    if tab < e && tab - p >= 41u64 {
+                        let oid = bytes_slice_str(ls_bytes.view_of(), tab - 40u64, tab)
+                        let rp = normalize_slashes(bytes_slice_str(ls_bytes.view_of(), tab + 1u64, e))
+                        if !rp.is_empty() {
+                            files.push(RepoFile { path: rp, hash: oid, deleted: false, dirty: false })
+                        }
+                    }
+                    p = e + 1u64
+                }
+                valid = true
+            }
+
+            let has_dirty: bool = false
+            if !st_bytes.is_empty() {
+                let dhdr = std.bytes.of_str("\ndirty:\n")
+                ctx.update(dhdr.view_of())
+                let sn = st_bytes.len()
+                let pos: u64 = 0u64
+                while pos < sn {
+                    let end = pos
+                    while end < sn && st_bytes[end] != 0u8 { end += 1u64 }
+                    let elen = end - pos
+                    if elen > 3u64 {
+                        let xy0 = st_bytes[pos]
+                        let xy1 = st_bytes[pos + 1u64]
+                        let rel = normalize_slashes(bytes_slice_str(st_bytes.view_of(), pos + 3u64, end))
+                        if xy0 == 63u8 && xy1 == 63u8 && is_ephemeral_untracked(rel) {
+                            pos = end + 1u64
+                            continue
+                        }
+                        let tok_end = if end < sn { end + 1u64 } else { end }
+                        ctx.update(st_bytes.slice(pos, tok_end).view_of())
+                        let full = std.path.join(repo_root, rel)
+                        let fh: str = ""
+                        let is_del: bool = true
+                        let st_l = try std.sys.Fs.lstat(full)
+                        if st_l is .Ok(meta) {
+                            if meta.kind == .File {
+                                let fbytes_r = try std.sys.Fs.read(full)
+                                if fbytes_r is .Ok(fb) {
+                                    fh = std.enc.hex_32(std.crypto.sha256(fb.view_of()))
+                                    let fhb = std.bytes.of_str(fh)
+                                    ctx.update(fhb.view_of())
+                                    is_del = false
+                                }
+                            } else if meta.kind == .Symlink {
+                                let target = std.sys.Fs.read_link(full) catch { _ => "" }
+                                fh = sha256_hex_str("SYMLINK:${target}")
+                                let fhb = std.bytes.of_str(fh)
+                                ctx.update(fhb.view_of())
+                                is_del = false
+                            }
+                        }
+                        if is_del {
+                            let db = std.bytes.of_str("DELETED")
+                            ctx.update(db.view_of())
+                        }
+                        if valid {
+                            files.push(RepoFile { path: rel, hash: if is_del { "DELETED" } else { fh }, deleted: is_del, dirty: true })
+                            has_dirty = true
+                        }
+                        // Rename/copy entries carry an extra NUL-terminated orig-path token
+                        if xy0 == 82u8 || xy0 == 67u8 || xy1 == 82u8 || xy1 == 67u8 {
+                            let orig_start = end + 1u64
+                            let orig_end = orig_start
+                            while orig_end < sn && st_bytes[orig_end] != 0u8 { orig_end += 1u64 }
+                            if orig_start < sn {
+                                let o_end2 = if orig_end < sn { orig_end + 1u64 } else { orig_end }
+                                ctx.update(st_bytes.slice(orig_start, o_end2).view_of())
+                                if valid && orig_end > orig_start && (xy0 == 82u8 || xy1 == 82u8) {
+                                    let orig_rel = normalize_slashes(bytes_slice_str(st_bytes.view_of(), orig_start, orig_end))
+                                    files.push(RepoFile { path: orig_rel, hash: "RENAMED", deleted: true, dirty: true })
+                                    has_dirty = true
+                                }
+                            }
+                            end = orig_end
+                        }
+                    }
+                    pos = end + 1u64
+                }
+            }
+
+            if valid && files.len() > 1u64 {
+                files.sort_by { a, b => cmp_repo_files(a, b) }
+                if has_dirty {
+                    let dedup: Vec<RepoFile> = []
+                    let ri: u64 = 0u64
+                    while ri < files.len() {
+                        if ri + 1u64 < files.len() && files[ri].path == files[ri + 1u64].path {
+                            ri += 1u64
+                            continue
+                        }
+                        dedup.push(RepoFile {
+                            path: files[ri].path.clone(),
+                            hash: files[ri].hash.clone(),
+                            deleted: files[ri].deleted,
+                            dirty: files[ri].dirty,
+                        })
+                        ri += 1u64
+                    }
+                    files = dedup
+                }
+            }
+        }
+    }
+
+    if !used_git {
+        let fh = std.bytes.of_str("fs-v2\n")
+        ctx.update(fh.view_of())
+        hash_tree_recursive(repo_root, mut ctx, 0)
+    }
+    let full_hash = std.enc.hex_32(ctx.finish())
+    RepoIndex { valid: valid, head_sha: head_sha, full_hash: full_hash, files: files }
+}
+
+// Binary search in sorted idx.files: 1 = exact file, 2 = directory prefix, 0 = not found
+pub fn repo_index_match_path(idx: RepoIndex, tok: str) -> i64 {
+    if !idx.valid || tok.is_empty() || idx.files.is_empty() { return 0 }
+    let lo: u64 = 0u64
+    let hi: u64 = idx.files.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if idx.files[mid].path < tok { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < idx.files.len() && idx.files[lo].path == tok { return 1 }
+
+    let dir_pfx = "${tok}/"
+    let lo2: u64 = 0u64
+    let hi2: u64 = idx.files.len()
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2u64
+        if idx.files[mid].path < dir_pfx { lo2 = mid + 1u64 } else { hi2 = mid }
+    }
+    if lo2 < idx.files.len() && idx.files[lo2].path.starts_with(dir_pfx) { return 2 }
+    0
+}
+
+pub fn vec_push_unique(mut list: Vec<str>, s: str) {
+    if s.is_empty() || list.contains(s) { return }
+    list.push(s.clone())
+}
+
+pub fn repo_scope_hash(idx: RepoIndex, scopes: [str]) -> str {
+    if !idx.valid { return idx.full_hash.clone() }
+    let ctx = std.crypto.Sha256.new()
+    if scopes.is_empty() {
+        let b = std.bytes.of_str("scope-none-v1")
+        ctx.update(b.view_of())
+    } else {
+        let sorted: Vec<str> = []
+        let i: u64 = 0u64
+        while i < scopes.len() { sorted.push(scopes[i].clone()); i += 1u64 }
+        sorted.sort()
+        let hdr = std.bytes.of_str("scope-v1\n")
+        ctx.update(hdr.view_of())
+        let si: u64 = 0u64
+        while si < sorted.len() {
+            sha_update_cstr(mut ctx, sorted[si])
+            si += 1u64
+        }
+        let sep = std.bytes.of_str("---\n")
+        ctx.update(sep.view_of())
+        let fi: u64 = 0u64
+        while fi < idx.files.len() {
+            let fp = idx.files[fi].path
+            let matched: bool = false
+            let k: u64 = 0u64
+            while k < sorted.len() {
+                let sc = sorted[k]
+                if fp == sc || (fp.starts_with(sc) && fp.len() > sc.len() && fp.byte(sc.len()) == 47u8) {
+                    matched = true
+                    break
+                }
+                k += 1u64
+            }
+            if matched {
+                sha_update_cstr(mut ctx, fp)
+                let hval = if idx.files[fi].deleted { "DELETED" } else { idx.files[fi].hash }
+                sha_update_cstr(mut ctx, hval)
+            }
+            fi += 1u64
+        }
+    }
+    std.enc.hex_32(ctx.finish())
+}
+
+priv fn canonicalize_scope_bucket(path: str) -> str {
+    let s1 = path.find("/") catch { _ => return path.clone() }
+    let top = path[0u64..s1]
+    if top == "packages" || top == "apps" || top == "crates" || top == "services" {
+        let s2_r = try path.find_from("/", s1 + 1u64)
+        if s2_r is .Ok(s2) { return str_own(path[0u64..s2]) }
+        return path.clone()
+    }
+    str_own(top)
+}
+
+priv fn normalize_joined_rel(base_rel: str, rel_tok: str) -> Option<str> {
+    let comb = if !base_rel.is_empty() && base_rel != "." {
+        normalize_slashes("${base_rel}/${rel_tok}")
+    } else {
+        normalize_slashes(rel_tok)
+    }
+    let parts: Vec<str> = []
+    let segs = comb.split("/")
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." { i += 1u64; continue }
+        if seg == ".." {
+            if parts.is_empty() { return .None }
+            let _ = parts.pop() catch { _ => "" }
+        } else {
+            parts.push(seg.clone())
+        }
+        i += 1u64
+    }
+    if parts.is_empty() { return .None }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn cmd_invokes_git(cmd: str) -> bool {
+    let n = cmd.len()
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        if cmd[i..i + 3u64] == "git" {
+            let prev_ok: bool = if i == 0u64 { true } else {
+                let b = cmd.byte(i - 1u64)
+                !(is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 45u8 || b == 46u8)
+            }
+            let after = i + 3u64
+            if after + 4u64 <= n && std.text.eq_ignore_ascii_case(cmd[after..after + 4u64], ".exe") {
+                after += 4u64
+            }
+            if after < n && (cmd.byte(after) == 34u8 || cmd.byte(after) == 39u8) { after += 1u64 }
+            let next_ok: bool = (after >= n) || is_flow_ws(cmd.byte(after))
+            if prev_ok && next_ok {
+                let a = after
+                while a < n && is_ws_byte(cmd.byte(a)) { a += 1u64 }
+                if !(a + 9u64 <= n && cmd[a..a + 9u64] == "--version") { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_pure_github_path_echo(cmd: str) -> bool {
+    let s = cmd.trim()
+    if !s.starts_with("echo ") { return false }
+    if s.contains("GITHUB_SHA") || s.contains("GITHUB_WORKSPACE") || s.contains(r"$PWD") { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 10u8 || c == 13u8 || c == 59u8 || c == 38u8 || c == 124u8 || c == 96u8 || c == 42u8 || c == 63u8 || c == 91u8 {
+            return false
+        }
+        if c == 36u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 40u8 { return false }
+        i += 1u64
+    }
+    let redir = s.find(">>") catch { _ => return false }
+    let t = s[redir + 2u64..s.len()].trim()
+    let unq = if t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        str_own(t[1u64..t.len() - 1u64])
+    } else {
+        str_own(t)
+    }
+    unq == r"$GITHUB_PATH" || unq == r"${GITHUB_PATH}"
+}
+
+priv fn is_playwright_install_step(cmd: str) -> bool {
+    if !cmd.contains("playwright install") { return false }
+    let saw_install: bool = false
+    let lines = cmd.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") { i += 1u64; continue }
+        if ln.contains("`") || ln.contains(";") || ln.contains("|") || ln.contains("&&") { return false }
+        if ln.contains("playwright install") && (ln.starts_with("npm exec") || ln.starts_with("npx ") || ln.starts_with("playwright install")) {
+            saw_install = true
+        } else if ln.starts_with("echo ") && ln.contains(">>") && ln.contains("GITHUB_ENV") && ln.contains("playwright") {
+            // ok
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    saw_install
+}
+
+pub fn is_standalone_build_cmd(cmd: str) -> bool {
+    let s = cmd.trim()
+    s.contains("blood build") || s.starts_with("cargo build") || s.starts_with("cargo check") ||
+    s.starts_with("go build") || s.starts_with("make ") || s == "make" || s.starts_with("cmake --build")
+}
+
+pub fn is_docker_compose_up(cmd: str) -> bool {
+    cmd.contains("docker compose up") || cmd.contains("docker-compose up")
+}
+
+priv fn is_safe_root_scoped_cmd(cmd: str) -> bool {
+    let s = cmd.trim()
+    // Reject shell chaining (`&&`, `;`, `|`, newlines) on root-scoped single-command heuristics
+    // (except heredoc python `python3 - <<` which naturally spans lines)
+    let is_heredoc = s.starts_with("python3 - <<") || s.starts_with("python - <<")
+    if !is_heredoc {
+        if s.contains("\n") || s.contains("&&") || s.contains(";") || s.contains("|") { return false }
+    }
+    s.starts_with("python -m pip install ") || s.starts_with("python3 -m pip install ") ||
+    s.starts_with("python -m unittest discover ") || s.starts_with("python3 -m unittest discover ") ||
+    is_heredoc ||
+    s.starts_with("node ") || s.starts_with("cat ") || s.starts_with("Get-Content ")
+}
+
+priv fn is_token_delim(b: u8) -> bool {
+    is_flow_ws(b) || b == 34u8 || b == 39u8 || b == 61u8 || b == 44u8 || b == 40u8 || b == 41u8 ||
+    b == 58u8 || b == 59u8 || b == 91u8 || b == 93u8
+}
+
+priv fn split_cmd_tokens(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = cmd.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_token_delim(cmd.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_token_delim(cmd.byte(i)) { i += 1u64 }
+        out.push(str_own(cmd[start..i]))
+    }
+    out
+}
+
+priv fn slice_contains_str(xs: [str], target: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub struct ScopeDecision {
+    pub scopes: Vec<str>
+    pub use_full: bool
+}
+
+// Sound, general-purpose step scope inference for `--cache` (Tier 3)
+pub fn infer_step_scope(idx: RepoIndex, cmd: str, wd_rel: str, step_env: KvMap, job_scopes: [str]) -> ScopeDecision {
+    let scopes: Vec<str> = []
+    if !idx.valid || cmd.is_empty() { return ScopeDecision { scopes: scopes, use_full: true } }
+
+    // 1. Explicit user override via env.BLOODRUN_CACHE_PATHS
+    if kv_get(step_env, "BLOODRUN_CACHE_PATHS") is .Some(explicit_paths) {
+        if !explicit_paths.is_empty() {
+            let parts = explicit_paths.split(",")
+            let i: u64 = 0u64
+            while i < parts.len() {
+                let p = normalize_slashes(parts[i].trim())
+                while p.starts_with("./") { p = str_own(p[2u64..p.len()]) }
+                while p.ends_with("/") { p = str_own(p[0u64..p.len() - 1u64]) }
+                if !p.is_empty() { vec_push_unique(mut scopes, p) }
+                i += 1u64
+            }
+            return ScopeDecision { scopes: scopes, use_full: scopes.is_empty() }
+        }
+    }
+
+    if cmd.contains("GITHUB_SHA") || cmd_invokes_git(cmd) {
+        return ScopeDecision { scopes: scopes, use_full: true }
+    }
+
+    // 2. Pure `echo "..." >> "$GITHUB_PATH"` touches zero repo files
+    if is_pure_github_path_echo(cmd) {
+        return ScopeDecision { scopes: scopes, use_full: false }
+    }
+
+    let wd_norm = normalize_slashes(wd_rel)
+    if wd_norm == "." { wd_norm = "" }
+    while wd_norm.starts_with("./") { wd_norm = str_own(wd_norm[2u64..wd_norm.len()]) }
+    while wd_norm.ends_with("/") { wd_norm = str_own(wd_norm[0u64..wd_norm.len() - 1u64]) }
+
+    // 3. Lockfile-only `playwright install` step
+    if is_playwright_install_step(cmd) {
+        let lock_rel = if !wd_norm.is_empty() { "${wd_norm}/package-lock.json" } else { "package-lock.json" }
+        if repo_index_match_path(idx, lock_rel) == 1 {
+            vec_push_unique(mut scopes, lock_rel)
+            return ScopeDecision { scopes: scopes, use_full: false }
+        }
+    }
+
+    // 4. Subdirectory working-directory
+    if !wd_norm.is_empty() && repo_index_match_path(idx, wd_norm) > 0 {
+        if cmd.contains("GITHUB_WORKSPACE") {
+            return ScopeDecision { scopes: scopes, use_full: true }
+        }
+        let wd_bucket = canonicalize_scope_bucket(wd_norm)
+        vec_push_unique(mut scopes, wd_bucket)
+        let saw_parent_ref: bool = false
+        let toks = split_cmd_tokens(cmd)
+        let ti: u64 = 0u64
+        while ti < toks.len() {
+            let tok = toks[ti]
+            if tok.contains("..") {
+                saw_parent_ref = true
+                let tp = tok.clone()
+                if tp.starts_with("-") {
+                    let fpos = try tp.find("../")
+                    if fpos is .Ok(pos) { tp = str_own(tp[pos..tp.len()]) }
+                }
+                let fstar = try tp.find("*")
+                if fstar is .Ok(star) {
+                    let prefix = tp[0u64..star]
+                    let cut = prefix.len()
+                    while cut > 0u64 && prefix.byte(cut - 1u64) != 47u8 { cut -= 1u64 }
+                    tp = if cut > 0u64 { str_own(prefix[0u64..cut - 1u64]) } else { "" }
+                }
+                let .Some(res) = normalize_joined_rel(wd_norm, tp) else {
+                    return ScopeDecision { scopes: [], use_full: true }
+                }
+                if repo_index_match_path(idx, res) <= 0 {
+                    return ScopeDecision { scopes: [], use_full: true }
+                }
+                vec_push_unique(mut scopes, canonicalize_scope_bucket(res))
+            }
+            ti += 1u64
+        }
+        let isolated_build = !saw_parent_ref && is_standalone_build_cmd(cmd) && !slice_contains_str(job_scopes, wd_bucket)
+        if !isolated_build {
+            let ji: u64 = 0u64
+            while ji < job_scopes.len() {
+                vec_push_unique(mut scopes, job_scopes[ji])
+                ji += 1u64
+            }
+        }
+        return ScopeDecision { scopes: scopes, use_full: false }
+    }
+
+    // 5. Root-level step: only scope recognized safe root commands
+    if !is_safe_root_scoped_cmd(cmd) {
+        return ScopeDecision { scopes: scopes, use_full: true }
+    }
+
+    let saw_bare_dot: bool = false
+    let matched: Vec<str> = []
+    let toks = split_cmd_tokens(cmd)
+    let ti: u64 = 0u64
+    while ti < toks.len() {
+        let tok = toks[ti]
+        if tok == "." || tok == "./" { saw_bare_dot = true; ti += 1u64; continue }
+        if tok.starts_with("-") { ti += 1u64; continue }
+        let clean = normalize_slashes(tok)
+        while clean.starts_with("./") { clean = str_own(clean[2u64..clean.len()]) }
+        if clean.is_empty() || clean.contains("..") { ti += 1u64; continue }
+        let fstar2 = try clean.find("*")
+        if fstar2 is .Ok(star) { clean = str_own(clean[0u64..star]) }
+        while clean.ends_with("/") { clean = str_own(clean[0u64..clean.len() - 1u64]) }
+        if clean.is_empty() { ti += 1u64; continue }
+        if repo_index_match_path(idx, clean) > 0 {
+            vec_push_unique(mut matched, canonicalize_scope_bucket(clean))
+        }
+        ti += 1u64
+    }
+    if saw_bare_dot || matched.is_empty() {
+        return ScopeDecision { scopes: [], use_full: true }
+    }
+    // For `node <root_file>.js` / `python <root_file>.py` without a subdirectory, sibling imports
+    // at repo root could be missed if scoped to a single file -> fall back conservatively to full repo!
+    let trim_c = cmd.trim()
+    if trim_c.starts_with("node ") || trim_c.starts_with("python ") || trim_c.starts_with("python3 ") {
+        let mck: u64 = 0u64
+        while mck < matched.len() {
+            if repo_index_match_path(idx, matched[mck]) == 1 && !matched[mck].contains("/") {
+                return ScopeDecision { scopes: [], use_full: true }
+            }
+            mck += 1u64
+        }
+    }
+    let mi: u64 = 0u64
+    while mi < matched.len() { vec_push_unique(mut scopes, matched[mi]); mi += 1u64 }
+    let ji: u64 = 0u64
+    while ji < job_scopes.len() { vec_push_unique(mut scopes, job_scopes[ji]); ji += 1u64 }
+    ScopeDecision { scopes: scopes, use_full: false }
+}
+
+test "scope inference isolates monorepo packages and ignores ephemeral files" {
+    let idx = RepoIndex {
+        valid: true,
+        head_sha: "0123456789abcdef0123456789abcdef01234567",
+        full_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        files: [
+            RepoFile { path: "docs/guide.md", hash: "111", deleted: false, dirty: false },
+            RepoFile { path: "driver/main.c", hash: "222", deleted: false, dirty: false },
+            RepoFile { path: "packages/core/index.js", hash: "333", deleted: false, dirty: false },
+            RepoFile { path: "python/mod.py", hash: "444", deleted: false, dirty: false },
+        ],
+    }
+    let d1 = infer_step_scope(idx, "node index.js", "packages/core", kv_new(), [])
+    assert !d1.use_full
+    assert d1.scopes.len() == 1u64
+    assert d1.scopes[0u64] == "packages/core"
+
+    let d2 = infer_step_scope(idx, "cat python/mod.py", ".", kv_new(), [])
+    assert !d2.use_full
+    assert d2.scopes.contains("python")
+
+    assert is_ephemeral_untracked(".coverage")
+    assert is_ephemeral_untracked("site/index.html")
+    assert !is_ephemeral_untracked("src/site.py")
+    assert is_docker_compose_up("docker compose up -d")
+}

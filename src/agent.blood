@@ -1,0 +1,542 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 Multi-Slot GitHub Self-Hosted Runner Agent
+// Replaces 1,122-line c/br_agent.c completely!
+// Uses std.tasks.PoolTasks (`scope` + `fork`) + src/expr.blood + src/actions.blood
+// + minimal c/br_http.c / c/br_exec.c FFI shims.
+// ============================================================================
+
+@derive(std.Json)
+pub struct AgentConfig {
+    pub name: str
+    pub url: str
+    pub broker_url: str
+    pub run_service_url: str
+    pub token: str
+    pub labels: str
+    pub agent_id: str
+}
+
+pub struct AgentCliOpts {
+    pub action: str
+    pub url: str
+    pub token: str
+    pub name: str
+    pub labels: str
+    pub api_url: str
+    pub config: str
+    pub slots: u64
+    pub once: bool
+    pub sandbox: bool
+    pub use_cache: bool
+    pub json_out: bool
+}
+
+priv struct SlotOutcome {
+    pub completed: i64
+    pub failed: i64
+}
+
+priv fn is_safe_session_id(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn load_agent_cfg(path: str) -> Result<AgentConfig, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => return .Err("agent config not found: ${path} (run 'bloodrun agent config ...' first)")
+    }
+    let rb = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(rb.view_of())
+    let rk = try c.kind()
+    if rk is .Ok(k) {
+        if k != .Object { return .Err("invalid agent config JSON: ${path}") }
+    } else {
+        return .Err("invalid agent config JSON: ${path}")
+    }
+    .Ok(AgentConfig {
+        name: c.str_or("name", "bloodrun-agent") catch { _ => "bloodrun-agent" },
+        url: c.str_or("url", "") catch { _ => "" },
+        broker_url: c.str_or("broker_url", "") catch { _ => "" },
+        run_service_url: c.str_or("run_service_url", "") catch { _ => "" },
+        token: c.str_or("token", "") catch { _ => "" },
+        labels: c.str_or("labels", "self-hosted,bloodrun") catch { _ => "self-hosted,bloodrun" },
+        agent_id: c.str_or("agent_id", "1") catch { _ => "1" },
+    })
+}
+
+priv fn save_agent_cfg(path: str, cfg: AgentConfig) -> bool needs { BrCore } {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("{\n  \"name\": ")
+    sb.push_str(std.json.encode<str>(cfg.name))
+    sb.push_str(",\n  \"url\": ")
+    sb.push_str(std.json.encode<str>(cfg.url))
+    sb.push_str(",\n  \"broker_url\": ")
+    sb.push_str(std.json.encode<str>(cfg.broker_url))
+    sb.push_str(",\n  \"run_service_url\": ")
+    sb.push_str(std.json.encode<str>(cfg.run_service_url))
+    sb.push_str(",\n  \"token\": ")
+    sb.push_str(std.json.encode<str>(cfg.token))
+    sb.push_str(",\n  \"labels\": ")
+    sb.push_str(std.json.encode<str>(cfg.labels))
+    sb.push_str(",\n  \"agent_id\": ")
+    sb.push_str(std.json.encode<str>(cfg.agent_id))
+    sb.push_str("\n}\n")
+    ffi_write_file_private(path, sb.to_str() ?? "")
+}
+
+pub fn mask_text_with(text: str, masks: [str]) -> str {
+    let cur = text.clone()
+    let i: u64 = 0u64
+    while i < masks.len() {
+        let m = masks[i]
+        if m.len() >= 3u64 {
+            let lines = m.lines()
+            let li: u64 = 0u64
+            while li < lines.len() {
+                let ln = lines[li].trim()
+                if ln.len() >= 3u64 {
+                    cur = cur.replace(ln, "***")
+                }
+                li += 1u64
+            }
+        }
+        i += 1u64
+    }
+    cur
+}
+
+priv fn agent_cmd_config(opts: AgentCliOpts, cfg_path: str) -> u8 needs { std.sys.Stdio, BrCore } {
+    if opts.url.is_empty() || opts.token.is_empty() {
+        write_stderr_str("bloodrun agent config: requires --url <repo|org> and --token <reg-token>")
+        return 2u8
+    }
+    let name = if opts.name.is_empty() { "bloodrun-runner" } else { opts.name }
+    let labels = if opts.labels.is_empty() { "self-hosted,bloodrun" } else { opts.labels }
+    let api_url = if opts.api_url.is_empty() { "https://api.github.com" } else { opts.api_url }
+
+    let endpoint = "${api_url}/actions/runner-registration"
+    let auth = "RemoteAuth ${opts.token}"
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("{\"url\":")
+    sb.push_str(std.json.encode<str>(opts.url))
+    sb.push_str(",\"runner_event\":\"register\",\"name\":")
+    sb.push_str(std.json.encode<str>(name))
+    sb.push_str(",\"labels\":")
+    sb.push_str(std.json.encode<str>(labels))
+    sb.push_byte(125u8)
+
+    let resp = ffi_http_req(endpoint, "POST", auth, sb.to_str() ?? "{}", 15000)
+    if !resp.ok {
+        write_stderr_str("bloodrun agent config failed: ${resp.err}")
+        return 1u8
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        write_stderr_str("bloodrun agent config rejected (HTTP ${resp.status}): ${resp.body}")
+        return 1u8
+    }
+
+    let rb = std.bytes.of_str(resp.body)
+    let c = std.json.Cursor.new(rb.view_of())
+    let rk = try c.kind()
+    if rk is .Ok(k) {
+        if k != .Object {
+            write_stderr_str("bloodrun agent config: invalid JSON response")
+            return 1u8
+        }
+    } else {
+        write_stderr_str("bloodrun agent config: invalid JSON response")
+        return 1u8
+    }
+
+    let svc_url = c.str_or("url", api_url) catch { _ => api_url.clone() }
+    let broker_url = c.str_or("broker_url", svc_url) catch { _ => svc_url.clone() }
+    let run_url = c.str_or("run_service_url", svc_url) catch { _ => svc_url.clone() }
+    let tok = c.str_or("token", opts.token) catch { _ => opts.token.clone() }
+    let aid_raw = c.str_or("agent_id", "") catch { _ => "" }
+    let aid = if aid_raw.is_empty() { ffi_uuid_v4() } else { aid_raw }
+
+    let cfg = AgentConfig {
+        name: name.clone(),
+        url: opts.url.clone(),
+        broker_url: broker_url,
+        run_service_url: run_url,
+        token: tok,
+        labels: labels.clone(),
+        agent_id: aid,
+    }
+    if !save_agent_cfg(cfg_path, cfg) {
+        write_stderr_str("bloodrun agent config: failed to write ${cfg_path}")
+        return 1u8
+    }
+    write_stdout_str("Configured bloodrun agent '${cfg.name}' (labels=${cfg.labels}) -> ${cfg_path}\n")
+    0u8
+}
+
+priv struct AgentJobResult {
+    pub ok: bool
+    pub conclusion: str
+    pub outputs: KvMap
+    pub elapsed_ms: f64
+}
+
+priv fn execute_acquired_job(
+    cfg: AgentConfig,
+    manifest_json: str,
+    auth: str,
+    cache_dir: str,
+    sandbox: bool,
+    json_out: bool,
+    host_path: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> AgentJobResult needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let jt0 = now_ms_f64()
+    let tmp_root = ffi_temp_dir()
+    let rnd = ffi_random_hex(8)
+    let job_ws = std.path.join(tmp_root, "br-agent-ws-${rnd}")
+    let art_dir = std.path.join(tmp_root, "br-agent-art-${rnd}")
+    let _ = try std.sys.Fs.make_dir_all(job_ws)
+    let _ = try std.sys.Fs.make_dir_all(art_dir)
+
+    let mb = std.bytes.of_str(manifest_json)
+    let c = std.json.Cursor.new(mb.view_of())
+
+    let timeline_url = c.str_or("timeline_url", "") catch { _ => "" }
+    let logs_url = c.str_or("logs_url", "") catch { _ => "" }
+    let job_name_raw = c.str_or("job_name", "") catch { _ => "" }
+    let job_name: str = if !job_name_raw.is_empty() {
+        job_name_raw
+    } else {
+        let rp = try c.get_field("plan")
+        if rp is .Ok(opt_p) {
+            if opt_p is .Some(pc) { pc.str_or("jobId", "job") catch { _ => "job" } } else { "job" }
+        } else { "job" }
+    }
+
+    let ectx = expr_ctx_new()
+    ectx.workspace = job_ws.clone()
+    kv_set(mut ectx.github, "workspace", job_ws)
+    kv_set(mut ectx.github, "job", job_name)
+    kv_set(mut ectx.runner, "name", cfg.name)
+    kv_set(mut ectx.runner, "os", if is_windows_target() { "Windows" } else { "Linux" })
+
+    let masks: Vec<str> = []
+    let secrets_kv = parse_json_kv_field(c, "secrets")
+    let si: u64 = 0u64
+    while si < secrets_kv.items.len() {
+        kv_set(mut ectx.secrets, secrets_kv.items[si].key, secrets_kv.items[si].val)
+        if secrets_kv.items[si].val.len() >= 3u64 { masks.push(secrets_kv.items[si].val.clone()) }
+        si += 1u64
+    }
+    let vars_kv = parse_json_kv_field(c, "variables")
+    kv_copy(mut ectx.env, vars_kv)
+
+    let extra_path: Vec<str> = []
+    let all_logs = std.bytes.Bytes.new()
+    let job_outputs = kv_new()
+    let all_ok: bool = true
+
+    let r_steps = try c.get_field("steps")
+    if r_steps is .Ok(opt_s) {
+        if opt_s is .Some(sc) {
+            let scm = sc
+            while true {
+                let re = try scm.next_elem()
+                let .Ok(opt_e) = re else { break }
+                let .Some(st) = opt_e else { break }
+                let sname = st.str_or("name", "step") catch { _ => "step" }
+                let sid = st.str_or("id", "") catch { _ => "" }
+                let srun = st.str_or("run", "") catch { _ => "" }
+                let suses = st.str_or("uses", "") catch { _ => "" }
+                let sshell = st.str_or("shell", "") catch { _ => "" }
+                let scond = st.str_or("if", "") catch { _ => "" }
+
+                let should = expr_eval_if(scond, ectx) catch { _ => false }
+                if !should { continue }
+
+                if !timeline_url.is_empty() {
+                    let tb = "{\"step\":${std.json.encode<str>(sname)},\"state\":\"in_progress\"}"
+                    let _ = ffi_http_req(timeline_url, "PATCH", auth, tb, 5000)
+                }
+
+                let step_ok: bool = true
+                let out_env = kv_new()
+                let out_outputs = kv_new()
+                let slog: str = ""
+
+                if !suses.is_empty() {
+                    let raw_with = parse_json_kv_field(st, "with")
+                    let with_m = kv_new()
+                    let wk: u64 = 0u64
+                    while wk < raw_with.items.len() {
+                        let wv = expr_interpolate(raw_with.items[wk].val, ectx) catch { _ => raw_with.items[wk].val.clone() }
+                        kv_set(mut with_m, raw_with.items[wk].key, wv)
+                        wk += 1u64
+                    }
+                    let nr = action_try_native(suses, with_m, job_ws, job_ws, cache_dir, art_dir, true, host_path, locks)
+                    if nr.handled {
+                        step_ok = nr.ok
+                        kv_copy(mut out_env, nr.out_env)
+                        kv_copy(mut out_outputs, nr.out_outputs)
+                        let pi: u64 = 0u64
+                        while pi < nr.out_path.len() { extra_path.push(nr.out_path[pi].clone()); pi += 1u64 }
+                        slog = nr.out_log
+                    } else {
+                        let xr = action_run_external(
+                            suses, with_m, ectx.env, ectx, extra_path.view_of(), masks.view_of(),
+                            job_ws, job_ws, cache_dir, art_dir, 0, 0, sandbox, !json_out, "[agent] ", host_path, locks,
+                        )
+                        if xr.handled {
+                            step_ok = xr.ok
+                            kv_copy(mut out_env, xr.out_env)
+                            kv_copy(mut out_outputs, xr.out_outputs)
+                            let pi: u64 = 0u64
+                            while pi < xr.out_path.len() { extra_path.push(xr.out_path[pi].clone()); pi += 1u64 }
+                            let mi: u64 = 0u64
+                            while mi < xr.out_masks.len() { masks.push(xr.out_masks[mi].clone()); mi += 1u64 }
+                            slog = xr.out_log
+                        } else {
+                            step_ok = false
+                            slog = "unsupported action '${suses}': ${xr.err}\n"
+                        }
+                    }
+                } else if !srun.is_empty() {
+                    let cmd = expr_interpolate(srun, ectx) catch { _ => srun.clone() }
+                    let er = ffi_exec_run(cmd, sshell, job_ws, ectx.env, extra_path.view_of(), masks.view_of(), 0, sandbox, !json_out, "[agent] ")
+                    if !er.ran || er.exit_code != 0 { step_ok = false }
+                    kv_copy(mut out_env, er.out_env)
+                    kv_copy(mut out_outputs, er.out_outputs)
+                    let pi: u64 = 0u64
+                    while pi < er.out_path.len() { extra_path.push(er.out_path[pi].clone()); pi += 1u64 }
+                    let mi: u64 = 0u64
+                    while mi < er.out_masks.len() { masks.push(er.out_masks[mi].clone()); mi += 1u64 }
+                    slog = er.out_log
+                }
+
+                kv_copy(mut ectx.env, out_env)
+                if !sid.is_empty() {
+                    let oi: u64 = 0u64
+                    while oi < out_outputs.items.len() {
+                        kv_set(mut ectx.steps, "${sid}.outputs.${out_outputs.items[oi].key}", out_outputs.items[oi].val)
+                        kv_set(mut job_outputs, out_outputs.items[oi].key, out_outputs.items[oi].val)
+                        oi += 1u64
+                    }
+                }
+                if !slog.is_empty() {
+                    all_logs.push_str(mask_text_with(slog, masks.view_of()))
+                }
+                if !timeline_url.is_empty() {
+                    let res_s = if step_ok { "succeeded" } else { "failed" }
+                    let tb = "{\"step\":${std.json.encode<str>(sname)},\"state\":\"completed\",\"result\":\"${res_s}\"}"
+                    let _ = ffi_http_req(timeline_url, "PATCH", auth, tb, 5000)
+                }
+                if !step_ok {
+                    all_ok = false
+                    ectx.job_failed = true
+                }
+            }
+        }
+    }
+
+    let logs_str = all_logs.to_str() ?? ""
+    if !logs_url.is_empty() && !logs_str.is_empty() {
+        let lb = "{\"log\":${std.json.encode<str>(logs_str)}}"
+        let _ = ffi_http_req(logs_url, "POST", auth, lb, 5000)
+    }
+
+    let _ = ffi_rm_rf(job_ws)
+    let _ = ffi_rm_rf(art_dir)
+    AgentJobResult {
+        ok: all_ok,
+        conclusion: if all_ok { "success" } else { "failure" },
+        outputs: job_outputs,
+        elapsed_ms: now_ms_f64() - jt0,
+    }
+}
+
+priv fn run_agent_slot(
+    cfg: AgentConfig,
+    slot_id: u64,
+    once: bool,
+    sandbox: bool,
+    json_out: bool,
+    cache_dir: str,
+    host_path: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> SlotOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, BrCore } {
+    let auth = "Bearer ${cfg.token}"
+    let sess_id = ffi_uuid_v4()
+
+    let sess_url = "${cfg.broker_url}/sessions"
+    let sp = "{\"sessionId\":\"${sess_id}\",\"agent\":{\"name\":${std.json.encode<str>(cfg.name)},\"slot\":${slot_id},\"version\":\"${APP_VERSION}\"}}"
+    let sresp = ffi_http_req(sess_url, "POST", auth, sp, 15000)
+    if !sresp.ok {
+        write_stderr_str("[slot ${slot_id}] session create failed: ${sresp.err}")
+        return SlotOutcome { completed: 0, failed: 1 }
+    }
+    if !sresp.body.is_empty() {
+        let sb = std.bytes.of_str(sresp.body)
+        let sc = std.json.Cursor.new(sb.view_of())
+        let sid = sc.str_or("sessionId", "") catch { _ => "" }
+        if is_safe_session_id(sid) { sess_id = sid }
+    }
+
+    let completed: i64 = 0
+    let failed: i64 = 0
+
+    while true {
+        let poll_url = "${cfg.broker_url}/message?sessionId=${sess_id}&status=Online&runnerVersion=${APP_VERSION}"
+        let presp = ffi_http_req(poll_url, "GET", auth, "", 55000)
+        if !presp.ok {
+            write_stderr_str("[slot ${slot_id}] broker poll error: ${presp.err}")
+            if once { break }
+            let _ = BrCore.sleep_ms(1000)
+            continue
+        }
+        if presp.status == 204 || presp.status == 202 || presp.body.is_empty() {
+            if once { break }
+            continue
+        }
+
+        let pb = std.bytes.of_str(presp.body)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let jmid_1 = pc.str_or("jobMessageId", "") catch { _ => "" }
+        let jmid = if !jmid_1.is_empty() { jmid_1 } else { pc.str_or("runnerRequestId", "") catch { _ => "" } }
+        if jmid.is_empty() {
+            if once { break }
+            continue
+        }
+
+        let acq_url = "${cfg.run_service_url}/acquirejob"
+        let ros = if is_windows_target() { "Windows" } else { "Linux" }
+        let ap = "{\"jobMessageId\":${std.json.encode<str>(jmid)},\"runnerOS\":\"${ros}\"}"
+        let aresp = ffi_http_req(acq_url, "POST", auth, ap, 15000)
+        if !aresp.ok || aresp.status == 409 || aresp.body.is_empty() {
+            if once { break }
+            continue
+        }
+
+        let ab = std.bytes.of_str(aresp.body)
+        let ac = std.json.Cursor.new(ab.view_of())
+        let rk = try ac.kind()
+        if rk is .Ok(k) {
+            if k != .Object { if once { break }; continue }
+        } else {
+            if once { break }
+            continue
+        }
+
+        let jres = execute_acquired_job(cfg, aresp.body, auth, cache_dir, sandbox, json_out, host_path, locks)
+
+        let plan_id: str = ""
+        let job_id: str = ""
+        let rp = try ac.get_field("plan")
+        if rp is .Ok(opt_p) {
+            if opt_p is .Some(plc) {
+                plan_id = plc.str_or("planId", "") catch { _ => "" }
+                job_id = plc.str_or("jobId", "") catch { _ => "" }
+            }
+        }
+
+        let comp_url = "${cfg.run_service_url}/completejob"
+        let cp = "{\"planId\":${std.json.encode<str>(plan_id)},\"jobId\":${std.json.encode<str>(job_id)},\"conclusion\":${std.json.encode<str>(jres.conclusion)},\"outputs\":${kv_to_json(jres.outputs)},\"elapsed_ms\":${fmt_f64_2(jres.elapsed_ms)}}"
+        let _ = ffi_http_req(comp_url, "POST", auth, cp, 15000)
+
+        if jres.ok { completed += 1 } else { failed += 1 }
+        if once { break }
+    }
+
+    let del_url = "${cfg.broker_url}/sessions/${sess_id}"
+    let _ = ffi_http_req(del_url, "DELETE", auth, "", 5000)
+    SlotOutcome { completed: completed, failed: failed }
+}
+
+pub fn cmd_agent(opts: AgentCliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore } {
+    let cfg_path = if opts.config.is_empty() { ".bloodrun-agent.json" } else { opts.config }
+    if opts.action == "config" {
+        return agent_cmd_config(opts, cfg_path)
+    }
+    if opts.action == "remove" {
+        if file_exists(cfg_path) {
+            let _ = ffi_rm_rf(cfg_path)
+            write_stdout_str("Removed agent config: ${cfg_path}\n")
+        } else {
+            write_stdout_str("No agent config at ${cfg_path}\n")
+        }
+        return 0u8
+    }
+    if opts.action == "status" {
+        let r = load_agent_cfg(cfg_path)
+        let .Ok(cfg) = r else {
+            if r is .Err(e) { write_stderr_str(e) }
+            return 1u8
+        }
+        write_stdout_str("Agent:       ${cfg.name}\nURL:         ${cfg.url}\nBroker:      ${cfg.broker_url}\nRun Service: ${cfg.run_service_url}\nLabels:      ${cfg.labels}\n")
+        return 0u8
+    }
+    if opts.action == "run" {
+        let r = load_agent_cfg(cfg_path)
+        let .Ok(cfg) = r else {
+            if r is .Err(e) { write_stderr_str(e) }
+            return 1u8
+        }
+        let slots: u64 = if opts.slots < 1u64 { 1u64 } else if opts.slots > 32u64 { 32u64 } else { opts.slots }
+        let cdir = default_cache_dir()
+        let host_path = std.sys.Env.var("PATH") ?? ""
+        let t0 = now_ms_f64()
+
+        if !opts.json_out {
+            let pl = if slots > 1u64 { "s" } else { "" }
+            write_stdout_str("bloodrun agent ${APP_VERSION} started (${slots} concurrent slot${pl}, broker=${cfg.broker_url})\n")
+        }
+
+        let locks = std.sync.Shared.new_mutex(runtime_locks_new())
+        let total_ok: i64 = 0
+        let total_fail: i64 = 0
+
+        scope {
+            let handles = Vec.new_linear<std.tasks.Task<SlotOutcome, std.tasks.NoError>>()
+            let si: u64 = 0u64
+            while si < slots {
+                let s_id = si + 1u64
+                let s_once = opts.once
+                let s_sbx = opts.sandbox
+                let s_json = opts.json_out
+                let t = fork {
+                    let s_locks = locks.share()
+                    let res = run_agent_slot(cfg, s_id, s_once, s_sbx, s_json, cdir, host_path, s_locks)
+                    std.sync.Shared.release_mutex(move s_locks)
+                    res
+                }
+                handles.push_linear(move t)
+                si += 1u64
+            }
+            handles.drain_with { move t =>
+                let out = std.tasks.Task.join_ok(move t)
+                total_ok += out.completed
+                total_fail += out.failed
+            }
+        }
+        std.sync.Shared.release_mutex(move locks)
+
+        let elapsed = now_ms_f64() - t0
+        if opts.json_out {
+            let ok_s = if total_fail == 0 { "true" } else { "false" }
+            write_stdout_str("{\"slots\":${slots},\"completed\":${total_ok},\"failed\":${total_fail},\"elapsed_ms\":${fmt_f64_2(elapsed)},\"ok\":${ok_s}}\n")
+        } else {
+            write_stdout_str("bloodrun agent stopped: ${total_ok} completed, ${total_fail} failed (${fmt_f64_1(elapsed)} ms)\n")
+        }
+        return if total_fail > 0 { 1u8 } else { 0u8 }
+    }
+
+    write_stderr_str("bloodrun agent: unknown subcommand '${opts.action}' (expected config|run|status|remove)")
+    2u8
+}

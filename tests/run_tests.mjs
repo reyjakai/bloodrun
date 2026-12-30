@@ -35,10 +35,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.6.0');
+  assert.equal(v.stdout.trim(), '0.7.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.6\.0/);
+  assert.match(h.stdout, /bloodrun 0\.7\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -1434,4 +1434,180 @@ jobs:
   const r2 = await runBr(['run', wf, '-C', dir, '--cache-dir', cdir]);
   assert.equal(r2.code, 0, r2.stderr + r2.stdout);
   assert.equal((await readFile(installLog, 'utf8')).trim().split('\n').length, 1, 'Second run must hit actions/cache and skip install');
+});
+
+test('28. Parallel actions/cache/save uses first-writer-wins without thrashing', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'payload'), { recursive: true });
+  await writeFile(join(dir, 'payload', 'data.txt'), 'shared-cache-bytes');
+  const wf = join(dir, 'cache-race.yml');
+  await writeFile(wf, `name: Cache First Writer Wins
+on: push
+jobs:
+  j1:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/save@v4
+        with:
+          path: payload
+          key: shared-key-v1
+  j2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/save@v4
+        with:
+          path: payload
+          key: shared-key-v1
+  j3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/save@v4
+        with:
+          path: payload
+          key: shared-key-v1
+`);
+  const r = await runBr(['run', wf, '-C', dir, '-W', '3', '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const rep = JSON.parse(r.stdout);
+  assert.equal(rep.workflows[0].passed, 3);
+  assert.equal(rep.workflows[0].failed, 0);
+});
+
+test('29. Ephemeral untracked .coverage and site/ outputs do not poison --cache Run 2', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(dir, 'app.txt'), 'v1\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'ephemeral.yml');
+  await writeFile(wf, `name: Ephemeral Outputs
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          echo "cov" > .coverage
+          mkdir -p site
+          echo "<html></html>" > site/index.html
+          cat app.txt
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal(JSON.parse(r1.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // Run 2 immediately with untracked .coverage & site/ present -> MUST HIT CACHE!
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.equal(JSON.parse(r2.stdout).workflows[0].jobs[0].steps[0].cached, true);
+});
+
+test('30. Deferred local composite action replays when downstream step misses in isolated workspace', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, '.github', 'actions', 'prep'), { recursive: true });
+  await writeFile(join(dir, '.github', 'actions', 'prep', 'action.yml'), `name: Prep
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        mkdir -p generated_deps
+        echo "DEP_READY" > generated_deps/ok.txt
+`);
+  await writeFile(join(dir, 'app.txt'), 'v1\n');
+  await writeFile(join(dir, '.gitignore'), 'generated_deps/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'deferred-local.yml');
+  await writeFile(wf, `name: Deferred Local Composite
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: $/.github/actions/prep
+      - shell: bash
+        run: test "$(cat generated_deps/ok.txt)" = "DEP_READY" && cat app.txt
+  b:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo sibling
+`);
+  // Cold parallel run populates cache
+  const r1 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  // Warm run (no edits): both steps in job a hit cache
+  const r2 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const ja2 = JSON.parse(r2.stdout).workflows[0].jobs.find(j => j.id === 'a');
+  assert.equal(ja2.steps[0].cached, true);
+  assert.equal(ja2.steps[1].cached, true);
+
+  // Edit app.txt -> job a step 1 misses, isolated workspace materializes, AND deferred local composite MUST replay!
+  await writeFile(join(dir, 'app.txt'), 'v2\n');
+  const r3 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  const ja3 = JSON.parse(r3.stdout).workflows[0].jobs.find(j => j.id === 'a');
+  assert.equal(ja3.status, 'success');
+});
+
+test('31. Lockfile npm ci cache supports non---ignore-scripts flags (e.g. --no-audit --no-fund)', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const depSrc = await mkWork(t);
+  await writeFile(join(depSrc, 'package.json'), JSON.stringify({ name: 'mini-dep', version: '1.0.0', main: 'index.js' }));
+  await writeFile(join(depSrc, 'index.js'), 'module.exports = "mini-ok";\n');
+  await execFileAsync('npm', ['pack', '--pack-destination', dir], { cwd: depSrc });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'app',
+    version: '1.0.0',
+    dependencies: { 'mini-dep': 'file:mini-dep-1.0.0.tgz' },
+  }));
+  await execFileAsync('npm', ['install', '--package-lock-only', '--ignore-scripts'], { cwd: dir });
+  await writeFile(join(dir, 'index.js'), 'console.log(require("mini-dep") + ":1");\n');
+  await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'npm-flags.yml');
+  await writeFile(wf, `name: NPM Flags Cache
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: npm ci --no-audit --no-fund
+      - shell: bash
+        run: node index.js
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal(JSON.parse(r1.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  await writeFile(join(dir, 'index.js'), 'console.log(require("mini-dep") + ":2");\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.steps[0].cached, true);
+  assert.equal(j2.steps[1].cached, false);
 });

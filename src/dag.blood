@@ -1,0 +1,815 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 Workflow Model, Matrix Expander, DAG Validator & CLI Commands
+// Owns:
+//   - Workflow / Job / Step loading from YamlDoc
+//   - Cartesian matrix expansion + exclude + include (capped at 256 combos)
+//   - DAG needs validation + 3-color iterative DFS cycle detection
+//   - Workflow discovery (.github/workflows + -C workdir resolution)
+//   - Pure-Blood CLI commands: validate, list, graph, cache, bench
+// ============================================================================
+
+pub struct Step {
+    pub id: str
+    pub name: str
+    pub uses: str
+    pub run: str
+    pub shell: str
+    pub working_dir: str
+    pub if_cond: str
+    pub with: KvMap
+    pub env: KvMap
+    pub continue_on_error: bool
+    pub timeout_minutes: i64
+    pub line: i64
+}
+
+pub struct Job {
+    pub id: str
+    pub instance_id: str
+    pub name: str
+    pub runs_on: str
+    pub if_cond: str
+    pub defaults_shell: str
+    pub defaults_workdir: str
+    pub needs: Vec<str>
+    pub env: KvMap
+    pub outputs_expr: KvMap
+    pub matrix_vals: KvMap
+    pub steps: Vec<Step>
+    pub timeout_minutes: i64
+    pub continue_on_error: bool
+    pub fail_fast: bool
+    pub max_parallel: i64
+    pub line: i64
+}
+
+pub struct Workflow {
+    pub path: str
+    pub name: str
+    pub events: Vec<str>
+    pub env: KvMap
+    pub defaults_shell: str
+    pub defaults_workdir: str
+    pub jobs: Vec<Job>
+}
+
+pub struct WorkflowError {
+    pub message: str
+}
+
+pub fn platform_tag() -> str {
+    let t = std.os.target()
+    if t is .Windows { "win-x64" }
+    else if t is .MacOs { "macos-arm64" }
+    else { "linux-x64" }
+}
+
+pub fn is_windows_target() -> bool {
+    std.os.target() is .Windows
+}
+
+pub fn path_is_abs(p: str) -> bool {
+    if p.is_empty() { return false }
+    if p.byte(0u64) == 47u8 { return true }
+    if is_windows_target() {
+        if p.byte(0u64) == 92u8 { return true }
+        if p.len() >= 2u64 && p.byte(1u64) == 58u8 { return true }
+    }
+    false
+}
+
+pub fn fmt_f64_1(v: f64) -> str {
+    let scaled = (v * 10.0 + 0.5).to_i64()
+    let whole = scaled / 10
+    let frac = scaled - whole * 10
+    let abs_f = if frac < 0 { -frac } else { frac }
+    "${whole}.${abs_f}"
+}
+
+pub fn fmt_f64_2(v: f64) -> str {
+    let scaled = (v * 100.0 + 0.5).to_i64()
+    let whole = scaled / 100
+    let frac = scaled - whole * 100
+    let abs_f = if frac < 0 { -frac } else { frac }
+    if abs_f < 10 { "${whole}.0${abs_f}" } else { "${whole}.${abs_f}" }
+}
+
+priv fn copy_yaml_map_to_kv(doc: YamlDoc, map_opt: Option<u64>, mut dst: KvMap) {
+    let .Some(mid) = map_opt else { return }
+    if doc.nodes[mid].kind != .Map { return }
+    let n = doc.nodes[mid].keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let vid = doc.nodes[mid].vals[i]
+        let k = doc.nodes[mid].keys[i]
+        let vkind = doc.nodes[vid].kind
+        if vkind == .Null {
+            i += 1u64
+            continue
+        }
+        if vkind == .Scalar {
+            kv_set(mut dst, k, doc.nodes[vid].scalar)
+        } else {
+            kv_set(mut dst, k, yaml_to_json(doc, vid))
+        }
+        i += 1u64
+    }
+}
+
+priv fn ynode_scalar_str(doc: YamlDoc, opt_id: Option<u64>) -> str {
+    let .Some(id) = opt_id else { return "" }
+    let k = doc.nodes[id].kind
+    if k == .Null { return "" }
+    if k == .Scalar { return doc.nodes[id].scalar.clone() }
+    yaml_to_json(doc, id)
+}
+
+priv fn yaml_bool(doc: YamlDoc, map_id: u64, key: str, def: bool) -> bool {
+    let .Some(vid) = yaml_get(doc, map_id, key) else { return def }
+    if doc.nodes[vid].kind != .Scalar { return def }
+    let s = doc.nodes[vid].scalar
+    if std.text.eq_ignore_ascii_case(s, "true") { return true }
+    if std.text.eq_ignore_ascii_case(s, "false") { return false }
+    def
+}
+
+priv fn yaml_int(doc: YamlDoc, map_id: u64, key: str, def: i64) -> i64 {
+    let .Some(vid) = yaml_get(doc, map_id, key) else { return def }
+    if doc.nodes[vid].kind != .Scalar { return def }
+    let parsed: Option<i64> = try std.num.parse_i64(doc.nodes[vid].scalar.trim())
+    if parsed is .Some(v) { return v }
+    def
+}
+
+const MAX_MATRIX_COMBOS: u64 = 256u64
+
+pub fn expand_matrix(doc: YamlDoc, mat_opt: Option<u64>) -> Vec<KvMap> {
+    let combos: Vec<KvMap> = []
+    combos.push(kv_new())
+    let .Some(mat_id) = mat_opt else { return combos }
+    if doc.nodes[mat_id].kind != .Map { return combos }
+
+    // Cartesian product of all non-include/exclude sequence keys
+    let kn = doc.nodes[mat_id].keys.len()
+    let i: u64 = 0u64
+    while i < kn {
+        let key = doc.nodes[mat_id].keys[i]
+        let vid = doc.nodes[mat_id].vals[i]
+        if key == "include" || key == "exclude" {
+            i += 1u64
+            continue
+        }
+        if doc.nodes[vid].kind != .Seq || doc.nodes[vid].vals.is_empty() {
+            i += 1u64
+            continue
+        }
+        let next: Vec<KvMap> = []
+        let ci: u64 = 0u64
+        while ci < combos.len() {
+            let vi: u64 = 0u64
+            while vi < doc.nodes[vid].vals.len() {
+                if next.len() >= MAX_MATRIX_COMBOS { break }
+                let m = kv_clone(combos[ci])
+                let sv = ynode_scalar_str(doc, .Some(doc.nodes[vid].vals[vi]))
+                kv_set(mut m, key, sv)
+                next.push(m)
+                vi += 1u64
+            }
+            ci += 1u64
+        }
+        combos = next
+        i += 1u64
+    }
+
+    // Apply exclude
+    if yaml_get(doc, mat_id, "exclude") is .Some(excl_id) {
+        if doc.nodes[excl_id].kind == .Seq {
+            let kept: Vec<KvMap> = []
+            let ci: u64 = 0u64
+            while ci < combos.len() {
+                let drop: bool = false
+                let ei: u64 = 0u64
+                while ei < doc.nodes[excl_id].vals.len() && !drop {
+                    let em = doc.nodes[excl_id].vals[ei]
+                    if doc.nodes[em].kind == .Map && !doc.nodes[em].keys.is_empty() {
+                        let matched: bool = true
+                        let ki: u64 = 0u64
+                        while ki < doc.nodes[em].keys.len() {
+                            let ek = doc.nodes[em].keys[ki]
+                            let ev = ynode_scalar_str(doc, .Some(doc.nodes[em].vals[ki]))
+                            let cv = kv_get(combos[ci], ek)
+                            if cv is .Some(cv_s) {
+                                if cv_s != ev { matched = false; break }
+                            } else {
+                                matched = false
+                                break
+                            }
+                            ki += 1u64
+                        }
+                        if matched { drop = true }
+                    }
+                    ei += 1u64
+                }
+                if !drop { kept.push(kv_clone(combos[ci])) }
+                ci += 1u64
+            }
+            combos = kept
+        }
+    }
+
+    // Apply include
+    if yaml_get(doc, mat_id, "include") is .Some(incl_id) {
+        if doc.nodes[incl_id].kind == .Seq {
+            let ei: u64 = 0u64
+            while ei < doc.nodes[incl_id].vals.len() {
+                let im = doc.nodes[incl_id].vals[ei]
+                if doc.nodes[im].kind == .Map {
+                    let augmented_any: bool = false
+                    let ci: u64 = 0u64
+                    while ci < combos.len() {
+                        if !combos[ci].items.is_empty() {
+                            let matched: bool = true
+                            let ki: u64 = 0u64
+                            while ki < doc.nodes[im].keys.len() {
+                                let ik = doc.nodes[im].keys[ki]
+                                if kv_get(combos[ci], ik) is .Some(existing) {
+                                    let iv = ynode_scalar_str(doc, .Some(doc.nodes[im].vals[ki]))
+                                    if existing != iv { matched = false; break }
+                                }
+                                ki += 1u64
+                            }
+                            if matched {
+                                copy_yaml_map_to_kv(doc, .Some(im), mut combos[ci])
+                                augmented_any = true
+                            }
+                        }
+                        ci += 1u64
+                    }
+                    if !augmented_any {
+                        if combos.len() == 1u64 && combos[0u64].items.is_empty() {
+                            copy_yaml_map_to_kv(doc, .Some(im), mut combos[0u64])
+                        } else if combos.len() < MAX_MATRIX_COMBOS {
+                            let m = kv_new()
+                            copy_yaml_map_to_kv(doc, .Some(im), mut m)
+                            combos.push(m)
+                        }
+                    }
+                }
+                ei += 1u64
+            }
+        }
+    }
+
+    combos
+}
+
+priv fn parse_steps_from_yaml(doc: YamlDoc, steps_opt: Option<u64>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let .Some(sid) = steps_opt else { return out }
+    if doc.nodes[sid].kind != .Seq { return out }
+    let i: u64 = 0u64
+    while i < doc.nodes[sid].vals.len() {
+        let sn = doc.nodes[sid].vals[i]
+        if doc.nodes[sn].kind != .Map {
+            out.push(Step {
+                id: "", name: "", uses: "", run: "", shell: "", working_dir: "", if_cond: "",
+                with: kv_new(), env: kv_new(), continue_on_error: false, timeout_minutes: 0, line: doc.nodes[sn].line,
+            })
+            i += 1u64
+            continue
+        }
+        let with_m = kv_new()
+        let env_m = kv_new()
+        copy_yaml_map_to_kv(doc, yaml_get(doc, sn, "with"), mut with_m)
+        copy_yaml_map_to_kv(doc, yaml_get(doc, sn, "env"), mut env_m)
+        out.push(Step {
+            id: yaml_str(doc, sn, "id", ""),
+            name: yaml_str(doc, sn, "name", ""),
+            uses: yaml_str(doc, sn, "uses", ""),
+            run: yaml_str(doc, sn, "run", ""),
+            shell: yaml_str(doc, sn, "shell", ""),
+            working_dir: yaml_str(doc, sn, "working-directory", ""),
+            if_cond: yaml_str(doc, sn, "if", ""),
+            with: with_m,
+            env: env_m,
+            continue_on_error: yaml_bool(doc, sn, "continue-on-error", false),
+            timeout_minutes: yaml_int(doc, sn, "timeout-minutes", 0),
+            line: doc.nodes[sn].line,
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowError } {
+    let doc = yaml_parse(raw) catch { YamlError { message } => fail WorkflowError { message: message } }
+    if doc.nodes[doc.root].kind != .Map {
+        fail WorkflowError { message: "workflow root must be a YAML mapping" }
+    }
+    let wf_name = yaml_str(doc, doc.root, "name", path)
+    let wf_env = kv_new()
+    copy_yaml_map_to_kv(doc, yaml_get(doc, doc.root, "env"), mut wf_env)
+
+    let def_shell: str = ""
+    let def_wd: str = ""
+    if yaml_get(doc, doc.root, "defaults") is .Some(def_id) {
+        if yaml_get(doc, def_id, "run") is .Some(dr_id) {
+            if doc.nodes[dr_id].kind == .Map {
+                def_shell = yaml_str(doc, dr_id, "shell", "")
+                def_wd = yaml_str(doc, dr_id, "working-directory", "")
+            }
+        }
+    }
+
+    let events: Vec<str> = []
+    if yaml_get(doc, doc.root, "on") is .Some(on_id) {
+        let okind = doc.nodes[on_id].kind
+        if okind == .Scalar {
+            events.push(doc.nodes[on_id].scalar.clone())
+        } else if okind == .Seq {
+            let ei: u64 = 0u64
+            while ei < doc.nodes[on_id].vals.len() {
+                let vid = doc.nodes[on_id].vals[ei]
+                if doc.nodes[vid].kind == .Scalar { events.push(doc.nodes[vid].scalar.clone()) }
+                ei += 1u64
+            }
+        } else if okind == .Map {
+            let ei: u64 = 0u64
+            while ei < doc.nodes[on_id].keys.len() {
+                events.push(doc.nodes[on_id].keys[ei].clone())
+                ei += 1u64
+            }
+        }
+    }
+
+    let .Some(jobs_id) = yaml_get(doc, doc.root, "jobs") else {
+        fail WorkflowError { message: "workflow has no 'jobs' mapping" }
+    }
+    if doc.nodes[jobs_id].kind != .Map || doc.nodes[jobs_id].keys.is_empty() {
+        fail WorkflowError { message: "workflow has no 'jobs' mapping" }
+    }
+
+    let jobs: Vec<Job> = []
+    let ji: u64 = 0u64
+    while ji < doc.nodes[jobs_id].keys.len() {
+        let jid = doc.nodes[jobs_id].keys[ji]
+        let jn = doc.nodes[jobs_id].vals[ji]
+        if doc.nodes[jn].kind != .Map { ji += 1u64; continue }
+
+        let strat = yaml_get(doc, jn, "strategy")
+        let mat: Option<u64> = if strat is .Some(st_id) { yaml_get(doc, st_id, "matrix") } else { .None }
+        let fail_fast = if strat is .Some(st_id) { yaml_bool(doc, st_id, "fail-fast", true) } else { true }
+        let max_par = if strat is .Some(st_id) { yaml_int(doc, st_id, "max-parallel", 0) } else { 0 }
+
+        let combos = expand_matrix(doc, mat)
+        let ci: u64 = 0u64
+        while ci < combos.len() {
+            let inst_id: str = if !combos[ci].items.is_empty() {
+                let b = std.bytes.Bytes.new()
+                b.push_str(jid)
+                b.push_byte(91u8)
+                let k: u64 = 0u64
+                while k < combos[ci].items.len() {
+                    if k > 0u64 { b.push_byte(44u8) }
+                    b.push_str(combos[ci].items[k].val)
+                    k += 1u64
+                }
+                b.push_byte(93u8)
+                b.to_str() ?? jid.clone()
+            } else {
+                jid.clone()
+            }
+
+            let jname = yaml_str(doc, jn, "name", inst_id)
+            let runs_on = ynode_scalar_str(doc, yaml_get(doc, jn, "runs-on"))
+            let if_cond = yaml_str(doc, jn, "if", "")
+            let timeout_m = yaml_int(doc, jn, "timeout-minutes", 0)
+            let cont_err = yaml_bool(doc, jn, "continue-on-error", false)
+
+            let j_shell: str = ""
+            let j_wd: str = ""
+            if yaml_get(doc, jn, "defaults") is .Some(jd_id) {
+                if yaml_get(doc, jd_id, "run") is .Some(jdr_id) {
+                    if doc.nodes[jdr_id].kind == .Map {
+                        j_shell = yaml_str(doc, jdr_id, "shell", "")
+                        j_wd = yaml_str(doc, jdr_id, "working-directory", "")
+                    }
+                }
+            }
+
+            let needs: Vec<str> = []
+            if yaml_get(doc, jn, "needs") is .Some(nid) {
+                if doc.nodes[nid].kind == .Scalar {
+                    needs.push(doc.nodes[nid].scalar.clone())
+                } else if doc.nodes[nid].kind == .Seq {
+                    let ni: u64 = 0u64
+                    while ni < doc.nodes[nid].vals.len() {
+                        let nv = doc.nodes[nid].vals[ni]
+                        if doc.nodes[nv].kind == .Scalar { needs.push(doc.nodes[nv].scalar.clone()) }
+                        ni += 1u64
+                    }
+                }
+            }
+
+            let jenv = kv_new()
+            copy_yaml_map_to_kv(doc, yaml_get(doc, jn, "env"), mut jenv)
+            let jouts = kv_new()
+            copy_yaml_map_to_kv(doc, yaml_get(doc, jn, "outputs"), mut jouts)
+            let steps = parse_steps_from_yaml(doc, yaml_get(doc, jn, "steps"))
+
+            jobs.push(Job {
+                id: jid.clone(),
+                instance_id: inst_id,
+                name: jname,
+                runs_on: runs_on,
+                if_cond: if_cond,
+                defaults_shell: j_shell,
+                defaults_workdir: j_wd,
+                needs: needs,
+                env: jenv,
+                outputs_expr: jouts,
+                matrix_vals: kv_clone(combos[ci]),
+                steps: steps,
+                timeout_minutes: timeout_m,
+                continue_on_error: cont_err,
+                fail_fast: fail_fast,
+                max_parallel: max_par,
+                line: doc.nodes[jn].line,
+            })
+            ci += 1u64
+        }
+        ji += 1u64
+    }
+
+    Workflow {
+        path: path.clone(),
+        name: wf_name,
+        events: events,
+        env: wf_env,
+        defaults_shell: def_shell,
+        defaults_workdir: def_wd,
+        jobs: jobs,
+    }
+}
+
+pub fn workflow_load(path: str) -> Workflow needs { std.sys.Fs } fails { WorkflowError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => fail WorkflowError { message: "cannot read workflow file: ${path}" }
+    }
+    workflow_parse_text(path, raw)?
+}
+
+pub fn dag_validate(wf: Workflow) fails { WorkflowError } {
+    let n = wf.jobs.len()
+    // 1. Check all `needs` targets exist
+    let i: u64 = 0u64
+    while i < n {
+        let ni: u64 = 0u64
+        while ni < wf.jobs[i].needs.len() {
+            let dep = wf.jobs[i].needs[ni]
+            let found: bool = false
+            let j: u64 = 0u64
+            while j < n {
+                if wf.jobs[j].id == dep { found = true; break }
+                j += 1u64
+            }
+            if !found {
+                fail WorkflowError { message: "job '${wf.jobs[i].id}' needs unknown job '${dep}'" }
+            }
+            ni += 1u64
+        }
+        i += 1u64
+    }
+
+    // 2. 3-color iterative DFS cycle detection (0=unvisited, 1=visiting, 2=done)
+    let color = Vec.filled(n, 0i64)
+    let start: u64 = 0u64
+    while start < n {
+        if color[start] != 0 { start += 1u64; continue }
+        let stk: Vec<u64> = []
+        let edge: Vec<u64> = []
+        stk.push(start)
+        edge.push(0u64)
+        color[start] = 1
+        while !stk.is_empty() {
+            let top = stk.len() - 1u64
+            let u = stk[top]
+            let ei = edge[top]
+            if ei < wf.jobs[u].needs.len() {
+                edge[top] = ei + 1u64
+                let dep = wf.jobs[u].needs[ei]
+                let v: u64 = 0u64
+                while v < n {
+                    if wf.jobs[v].id == dep {
+                        if color[v] == 1 {
+                            fail WorkflowError { message: "cycle detected in job dependencies involving '${wf.jobs[u].id}' -> '${dep}'" }
+                        }
+                        if color[v] == 0 {
+                            color[v] = 1
+                            stk.push(v)
+                            edge.push(0u64)
+                        }
+                    }
+                    v += 1u64
+                }
+            } else {
+                color[u] = 2
+                let _ = stk.pop() catch { _ => 0u64 }
+                let _ = edge.pop() catch { _ => 0u64 }
+            }
+        }
+        start += 1u64
+    }
+}
+
+pub fn discover_workflows(workflow_path: str, repo_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let target: str = if !workflow_path.is_empty() {
+        if !repo_root.is_empty() && !path_is_abs(workflow_path) {
+            let joined = std.path.join(repo_root, workflow_path)
+            let ex = std.sys.Fs.exists(joined) catch { _ => false }
+            if ex { joined } else { workflow_path.clone() }
+        } else {
+            workflow_path.clone()
+        }
+    } else {
+        std.path.join(std.path.join(repo_root, ".github"), "workflows")
+    }
+
+    let st = try std.sys.Fs.stat(target)
+    if st is .Ok(meta) {
+        if meta.kind == .File {
+            out.push(target)
+            return out
+        }
+        if meta.kind == .Dir {
+            let entries = std.sys.Fs.list(target) catch { _ => return out }
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let name = entries[i].name
+                let low = std.text.ascii_lower_str(name)
+                if (low.ends_with(".yml") && name.len() > 4u64) || (low.ends_with(".yaml") && name.len() > 5u64) {
+                    out.push(std.path.join(target, name))
+                }
+                i += 1u64
+            }
+            out.sort()
+        }
+    }
+    out
+}
+
+pub fn select_job_with_deps(wf: Workflow, job_filter: str) -> Vec<bool> {
+    let n = wf.jobs.len()
+    if job_filter.is_empty() {
+        return Vec.filled(n, true)
+    }
+    let sel = Vec.filled(n, false)
+    let i: u64 = 0u64
+    while i < n {
+        if wf.jobs[i].id == job_filter || wf.jobs[i].instance_id == job_filter {
+            sel[i] = true
+        }
+        i += 1u64
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        let a: u64 = 0u64
+        while a < n {
+            if sel[a] {
+                let ni: u64 = 0u64
+                while ni < wf.jobs[a].needs.len() {
+                    let dep = wf.jobs[a].needs[ni]
+                    let b: u64 = 0u64
+                    while b < n {
+                        if !sel[b] && wf.jobs[b].id == dep {
+                            sel[b] = true
+                            changed = true
+                        }
+                        b += 1u64
+                    }
+                    ni += 1u64
+                }
+            }
+            a += 1u64
+        }
+    }
+    sel
+}
+
+priv fn write_stdout_str(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(b.view_of()) catch { _ => () }
+}
+
+priv fn write_stderr_str(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn cmd_validate(workflow_path: str, repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let wfs = discover_workflows(workflow_path, repo_root)
+    if wfs.is_empty() {
+        write_stderr_str("bloodrun validate: no workflow files found")
+        return 2u8
+    }
+    let rc: u8 = 0u8
+    let wi: u64 = 0u64
+    while wi < wfs.len() {
+        let wp = wfs[wi]
+        let wf = workflow_load(wp) catch {
+            WorkflowError { message } => {
+                write_stderr_str("INVALID ${wp}: ${message}")
+                rc = 1u8
+                wi += 1u64
+                continue
+            }
+        }
+        let vres = try dag_validate(wf)
+        if vres is .Err(WorkflowError { message }) {
+            write_stderr_str("INVALID ${wp}: ${message}")
+            rc = 1u8
+        } else {
+            write_stdout_str("VALID ${wp} (${wf.jobs.len()} jobs)\n")
+        }
+        wi += 1u64
+    }
+    rc
+}
+
+pub fn cmd_list(workflow_path: str, repo_root: str, json_out: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let wfs = discover_workflows(workflow_path, repo_root)
+    if wfs.is_empty() {
+        write_stderr_str("bloodrun: no workflow files found")
+        return 2u8
+    }
+    let js = std.bytes.Bytes.new()
+    if json_out { js.push_str("{\"workflows\":[") }
+    let rc: u8 = 0u8
+    let first_w: bool = true
+    let wi: u64 = 0u64
+    while wi < wfs.len() {
+        let wp = wfs[wi]
+        let wf = workflow_load(wp) catch {
+            WorkflowError { message } => {
+                write_stderr_str("bloodrun: ${message}")
+                rc = 1u8
+                wi += 1u64
+                continue
+            }
+        }
+        if json_out {
+            if !first_w { js.push_byte(44u8) }
+            first_w = false
+            js.push_str("{\"name\":")
+            js.push_str(std.json.encode<str>(wf.name))
+            js.push_str(",\"path\":")
+            js.push_str(std.json.encode<str>(wf.path))
+            js.push_str(",\"jobs\":[")
+            let ji: u64 = 0u64
+            while ji < wf.jobs.len() {
+                if ji > 0u64 { js.push_byte(44u8) }
+                js.push_str("{\"id\":")
+                js.push_str(std.json.encode<str>(wf.jobs[ji].instance_id))
+                js.push_str(",\"name\":")
+                js.push_str(std.json.encode<str>(wf.jobs[ji].name))
+                js.push_str(",\"steps\":${wf.jobs[ji].steps.len()},\"needs\":[")
+                let ni: u64 = 0u64
+                while ni < wf.jobs[ji].needs.len() {
+                    if ni > 0u64 { js.push_byte(44u8) }
+                    js.push_str(std.json.encode<str>(wf.jobs[ji].needs[ni]))
+                    ni += 1u64
+                }
+                js.push_str("]}")
+                ji += 1u64
+            }
+            js.push_str("]}")
+        } else {
+            write_stdout_str("Workflow: ${wf.name} (${wf.path})\n")
+            let ji: u64 = 0u64
+            while ji < wf.jobs.len() {
+                let line = std.bytes.Bytes.new()
+                line.push_str("  - ${wf.jobs[ji].instance_id}  steps=${wf.jobs[ji].steps.len()}")
+                if !wf.jobs[ji].needs.is_empty() {
+                    line.push_str(" needs=[")
+                    let ni: u64 = 0u64
+                    while ni < wf.jobs[ji].needs.len() {
+                        if ni > 0u64 { line.push_byte(44u8) }
+                        line.push_str(wf.jobs[ji].needs[ni])
+                        ni += 1u64
+                    }
+                    line.push_byte(93u8)
+                }
+                line.push_byte(10u8)
+                write_stdout_str(line.to_str() ?? "")
+                ji += 1u64
+            }
+        }
+        wi += 1u64
+    }
+    if json_out {
+        js.push_str("]}\n")
+        write_stdout_str(js.to_str() ?? "")
+    }
+    rc
+}
+
+pub fn cmd_graph(workflow_path: str, repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let wfs = discover_workflows(workflow_path, repo_root)
+    if wfs.is_empty() {
+        write_stderr_str("bloodrun graph: no workflow files found")
+        return 2u8
+    }
+    let wi: u64 = 0u64
+    while wi < wfs.len() {
+        let wp = wfs[wi]
+        let wf = workflow_load(wp) catch {
+            WorkflowError { message } => {
+                write_stderr_str("bloodrun graph: ${message}")
+                wi += 1u64
+                continue
+            }
+        }
+        write_stdout_str("flowchart LR\n")
+        let ji: u64 = 0u64
+        while ji < wf.jobs.len() {
+            write_stdout_str("  ${wf.jobs[ji].id}[\"${wf.jobs[ji].name}\"]\n")
+            let ni: u64 = 0u64
+            while ni < wf.jobs[ji].needs.len() {
+                write_stdout_str("  ${wf.jobs[ji].needs[ni]} --> ${wf.jobs[ji].id}\n")
+                ni += 1u64
+            }
+            ji += 1u64
+        }
+        wi += 1u64
+    }
+    0u8
+}
+
+pub fn cmd_cache(action: str, cache_dir_arg: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cdir = if !cache_dir_arg.is_empty() { cache_dir_arg.clone() } else { default_cache_dir() }
+    if action == "clear" {
+        if cache_clear(cdir) {
+            write_stdout_str("Cleared cache: ${cdir}\n")
+            return 0u8
+        }
+        write_stderr_str("Failed to clear cache: ${cdir}")
+        return 1u8
+    }
+    let st = cache_stats(cdir)
+    let kib = fmt_f64_2(st.bytes.to_f64() / 1024.0)
+    write_stdout_str("Cache dir: ${cdir}\nEntries:   ${st.entries}\nSize:      ${kib} KiB (${st.bytes} bytes)\n")
+    0u8
+}
+
+pub fn cmd_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sample_yaml = "name: CI\non: [push, pull_request]\nenv:\n  NODE_ENV: test\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo lint\n  build:\n    needs: lint\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        node: [20, 22]\n        os: [linux, windows]\n    steps:\n      - uses: actions/checkout@v4\n      - name: Build\n        if: $${{ matrix.os == 'linux' && startsWith(env.NODE_ENV, 'te') }}\n        run: echo build\n"
+
+    let iters: u64 = 2000u64
+    let t0 = std.perf.now_ns()
+    let i: u64 = 0u64
+    while i < iters {
+        let _ = try yaml_parse(sample_yaml)
+        i += 1u64
+    }
+    let yaml_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+
+    let ctx = expr_ctx_new()
+    kv_set(mut ctx.matrix, "os", "linux")
+    kv_set(mut ctx.env, "NODE_ENV", "test")
+    let expr_iters: u64 = 10000u64
+    let t1 = std.perf.now_ns()
+    let j: u64 = 0u64
+    while j < expr_iters {
+        let _ = try expr_eval("matrix.os == 'linux' && startsWith(env.NODE_ENV, 'te') && contains('bloodrun', 'blood')", ctx)
+        j += 1u64
+    }
+    let expr_ms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
+
+    let yaml_us = fmt_f64_2(yaml_ms * 1000.0 / iters.to_f64())
+    let expr_us = fmt_f64_2(expr_ms * 1000.0 / expr_iters.to_f64())
+    write_stdout_str("bloodrun ${APP_VERSION} micro-benchmark (Pure Blood 0.0.28):\n")
+    write_stdout_str("  YAML workflow parse (${iters}x):  ${fmt_f64_2(yaml_ms)} ms (${yaml_us} us/op)\n")
+    write_stdout_str("  Expression eval (${expr_iters}x):     ${fmt_f64_2(expr_ms)} ms (${expr_us} us/op)\n")
+    0u8
+}
+
+test "dag_validate catches cycles and unknown needs targets" {
+    let wf_cycle = workflow_parse_text("cycle.yml", "name: Cycle\non: push\njobs:\n  a:\n    needs: b\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo a\n  b:\n    needs: a\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo b\n") catch { WorkflowError { .. } => { assert false; return } }
+    let r1 = try dag_validate(wf_cycle)
+    assert r1.is_err()
+
+    let wf_ghost = workflow_parse_text("ghost.yml", "name: Ghost\non: push\njobs:\n  a:\n    needs: ghost\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo a\n") catch { WorkflowError { .. } => { assert false; return } }
+    let r2 = try dag_validate(wf_ghost)
+    assert r2.is_err()
+}
+
+test "workflow_parse_text expands matrix Cartesian + exclude + include" {
+    let src = "name: M\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        os: [linux, windows]\n        ver: [20, 22]\n        exclude:\n          - os: windows\n            ver: 20\n        include:\n          - os: linux\n            ver: 22\n            extra: fast\n          - os: macos\n            ver: 24\n            extra: arm64\n    steps:\n      - run: echo ok\n"
+    let wf = workflow_parse_text("m.yml", src) catch { WorkflowError { .. } => { assert false; return } }
+    assert wf.jobs.len() == 4u64
+    let r = try dag_validate(wf)
+    assert r.is_ok()
+}

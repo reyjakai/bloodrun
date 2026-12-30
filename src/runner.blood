@@ -1,0 +1,1678 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 Parallel DAG Workflow Runner
+// Replaces the entire 3,606-line c/br_engine.c!
+// Features:
+//   - Critical-Path-First (LPT) parallel DAG scheduler on std.tasks.PoolTasks
+//   - Deterministic per-(repo, job) flock-isolated workspaces + lazy materialization
+//   - Deferred npm ci, build-artifact & local-composite replay (`./` and `$/`)
+//   - Tier 3 subtree-scoped SHA-256 caching + build artifact capture & restore
+//   - Tier 4/5 incremental tsc + per-file/sub-file node --test sharding
+//   - Tier 5 speculative intra-job disjoint build + tsc overlap via `fork`!
+//   - All 5 complex-repo fixes (first-writer-wins cache, relaxed npm ci cache,
+//     ephemeral .coverage/site/ filter, deferred local composite replay,
+//     non-cached docker compose up)
+// ============================================================================
+
+pub struct RunOpts {
+    pub workflow_path: str
+    pub repo_root: str
+    pub event: str
+    pub job_filter: str
+    pub cache_dir: str
+    pub workers: i64
+    pub shard_tests: i64
+    pub no_subshard: bool
+    pub use_cache: bool
+    pub smart_cache: bool
+    pub sandbox: bool
+    pub dry_run: bool
+    pub json_out: bool
+    pub quiet: bool
+    pub native_actions: bool
+    pub allow_unsupported: bool
+    pub isolate_jobs: bool
+    pub secrets: KvMap
+    pub vars: KvMap
+    pub inputs: KvMap
+}
+
+@derive(std.Eq, Copy)
+pub enum JobState {
+    Pending
+    Running
+    Success
+    Failure
+    Skipped
+}
+
+pub struct StepReport {
+    pub name: str
+    pub outcome: str
+    pub ms: f64
+    pub cached: bool
+    pub native_action: bool
+}
+
+pub struct JobRunResult {
+    pub state: JobState
+    pub ms: f64
+    pub outputs: KvMap
+    pub steps: Vec<StepReport>
+    pub error: str
+}
+
+priv struct SnapFile {
+    pub rel: str
+    pub size: u64
+    pub mtime_ns: i64
+    pub mode: u32
+}
+
+priv struct DeferredNpm {
+    pub pkg_rel: str
+    pub key: str
+}
+
+priv struct DeferredArt {
+    pub wd_rel: str
+    pub rel_path: str
+    pub sha256: str
+    pub mode: u32
+}
+
+priv struct SchedState {
+    pub states: Vec<JobState>
+    pub results: Vec<JobRunResult>
+    pub remaining: u64
+    pub abort_all: bool
+}
+
+priv fn job_result_empty() -> JobRunResult {
+    JobRunResult { state: .Pending, ms: 0.0, outputs: kv_new(), steps: [], error: "" }
+}
+
+priv fn str_contains_ci(hay: str, ned: str) -> bool {
+    if ned.is_empty() { return false }
+    std.text.ascii_lower_str(hay).contains(std.text.ascii_lower_str(ned))
+}
+
+priv fn dir_snap_rec(root: str, rel: str, mut out: Vec<SnapFile>, depth: i64) needs { std.sys.Fs } {
+    if depth > 24 || out.len() >= 16384u64 { return }
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    let i: u64 = 0u64
+    while i < entries.len() && out.len() < 16384u64 {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." || nm == ".git" || nm == "node_modules" || nm == ".bloodrun" {
+            i += 1u64
+            continue
+        }
+        let nrel = if rel.is_empty() { nm.clone() } else { "${rel}/${nm}" }
+        let child = std.path.join(dir, nm)
+        let st = std.sys.Fs.lstat(child) catch { _ => { i += 1u64; continue } }
+        if st.kind == .Dir {
+            dir_snap_rec(root, nrel, mut out, depth + 1)
+        } else if st.kind == .File {
+            let mode = (st.mode.to_u32()) & 0o777u32
+            out.push(SnapFile { rel: nrel, size: st.len, mtime_ns: st.modified.ns, mode: mode })
+        }
+        i += 1u64
+    }
+}
+
+priv fn take_dir_snap(root: str) -> Vec<SnapFile> needs { std.sys.Fs } {
+    let out: Vec<SnapFile> = []
+    dir_snap_rec(root, "", mut out, 0)
+    out.sort_by { a, b =>
+        if a.rel < b.rel { .Less } else if a.rel > b.rel { .Greater } else { .Equal }
+    }
+    out
+}
+
+priv fn capture_changed_artifacts(
+    root: str,
+    pre: [SnapFile],
+    cache_dir: str,
+) -> Option<Vec<CacheArtifact>> needs { std.sys.Fs, BrCore } {
+    let post = take_dir_snap(root)
+    let arts: Vec<CacheArtifact> = []
+    let pi: u64 = 0u64
+    let i: u64 = 0u64
+    while i < post.len() {
+        let pf = post[i]
+        while pi < pre.len() && pre[pi].rel < pf.rel { pi += 1u64 }
+        let changed: bool = true
+        if pi < pre.len() && pre[pi].rel == pf.rel {
+            let bf = pre[pi]
+            if bf.size == pf.size && bf.mtime_ns == pf.mtime_ns && bf.mode == pf.mode {
+                changed = false
+            }
+        }
+        if changed {
+            if pf.size > 67108864u64 || arts.len() >= 64u64 { return .None }
+            let .Some(full) = ffi_resolve_confined(root, pf.rel) else { return .None }
+            let .Some(sha) = cache_store_blob(cache_dir, full) else { return .None }
+            arts.push(CacheArtifact { path: pf.rel.clone(), sha256: sha, mode: pf.mode })
+        }
+        i += 1u64
+    }
+    .Some(arts)
+}
+
+priv fn deltas_contain_secret(masks: [str], env_d: KvMap, path_d: [str], outs: KvMap) -> bool {
+    let mi: u64 = 0u64
+    while mi < masks.len() {
+        let m = masks[mi]
+        if m.len() >= 3u64 {
+            let lines = m.lines()
+            let li: u64 = 0u64
+            while li < lines.len() {
+                let ln = lines[li].trim()
+                if ln.len() >= 3u64 {
+                    let i: u64 = 0u64
+                    while i < env_d.items.len() {
+                        if env_d.items[i].val.contains(ln) { return true }
+                        i += 1u64
+                    }
+                    let j: u64 = 0u64
+                    while j < path_d.len() {
+                        if path_d[j].contains(ln) { return true }
+                        j += 1u64
+                    }
+                    let k: u64 = 0u64
+                    while k < outs.items.len() {
+                        if outs.items[k].val.contains(ln) { return true }
+                        k += 1u64
+                    }
+                }
+                li += 1u64
+            }
+        }
+        mi += 1u64
+    }
+    false
+}
+
+priv fn safe_cache_store(
+    cache_dir: str,
+    key: str,
+    isolated_ws: str,
+    masks: [str],
+    out_env: KvMap,
+    path_delta: [str],
+    out_outputs: KvMap,
+    arts: [CacheArtifact],
+    log: str,
+) needs { std.sys.Fs, BrCore } {
+    if key.is_empty() { return }
+    if deltas_contain_ws(isolated_ws, out_env, path_delta, out_outputs) { return }
+    if deltas_contain_secret(masks, out_env, path_delta, out_outputs) { return }
+    let masked_log = mask_text_with(log, masks)
+    if cache_store(cache_dir, key, 0, out_env, path_delta, out_outputs, arts, masked_log) {
+        let _ = ffi_chmod(cache_step_path(cache_dir, key), 0o600u32)
+    }
+}
+
+priv fn deltas_contain_ws(ws: str, env_d: KvMap, path_d: [str], outs: KvMap) -> bool {
+    if ws.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < env_d.items.len() {
+        if env_d.items[i].val.contains(ws) { return true }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < path_d.len() {
+        if path_d[j].contains(ws) { return true }
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < outs.items.len() {
+        if outs.items[k].val.contains(ws) { return true }
+        k += 1u64
+    }
+    false
+}
+
+priv fn abs_paths_disjoint(ws_root: str, abs_a: str, abs_b: str) -> bool {
+    if ws_root.is_empty() || abs_a.is_empty() || abs_b.is_empty() { return false }
+    let na = normalize_slashes(abs_a)
+    let nb = normalize_slashes(abs_b)
+    let nr = normalize_slashes(ws_root)
+    while na.len() > 1u64 && na.ends_with("/") { na = str_own(na[0u64..na.len() - 1u64]) }
+    while nb.len() > 1u64 && nb.ends_with("/") { nb = str_own(nb[0u64..nb.len() - 1u64]) }
+    while nr.len() > 1u64 && nr.ends_with("/") { nr = str_own(nr[0u64..nr.len() - 1u64]) }
+    if na == nr || nb == nr || na == nb { return false }
+    if nb.starts_with("${na}/") || na.starts_with("${nb}/") { return false }
+    true
+}
+
+priv fn step_refs_steps_ctx(st: Step) -> bool {
+    if st.run.contains("steps.") || st.name.contains("steps.") || st.working_dir.contains("steps.") { return true }
+    let i: u64 = 0u64
+    while i < st.env.items.len() {
+        if st.env.items[i].val.contains("steps.") { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn load_job_priorities(cache_dir: str, repo_root: str, wf: Workflow) -> Vec<f64> needs { std.sys.Fs } {
+    let n = wf.jobs.len()
+    let priorities: Vec<f64> = Vec.filled(n, 1.0f64)
+    let base_ms: Vec<f64> = Vec.filled(n, 1.0f64)
+    let rhex = sha256_hex_str(repo_root)[0u64..12u64]
+    let tpath = std.path.join(cache_dir, "job-timings.json")
+    if file_exists(tpath) {
+        if (try std.sys.Fs.read(tpath)) is .Ok(raw) {
+            let c = std.json.Cursor.new(raw.view_of())
+            let i: u64 = 0u64
+            while i < n {
+                let k = "${rhex}::${wf.name}::${wf.jobs[i].instance_id}"
+                let v = c.f64_or(k, 1.0) catch { _ => 1.0 }
+                if v > 0.0 && v == v {
+                    priorities[i] = v
+                    base_ms[i] = v
+                }
+                i += 1u64
+            }
+        }
+    }
+    // Propagate critical path bottom-up through `needs:` edges
+    let iter: u64 = 0u64
+    while iter < n {
+        let changed: bool = false
+        let i: u64 = 0u64
+        while i < n {
+            let ni: u64 = 0u64
+            while ni < wf.jobs[i].needs.len() {
+                let dep = wf.jobs[i].needs[ni]
+                let j: u64 = 0u64
+                while j < n {
+                    if wf.jobs[j].id == dep {
+                        let cand = base_ms[j] + priorities[i]
+                        if cand > priorities[j] {
+                            priorities[j] = cand
+                            changed = true
+                        }
+                    }
+                    j += 1u64
+                }
+                ni += 1u64
+            }
+            i += 1u64
+        }
+        if !changed { break }
+        iter += 1u64
+    }
+    priorities
+}
+
+priv fn persist_job_timings(cache_dir: str, repo_root: str, wf: Workflow, selected: [bool], results: [JobRunResult]) needs { std.sys.Fs } {
+    let tpath = std.path.join(cache_dir, "job-timings.json")
+    let tmap = kv_new()
+    if file_exists(tpath) {
+        if (try std.sys.Fs.read(tpath)) is .Ok(raw) {
+            let c = std.json.Cursor.new(raw.view_of())
+            let cm = c
+            while true {
+                let rf = try cm.next_field()
+                let .Ok(opt_f) = rf else { break }
+                let .Some(f) = opt_f else { break }
+                let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
+                kb.push_bytes(f.key_raw)
+                let k = kb.to_str() ?? ""
+                let rv = try f.value.as_f64()
+                if rv is .Ok(v) { kv_set(mut tmap, k, fmt_f64_2(v)) }
+            }
+        }
+    }
+    let rhex = sha256_hex_str(repo_root)[0u64..12u64]
+    let any_upd: bool = false
+    let i: u64 = 0u64
+    while i < wf.jobs.len() {
+        if selected[i] && results[i].state == .Success {
+            let any_uncached: bool = false
+            let si: u64 = 0u64
+            while si < results[i].steps.len() {
+                if !results[i].steps[si].cached && !results[i].steps[si].native_action {
+                    any_uncached = true
+                    break
+                }
+                si += 1u64
+            }
+            if any_uncached && results[i].ms >= 10.0 {
+                let k = "${rhex}::${wf.name}::${wf.jobs[i].instance_id}"
+                kv_set(mut tmap, k, fmt_f64_2(results[i].ms))
+                any_upd = true
+            }
+        }
+        i += 1u64
+    }
+    if any_upd {
+        let _ = try std.sys.Fs.make_dir_all(cache_dir)
+        let sb = std.bytes.Bytes.new()
+        sb.push_byte(123u8)
+        let ki: u64 = 0u64
+        while ki < tmap.items.len() {
+            if ki > 0u64 { sb.push_byte(44u8) }
+            sb.push_str(std.json.encode<str>(tmap.items[ki].key))
+            sb.push_byte(58u8)
+            sb.push_str(tmap.items[ki].val)
+            ki += 1u64
+        }
+        sb.push_byte(125u8)
+        let _ = try std.sys.Fs.write_atomic(tpath, sb.view_of())
+    }
+}
+
+priv fn step_display_name(st: Step, idx: u64, ectx: ExprCtx) -> str needs { std.sys.Fs } {
+    if !st.name.is_empty() {
+        return expr_interpolate(st.name, ectx) catch { _ => st.name.clone() }
+    }
+    if !st.uses.is_empty() { return st.uses.clone() }
+    if !st.run.is_empty() {
+        let lines = st.run.lines()
+        let first = if !lines.is_empty() { lines[0u64] } else { st.run }
+        if first.len() > 48u64 {
+            let cut = first.floor_char_boundary(48u64)
+            return str_own(first[0u64..cut])
+        }
+        return first.clone()
+    }
+    "Step ${idx + 1u64}"
+}
+
+priv fn resolve_effective_shell(st: Step, job: Job, wf: Workflow) -> str {
+    let sh = if !st.shell.is_empty() { st.shell.clone() }
+        else if !job.defaults_shell.is_empty() { job.defaults_shell.clone() }
+        else { wf.defaults_shell.clone() }
+    if sh.is_empty() && is_windows_target() {
+        if (str_contains_ci(job.runs_on, "linux") || str_contains_ci(job.runs_on, "ubuntu") || str_contains_ci(job.runs_on, "macos")) && !str_contains_ci(job.runs_on, "windows") {
+            return "bash"
+        }
+    }
+    sh
+}
+
+priv fn build_step_env(
+    ectx: ExprCtx,
+    st: Step,
+    workspace: str,
+    wf_name: str,
+    job_id: str,
+    repo_hash: str,
+    event_name: str,
+) -> KvMap needs { std.sys.Fs } {
+    let env = kv_clone(ectx.env)
+    kv_set(mut env, "GITHUB_WORKSPACE", workspace)
+    kv_set(mut env, "GITHUB_WORKFLOW", wf_name)
+    kv_set(mut env, "GITHUB_JOB", job_id)
+    kv_set(mut env, "GITHUB_REF", "refs/heads/main")
+    kv_set(mut env, "GITHUB_SHA", repo_hash)
+    kv_set(mut env, "GITHUB_EVENT_NAME", event_name)
+    let k: u64 = 0u64
+    while k < st.env.items.len() {
+        let ev = expr_interpolate(st.env.items[k].val, ectx) catch { _ => st.env.items[k].val.clone() }
+        kv_set(mut env, st.env.items[k].key, ev)
+        k += 1u64
+    }
+    env
+}
+
+priv struct JobPostCache {
+    pub path: str
+    pub key: str
+}
+
+priv fn flush_deferred_materialize(
+    isolated_ws: str,
+    mut isolated_materialized: bool,
+    repo_root: str,
+    cache_dir: str,
+    artifact_dir: str,
+    sandbox: bool,
+    host_path: str,
+    wf_name: str,
+    repo_hash: str,
+    event_name: str,
+    job: Job,
+    mut ectx: ExprCtx,
+    mut extra_path: Vec<str>,
+    mut masks: Vec<str>,
+    mut deferred_npm: Vec<DeferredNpm>,
+    mut deferred_arts: Vec<DeferredArt>,
+    mut deferred_locals: Vec<u64>,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if isolated_ws.is_empty() || isolated_materialized { return }
+    let _ = ffi_rm_rf(isolated_ws)
+    let _ = ffi_copy_tree_workspace(repo_root, isolated_ws)
+    isolated_materialized = true
+    ectx.workspace = isolated_ws.clone()
+    kv_set(mut ectx.github, "workspace", isolated_ws)
+
+    let dn: u64 = 0u64
+    while dn < deferred_npm.len() {
+        if ffi_resolve_confined(isolated_ws, deferred_npm[dn].pkg_rel) is .Some(dst_pkg) {
+            let _ = npm_ci_restore_slot(cache_dir, deferred_npm[dn].key, dst_pkg)
+        }
+        dn += 1u64
+    }
+    deferred_npm.clear()
+
+    let da: u64 = 0u64
+    while da < deferred_arts.len() {
+        let base_wd: str = if !deferred_arts[da].wd_rel.is_empty() && deferred_arts[da].wd_rel != "." {
+            ffi_resolve_confined(isolated_ws, deferred_arts[da].wd_rel) ?? ""
+        } else {
+            isolated_ws.clone()
+        }
+        if !base_wd.is_empty() {
+            if ffi_resolve_confined(base_wd, deferred_arts[da].rel_path) is .Some(dst_art) {
+                let _ = ffi_cache_restore_blob(cache_dir, deferred_arts[da].sha256, dst_art, deferred_arts[da].mode)
+            }
+        }
+        da += 1u64
+    }
+    deferred_arts.clear()
+
+    let dl: u64 = 0u64
+    while dl < deferred_locals.len() {
+        let lst = job.steps[deferred_locals[dl]]
+        let lwith = kv_new()
+        let wk: u64 = 0u64
+        while wk < lst.with.items.len() {
+            let wv = expr_interpolate(lst.with.items[wk].val, ectx) catch { _ => lst.with.items[wk].val.clone() }
+            kv_set(mut lwith, lst.with.items[wk].key, wv)
+            wk += 1u64
+        }
+        let lenv = build_step_env(ectx, lst, isolated_ws, wf_name, job.id, repo_hash, event_name)
+        let lr = action_run_external(
+            lst.uses, lwith, lenv, ectx, extra_path.view_of(), masks.view_of(),
+            repo_root, isolated_ws, cache_dir, artifact_dir, 0, 0, sandbox, false, "", host_path, locks,
+        )
+        kv_copy(mut ectx.env, lr.out_env)
+        let pi: u64 = 0u64
+        while pi < lr.out_path.len() { vec_push_unique(mut extra_path, lr.out_path[pi]); pi += 1u64 }
+        let mi: u64 = 0u64
+        while mi < lr.out_masks.len() { masks.push(lr.out_masks[mi].clone()); mi += 1u64 }
+        dl += 1u64
+    }
+    deferred_locals.clear()
+}
+
+priv fn execute_single_job(
+    wf: Workflow,
+    opts: RunOpts,
+    job_idx: u64,
+    repo_root: str,
+    cache_dir: str,
+    artifact_dir: str,
+    repo_idx: RepoIndex,
+    isolate_this_run: bool,
+    nworkers: u64,
+    host_path: str,
+    host_node_env: str,
+    dep_states: KvMap,
+    dep_outputs: KvMap,
+    dep_failed: bool,
+    dep_skipped: bool,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> JobRunResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore } {
+    let job = wf.jobs[job_idx]
+    let jt0 = now_ms_f64()
+    let repo_hash = repo_idx.full_hash
+    let plat = platform_tag()
+
+    let isolated_ws: str = ""
+    let ws_lock_fd: i32 = -1
+    let isolated_materialized: bool = false
+    let workspace: str = repo_root.clone()
+    if isolate_this_run && !opts.dry_run {
+        let slot = ffi_acquire_ws_slot(repo_root, job.instance_id)
+        isolated_ws = slot.path
+        ws_lock_fd = slot.lock_fd
+        workspace = isolated_ws.clone()
+    }
+
+    let ectx = expr_ctx_new()
+    ectx.workspace = repo_root.clone()
+    kv_set(mut ectx.github, "event_name", if opts.event.is_empty() { "push" } else { opts.event })
+    kv_set(mut ectx.github, "ref", "refs/heads/main")
+    kv_set(mut ectx.github, "ref_name", "main")
+    kv_set(mut ectx.github, "sha", repo_hash)
+    kv_set(mut ectx.github, "workspace", workspace)
+    kv_set(mut ectx.github, "workflow", wf.name)
+    kv_set(mut ectx.github, "job", job.id)
+    kv_set(mut ectx.github, "actor", "bloodrun")
+    kv_set(mut ectx.github, "repository", "local/repo")
+    kv_set(mut ectx.github, "run_id", "1")
+    kv_set(mut ectx.github, "run_number", "1")
+    kv_set(mut ectx.runner, "os", if is_windows_target() { "Windows" } else { "Linux" })
+    kv_set(mut ectx.runner, "arch", "X64")
+    kv_set(mut ectx.runner, "name", "bloodrun")
+    kv_set(mut ectx.runner, "temp", ffi_temp_dir())
+    kv_set(mut ectx.runner, "tool_cache", cache_dir)
+    kv_copy(mut ectx.env, wf.env)
+    kv_copy(mut ectx.env, job.env)
+    kv_copy(mut ectx.vars, opts.vars)
+    kv_copy(mut ectx.secrets, opts.secrets)
+    kv_copy(mut ectx.inputs, opts.inputs)
+    kv_copy(mut ectx.matrix, job.matrix_vals)
+    kv_set(mut ectx.strategy, "fail-fast", if job.fail_fast { "true" } else { "false" })
+    kv_set(mut ectx.job, "status", "success")
+    kv_copy(mut ectx.needs, dep_states)
+    kv_copy(mut ectx.needs, dep_outputs)
+    ectx.job_failed = dep_failed
+    ectx.job_cancelled = dep_skipped
+
+    // Evaluate job-level `if:`
+    let should_run: bool = true
+    if !job.if_cond.is_empty() {
+        let ir = try expr_eval_if(job.if_cond, ectx)
+        if ir is .Ok(b) {
+            should_run = b
+        } else {
+            let em = if ir is .Err(ExprError { message }) { message } else { "invalid expression" }
+            let _ = BrCore.release_ws_slot(ws_lock_fd)
+            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job if error: ${em}" }
+        }
+    } else if dep_failed || dep_skipped {
+        should_run = false
+    }
+
+    if !should_run {
+        let _ = BrCore.release_ws_slot(ws_lock_fd)
+        return JobRunResult { state: .Skipped, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "" }
+    }
+
+    ectx.job_failed = false
+    ectx.job_cancelled = false
+    let event_name = if opts.event.is_empty() { "push" } else { opts.event.clone() }
+    let masks: Vec<str> = []
+    let mki: u64 = 0u64
+    while mki < opts.secrets.items.len() {
+        if opts.secrets.items[mki].val.len() >= 3u64 { masks.push(opts.secrets.items[mki].val.clone()) }
+        mki += 1u64
+    }
+    let extra_path: Vec<str> = []
+    let deferred_npm: Vec<DeferredNpm> = []
+    let deferred_arts: Vec<DeferredArt> = []
+    let deferred_locals: Vec<u64> = []
+    let job_post_caches: Vec<JobPostCache> = []
+    let job_scopes: Vec<str> = []
+    let step_reports: Vec<StepReport> = []
+    let job_err: str = ""
+    let job_ok: bool = true
+
+    let si: u64 = 0u64
+    while si < job.steps.len() {
+        let st = job.steps[si]
+        let sname = step_display_name(st, si, ectx)
+
+        let sr_r = try expr_eval_if(st.if_cond, ectx)
+        let step_run: bool = if sr_r is .Ok(b) {
+            b
+        } else {
+            let em = if sr_r is .Err(ExprError { message }) { message } else { "invalid expression" }
+            step_reports.push(StepReport { name: sname.clone(), outcome: "failure", ms: 0.0, cached: false, native_action: false })
+            job_ok = false
+            ectx.job_failed = true
+            kv_set(mut ectx.job, "status", "failure")
+            job_err = "step '${sname}' if error: ${em}"
+            si += 1u64
+            continue
+        }
+        if !step_run {
+            step_reports.push(StepReport { name: sname, outcome: "skipped", ms: 0.0, cached: false, native_action: false })
+            if !st.id.is_empty() {
+                kv_set(mut ectx.steps, "${st.id}.outcome", "skipped")
+                kv_set(mut ectx.steps, "${st.id}.conclusion", "skipped")
+            }
+            si += 1u64
+            continue
+        }
+        if opts.dry_run {
+            step_reports.push(StepReport { name: sname, outcome: "success", ms: 0.0, cached: false, native_action: false })
+            si += 1u64
+            continue
+        }
+
+        let step_env = build_step_env(ectx, st, workspace, wf.name, job.id, repo_hash, if opts.event.is_empty() { "push" } else { opts.event })
+
+        let wd_tmpl = if !st.working_dir.is_empty() { st.working_dir.clone() }
+            else if !job.defaults_workdir.is_empty() { job.defaults_workdir.clone() }
+            else { wf.defaults_workdir.clone() }
+        let logical_wd: str = "."
+        let workdir: str = workspace.clone()
+        if !wd_tmpl.is_empty() {
+            let wdi = expr_interpolate(wd_tmpl, ectx) catch { _ => wd_tmpl.clone() }
+            if !wdi.is_empty() { logical_wd = wdi.clone() }
+            // Validate confinement against BOTH materialized repo_root (for symlink checks when isolated_ws
+            // doesn't exist yet!) and workspace
+            let pre_check_ok = if !isolated_ws.is_empty() && !isolated_materialized {
+                ffi_resolve_confined(repo_root, wdi).is_some()
+            } else { true }
+            let wd_abs_opt = if pre_check_ok { ffi_resolve_confined(workspace, wdi) } else { Option<str>.None }
+            let .Some(wd_abs) = wd_abs_opt else {
+                step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: "failure", ms: 0.0, cached: false, native_action: false })
+                job_ok = false
+                ectx.job_failed = true
+                kv_set(mut ectx.job, "status", "failure")
+                job_err = "step '${sname}': working-directory escapes workspace"
+                si += 1u64
+                continue
+            }
+            workdir = wd_abs
+        }
+
+        let shell = resolve_effective_shell(st, job, wf)
+        let out_env = kv_new()
+        let out_outputs = kv_new()
+        let step_ok: bool = true
+        let step_cached: bool = false
+        let step_native: bool = false
+        let step_unsupported: bool = false
+        let step_ms: f64 = 0.0
+        let st0 = now_ms_f64()
+
+        if !st.uses.is_empty() {
+            let with_res = kv_new()
+            let wi: u64 = 0u64
+            while wi < st.with.items.len() {
+                let wv = expr_interpolate(st.with.items[wi].val, ectx) catch { _ => st.with.items[wi].val.clone() }
+                kv_set(mut with_res, st.with.items[wi].key, wv)
+                wi += 1u64
+            }
+            let co_path = kv_get_ci(with_res, "path") ?? ""
+            let mutating_native =
+                (st.uses.len() >= 13u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..13u64], "actions/cache")) ||
+                (st.uses.len() >= 25u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..25u64], "actions/download-artifact")) ||
+                (st.uses.len() >= 23u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..23u64], "actions/upload-artifact")) ||
+                (st.uses.len() >= 16u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..16u64], "actions/checkout") && !co_path.is_empty() && co_path != ".")
+            if !isolated_ws.is_empty() && !isolated_materialized && (!opts.use_cache || mutating_native) {
+                flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+            }
+            let eff_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+            let nr = action_try_native(st.uses, with_res, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, host_path, locks)
+            if nr.handled {
+                step_native = true
+                step_ok = nr.ok
+                step_ms = nr.ms
+                if !nr.ok { job_err = nr.err }
+                kv_copy(mut out_env, nr.out_env)
+                kv_copy(mut out_outputs, nr.out_outputs)
+                let pi: u64 = 0u64
+                while pi < nr.out_path.len() { extra_path.push(nr.out_path[pi].clone()); pi += 1u64 }
+                // Queue top-level `actions/cache@v*` misses for automatic post-job save!
+                if step_ok && st.uses.len() >= 14u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..14u64], "actions/cache@") && job_post_caches.len() < 8u64 {
+                    let hit = kv_get_ci(out_outputs, "cache-hit") ?? ""
+                    let cp = kv_get_ci(with_res, "path") ?? ""
+                    let ck = kv_get_ci(with_res, "key") ?? ""
+                    if hit != "true" && !cp.is_empty() && !ck.is_empty() {
+                        job_post_caches.push(JobPostCache { path: cp, key: ck })
+                    }
+                }
+            } else {
+                let ckey: str = ""
+                let centry = cache_entry_empty()
+                if opts.use_cache {
+                    let uk = std.bytes.Bytes.new()
+                    uk.push_str(st.uses)
+                    let ki: u64 = 0u64
+                    while ki < with_res.items.len() {
+                        uk.push_byte(10u8)
+                        uk.push_str(with_res.items[ki].key)
+                        uk.push_byte(61u8)
+                        uk.push_str(with_res.items[ki].val)
+                        ki += 1u64
+                    }
+                    ckey = cache_compute_key(plat, job.instance_id, sname, uk.to_str() ?? "", "uses", ".", step_env, extra_path.view_of(), false, repo_hash)
+                    centry = cache_lookup(cache_dir, ckey)
+                }
+                if centry.hit {
+                    let is_local_act = st.uses.len() >= 2u64 && (st.uses.byte(0u64) == 46u8 || st.uses.byte(0u64) == 36u8) && (st.uses.byte(1u64) == 47u8 || st.uses.byte(1u64) == 92u8)
+                    if is_local_act && !isolated_ws.is_empty() {
+                        if !isolated_materialized && deferred_locals.len() < 8u64 {
+                            deferred_locals.push(si)
+                        } else if isolated_materialized {
+                            centry.hit = false
+                        }
+                    }
+                }
+                if centry.hit {
+                    step_cached = true
+                    step_ms = now_ms_f64() - st0
+                    step_ok = centry.exit_code == 0
+                    kv_copy(mut out_env, centry.env_delta)
+                    kv_copy(mut out_outputs, centry.outputs)
+                    let pi: u64 = 0u64
+                    while pi < centry.path_delta.len() { extra_path.push(centry.path_delta[pi].clone()); pi += 1u64 }
+                } else {
+                    flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+                    let xws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                    let tmin = if st.timeout_minutes > 0 { st.timeout_minutes } else { job.timeout_minutes }
+                    let tms: i64 = if tmin > 0 { (if tmin > 35000 { 35000 } else { tmin }) * 60000 } else { 0 }
+                    let masks_before = masks.len()
+                    let xr = action_run_external(
+                        st.uses, with_res, step_env, ectx, extra_path.view_of(), masks.view_of(),
+                        repo_root, xws, cache_dir, artifact_dir, tms, 0, opts.sandbox,
+                        !opts.quiet && !opts.json_out, "[${job.instance_id}] ", host_path, locks,
+                    )
+                    if xr.handled {
+                        step_ok = xr.ok
+                        step_ms = xr.ms
+                        kv_copy(mut out_env, xr.out_env)
+                        kv_copy(mut out_outputs, xr.out_outputs)
+                        let pi: u64 = 0u64
+                        while pi < xr.out_path.len() { extra_path.push(xr.out_path[pi].clone()); pi += 1u64 }
+                        let mi: u64 = 0u64
+                        while mi < xr.out_masks.len() { masks.push(xr.out_masks[mi].clone()); mi += 1u64 }
+                        if !xr.ok {
+                            job_err = if !xr.err.is_empty() { xr.err } else { "external action failed" }
+                        } else if opts.use_cache && !ckey.is_empty() && masks.len() == masks_before {
+                            safe_cache_store(cache_dir, ckey, isolated_ws, masks.view_of(), out_env, xr.out_path.view_of(), out_outputs, [], xr.out_log)
+                        }
+                    } else {
+                        step_ms = now_ms_f64() - st0
+                        step_unsupported = true
+                        if opts.allow_unsupported {
+                            if !opts.quiet && !opts.json_out {
+                                write_stderr_str("bloodrun: warning: unsupported action '${st.uses}' skipped (--allow-unsupported-actions)")
+                            }
+                            step_ok = true
+                        } else {
+                            step_ok = false
+                            let reason = if !xr.err.is_empty() { xr.err } else { "not found" }
+                            job_err = "unsupported third-party action '${st.uses}': ${reason} (pass --allow-unsupported-actions to skip)"
+                        }
+                    }
+                }
+            }
+        } else if !st.run.is_empty() {
+            let cmd_r = try expr_interpolate(st.run, ectx)
+            if cmd_r is .Err(ExprError { message }) {
+                step_ok = false
+                job_err = "step '${sname}' expr error: ${message}"
+            } else {
+                let cmd_str = if cmd_r is .Ok(v) { v } else { "" }
+
+                // Check lockfile-keyed `npm ci` fast path (supports ALL safe flags!)
+                let npm_opt: Option<NpmCiKey> = if opts.use_cache {
+                    let base_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                    let check_wd = if logical_wd != "." { ffi_resolve_confined(base_ws, logical_wd) ?? base_ws.clone() } else { base_ws.clone() }
+                    npm_ci_compute_key(cmd_str, check_wd, step_env, extra_path.view_of(), host_node_env)
+                } else { .None }
+                let is_npm_ci = npm_opt.is_some()
+                let npm_pkg_rel: str = if npm_opt is .Some(nk) { nk.pkg_rel.clone() } else { "" }
+                let npm_key: str = if npm_opt is .Some(nk) { nk.key.clone() } else { "" }
+
+                if is_npm_ci {
+                    let full_rel = if logical_wd != "." {
+                        if npm_pkg_rel == "." { logical_wd.clone() } else { "${logical_wd}/${npm_pkg_rel}" }
+                    } else { npm_pkg_rel.clone() }
+                    let full_norm = normalize_slashes(full_rel)
+                    if full_norm != "." {
+                        let s1_r = try full_norm.find("/")
+                        let bucket = if s1_r is .Ok(s1) {
+                            let top = full_norm[0u64..s1]
+                            if top == "packages" || top == "apps" || top == "crates" || top == "services" {
+                                let s2_r = try full_norm.find_from("/", s1 + 1u64)
+                                if s2_r is .Ok(s2) { str_own(full_norm[0u64..s2]) } else { full_norm.clone() }
+                            } else { str_own(top) }
+                        } else { full_norm.clone() }
+                        vec_push_unique(mut job_scopes, bucket)
+                    }
+                }
+
+                // Compute Tier 3 scoped repo hash
+                let scope_dec = if opts.use_cache && !is_npm_ci && opts.smart_cache && repo_idx.valid {
+                    infer_step_scope(repo_idx, cmd_str, logical_wd, step_env, job_scopes.view_of())
+                } else {
+                    ScopeDecision { scopes: [], use_full: true }
+                }
+                let step_repo_hash = if !scope_dec.use_full {
+                    repo_scope_hash(repo_idx, scope_dec.scopes.view_of())
+                } else { repo_hash.clone() }
+
+                let ckey: str = ""
+                let centry = cache_entry_empty()
+                let is_dc_up = is_docker_compose_up(cmd_str)
+                if opts.use_cache && !is_npm_ci && !is_dc_up {
+                    let excl_sha = !scope_dec.use_full && kv_get(st.env, "GITHUB_SHA").is_none()
+                    ckey = cache_compute_key(plat, job.instance_id, sname, cmd_str, shell, logical_wd, step_env, extra_path.view_of(), excl_sha, step_repo_hash)
+                    centry = cache_lookup(cache_dir, ckey)
+                }
+
+                if centry.hit {
+                    step_cached = true
+                    step_ms = now_ms_f64() - st0
+                    step_ok = centry.exit_code == 0
+                    kv_copy(mut out_env, centry.env_delta)
+                    kv_copy(mut out_outputs, centry.outputs)
+                    let pi: u64 = 0u64
+                    while pi < centry.path_delta.len() { extra_path.push(centry.path_delta[pi].clone()); pi += 1u64 }
+                    let ai: u64 = 0u64
+                    while ai < centry.artifacts.len() {
+                        if !isolated_ws.is_empty() && !isolated_materialized && deferred_arts.len() < 64u64 {
+                            deferred_arts.push(DeferredArt {
+                                wd_rel: logical_wd.clone(),
+                                rel_path: centry.artifacts[ai].path.clone(),
+                                sha256: centry.artifacts[ai].sha256.clone(),
+                                mode: centry.artifacts[ai].mode,
+                            })
+                        } else {
+                            if !isolated_ws.is_empty() && !isolated_materialized {
+                                flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+                            }
+                            if ffi_resolve_confined(workdir, centry.artifacts[ai].path) is .Some(dst_art) {
+                                let _ = ffi_cache_restore_blob(cache_dir, centry.artifacts[ai].sha256, dst_art, centry.artifacts[ai].mode)
+                            }
+                        }
+                        ai += 1u64
+                    }
+                    if !scope_dec.use_full {
+                        let isc: u64 = 0u64
+                        while isc < scope_dec.scopes.len() { vec_push_unique(mut job_scopes, scope_dec.scopes[isc]); isc += 1u64 }
+                    }
+                } else {
+                    let npm_hit_handled: bool = false
+                    if is_npm_ci && npm_ci_has_slot(cache_dir, npm_key) {
+                        if !isolated_ws.is_empty() && !isolated_materialized && deferred_npm.len() < 8u64 {
+                            let full_rel = if logical_wd != "." {
+                                if npm_pkg_rel == "." { logical_wd.clone() } else { std.path.join(logical_wd, npm_pkg_rel) }
+                            } else { npm_pkg_rel.clone() }
+                            deferred_npm.push(DeferredNpm { pkg_rel: full_rel, key: npm_key.clone() })
+                            step_cached = true
+                            step_ms = now_ms_f64() - st0
+                            step_ok = true
+                            npm_hit_handled = true
+                        } else {
+                            if !isolated_ws.is_empty() && !isolated_materialized {
+                                flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+                            }
+                            let dst_pkg = if npm_pkg_rel == "." { workdir.clone() } else { ffi_resolve_confined(workdir, npm_pkg_rel) ?? workdir.clone() }
+                            if npm_ci_restore_slot(cache_dir, npm_key, dst_pkg) is .Some(nms) {
+                                step_cached = true
+                                step_ms = nms
+                                step_ok = true
+                                npm_hit_handled = true
+                            }
+                        }
+                    }
+
+                    if !npm_hit_handled {
+                        flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+
+                        let npm_sf_leader: bool = false
+                        let npm_sf_restored: bool = false
+                        if is_npm_ci && opts.use_cache && !npm_key.is_empty() {
+                            npm_sf_leader = npm_ci_begin(cache_dir, npm_key, locks)
+                            if !npm_sf_leader {
+                                let dst_pkg = if npm_pkg_rel == "." { workdir.clone() } else { ffi_resolve_confined(workdir, npm_pkg_rel) ?? workdir.clone() }
+                                if npm_ci_restore_slot(cache_dir, npm_key, dst_pkg) is .Some(nms) {
+                                    step_cached = true
+                                    step_ms = nms
+                                    step_ok = true
+                                    npm_sf_restored = true
+                                }
+                            }
+                        }
+
+                        if !npm_sf_restored {
+                            let take_art_snap = opts.use_cache && opts.smart_cache && !is_npm_ci && logical_wd != "." && (isolate_this_run || nworkers <= 1u64)
+                            let pre_snap: Vec<SnapFile> = if take_art_snap { take_dir_snap(workdir) } else { [] }
+                            let masks_before = masks.len()
+                            let tmin = if st.timeout_minutes > 0 { st.timeout_minutes } else { job.timeout_minutes }
+                            let tms: i64 = if tmin > 0 { (if tmin > 35000 { 35000 } else { tmin }) * 60000 } else { 0 }
+                            let log_pfx = "[${job.instance_id}] "
+                            let stream_live = !opts.quiet && !opts.json_out
+
+                            // Tier 5: Speculative intra-job overlap for disjoint standalone build + read-only `tsc --noEmit`!
+                            let did_spec_pair: bool = false
+                            if !is_npm_ci && !npm_sf_leader && !st.continue_on_error &&
+                               is_standalone_build_cmd(cmd_str) && !cmd_str.contains("..") && logical_wd != "." &&
+                               !cmd_str.contains("GITHUB_ENV") && !cmd_str.contains("GITHUB_PATH") && !cmd_str.contains("GITHUB_OUTPUT") &&
+                               si + 1u64 < job.steps.len() {
+                                let nst = job.steps[si + 1u64]
+                                if !nst.run.is_empty() && nst.uses.is_empty() && nst.if_cond.is_empty() && !nst.continue_on_error && !step_refs_steps_ctx(nst) {
+                                    let nwd_raw = if !nst.working_dir.is_empty() { nst.working_dir.clone() }
+                                        else if !job.defaults_workdir.is_empty() { job.defaults_workdir.clone() }
+                                        else { wf.defaults_workdir.clone() }
+                                    let nwd_log = if !nwd_raw.is_empty() { expr_interpolate(nwd_raw, ectx) catch { _ => "." } } else { "." }
+                                    let nwd_abs_opt: Option<str> = if nwd_log != "." { ffi_resolve_confined(workspace, nwd_log) } else { .Some(workspace.clone()) }
+                                    if nwd_abs_opt is .Some(nwd_abs) {
+                                        if abs_paths_disjoint(workspace, workdir, nwd_abs) {
+                                            let ncmd_r = try expr_interpolate(nst.run, ectx)
+                                            if ncmd_r is .Ok(ncmd_str) {
+                                                if ffi_accel_is_tsc(ncmd_str, nwd_abs) {
+                                                    did_spec_pair = true
+                                                    let nsname = step_display_name(nst, si + 1u64, ectx)
+                                                    let nshell = resolve_effective_shell(nst, job, wf)
+                                                    let n_step_env = build_step_env(ectx, nst, workspace, wf.name, job.id, repo_hash, if opts.event.is_empty() { "push" } else { opts.event })
+
+                                                    // Run build (step si) concurrently in a Blood `fork` while running tsc (step si+1) here!
+                                                    let b_cmd = cmd_str.clone()
+                                                    let b_sh = shell.clone()
+                                                    let b_wd = workdir.clone()
+                                                    let b_env = kv_clone(step_env)
+                                                    let b_ep: Vec<str> = []
+                                                    let epi: u64 = 0u64
+                                                    while epi < extra_path.len() { b_ep.push(extra_path[epi].clone()); epi += 1u64 }
+                                                    let b_mk: Vec<str> = []
+                                                    let mmi: u64 = 0u64
+                                                    while mmi < masks.len() { b_mk.push(masks[mmi].clone()); mmi += 1u64 }
+
+                                                    let n_scopes_eff: Vec<str> = []
+                                                    let jsi: u64 = 0u64
+                                                    while jsi < job_scopes.len() { vec_push_unique(mut n_scopes_eff, job_scopes[jsi]); jsi += 1u64 }
+                                                    if !scope_dec.use_full {
+                                                        let isc: u64 = 0u64
+                                                        while isc < scope_dec.scopes.len() { vec_push_unique(mut n_scopes_eff, scope_dec.scopes[isc]); isc += 1u64 }
+                                                    }
+                                                    let n_sdec = if opts.use_cache && opts.smart_cache && repo_idx.valid {
+                                                        infer_step_scope(repo_idx, ncmd_str, nwd_log, n_step_env, n_scopes_eff.view_of())
+                                                    } else { ScopeDecision { scopes: [], use_full: true } }
+                                                    let n_tree = if !n_sdec.use_full { repo_scope_hash(repo_idx, n_sdec.scopes.view_of()) } else { repo_hash.clone() }
+                                                    let n_ckey = if opts.use_cache {
+                                                        cache_compute_key(plat, job.instance_id, nsname, ncmd_str, nshell, nwd_log, n_step_env, extra_path.view_of(), !n_sdec.use_full, n_tree)
+                                                    } else { "" }
+
+                                                    let b_res_opt: Option<ExecOutput> = .None
+                                                    let n_cached: bool = false
+                                                    let n_ok: bool = false
+                                                    let n_ms: f64 = 0.0
+                                                    let n_err: str = ""
+                                                    let n_out_env = kv_new()
+                                                    let n_out_outputs = kv_new()
+                                                    let n_out_path: Vec<str> = []
+                                                    let n_out_masks: Vec<str> = []
+                                                    let n_log: str = ""
+
+                                                    scope {
+                                                        let build_task = fork {
+                                                            ffi_exec_run(b_cmd, b_sh, b_wd, b_env, b_ep.view_of(), b_mk.view_of(), tms, opts.sandbox, false, log_pfx)
+                                                        }
+
+                                                        let n_ce = if opts.use_cache && !n_ckey.is_empty() { cache_lookup(cache_dir, n_ckey) } else { cache_entry_empty() }
+                                                        if n_ce.hit {
+                                                            n_cached = true
+                                                            n_ok = n_ce.exit_code == 0
+                                                            kv_copy(mut n_out_env, n_ce.env_delta)
+                                                            kv_copy(mut n_out_outputs, n_ce.outputs)
+                                                            n_out_path = n_ce.path_delta
+                                                            n_log = n_ce.log
+                                                        } else {
+                                                            let ntmin = if nst.timeout_minutes > 0 { nst.timeout_minutes } else { job.timeout_minutes }
+                                                            let ntms: i64 = if ntmin > 0 { (if ntmin > 35000 { 35000 } else { ntmin }) * 60000 } else { 0 }
+                                                            let ar = ffi_accel_tsc(
+                                                                job.instance_id, ncmd_str, nshell, workspace, nwd_abs, nwd_log,
+                                                                cache_dir, n_step_env, extra_path.view_of(), masks.view_of(), ntms,
+                                                                opts.use_cache && opts.smart_cache, opts.shard_tests, opts.no_subshard,
+                                                                opts.sandbox, false, log_pfx,
+                                                            )
+                                                            if ar.handled {
+                                                                n_ok = ar.ok
+                                                                n_ms = ar.ms
+                                                                n_err = ar.err
+                                                                n_out_env = ar.out_env
+                                                                n_out_outputs = ar.out_outputs
+                                                                n_out_path = ar.out_path
+                                                                n_out_masks = ar.out_masks
+                                                                n_log = ar.out_log
+                                                            } else {
+                                                                let ner = ffi_exec_run(ncmd_str, nshell, nwd_abs, n_step_env, extra_path.view_of(), masks.view_of(), ntms, opts.sandbox, false, log_pfx)
+                                                                n_ok = ner.ran && ner.exit_code == 0
+                                                                n_ms = ner.elapsed_ms
+                                                                n_err = if n_ok { "" } else if !ner.err.is_empty() { ner.err } else { "step '${nsname}' exited with code ${ner.exit_code}" }
+                                                                n_out_env = ner.out_env
+                                                                n_out_outputs = ner.out_outputs
+                                                                n_out_path = ner.out_path
+                                                                n_out_masks = ner.out_masks
+                                                                n_log = ner.out_log
+                                                            }
+                                                        }
+
+                                                        b_res_opt = .Some(std.tasks.Task.join_ok(move build_task))
+                                                    }
+
+                                                    // Finalize step si (build) first, then step si+1 (tsc)
+                                                    let .Some(br) = b_res_opt else {
+                                                        step_ok = false
+                                                        si += 1u64
+                                                        continue
+                                                    }
+                                                    if stream_live && !br.out_log.is_empty() { write_stdout_str(br.out_log) }
+                                                    step_ms = br.elapsed_ms
+                                                    step_ok = br.ran && br.exit_code == 0
+                                                    kv_copy(mut out_env, br.out_env)
+                                                    kv_copy(mut out_outputs, br.out_outputs)
+                                                    let bpi: u64 = 0u64
+                                                    while bpi < br.out_path.len() { extra_path.push(br.out_path[bpi].clone()); bpi += 1u64 }
+                                                    let bmi: u64 = 0u64
+                                                    while bmi < br.out_masks.len() { masks.push(br.out_masks[bmi].clone()); bmi += 1u64 }
+
+                                                    if !step_ok {
+                                                        job_err = if !br.err.is_empty() { br.err } else { "step '${sname}' exited with code ${br.exit_code}" }
+                                                    } else {
+                                                        if !scope_dec.use_full {
+                                                            let isc: u64 = 0u64
+                                                            while isc < scope_dec.scopes.len() { vec_push_unique(mut job_scopes, scope_dec.scopes[isc]); isc += 1u64 }
+                                                        }
+                                                        if opts.use_cache && !ckey.is_empty() && masks.len() == masks_before {
+                                                            let arts_opt: Option<Vec<CacheArtifact>> = if take_art_snap { capture_changed_artifacts(workdir, pre_snap.view_of(), cache_dir) } else { .Some([]) }
+                                                            if arts_opt is .Some(arts) {
+                                                                safe_cache_store(cache_dir, ckey, isolated_ws, masks.view_of(), out_env, br.out_path.view_of(), out_outputs, arts.view_of(), br.out_log)
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // Record step si outcome
+                                                    kv_copy(mut ectx.env, out_env)
+                                                    if !st.id.is_empty() {
+                                                        let oi: u64 = 0u64
+                                                        while oi < out_outputs.items.len() {
+                                                            kv_set(mut ectx.steps, "${st.id}.outputs.${out_outputs.items[oi].key}", out_outputs.items[oi].val)
+                                                            oi += 1u64
+                                                        }
+                                                        let oc = if step_ok { "success" } else { "failure" }
+                                                        kv_set(mut ectx.steps, "${st.id}.outcome", oc)
+                                                        kv_set(mut ectx.steps, "${st.id}.conclusion", oc)
+                                                    }
+                                                    step_reports.push(StepReport { name: sname, outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false })
+
+                                                    if !step_ok {
+                                                        job_ok = false
+                                                        ectx.job_failed = true
+                                                        kv_set(mut ectx.job, "status", "failure")
+                                                        // Step si+1 would have been skipped sequentially!
+                                                        if !nst.id.is_empty() {
+                                                            kv_set(mut ectx.steps, "${nst.id}.outcome", "skipped")
+                                                            kv_set(mut ectx.steps, "${nst.id}.conclusion", "skipped")
+                                                        }
+                                                        step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false })
+                                                    } else {
+                                                        if stream_live && !n_log.is_empty() { write_stdout_str(mask_text_with(n_log, masks.view_of())) }
+                                                        kv_copy(mut ectx.env, n_out_env)
+                                                        let npi: u64 = 0u64
+                                                        while npi < n_out_path.len() { extra_path.push(n_out_path[npi].clone()); npi += 1u64 }
+                                                        let nmi: u64 = 0u64
+                                                        while nmi < n_out_masks.len() { masks.push(n_out_masks[nmi].clone()); nmi += 1u64 }
+                                                        if !nst.id.is_empty() {
+                                                            let oi: u64 = 0u64
+                                                            while oi < n_out_outputs.items.len() {
+                                                                kv_set(mut ectx.steps, "${nst.id}.outputs.${n_out_outputs.items[oi].key}", n_out_outputs.items[oi].val)
+                                                                oi += 1u64
+                                                            }
+                                                            let oc = if n_ok { "success" } else { "failure" }
+                                                            kv_set(mut ectx.steps, "${nst.id}.outcome", oc)
+                                                            kv_set(mut ectx.steps, "${nst.id}.conclusion", oc)
+                                                        }
+                                                        if n_ok {
+                                                            if !n_sdec.use_full {
+                                                                let isc: u64 = 0u64
+                                                                while isc < n_sdec.scopes.len() { vec_push_unique(mut job_scopes, n_sdec.scopes[isc]); isc += 1u64 }
+                                                            }
+                                                            if !n_cached && opts.use_cache && !n_ckey.is_empty() && n_out_masks.is_empty() {
+                                                                safe_cache_store(cache_dir, n_ckey, isolated_ws, masks.view_of(), n_out_env, n_out_path.view_of(), n_out_outputs, [], n_log)
+                                                            }
+                                                        } else {
+                                                            job_ok = false
+                                                            ectx.job_failed = true
+                                                            kv_set(mut ectx.job, "status", "failure")
+                                                            job_err = n_err
+                                                        }
+                                                        step_reports.push(StepReport {
+                                                            name: nsname,
+                                                            outcome: if n_cached { "cached" } else if n_ok { "success" } else { "failure" },
+                                                            ms: n_ms, cached: n_cached, native_action: false,
+                                                        })
+                                                    }
+                                                    si += 2u64
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !did_spec_pair {
+                                // Try Tier 4/5 accelerators (incremental tsc, per-file/sub-file node --test)
+                                let accel_handled: bool = false
+                                let step_path_delta: Vec<str> = []
+                                let step_log: str = ""
+                                if !is_npm_ci && (opts.use_cache || opts.shard_tests > 1) {
+                                    let ar1 = if opts.use_cache && opts.smart_cache {
+                                        ffi_accel_tsc(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, true, opts.shard_tests, opts.no_subshard, opts.sandbox, stream_live, log_pfx)
+                                    } else {
+                                        AccelOutput { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
+                                    }
+                                    let ar = if ar1.handled { ar1 } else {
+                                        ffi_accel_node_test(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.use_cache, opts.shard_tests, opts.no_subshard, opts.sandbox, stream_live, log_pfx)
+                                    }
+                                    if ar.handled {
+                                        accel_handled = true
+                                        step_ok = ar.ok
+                                        step_ms = ar.ms
+                                        kv_copy(mut out_env, ar.out_env)
+                                        kv_copy(mut out_outputs, ar.out_outputs)
+                                        step_path_delta = ar.out_path
+                                        let pi: u64 = 0u64
+                                        while pi < step_path_delta.len() { extra_path.push(step_path_delta[pi].clone()); pi += 1u64 }
+                                        let mi: u64 = 0u64
+                                        while mi < ar.out_masks.len() { masks.push(ar.out_masks[mi].clone()); mi += 1u64 }
+                                        step_log = ar.out_log
+                                        if !ar.ok { job_err = if !ar.err.is_empty() { ar.err } else { "step '${sname}' failed" } }
+                                    }
+                                }
+
+                                if !accel_handled {
+                                    let er = ffi_exec_run(cmd_str, shell, workdir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
+                                    step_ms = er.elapsed_ms
+                                    kv_copy(mut out_env, er.out_env)
+                                    kv_copy(mut out_outputs, er.out_outputs)
+                                    step_path_delta = er.out_path
+                                    let pi: u64 = 0u64
+                                    while pi < step_path_delta.len() { extra_path.push(step_path_delta[pi].clone()); pi += 1u64 }
+                                    let mi: u64 = 0u64
+                                    while mi < er.out_masks.len() { masks.push(er.out_masks[mi].clone()); mi += 1u64 }
+                                    step_log = er.out_log
+                                    if !er.ran {
+                                        step_ok = false
+                                        job_err = er.err
+                                    } else if er.exit_code != 0 {
+                                        step_ok = false
+                                        job_err = if er.timed_out { "step '${sname}' timed out" } else { "step '${sname}' exited with code ${er.exit_code}" }
+                                    }
+                                }
+
+                                if step_ok && is_npm_ci && opts.use_cache && !npm_key.is_empty() {
+                                    npm_ci_save(cmd_str, workdir, cache_dir, npm_key, locks)
+                                }
+                                if npm_sf_leader {
+                                    npm_ci_end(npm_key, locks)
+                                }
+
+                                if step_ok {
+                                    if !scope_dec.use_full {
+                                        let isc: u64 = 0u64
+                                        while isc < scope_dec.scopes.len() { vec_push_unique(mut job_scopes, scope_dec.scopes[isc]); isc += 1u64 }
+                                    }
+                                    if opts.use_cache && !is_npm_ci && !is_dc_up && !ckey.is_empty() && masks.len() == masks_before {
+                                        let arts_opt: Option<Vec<CacheArtifact>> = if take_art_snap { capture_changed_artifacts(workdir, pre_snap.view_of(), cache_dir) } else { .Some([]) }
+                                        if arts_opt is .Some(arts) {
+                                            safe_cache_store(cache_dir, ckey, isolated_ws, masks.view_of(), out_env, step_path_delta.view_of(), out_outputs, arts.view_of(), step_log)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Propagate GITHUB_ENV & GITHUB_OUTPUT
+        kv_copy(mut ectx.env, out_env)
+        let rep_outcome = if step_unsupported { "unsupported" } else if step_cached { "cached" } else if step_ok { "success" } else { "failure" }
+        let ctx_outcome = if step_ok { "success" } else { "failure" }
+        let conclusion = if step_ok || st.continue_on_error { "success" } else { "failure" }
+        if !st.id.is_empty() {
+            let oi: u64 = 0u64
+            while oi < out_outputs.items.len() {
+                kv_set(mut ectx.steps, "${st.id}.outputs.${out_outputs.items[oi].key}", out_outputs.items[oi].val)
+                oi += 1u64
+            }
+            kv_set(mut ectx.steps, "${st.id}.outcome", ctx_outcome)
+            kv_set(mut ectx.steps, "${st.id}.conclusion", conclusion)
+        }
+        step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: rep_outcome, ms: step_ms, cached: step_cached, native_action: step_native })
+
+        if !step_ok && !st.continue_on_error {
+            job_ok = false
+            ectx.job_failed = true
+            kv_set(mut ectx.job, "status", "failure")
+        }
+        si += 1u64
+    }
+
+    // Post-save any missed top-level `actions/cache@v*` slots on job success!
+    if (job_ok || job.continue_on_error) && !job_post_caches.is_empty() {
+        let save_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+        let pci: u64 = 0u64
+        while pci < job_post_caches.len() {
+            let sw = kv_new()
+            kv_set(mut sw, "path", job_post_caches[pci].path)
+            kv_set(mut sw, "key", job_post_caches[pci].key)
+            let _ = action_try_native("actions/cache/save@v4", sw, repo_root, save_ws, cache_dir, artifact_dir, true, host_path, locks)
+            pci += 1u64
+        }
+    }
+
+    // Evaluate job-level outputs
+    let job_outputs = kv_new()
+    if job_ok || job.continue_on_error {
+        let oi: u64 = 0u64
+        while oi < job.outputs_expr.items.len() {
+            let ov = expr_interpolate(job.outputs_expr.items[oi].val, ectx) catch { _ => "" }
+            kv_set(mut job_outputs, job.outputs_expr.items[oi].key, mask_text_with(ov, masks.view_of()))
+            oi += 1u64
+        }
+    }
+
+    if !isolated_ws.is_empty() {
+        if isolated_materialized { let _ = ffi_rm_rf(isolated_ws) }
+        let _ = BrCore.release_ws_slot(ws_lock_fd)
+    }
+
+    let final_state = if job_ok || job.continue_on_error { JobState.Success } else { JobState.Failure }
+    JobRunResult {
+        state: final_state,
+        ms: now_ms_f64() - jt0,
+        outputs: job_outputs,
+        steps: step_reports,
+        error: mask_text_with(job_err, masks.view_of()),
+    }
+}
+
+priv fn pick_ready_job(
+    wf: Workflow,
+    selected: [bool],
+    priorities: [f64],
+    mut st: SchedState,
+) -> Option<(u64, KvMap, KvMap, bool, bool)> {
+    let n = wf.jobs.len()
+    let best_idx: u64 = n
+    let best_prio: f64 = -1.0
+    let i: u64 = 0u64
+    while i < n {
+        if !selected[i] || st.states[i] != .Pending { i += 1u64; continue }
+        let ready: bool = true
+        let ni: u64 = 0u64
+        while ni < wf.jobs[i].needs.len() {
+            let dep = wf.jobs[i].needs[ni]
+            let j: u64 = 0u64
+            while j < n {
+                if selected[j] && wf.jobs[j].id == dep {
+                    if st.states[j] == .Pending || st.states[j] == .Running {
+                        ready = false
+                        break
+                    }
+                }
+                j += 1u64
+            }
+            if !ready { break }
+            ni += 1u64
+        }
+        if ready && wf.jobs[i].max_parallel > 0 {
+            let running_sibs: i64 = 0
+            let k: u64 = 0u64
+            while k < n {
+                if wf.jobs[k].id == wf.jobs[i].id && st.states[k] == .Running {
+                    running_sibs += 1
+                }
+                k += 1u64
+            }
+            if running_sibs >= wf.jobs[i].max_parallel { ready = false }
+        }
+        if ready {
+            if best_idx == n || priorities[i] > best_prio {
+                best_idx = i
+                best_prio = priorities[i]
+            }
+        }
+        i += 1u64
+    }
+    if best_idx == n { return .None }
+
+    st.states[best_idx] = .Running
+    let dep_states = kv_new()
+    let dep_outputs = kv_new()
+    let dep_failed: bool = false
+    let dep_skipped: bool = false
+    let ni: u64 = 0u64
+    while ni < wf.jobs[best_idx].needs.len() {
+        let dep = wf.jobs[best_idx].needs[ni]
+        let res_str: str = "success"
+        let j: u64 = 0u64
+        while j < n {
+            if wf.jobs[j].id == dep {
+                if st.states[j] == .Failure {
+                    dep_failed = true
+                    res_str = "failure"
+                } else if st.states[j] == .Skipped {
+                    dep_skipped = true
+                    if res_str != "failure" { res_str = "skipped" }
+                }
+                let oi: u64 = 0u64
+                while oi < st.results[j].outputs.items.len() {
+                    kv_set(mut dep_outputs, "${dep}.outputs.${st.results[j].outputs.items[oi].key}", st.results[j].outputs.items[oi].val)
+                    oi += 1u64
+                }
+            }
+            j += 1u64
+        }
+        kv_set(mut dep_states, "${dep}.result", res_str)
+        ni += 1u64
+    }
+    .Some((best_idx, dep_states, dep_outputs, dep_failed, dep_skipped))
+}
+
+priv fn clone_workflow(wf: Workflow) -> Workflow {
+    let jobs: Vec<Job> = []
+    let i: u64 = 0u64
+    while i < wf.jobs.len() {
+        let j = wf.jobs[i]
+        let needs: Vec<str> = []
+        let ni: u64 = 0u64
+        while ni < j.needs.len() { needs.push(j.needs[ni].clone()); ni += 1u64 }
+        let steps: Vec<Step> = []
+        let si: u64 = 0u64
+        while si < j.steps.len() {
+            let s = j.steps[si]
+            steps.push(Step {
+                id: s.id.clone(), name: s.name.clone(), uses: s.uses.clone(), run: s.run.clone(),
+                shell: s.shell.clone(), working_dir: s.working_dir.clone(), if_cond: s.if_cond.clone(),
+                with: kv_clone(s.with), env: kv_clone(s.env),
+                continue_on_error: s.continue_on_error, timeout_minutes: s.timeout_minutes, line: s.line,
+            })
+            si += 1u64
+        }
+        jobs.push(Job {
+            id: j.id.clone(), instance_id: j.instance_id.clone(), name: j.name.clone(),
+            runs_on: j.runs_on.clone(), if_cond: j.if_cond.clone(),
+            defaults_shell: j.defaults_shell.clone(), defaults_workdir: j.defaults_workdir.clone(),
+            needs: needs, env: kv_clone(j.env), outputs_expr: kv_clone(j.outputs_expr),
+            matrix_vals: kv_clone(j.matrix_vals), steps: steps,
+            timeout_minutes: j.timeout_minutes, continue_on_error: j.continue_on_error,
+            fail_fast: j.fail_fast, max_parallel: j.max_parallel, line: j.line,
+        })
+        i += 1u64
+    }
+    let evs: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < wf.events.len() { evs.push(wf.events[ei].clone()); ei += 1u64 }
+    Workflow {
+        path: wf.path.clone(), name: wf.name.clone(), events: evs, env: kv_clone(wf.env),
+        defaults_shell: wf.defaults_shell.clone(), defaults_workdir: wf.defaults_workdir.clone(),
+        jobs: jobs,
+    }
+}
+
+priv fn clone_run_opts(o: RunOpts) -> RunOpts {
+    RunOpts {
+        workflow_path: o.workflow_path.clone(), repo_root: o.repo_root.clone(), event: o.event.clone(),
+        job_filter: o.job_filter.clone(), cache_dir: o.cache_dir.clone(),
+        workers: o.workers, shard_tests: o.shard_tests, no_subshard: o.no_subshard,
+        use_cache: o.use_cache, smart_cache: o.smart_cache, sandbox: o.sandbox,
+        dry_run: o.dry_run, json_out: o.json_out, quiet: o.quiet,
+        native_actions: o.native_actions, allow_unsupported: o.allow_unsupported, isolate_jobs: o.isolate_jobs,
+        secrets: kv_clone(o.secrets), vars: kv_clone(o.vars), inputs: kv_clone(o.inputs),
+    }
+}
+
+priv fn clone_repo_index(idx: RepoIndex) -> RepoIndex {
+    let files: Vec<RepoFile> = []
+    let i: u64 = 0u64
+    while i < idx.files.len() {
+        files.push(RepoFile {
+            path: idx.files[i].path.clone(),
+            hash: idx.files[i].hash.clone(),
+            deleted: idx.files[i].deleted,
+            dirty: idx.files[i].dirty,
+        })
+        i += 1u64
+    }
+    RepoIndex { valid: idx.valid, head_sha: idx.head_sha.clone(), full_hash: idx.full_hash.clone(), files: files }
+}
+
+pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore } {
+    let wall0 = now_ms_f64()
+    let opts = clone_run_opts(opts_in)
+    let cpus = BrCore.cpu_count().to_i64()
+    if opts.shard_tests < 0 {
+        let auto_s = (cpus / 2) + 1
+        opts.shard_tests = if auto_s < 2 { 2 } else if auto_s > 6 { 6 } else { auto_s }
+    } else if opts.shard_tests > 1024 {
+        opts.shard_tests = 1024
+    }
+    if opts.workers > 1024 { opts.workers = 1024 }
+
+    let repo_root = ffi_realpath(opts.repo_root)
+    let host_path = std.sys.Env.var("PATH") ?? ""
+    let host_node_env = std.sys.Env.var("NODE_ENV") ?? ""
+    let wfs = discover_workflows(opts.workflow_path, repo_root)
+    if wfs.is_empty() {
+        write_stderr_str("bloodrun: no workflow files found")
+        return 2u8
+    }
+
+    let overall_exit: u8 = 0u8
+    let json_rep = std.bytes.Bytes.new()
+    if opts.json_out { json_rep.push_str("{\"workflows\":[") }
+
+    let wi: u64 = 0u64
+    let first_wf: bool = true
+    while wi < wfs.len() {
+        let wp = wfs[wi]
+        let wf = workflow_load(wp) catch {
+            WorkflowError { message } => {
+                write_stderr_str("bloodrun: ${message}")
+                overall_exit = 1u8
+                wi += 1u64
+                continue
+            }
+        }
+        let vres = try dag_validate(wf)
+        if vres is .Err(WorkflowError { message }) {
+            write_stderr_str("bloodrun: ${message}")
+            overall_exit = 1u8
+            wi += 1u64
+            continue
+        }
+
+        let cache_dir = if !opts.cache_dir.is_empty() { opts.cache_dir.clone() } else { default_cache_dir() }
+        let rnd = ffi_random_hex(8)
+        let artifact_dir = std.path.join(ffi_temp_dir(), "br-art-${rnd}")
+        let _ = try std.sys.Fs.make_dir_all(artifact_dir)
+
+        let repo_idx = build_repo_index(repo_root)
+        let priorities = load_job_priorities(cache_dir, repo_root, wf)
+        let selected = select_job_with_deps(wf, opts.job_filter)
+        let remaining: u64 = 0u64
+        let si: u64 = 0u64
+        while si < selected.len() { if selected[si] { remaining += 1u64 }; si += 1u64 }
+
+        let init_results: Vec<JobRunResult> = []
+        let ri: u64 = 0u64
+        while ri < wf.jobs.len() { init_results.push(job_result_empty()); ri += 1u64 }
+        let sched = std.sync.Shared.new_mutex(SchedState {
+            states: Vec.filled(wf.jobs.len(), JobState.Pending),
+            results: init_results,
+            remaining: remaining,
+            abort_all: false,
+        })
+        let locks = std.sync.Shared.new_mutex(runtime_locks_new())
+
+        if remaining == 0u64 {
+            write_stderr_str("bloodrun: no matching jobs in ${wp}")
+            overall_exit = 2u8
+        } else {
+            let nworkers_i = if opts.workers > 0 { opts.workers } else { cpus }
+            let nworkers: u64 = if nworkers_i < 1 { 1u64 } else { nworkers_i.to_u64() }
+            if nworkers > remaining { nworkers = remaining }
+            let isolate_this_run = opts.isolate_jobs && nworkers > 1u64 && remaining > 1u64 && !opts.dry_run
+
+            scope {
+                let workers_h = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+                let w: u64 = 0u64
+                while w < nworkers {
+                    let t = fork {
+                        let w_sched = sched.share()
+                        let w_locks = locks.share()
+                        while true {
+                            let picked = std.sync.Shared.with_mutex(w_sched) { mut st =>
+                                if st.remaining == 0u64 || st.abort_all {
+                                    (true, Option<(u64, KvMap, KvMap, bool, bool)>.None)
+                                } else {
+                                    (false, pick_ready_job(wf, selected.view_of(), priorities.view_of(), mut st))
+                                }
+                            }
+                            let (done, task_opt) = picked
+                            if done { break }
+                            let .Some((jidx, dst, dout, df, ds)) = task_opt else {
+                                let _ = BrCore.sleep_ms(5)
+                                continue
+                            }
+                            let jres = execute_single_job(
+                                wf, opts, jidx, repo_root, cache_dir, artifact_dir, repo_idx,
+                                isolate_this_run, nworkers, host_path, host_node_env, dst, dout, df, ds, w_locks,
+                            )
+                            std.sync.Shared.with_mutex(w_sched) { mut st =>
+                                st.states[jidx] = jres.state
+                                st.results[jidx] = jres
+                                if st.remaining > 0u64 { st.remaining -= 1u64 }
+                                if st.states[jidx] == .Failure && wf.jobs[jidx].fail_fast {
+                                    let k: u64 = 0u64
+                                    while k < wf.jobs.len() {
+                                        if k != jidx && selected[k] && wf.jobs[k].id == wf.jobs[jidx].id && st.states[k] == .Pending {
+                                            st.states[k] = .Skipped
+                                            st.results[k].state = .Skipped
+                                            if st.remaining > 0u64 { st.remaining -= 1u64 }
+                                        }
+                                        k += 1u64
+                                    }
+                                }
+                            }
+                        }
+                        std.sync.Shared.release_mutex(move w_sched)
+                        std.sync.Shared.release_mutex(move w_locks)
+                        0u64
+                    }
+                    workers_h.push_linear(move t)
+                    w += 1u64
+                }
+                workers_h.drain_with { move t =>
+                    let _ = std.tasks.Task.join_ok(move t)
+                }
+            }
+        }
+
+        let final_results: Vec<JobRunResult> = std.sync.Shared.with_mutex(sched) { mut st =>
+            let out: Vec<JobRunResult> = []
+            let i: u64 = 0u64
+            while i < st.results.len() {
+                let r = st.results[i]
+                let steps_c: Vec<StepReport> = []
+                let k: u64 = 0u64
+                while k < r.steps.len() {
+                    steps_c.push(StepReport {
+                        name: r.steps[k].name.clone(), outcome: r.steps[k].outcome.clone(),
+                        ms: r.steps[k].ms, cached: r.steps[k].cached, native_action: r.steps[k].native_action,
+                    })
+                    k += 1u64
+                }
+                out.push(JobRunResult {
+                    state: r.state, ms: r.ms, outputs: kv_clone(r.outputs), steps: steps_c, error: r.error.clone(),
+                })
+                i += 1u64
+            }
+            out
+        }
+        std.sync.Shared.release_mutex(move sched)
+        std.sync.Shared.release_mutex(move locks)
+
+        let wf_ms = now_ms_f64() - wall0
+        let passed: u64 = 0u64
+        let failed: u64 = 0u64
+        let skipped: u64 = 0u64
+        let cached_steps: u64 = 0u64
+
+        if opts.json_out {
+            if !first_wf { json_rep.push_byte(44u8) }
+            first_wf = false
+            json_rep.push_str("{\"name\":")
+            json_rep.push_str(std.json.encode<str>(wf.name))
+            json_rep.push_str(",\"elapsed_ms\":${fmt_f64_2(wf_ms)},\"jobs\":[")
+        } else if !opts.quiet {
+            write_stdout_str("bloodrun ${APP_VERSION} — ${wf.name} (${wf.jobs.len()} jobs, ${fmt_f64_1(wf_ms)} ms wall)\n")
+        }
+
+        let first_j: bool = true
+        let ji: u64 = 0u64
+        while ji < wf.jobs.len() {
+            if !selected[ji] { ji += 1u64; continue }
+            let jr = final_results[ji]
+            let st_str = if jr.state == .Success { "success" } else if jr.state == .Skipped { "skipped" } else { "failure" }
+            if jr.state == .Success { passed += 1u64 }
+            else if jr.state == .Skipped { skipped += 1u64 }
+            else { failed += 1u64; overall_exit = 1u8 }
+
+            if opts.json_out {
+                if !first_j { json_rep.push_byte(44u8) }
+                first_j = false
+                json_rep.push_str("{\"id\":")
+                json_rep.push_str(std.json.encode<str>(wf.jobs[ji].instance_id))
+                json_rep.push_str(",\"status\":\"${st_str}\",\"ms\":${fmt_f64_2(jr.ms)},\"error\":")
+                json_rep.push_str(std.json.encode<str>(jr.error))
+                json_rep.push_str(",\"outputs\":")
+                json_rep.push_str(kv_to_json(jr.outputs))
+                json_rep.push_str(",\"steps\":[")
+                let k: u64 = 0u64
+                while k < jr.steps.len() {
+                    if k > 0u64 { json_rep.push_byte(44u8) }
+                    let sr = jr.steps[k]
+                    if sr.cached { cached_steps += 1u64 }
+                    let cb = if sr.cached { "true" } else { "false" }
+                    let nb = if sr.native_action { "true" } else { "false" }
+                    json_rep.push_str("{\"name\":")
+                    json_rep.push_str(std.json.encode<str>(sr.name))
+                    json_rep.push_str(",\"outcome\":")
+                    json_rep.push_str(std.json.encode<str>(sr.outcome))
+                    json_rep.push_str(",\"ms\":${fmt_f64_2(sr.ms)},\"cached\":${cb},\"native\":${nb}}")
+                    k += 1u64
+                }
+                json_rep.push_str("]}")
+            } else if !opts.quiet {
+                let badge = if jr.state == .Success { "PASS" } else if jr.state == .Skipped { "SKIP" } else { "FAIL" }
+                write_stdout_str("  [${badge}] ${wf.jobs[ji].instance_id} (${fmt_f64_1(jr.ms)} ms)\n")
+                let k: u64 = 0u64
+                while k < jr.steps.len() {
+                    let sr = jr.steps[k]
+                    if sr.cached { cached_steps += 1u64 }
+                    let ct = if sr.cached { " [cached]" } else { "" }
+                    let nt = if sr.native_action { " [native]" } else { "" }
+                    write_stdout_str("        ${sr.outcome}  ${sr.name}  ${fmt_f64_1(sr.ms)} ms${ct}${nt}\n")
+                    k += 1u64
+                }
+                if !jr.error.is_empty() {
+                    write_stdout_str("        error: ${jr.error}\n")
+                }
+            }
+            ji += 1u64
+        }
+
+        if opts.json_out {
+            json_rep.push_str("],\"passed\":${passed},\"failed\":${failed},\"skipped\":${skipped},\"cached_steps\":${cached_steps}}")
+        } else if !opts.quiet {
+            let ch = if cached_steps > 0u64 { " (cached hits)" } else { "" }
+            write_stdout_str("Summary: ${passed} passed, ${failed} failed, ${skipped} skipped${ch} (${fmt_f64_1(wf_ms)} ms total)\n")
+        }
+
+        if !opts.dry_run && failed == 0u64 && passed > 0u64 {
+            persist_job_timings(cache_dir, repo_root, wf, selected.view_of(), final_results.view_of())
+        }
+        let _ = ffi_rm_rf(artifact_dir)
+        wi += 1u64
+    }
+
+    if opts.json_out {
+        let ok_s = if overall_exit == 0u8 { "true" } else { "false" }
+        json_rep.push_str("],\"total_ms\":${fmt_f64_2(now_ms_f64() - wall0)},\"ok\":${ok_s}}\n")
+        write_stdout_str(json_rep.to_str() ?? "")
+    }
+    overall_exit
+}

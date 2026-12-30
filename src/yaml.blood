@@ -1,0 +1,860 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 GitHub Actions YAML 1.2 Parser (Arena-Backed AST)
+// Supports:
+//   - Block mappings & nested sequences (`- item`, `- key: val` inline maps)
+//   - Literal (`|`, `|-`, `|+`) and folded (`>`, `>-`, `>+`) block scalars
+//   - Single-quoted (`''` escape) and double-quoted (`\n`, `\r`, `\t`, `\"`, `\\`)
+//   - Flow sequences `[a, b, c]` and flow mappings `{k: v, ...}` (multi-line too)
+//   - Comments (`# ...`) outside quotes, CRLF & LF endings, UTF-8 BOM
+//   - Nesting depth cap (64) and JSON serialization
+// ============================================================================
+
+@derive(std.Eq, std.Show, Copy)
+pub enum YamlKind {
+    Null
+    Scalar
+    Seq
+    Map
+}
+
+pub struct YamlNode {
+    pub kind: YamlKind
+    pub line: i64
+    pub quoted: bool
+    pub scalar: str
+    pub keys: Vec<str>
+    pub vals: Vec<u64>
+}
+
+pub struct YamlDoc {
+    pub nodes: Vec<YamlNode>
+    pub root: u64
+}
+
+pub struct YamlError {
+    pub message: str
+}
+
+priv struct YLine {
+    pub raw: str
+    pub indent: i64
+    pub line_no: i64
+    pub is_empty: bool
+    pub blank: bool
+}
+
+priv struct YParser {
+    pub lines: Vec<YLine>
+    pub idx: u64
+    pub nodes: Vec<YamlNode>
+    pub depth: i64
+    pub err: str
+    pub failed: bool
+}
+
+priv struct YFlow {
+    pub s: str
+    pub pos: u64
+    pub line: i64
+    pub depth: i64
+}
+
+priv fn y_make_null(line: i64) -> YamlNode {
+    YamlNode { kind: .Null, line: line, quoted: false, scalar: "", keys: [], vals: [] }
+}
+
+priv fn y_make_scalar(s: str, quoted: bool, line: i64) -> YamlNode {
+    YamlNode { kind: .Scalar, line: line, quoted: quoted, scalar: s.clone(), keys: [], vals: [] }
+}
+
+priv fn y_make_seq(line: i64) -> YamlNode {
+    YamlNode { kind: .Seq, line: line, quoted: false, scalar: "", keys: [], vals: [] }
+}
+
+priv fn y_make_map(line: i64) -> YamlNode {
+    YamlNode { kind: .Map, line: line, quoted: false, scalar: "", keys: [], vals: [] }
+}
+
+priv fn yp_alloc(mut p: YParser, move node: YamlNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn yp_error(mut p: YParser, line: i64, msg: str) {
+    if !p.failed {
+        p.failed = true
+        p.err = "YAML line ${line}: ${msg}"
+    }
+}
+
+priv fn yp_seq_push(mut p: YParser, seq_id: u64, item_id: u64) {
+    p.nodes[seq_id].vals.push(item_id)
+}
+
+priv fn yp_map_set(mut p: YParser, map_id: u64, key: str, val_id: u64) {
+    let n = p.nodes[map_id].keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if p.nodes[map_id].keys[i] == key {
+            p.nodes[map_id].vals[i] = val_id
+            return
+        }
+        i += 1u64
+    }
+    p.nodes[map_id].keys.push(key.clone())
+    p.nodes[map_id].vals.push(val_id)
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_flow_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn is_seq_dash(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    if s.byte(0u64) != 45u8 { return false }
+    if n == 1u64 { return true }
+    is_ws_byte(s.byte(1u64))
+}
+
+// Trim trailing comment (outside quotes) and trailing spaces/tabs
+priv fn y_strip_comment_and_trim(s: str) -> str {
+    let n = s.len()
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let eff: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if in_sq {
+            if c == 39u8 {
+                if i + 1u64 < n && s.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                in_sq = false
+            }
+        } else if in_dq {
+            if c == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if c == 34u8 { in_dq = false }
+        } else {
+            if c == 39u8 { in_sq = true }
+            else if c == 34u8 { in_dq = true }
+            else if c == 35u8 && (i == 0u64 || is_ws_byte(s.byte(i - 1u64))) {
+                eff = i
+                break
+            }
+        }
+        i += 1u64
+    }
+    while eff > 0u64 && is_ws_byte(s.byte(eff - 1u64)) {
+        eff -= 1u64
+    }
+    s[0u64..eff]
+}
+
+priv fn y_trim_ws(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    while lo < n && is_ws_byte(s.byte(lo)) { lo += 1u64 }
+    let hi: u64 = n
+    while hi > lo && is_ws_byte(s.byte(hi - 1u64)) { hi -= 1u64 }
+    s[lo..hi]
+}
+
+priv fn str_own(s: str) -> str from {} {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+// Parse quoted or plain scalar -> (value, quoted)
+priv fn y_unquote(raw: str) -> (str, bool) from {} {
+    let s = y_trim_ws(raw)
+    let n = s.len()
+    if n >= 2u64 && s.byte(0u64) == 39u8 && s.byte(n - 1u64) == 39u8 {
+        let out = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 1u64
+        while i + 1u64 < n {
+            if s.byte(i) == 39u8 && i + 2u64 < n && s.byte(i + 1u64) == 39u8 {
+                out.push_byte(39u8)
+                i += 2u64
+            } else {
+                out.push_byte(s.byte(i))
+                i += 1u64
+            }
+        }
+        return (out.to_str() ?? "", true)
+    }
+    if n >= 2u64 && s.byte(0u64) == 34u8 && s.byte(n - 1u64) == 34u8 {
+        let out = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 1u64
+        while i + 1u64 < n {
+            if s.byte(i) == 92u8 && i + 2u64 < n {
+                i += 1u64
+                let e = s.byte(i)
+                if e == 110u8 { out.push_byte(10u8) }
+                else if e == 114u8 { out.push_byte(13u8) }
+                else if e == 116u8 { out.push_byte(9u8) }
+                else if e == 92u8 { out.push_byte(92u8) }
+                else if e == 34u8 { out.push_byte(34u8) }
+                else { out.push_byte(e) }
+                i += 1u64
+            } else {
+                out.push_byte(s.byte(i))
+                i += 1u64
+            }
+        }
+        return (out.to_str() ?? "", true)
+    }
+    (str_own(s), false)
+}
+
+// Find top-level ':' separating key and value (not inside quotes or flow brackets/braces)
+priv fn y_find_colon(s: str) -> Option<u64> {
+    let n = s.len()
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let brace: i64 = 0
+    let brack: i64 = 0
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if in_sq {
+            if c == 39u8 {
+                if i + 1u64 < n && s.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                in_sq = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            if c == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if c == 34u8 { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if c == 39u8 { in_sq = true }
+        else if c == 34u8 { in_dq = true }
+        else if c == 123u8 { brace += 1 }
+        else if c == 125u8 { if brace > 0 { brace -= 1 } }
+        else if c == 91u8 { brack += 1 }
+        else if c == 93u8 { if brack > 0 { brack -= 1 } }
+        else if c == 58u8 && brace == 0 && brack == 0 {
+            if i + 1u64 == n || is_ws_byte(s.byte(i + 1u64)) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn yf_ws(mut f: YFlow) {
+    let n = f.s.len()
+    while f.pos < n && is_flow_ws(f.s.byte(f.pos)) {
+        f.pos += 1u64
+    }
+}
+
+priv fn byte_in_str(b: u8, chars: str) -> bool {
+    let n = chars.len()
+    let i: u64 = 0u64
+    while i < n {
+        if chars.byte(i) == b { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn yf_scalar_raw(mut f: YFlow, stops: str) -> (str, bool) {
+    yf_ws(mut f)
+    let n = f.s.len()
+    if f.pos >= n { return ("", false) }
+    let first = f.s.byte(f.pos)
+    if first == 39u8 || first == 34u8 {
+        let start = f.pos
+        f.pos += 1u64
+        while f.pos < n {
+            let c = f.s.byte(f.pos)
+            if first == 34u8 && c == 92u8 && f.pos + 1u64 < n {
+                f.pos += 2u64
+                continue
+            }
+            if first == 39u8 && c == 39u8 && f.pos + 1u64 < n && f.s.byte(f.pos + 1u64) == 39u8 {
+                f.pos += 2u64
+                continue
+            }
+            if c == first {
+                f.pos += 1u64
+                break
+            }
+            f.pos += 1u64
+        }
+        return y_unquote(f.s[start..f.pos].clone())
+    }
+    let start = f.pos
+    let brace: i64 = 0
+    let brack: i64 = 0
+    while f.pos < n {
+        let c = f.s.byte(f.pos)
+        if c == 123u8 { brace += 1 }
+        else if c == 125u8 && brace > 0 { brace -= 1 }
+        else if c == 91u8 { brack += 1 }
+        else if c == 93u8 && brack > 0 { brack -= 1 }
+        else if brace == 0 && brack == 0 && byte_in_str(c, stops) {
+            if c != 58u8 || f.pos + 1u64 >= n {
+                break
+            }
+            let nxt = f.s.byte(f.pos + 1u64)
+            if is_ws_byte(nxt) || nxt == 44u8 || nxt == 125u8 {
+                break
+            }
+        }
+        f.pos += 1u64
+    }
+    let end = f.pos
+    while end > start && is_ws_byte(f.s.byte(end - 1u64)) { end -= 1u64 }
+    (str_own(f.s[start..end]), false)
+}
+
+priv fn yf_parse(mut p: YParser, mut f: YFlow) -> u64 {
+    if f.depth > 64 {
+        return yp_alloc(mut p, y_make_null(f.line))
+    }
+    yf_ws(mut f)
+    let n = f.s.len()
+    if f.pos >= n {
+        return yp_alloc(mut p, y_make_null(f.line))
+    }
+    let c = f.s.byte(f.pos)
+    if c == 91u8 {
+        f.pos += 1u64
+        f.depth += 1
+        let seq_id = yp_alloc(mut p, y_make_seq(f.line))
+        yf_ws(mut f)
+        if f.pos < n && f.s.byte(f.pos) == 93u8 {
+            f.pos += 1u64
+            f.depth -= 1
+            return seq_id
+        }
+        while f.pos < n {
+            let item_id = yf_parse(mut p, mut f)
+            yp_seq_push(mut p, seq_id, item_id)
+            yf_ws(mut f)
+            if f.pos < n && f.s.byte(f.pos) == 44u8 {
+                f.pos += 1u64
+                yf_ws(mut f)
+                if f.pos < n && f.s.byte(f.pos) == 93u8 {
+                    f.pos += 1u64
+                    break
+                }
+                continue
+            }
+            if f.pos < n && f.s.byte(f.pos) == 93u8 {
+                f.pos += 1u64
+                break
+            }
+            break
+        }
+        f.depth -= 1
+        return seq_id
+    }
+    if c == 123u8 {
+        f.pos += 1u64
+        f.depth += 1
+        let map_id = yp_alloc(mut p, y_make_map(f.line))
+        yf_ws(mut f)
+        if f.pos < n && f.s.byte(f.pos) == 125u8 {
+            f.pos += 1u64
+            f.depth -= 1
+            return map_id
+        }
+        while f.pos < n {
+            let (k, _) = yf_scalar_raw(mut f, ":}")
+            yf_ws(mut f)
+            let v_id: u64 = if f.pos < n && f.s.byte(f.pos) == 58u8 {
+                f.pos += 1u64
+                yf_parse(mut p, mut f)
+            } else {
+                yp_alloc(mut p, y_make_null(f.line))
+            }
+            yp_map_set(mut p, map_id, k, v_id)
+            yf_ws(mut f)
+            if f.pos < n && f.s.byte(f.pos) == 44u8 {
+                f.pos += 1u64
+                yf_ws(mut f)
+                if f.pos < n && f.s.byte(f.pos) == 125u8 {
+                    f.pos += 1u64
+                    break
+                }
+                continue
+            }
+            if f.pos < n && f.s.byte(f.pos) == 125u8 {
+                f.pos += 1u64
+                break
+            }
+            break
+        }
+        f.depth -= 1
+        return map_id
+    }
+    let (sv, q) = yf_scalar_raw(mut f, ",]}")
+    if !q && (sv == "null" || sv == "~") {
+        return yp_alloc(mut p, y_make_null(f.line))
+    }
+    yp_alloc(mut p, y_make_scalar(sv, q, f.line))
+}
+
+priv fn yp_skip_blanks(mut p: YParser) {
+    while p.idx < p.lines.len() && p.lines[p.idx].blank {
+        p.idx += 1u64
+    }
+}
+
+priv fn yp_parse_block_scalar(mut p: YParser, parent_indent: i64, style: u8, chomp: u8, line_no: i64) -> u64 {
+    let out = std.bytes.Bytes.new()
+    let content_indent: i64 = -1
+    let trailing_blanks: u64 = 0u64
+    while p.idx < p.lines.len() {
+        let is_empty = p.lines[p.idx].is_empty
+        if is_empty {
+            trailing_blanks += 1u64
+            p.idx += 1u64
+            continue
+        }
+        let ind = p.lines[p.idx].indent
+        if content_indent < 0 {
+            if ind <= parent_indent { break }
+            content_indent = ind
+        } else if ind < content_indent {
+            break
+        }
+        if out.len() > 0u64 {
+            if style == 62u8 {
+                if trailing_blanks > 0u64 {
+                    let k: u64 = 0u64
+                    while k < trailing_blanks { out.push_byte(10u8); k += 1u64 }
+                } else {
+                    out.push_byte(32u8)
+                }
+            } else {
+                out.push_byte(10u8)
+                let k: u64 = 0u64
+                while k < trailing_blanks { out.push_byte(10u8); k += 1u64 }
+            }
+        } else if trailing_blanks > 0u64 {
+            let k: u64 = 0u64
+            while k < trailing_blanks { out.push_byte(10u8); k += 1u64 }
+        }
+        trailing_blanks = 0u64
+        let raw = p.lines[p.idx].raw
+        let ci = content_indent.to_u64()
+        if raw.len() > ci {
+            out.push_str(raw[ci..raw.len()])
+        }
+        p.idx += 1u64
+    }
+    if chomp == 43u8 {
+        out.push_byte(10u8)
+        let k: u64 = 0u64
+        while k < trailing_blanks { out.push_byte(10u8); k += 1u64 }
+    } else if chomp == 0u8 {
+        if out.len() > 0u64 { out.push_byte(10u8) }
+    }
+    let text = out.to_str() ?? ""
+    yp_alloc(mut p, y_make_scalar(text, true, line_no))
+}
+
+priv fn flow_bracket_depth(s: str) -> i64 {
+    let n = s.len()
+    let depth: i64 = 0
+    let sq: bool = false
+    let dq: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let ch = s.byte(i)
+        if sq {
+            if ch == 39u8 { sq = false }
+            i += 1u64
+            continue
+        }
+        if dq {
+            if ch == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if ch == 34u8 { dq = false }
+            i += 1u64
+            continue
+        }
+        if ch == 39u8 { sq = true }
+        else if ch == 34u8 { dq = true }
+        else if ch == 91u8 || ch == 123u8 { depth += 1 }
+        else if ch == 93u8 || ch == 125u8 { depth -= 1 }
+        i += 1u64
+    }
+    depth
+}
+
+priv fn yp_parse_inline_val(mut p: YParser, raw_val: str, parent_indent: i64, line_no: i64) -> u64 {
+    let val = y_strip_comment_and_trim(y_trim_ws(raw_val))
+    let vlen = val.len()
+    if vlen == 0u64 {
+        yp_skip_blanks(mut p)
+        if p.idx < p.lines.len() && p.lines[p.idx].indent > parent_indent {
+            let nxt_ind = p.lines[p.idx].indent
+            return yp_parse_node(mut p, nxt_ind)
+        }
+        if p.idx < p.lines.len() && p.lines[p.idx].indent == parent_indent {
+            let ind_u = p.lines[p.idx].indent.to_u64()
+            let r = p.lines[p.idx].raw
+            let rest = if r.len() > ind_u { r[ind_u..r.len()] } else { "" }
+            if is_seq_dash(rest) {
+                let nxt_ind = p.lines[p.idx].indent
+                return yp_parse_node(mut p, nxt_ind)
+            }
+        }
+        return yp_alloc(mut p, y_make_null(line_no))
+    }
+    let first = val.byte(0u64)
+    // Block scalar header: |, |-, |+, >, >-, >+
+    if (first == 124u8 || first == 62u8) && (vlen == 1u64 || (vlen == 2u64 && (val.byte(1u64) == 45u8 || val.byte(1u64) == 43u8))) {
+        let chomp: u8 = if vlen == 2u64 { val.byte(1u64) } else { 0u8 }
+        return yp_parse_block_scalar(mut p, parent_indent, first, chomp, line_no)
+    }
+    // Flow sequence or mapping (supports multi-line!)
+    if first == 91u8 || first == 123u8 {
+        let fb = std.bytes.Bytes.new()
+        fb.push_str(val)
+        while true {
+            let cur = fb.to_str() ?? ""
+            if flow_bracket_depth(cur) <= 0 || p.idx >= p.lines.len() { break }
+            let blank = p.lines[p.idx].blank
+            let ind_u = p.lines[p.idx].indent.to_u64()
+            let raw = p.lines[p.idx].raw
+            p.idx += 1u64
+            if !blank {
+                let part = if raw.len() > ind_u { y_strip_comment_and_trim(raw[ind_u..raw.len()]) } else { "" }
+                fb.push_byte(32u8)
+                fb.push_str(part)
+            }
+        }
+        let flow_str = fb.to_str() ?? ""
+        let fl = YFlow { s: flow_str, pos: 0u64, line: line_no, depth: 0 }
+        return yf_parse(mut p, mut fl)
+    }
+    let (sv, q) = y_unquote(val.clone())
+    if !q && (sv == "null" || sv == "~") {
+        return yp_alloc(mut p, y_make_null(line_no))
+    }
+    yp_alloc(mut p, y_make_scalar(sv, q, line_no))
+}
+
+priv fn yp_parse_map(mut p: YParser, base_indent: i64) -> u64 {
+    let start_line = p.lines[p.idx].line_no
+    let map_id = yp_alloc(mut p, y_make_map(start_line))
+    while p.idx < p.lines.len() && !p.failed {
+        yp_skip_blanks(mut p)
+        if p.idx >= p.lines.len() { break }
+        let ind = p.lines[p.idx].indent
+        let line_no = p.lines[p.idx].line_no
+        if ind < base_indent { break }
+        if ind > base_indent {
+            yp_error(mut p, line_no, "unexpected indentation in mapping")
+            break
+        }
+        let raw = p.lines[p.idx].raw
+        let ind_u = ind.to_u64()
+        let content = if raw.len() > ind_u { raw[ind_u..raw.len()] } else { "" }
+        if is_seq_dash(content) { break }
+        let .Some(colon) = y_find_colon(content) else {
+            yp_error(mut p, line_no, "expected ':' in mapping entry")
+            break
+        }
+        let (key, _) = y_unquote(content[0u64..colon])
+        let vpart = content[colon + 1u64..content.len()].clone()
+        p.idx += 1u64
+        let val_id = yp_parse_inline_val(mut p, vpart, base_indent, line_no)
+        yp_map_set(mut p, map_id, key, val_id)
+    }
+    map_id
+}
+
+priv fn yp_parse_seq(mut p: YParser, base_indent: i64) -> u64 {
+    let start_line = p.lines[p.idx].line_no
+    let seq_id = yp_alloc(mut p, y_make_seq(start_line))
+    while p.idx < p.lines.len() && !p.failed {
+        yp_skip_blanks(mut p)
+        if p.idx >= p.lines.len() { break }
+        let ind = p.lines[p.idx].indent
+        let line_no = p.lines[p.idx].line_no
+        if ind < base_indent { break }
+        if ind > base_indent {
+            yp_error(mut p, line_no, "unexpected indentation in sequence")
+            break
+        }
+        let raw = p.lines[p.idx].raw
+        let ind_u = ind.to_u64()
+        let content = if raw.len() > ind_u { raw[ind_u..raw.len()] } else { "" }
+        if !is_seq_dash(content) { break }
+        let after: u64 = 1u64
+        while after < content.len() && is_ws_byte(content.byte(after)) {
+            after += 1u64
+        }
+        let item_indent = base_indent + after.to_i64()
+        let rest = y_strip_comment_and_trim(content[after..content.len()]).clone()
+        p.idx += 1u64
+        if rest.is_empty() {
+            yp_skip_blanks(mut p)
+            if p.idx < p.lines.len() && p.lines[p.idx].indent > base_indent {
+                let nxt_ind = p.lines[p.idx].indent
+                let child = yp_parse_node(mut p, nxt_ind)
+                yp_seq_push(mut p, seq_id, child)
+            } else {
+                let nul = yp_alloc(mut p, y_make_null(line_no))
+                yp_seq_push(mut p, seq_id, nul)
+            }
+            continue
+        }
+        let first_rest = rest.byte(0u64)
+        if first_rest != 91u8 && first_rest != 123u8 {
+            if y_find_colon(rest) is .Some(colon) {
+                let item_map = yp_alloc(mut p, y_make_map(line_no))
+                let (key, _) = y_unquote(rest[0u64..colon])
+                let vpart = rest[colon + 1u64..rest.len()].clone()
+                let val_id = yp_parse_inline_val(mut p, vpart, item_indent, line_no)
+                yp_map_set(mut p, item_map, key, val_id)
+                // Parse sibling keys indented at item_indent
+                while p.idx < p.lines.len() && !p.failed {
+                    yp_skip_blanks(mut p)
+                    if p.idx >= p.lines.len() { break }
+                    let nind = p.lines[p.idx].indent
+                    let nline = p.lines[p.idx].line_no
+                    if nind < item_indent { break }
+                    if nind > item_indent {
+                        yp_error(mut p, nline, "unexpected indentation in sequence map item")
+                        break
+                    }
+                    let nraw = p.lines[p.idx].raw
+                    let nind_u = nind.to_u64()
+                    let ncontent = if nraw.len() > nind_u { nraw[nind_u..nraw.len()] } else { "" }
+                    if is_seq_dash(ncontent) { break }
+                    let .Some(nc) = y_find_colon(ncontent) else {
+                        yp_error(mut p, nline, "expected ':' in sequence map item")
+                        break
+                    }
+                    let (nkey, _) = y_unquote(ncontent[0u64..nc])
+                    let nvpart = ncontent[nc + 1u64..ncontent.len()].clone()
+                    p.idx += 1u64
+                    let nval_id = yp_parse_inline_val(mut p, nvpart, item_indent, nline)
+                    yp_map_set(mut p, item_map, nkey, nval_id)
+                }
+                yp_seq_push(mut p, seq_id, item_map)
+                continue
+            }
+        }
+        let item_id = yp_parse_inline_val(mut p, rest, item_indent, line_no)
+        yp_seq_push(mut p, seq_id, item_id)
+    }
+    seq_id
+}
+
+priv fn yp_parse_node(mut p: YParser, min_indent: i64) -> u64 {
+    if p.depth > 64 {
+        let ln = if p.idx < p.lines.len() { p.lines[p.idx].line_no } else { 1 }
+        yp_error(mut p, ln, "YAML nesting depth exceeded")
+        return yp_alloc(mut p, y_make_null(1))
+    }
+    yp_skip_blanks(mut p)
+    if p.idx >= p.lines.len() {
+        return yp_alloc(mut p, y_make_null(1))
+    }
+    let ind = p.lines[p.idx].indent
+    let line_no = p.lines[p.idx].line_no
+    if ind < min_indent {
+        return yp_alloc(mut p, y_make_null(line_no))
+    }
+    let raw = p.lines[p.idx].raw
+    let ind_u = ind.to_u64()
+    let content = if raw.len() > ind_u { raw[ind_u..raw.len()] } else { "" }
+    p.depth += 1
+    let res: u64 = if is_seq_dash(content) {
+        yp_parse_seq(mut p, ind)
+    } else if y_find_colon(content) is .Some(_) {
+        yp_parse_map(mut p, ind)
+    } else {
+        let ccopy = content.clone()
+        p.idx += 1u64
+        yp_parse_inline_val(mut p, ccopy, ind, line_no)
+    }
+    p.depth -= 1
+    res
+}
+
+pub fn yaml_parse(input: str) -> YamlDoc fails { YamlError } {
+    // Strip UTF-8 BOM if present
+    let text = if input.len() >= 3u64 && input.byte(0u64) == 0xEFu8 && input.byte(1u64) == 0xBBu8 && input.byte(2u64) == 0xBFu8 {
+        input[3u64..input.len()]
+    } else {
+        input
+    }
+    let lines: Vec<YLine> = []
+    let n = text.len()
+    let pos: u64 = 0u64
+    let line_no: i64 = 1
+    while pos <= n {
+        let start = pos
+        while pos < n && text.byte(pos) != 10u8 { pos += 1u64 }
+        let end = pos
+        if end > start && text.byte(end - 1u64) == 13u8 { end -= 1u64 }
+        let slice = text[start..end]
+        let slen = slice.len()
+        let ind: u64 = 0u64
+        while ind < slen && slice.byte(ind) == 32u8 { ind += 1u64 }
+        let is_empty: bool = (ind == slen)
+        let blank: bool = is_empty || (slice.byte(ind) == 35u8)
+        if !blank && ind == 0u64 && slen == 3u64 && (slice == "---" || slice == "...") {
+            blank = true
+        }
+        lines.push(YLine { raw: slice.clone(), indent: ind.to_i64(), line_no: line_no, is_empty: is_empty, blank: blank })
+        line_no += 1
+        if pos >= n { break }
+        pos += 1u64
+    }
+    let p = YParser { lines: lines, idx: 0u64, nodes: [], depth: 0, err: "", failed: false }
+    let root = yp_parse_node(mut p, 0)
+    if p.failed {
+        fail YamlError { message: p.err }
+    }
+    YamlDoc { nodes: p.nodes, root: root }
+}
+
+pub fn yaml_get(doc: YamlDoc, map_id: u64, key: str) -> Option<u64> {
+    if map_id >= doc.nodes.len() { return .None }
+    if doc.nodes[map_id].kind != .Map { return .None }
+    let n = doc.nodes[map_id].keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if doc.nodes[map_id].keys[i] == key {
+            return .Some(doc.nodes[map_id].vals[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn yaml_str(doc: YamlDoc, map_id: u64, key: str, def: str) -> str {
+    let .Some(vid) = yaml_get(doc, map_id, key) else { return def.clone() }
+    if doc.nodes[vid].kind != .Scalar { return def.clone() }
+    doc.nodes[vid].scalar.clone()
+}
+
+priv fn is_json_number_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    let c0 = s.byte(0u64)
+    let ok0 = (c0 >= 48u8 && c0 <= 57u8) || (c0 == 45u8 && s.len() > 1u64 && s.byte(1u64) >= 48u8 && s.byte(1u64) <= 57u8)
+    if !ok0 { return false }
+    let r = try std.num.parse_f64(s)
+    r.is_ok()
+}
+
+priv fn yaml_to_json_rec(doc: YamlDoc, id: u64, mut out: std.bytes.Bytes) {
+    if id >= doc.nodes.len() {
+        out.push_str("null")
+        return
+    }
+    let kind = doc.nodes[id].kind
+    if kind == .Null {
+        out.push_str("null")
+        return
+    }
+    if kind == .Scalar {
+        let s = doc.nodes[id].scalar
+        if !doc.nodes[id].quoted {
+            if s == "true" || s == "false" || is_json_number_str(s) {
+                out.push_str(s)
+                return
+            }
+        }
+        out.push_str(std.json.encode<str>(s))
+        return
+    }
+    if kind == .Seq {
+        out.push_byte(91u8)
+        let n = doc.nodes[id].vals.len()
+        let i: u64 = 0u64
+        while i < n {
+            if i > 0u64 { out.push_byte(44u8) }
+            yaml_to_json_rec(doc, doc.nodes[id].vals[i], mut out)
+            i += 1u64
+        }
+        out.push_byte(93u8)
+        return
+    }
+    out.push_byte(123u8)
+    let n = doc.nodes[id].keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode<str>(doc.nodes[id].keys[i]))
+        out.push_byte(58u8)
+        yaml_to_json_rec(doc, doc.nodes[id].vals[i], mut out)
+        i += 1u64
+    }
+    out.push_byte(125u8)
+}
+
+pub fn yaml_to_json(doc: YamlDoc, id: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    yaml_to_json_rec(doc, id, mut out)
+    out.to_str() ?? "null"
+}
+
+test "yaml_parse handles maps, sequences, flow collections and block scalars" {
+    let src = "name: CI\non: [push, pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Run script\n        run: |-\n          echo line1\n          echo line2\n      - uses: actions/checkout@v4\n        with: { fetch-depth: 0, path: 'sub''dir' }\n"
+    let doc = yaml_parse(src) catch { YamlError { message } => { assert false; return } }
+    assert yaml_str(doc, doc.root, "name", "") == "CI"
+    let .Some(on_id) = yaml_get(doc, doc.root, "on") else { assert false; return }
+    assert doc.nodes[on_id].kind == .Seq
+    assert doc.nodes[on_id].vals.len() == 2u64
+    assert doc.nodes[doc.nodes[on_id].vals[0u64]].scalar == "push"
+    let .Some(jobs_id) = yaml_get(doc, doc.root, "jobs") else { assert false; return }
+    let .Some(build_id) = yaml_get(doc, jobs_id, "build") else { assert false; return }
+    let .Some(steps_id) = yaml_get(doc, build_id, "steps") else { assert false; return }
+    assert doc.nodes[steps_id].vals.len() == 2u64
+    let s0 = doc.nodes[steps_id].vals[0u64]
+    assert yaml_str(doc, s0, "run", "") == "echo line1\necho line2"
+    let s1 = doc.nodes[steps_id].vals[1u64]
+    let .Some(with_id) = yaml_get(doc, s1, "with") else { assert false; return }
+    assert yaml_str(doc, with_id, "fetch-depth", "") == "0"
+    assert yaml_str(doc, with_id, "path", "") == "sub'dir"
+}
+
+test "yaml_parse preserves hash comments and shebangs inside block scalars" {
+    let src = "run: |\n  #!/bin/sh\n  # keep this comment\n  echo ok\n"
+    let doc = yaml_parse(src) catch { YamlError { .. } => { assert false; return } }
+    assert yaml_str(doc, doc.root, "run", "") == "#!/bin/sh\n# keep this comment\necho ok\n"
+}
+
+test "yaml_to_json serializes scalars, booleans, numbers and maps" {
+    let doc = yaml_parse("ok: true\ncount: 42\nmsg: '42'\nitems: [1, two]\n") catch { YamlError { .. } => { assert false; return } }
+    let js = yaml_to_json(doc, doc.root)
+    assert js == "{\"ok\":true,\"count\":42,\"msg\":\"42\",\"items\":[1,\"two\"]}"
+}

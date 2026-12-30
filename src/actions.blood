@@ -1,0 +1,1547 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 Native Core Actions, Action.yml Runtime & NPM CI Cache
+// Replaces both c/br_actions.c and c/br_action_rt.c completely:
+//   - Built-in native actions: checkout, cache (/restore, /save with first-writer-wins),
+//     setup-node (memoized), setup-python (memoized), upload-artifact, download-artifact
+//   - Local (`./`, `$/`) & remote (`owner/repo[/sub]@ref`) `action.yml` runtime:
+//     composite (depth cap 10, `if: always()`, composite `actions/cache` post-save),
+//     node16/node20/node24, docker://
+//   - Instant lockfile-keyed `npm ci` cache (all flags supported, singleflight coalescing,
+//     read-only POSIX hardlink save & restore)
+// ============================================================================
+
+pub struct RuntimeLocks {
+    pub tool_memo: Map<str, str>
+    pub npm_inflight: Vec<str>
+    pub cache_inflight: Vec<str>
+    pub action_inflight: Vec<str>
+}
+
+pub fn runtime_locks_new() -> RuntimeLocks {
+    RuntimeLocks {
+        tool_memo: Map.new<str, str>(),
+        npm_inflight: [],
+        cache_inflight: [],
+        action_inflight: [],
+    }
+}
+
+priv fn vec_remove_str(xs: [str], key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] != key { out.push(xs[i].clone()) }
+        i += 1u64
+    }
+    out
+}
+
+pub struct ActionResult {
+    pub handled: bool
+    pub ok: bool
+    pub ms: f64
+    pub err: str
+    pub out_env: KvMap
+    pub out_path: Vec<str>
+    pub out_outputs: KvMap
+    pub out_state: KvMap
+    pub out_masks: Vec<str>
+    pub out_summary: str
+    pub out_log: str
+}
+
+pub fn action_result_unhandled(err: str) -> ActionResult {
+    ActionResult {
+        handled: false, ok: false, ms: 0.0, err: err.clone(),
+        out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+        out_masks: [], out_summary: "", out_log: "",
+    }
+}
+
+priv fn uses_matches(uses: str, prefix: str) -> bool {
+    let pn = prefix.len()
+    if uses.len() < pn { return false }
+    if !std.text.eq_ignore_ascii_case(uses[0u64..pn], prefix) { return false }
+    uses.len() == pn || uses.byte(pn) == 64u8
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { _ => false }
+}
+
+priv fn dir_exists(p: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(p)
+    if st is .Ok(m) { return m.kind == .Dir }
+    false
+}
+
+priv fn file_exists(p: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(p)
+    if st is .Ok(m) { return m.kind == .File }
+    false
+}
+
+priv fn now_ms_f64() -> f64 {
+    std.perf.now_ns().to_f64() / 1000000.0
+}
+
+priv fn atomic_save_cache_slot(target: str, slot_dir: str) -> bool needs { std.sys.Fs, BrCore } {
+    let rnd = ffi_random_hex(4)
+    let stage = "${slot_dir}.${rnd}.tmp"
+    let _ = ffi_rm_rf(stage)
+    let ok: bool = false
+    if dir_exists(target) {
+        ok = ffi_copy_tree_fast(target, stage, false, false)
+    } else if file_exists(target) {
+        if (try std.sys.Fs.make_dir_all(stage)) is .Ok(_) {
+            let dstf = std.path.join(stage, "__file__")
+            ok = ffi_copy_file_fast(target, dstf, false)
+        }
+    }
+    if !ok { let _ = ffi_rm_rf(stage); return false }
+    let old_dir = "${slot_dir}.${rnd}.old"
+    if dir_exists(slot_dir) {
+        let _ = try std.sys.Fs.rename(slot_dir, old_dir)
+    }
+    let moved = (try std.sys.Fs.rename(stage, slot_dir)).is_ok()
+    let _ = ffi_rm_rf(old_dir)
+    if !moved { let _ = ffi_rm_rf(stage) }
+    moved
+}
+
+priv fn find_exe_on_path(exe_name: str, host_path: str) -> Option<str> needs { std.sys.Fs } {
+    if host_path.is_empty() { return .None }
+    let sep = if is_windows_target() { ";" } else { ":" }
+    let parts = host_path.split(sep)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let d = parts[i]
+        if !d.is_empty() {
+            let full = std.path.join(d, exe_name)
+            if file_exists(full) { return .Some(d.clone()) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn check_node_major(exe_path: str, want_ver: str) -> bool needs { std.sys.Process } {
+    let t = want_ver.trim()
+    if t.is_empty() { return true }
+    let digits_end: u64 = 0u64
+    while digits_end < t.len() && is_ascii_digit(t.byte(digits_end)) { digits_end += 1u64 }
+    if digits_end == 0u64 { return true }
+    let want_opt: Option<i64> = try std.num.parse_i64(t[0u64..digits_end])
+    let .Some(want_major) = want_opt else { return true }
+    if want_major <= 0 { return true }
+
+    let cmd = std.sys.command(exe_path)
+    cmd.args.push("-v")
+    let out_r = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = out_r else { return false }
+    let s = out.stdout.trim()
+    let s2 = if s.starts_with("v") || s.starts_with("V") { str_own(s[1u64..s.len()]) } else { str_own(s) }
+    let end: u64 = 0u64
+    while end < s2.len() && is_ascii_digit(s2.byte(end)) { end += 1u64 }
+    if end == 0u64 { return false }
+    let got_opt: Option<i64> = try std.num.parse_i64(s2[0u64..end])
+    if got_opt is .Some(g) { return g == want_major }
+    false
+}
+
+pub fn action_try_native(
+    uses: str,
+    with_map: KvMap,
+    repo_root: str,
+    workspace: str,
+    cache_dir: str,
+    artifact_dir: str,
+    allow_native: bool,
+    host_path: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> ActionResult needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if !allow_native || uses.is_empty() { return action_result_unhandled("") }
+    let t0 = now_ms_f64()
+    let out_env = kv_new()
+    let out_path: Vec<str> = []
+    let out_outputs = kv_new()
+    let log = std.bytes.Bytes.new()
+
+    if uses_matches(uses, "actions/checkout") {
+        let sub = kv_get_ci(with_map, "path") ?? ""
+        let .Some(dst) = ffi_resolve_confined(workspace, sub) else {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0,
+                err: "actions/checkout: unsafe or escaping path '${sub}'",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        if !repo_root.is_empty() && repo_root == dst {
+            log.push_str("[bloodrun/checkout] workspace ready in-place (${dst})\n")
+            return ActionResult {
+                handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+            }
+        }
+        if !repo_root.is_empty() && dir_exists(repo_root) {
+            if !ffi_copy_tree_fast(repo_root, dst, true, true) {
+                return ActionResult {
+                    handled: true, ok: false, ms: now_ms_f64() - t0,
+                    err: "native checkout failed copying ${repo_root} -> ${dst}",
+                    out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                    out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                }
+            }
+            log.push_str("[bloodrun/checkout] hardlink/copy-synced ${repo_root} -> ${dst}\n")
+            return ActionResult {
+                handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+            }
+        }
+        return ActionResult {
+            handled: true, ok: false, ms: now_ms_f64() - t0, err: "native checkout: repo root not found",
+            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+            out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+        }
+    }
+
+    if uses_matches(uses, "actions/cache") || uses_matches(uses, "actions/cache/restore") || uses_matches(uses, "actions/cache/save") {
+        let restore_only = uses_matches(uses, "actions/cache/restore")
+        let save_only = uses_matches(uses, "actions/cache/save")
+        let path_arg = kv_get_ci(with_map, "path") ?? ""
+        let key = kv_get_ci(with_map, "key") ?? ""
+        if path_arg.is_empty() || key.is_empty() {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/cache requires 'path' and 'key'",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        let lines_p = path_arg.lines()
+        let first_line: str = ""
+        let li: u64 = 0u64
+        while li < lines_p.len() {
+            let cand = lines_p[li].trim()
+            if !cand.is_empty() { first_line = str_own(cand); break }
+            li += 1u64
+        }
+        if first_line.is_empty() {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/cache: empty 'path'",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        let .Some(target) = ffi_resolve_confined(workspace, first_line) else {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/cache: path escapes workspace: '${first_line}'",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        let key_hash = sha256_hex_str(key)
+        let store_root = std.path.join(cache_dir, "action-cache")
+        let _ = try std.sys.Fs.make_dir_all(store_root)
+        let slot_dir = std.path.join(store_root, key_hash)
+
+        if save_only {
+            // Per-key singleflight first-writer-wins: never holds global mutex across multi-GB disk I/O!
+            let claim: i64 = 1
+            while claim == 1 {
+                claim = std.sync.Shared.with_mutex(locks) { mut st =>
+                    if dir_exists(slot_dir) {
+                        0
+                    } else if st.cache_inflight.contains(key_hash) {
+                        1
+                    } else {
+                        st.cache_inflight.push(key_hash.clone())
+                        2
+                    }
+                }
+                if claim == 1 { let _ = BrCore.sleep_ms(15) }
+            }
+            let already = (claim == 0)
+            let ok_save: bool = if already {
+                true
+            } else {
+                let res = atomic_save_cache_slot(target, slot_dir)
+                std.sync.Shared.with_mutex(locks) { mut st =>
+                    st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), key_hash)
+                }
+                res
+            }
+            if !ok_save {
+                return ActionResult {
+                    handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/cache save failed",
+                    out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                    out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                }
+            }
+            let status_word = if already { "already-saved" } else { "saved" }
+            log.push_str("[bloodrun/cache] ${status_word} key=${key}\n")
+            return ActionResult {
+                handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+            }
+        }
+
+        if dir_exists(slot_dir) {
+            let single_file = std.path.join(slot_dir, "__file__")
+            let rest_ok: bool = if file_exists(single_file) {
+                if (try std.path.parent(target)) is .Ok(par) {
+                    if !par.is_empty() { let _ = try std.sys.Fs.make_dir_all(par) }
+                }
+                ffi_copy_file_fast(single_file, target, false)
+            } else {
+                ffi_copy_tree_fast(slot_dir, target, false, false)
+            }
+            if !rest_ok {
+                return ActionResult {
+                    handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/cache restore failed for '${first_line}'",
+                    out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                    out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                }
+            }
+            kv_set(mut out_outputs, "cache-hit", "true")
+            kv_set(mut out_outputs, "cache-matched-key", key)
+            log.push_str("[bloodrun/cache] HIT key=${key} -> ${target}\n")
+            return ActionResult {
+                handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+            }
+        }
+
+        kv_set(mut out_outputs, "cache-hit", "false")
+        log.push_str("[bloodrun/cache] MISS key=${key}\n")
+        if !restore_only && (dir_exists(target) || file_exists(target)) {
+            let claim_m: i64 = std.sync.Shared.with_mutex(locks) { mut st =>
+                if dir_exists(slot_dir) || st.cache_inflight.contains(key_hash) { 0 } else {
+                    st.cache_inflight.push(key_hash.clone())
+                    2
+                }
+            }
+            if claim_m == 2 {
+                let _ = atomic_save_cache_slot(target, slot_dir)
+                std.sync.Shared.with_mutex(locks) { mut st =>
+                    st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), key_hash)
+                }
+            }
+        }
+        return ActionResult {
+            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+        }
+    }
+
+    if uses_matches(uses, "actions/setup-node") {
+        let ver = kv_get_ci(with_map, "node-version") ?? ""
+        let path_env = host_path.clone()
+        let ph = sha256_hex_str(path_env)[0u64..16u64]
+        let mkey = "node:${ver}:${ph}"
+        let memo_hit: Option<str> = std.sync.Shared.with_mutex(locks) { st =>
+            if st.tool_memo.lookup(mkey) is .Some(v) { Option<str>.Some(v.clone()) } else { Option<str>.None }
+        }
+        if memo_hit is .Some(dir) {
+            out_path.push(dir.clone())
+            kv_set(mut out_outputs, "node-version", if ver.is_empty() { "host" } else { ver })
+            log.push_str("[bloodrun/setup-node] resolved node at ${dir} (requested=${ver}, memo)\n")
+            return ActionResult {
+                handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+            }
+        }
+        let exe_name = if is_windows_target() { "node.exe" } else { "node" }
+        let sep = if is_windows_target() { ";" } else { ":" }
+        let first_dir: str = ""
+        let matched_dir: str = ""
+        let parts = path_env.split(sep)
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let d = parts[i]
+            if !d.is_empty() {
+                let full = std.path.join(d, exe_name)
+                if file_exists(full) {
+                    if first_dir.is_empty() { first_dir = d.clone() }
+                    if !ver.is_empty() && check_node_major(full, ver) {
+                        matched_dir = d.clone()
+                        break
+                    }
+                    if ver.is_empty() { break }
+                }
+            }
+            i += 1u64
+        }
+        let chosen = if !matched_dir.is_empty() { matched_dir } else { first_dir }
+        if chosen.is_empty() {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/setup-node: node executable not found on PATH",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        std.sync.Shared.with_mutex(locks) { mut st =>
+            st.tool_memo.insert(mkey.clone(), chosen.clone())
+        }
+        out_path.push(chosen.clone())
+        kv_set(mut out_outputs, "node-version", if ver.is_empty() { "host" } else { ver })
+        log.push_str("[bloodrun/setup-node] resolved node at ${chosen}\n")
+        return ActionResult {
+            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+        }
+    }
+
+    if uses_matches(uses, "actions/setup-python") {
+        let ver = kv_get_ci(with_map, "python-version") ?? ""
+        let path_env = host_path.clone()
+        let ph = sha256_hex_str(path_env)[0u64..16u64]
+        let mkey = "py:${ver}:${ph}"
+        let memo_hit: Option<str> = std.sync.Shared.with_mutex(locks) { st =>
+            if st.tool_memo.lookup(mkey) is .Some(v) { Option<str>.Some(v.clone()) } else { Option<str>.None }
+        }
+        let chosen: str = if memo_hit is .Some(d) {
+            d
+        } else {
+            let found = if is_windows_target() {
+                find_exe_on_path("python.exe", host_path) ?? (find_exe_on_path("python3.exe", host_path) ?? "")
+            } else {
+                find_exe_on_path("python3", host_path) ?? (find_exe_on_path("python", host_path) ?? "")
+            }
+            if !found.is_empty() {
+                std.sync.Shared.with_mutex(locks) { mut st =>
+                    st.tool_memo.insert(mkey.clone(), found.clone())
+                }
+            }
+            found
+        }
+        if chosen.is_empty() {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/setup-python: python executable not found on PATH",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        out_path.push(chosen.clone())
+        kv_set(mut out_outputs, "python-version", if ver.is_empty() { "host" } else { ver })
+        log.push_str("[bloodrun/setup-python] resolved host python at ${chosen}\n")
+        return ActionResult {
+            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+        }
+    }
+
+    if uses_matches(uses, "actions/upload-artifact") {
+        let name = kv_get_ci(with_map, "name") ?? "artifact"
+        let name_eff = if name.is_empty() { "artifact" } else { name }
+        let path_arg = kv_get_ci(with_map, "path") ?? ""
+        if !is_safe_artifact_name(name_eff) {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/upload-artifact: invalid artifact name '${name_eff}'",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        if path_arg.is_empty() {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/upload-artifact requires 'path'",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        let .Some(src) = ffi_resolve_confined(workspace, path_arg) else {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/upload-artifact: path escapes workspace: '${path_arg}'",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        let dst = std.path.join(artifact_dir, name_eff)
+        let _ = ffi_rm_rf(dst)
+        let _ = try std.sys.Fs.make_dir_all(dst)
+        if dir_exists(src) {
+            if !ffi_copy_tree_fast(src, dst, false, false) {
+                return ActionResult {
+                    handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact failed copying dir ${src}",
+                    out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                    out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                }
+            }
+        } else if file_exists(src) {
+            let base = std.path.file_name(src) catch { _ => src.clone() }
+            let dstf = std.path.join(dst, base)
+            if !ffi_copy_file_fast(src, dstf, false) {
+                return ActionResult {
+                    handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact failed copying file ${src}",
+                    out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                    out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                }
+            }
+        } else {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact path not found: ${src}",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        kv_set(mut out_outputs, "artifact-id", name_eff)
+        log.push_str("[bloodrun/upload-artifact] uploaded '${name_eff}' from ${src}\n")
+        return ActionResult {
+            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+        }
+    }
+
+    if uses_matches(uses, "actions/download-artifact") {
+        let name = kv_get_ci(with_map, "name") ?? "artifact"
+        let name_eff = if name.is_empty() { "artifact" } else { name }
+        let path_arg = kv_get_ci(with_map, "path") ?? ""
+        if !is_safe_artifact_name(name_eff) {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/download-artifact: invalid artifact name '${name_eff}'",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        let src = std.path.join(artifact_dir, name_eff)
+        if !dir_exists(src) {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "download-artifact: artifact '${name_eff}' not found",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        let .Some(dst) = ffi_resolve_confined(workspace, path_arg) else {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/download-artifact: path escapes workspace: '${path_arg}'",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        if !ffi_copy_tree_fast(src, dst, false, false) {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "download-artifact failed copying '${name_eff}' -> ${dst}",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        kv_set(mut out_outputs, "download-path", dst)
+        log.push_str("[bloodrun/download-artifact] downloaded '${name_eff}' -> ${dst}\n")
+        return ActionResult {
+            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+        }
+    }
+
+    action_result_unhandled("")
+}
+
+// ============================================================================
+// External & Local `action.yml` Runtime (composite / node / docker)
+// ============================================================================
+
+priv fn is_safe_git_token(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 200u64 { return false }
+    if s.byte(0u64) == 45u8 || s.byte(0u64) == 47u8 || s.byte(n - 1u64) == 47u8 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8 || c == 46u8 || c == 47u8
+        if !ok { return false }
+        if i + 1u64 < n && c == 46u8 && s.byte(i + 1u64) == 46u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_docker_image(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 300u64 || s.byte(0u64) == 45u8 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8 || c == 46u8 || c == 47u8 || c == 58u8 || c == 64u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn format_input_env_key(name: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("INPUT_")
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        if c == 32u8 {
+            out.push_byte(95u8)
+        } else if c >= 97u8 && c <= 122u8 {
+            out.push_byte(c - 32u8)
+        } else if (c >= 65u8 && c <= 90u8) || is_ascii_digit(c) || c == 95u8 || c == 45u8 {
+            out.push_byte(c)
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn shell_quote_arg(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    if is_windows_target() {
+        if !s.is_empty() && s.byte(s.len() - 1u64) == 92u8 { return .None }
+        let i: u64 = 0u64
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == 13u8 || c == 10u8 || c == 34u8 || c == 37u8 || c == 33u8 { return .None }
+            i += 1u64
+        }
+        out.push_byte(34u8)
+        out.push_str(s)
+        out.push_byte(34u8)
+    } else {
+        out.push_byte(39u8)
+        let i: u64 = 0u64
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == 39u8 { out.push_str("'\\''") }
+            else { out.push_byte(c) }
+            i += 1u64
+        }
+        out.push_byte(39u8)
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn publish_staged_dir(stage: str, dest: str, ready_name: str, copy_fallback_hl: bool) -> bool needs { std.sys.Fs, BrCore } {
+    let st_ready = std.path.join(stage, ready_name)
+    let dst_ready = std.path.join(dest, ready_name)
+    let one: Vec<u8> = [49u8]
+    if (try std.sys.Fs.write(st_ready, one)).is_err() {
+        let _ = ffi_rm_rf(stage)
+        return false
+    }
+    if (try std.sys.Fs.rename(stage, dest)).is_ok() { return true }
+    if file_exists(dst_ready) {
+        let _ = ffi_rm_rf(stage)
+        return true
+    }
+    let _ = ffi_rm_rf(st_ready)
+    let copied = ffi_copy_tree_fast(stage, dest, copy_fallback_hl, false)
+    let _ = ffi_rm_rf(stage)
+    if !copied { return false }
+    let one2: Vec<u8> = [49u8]
+    (try std.sys.Fs.write(dst_ready, one2)).is_ok()
+}
+
+priv fn run_quiet_shell(cmd: str, workdir: str, timeout_ms: i64) -> bool needs { BrCore } {
+    let sh = if is_windows_target() { "cmd" } else { "sh" }
+    let r = ffi_exec_run(cmd, sh, workdir, kv_new(), [], [], timeout_ms, false, false, "")
+    r.ran && r.exit_code == 0
+}
+
+priv fn is_40_hex(s: str) -> bool {
+    if s.len() != 40u64 { return false }
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let c = s.byte(i)
+        let ok = is_ascii_digit(c) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resolve_action_dir(
+    uses: str,
+    workspace: str,
+    cache_dir: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Result<str, str> needs { std.sys.Fs, BrCore } {
+    if uses.is_empty() { return .Err("empty uses") }
+    // 1. Local action: `./path` or GitHub's `$/path` repo-root syntax
+    if uses.len() >= 2u64 && (uses.byte(0u64) == 46u8 || uses.byte(0u64) == 36u8) && (uses.byte(1u64) == 47u8 || uses.byte(1u64) == 92u8) {
+        let rel = if uses.byte(0u64) == 36u8 { str_own(uses[2u64..uses.len()]) } else { uses.clone() }
+        let .Some(out_dir) = ffi_resolve_confined(workspace, rel) else {
+            return .Err("local action path escapes workspace: '${uses}'")
+        }
+        if !dir_exists(out_dir) {
+            return .Err("local action directory not found: '${out_dir}'")
+        }
+        return .Ok(out_dir)
+    }
+
+    // 2. Remote GitHub action: `owner/repo[/subdir]@ref`
+    let at_r = try uses.find("@")
+    let .Ok(at) = at_r else { return .Err("invalid action reference '${uses}' (missing @ref)") }
+    if at == 0u64 || at + 1u64 >= uses.len() { return .Err("invalid action reference '${uses}' (missing @ref)") }
+    let ref_s = str_own(uses[at + 1u64..uses.len()])
+    if !is_safe_git_token(ref_s) { return .Err("unsafe action ref '${ref_s}'") }
+
+    let left = uses[0u64..at]
+    let s1_r = try left.find("/")
+    let .Ok(s1) = s1_r else { return .Err("invalid action reference '${uses}'") }
+    if s1 == 0u64 { return .Err("invalid action reference '${uses}'") }
+    let owner = str_own(left[0u64..s1])
+    let after_owner = left[s1 + 1u64..left.len()]
+    let s2_r = try after_owner.find("/")
+    let repo: str = ""
+    let subdir: str = ""
+    if s2_r is .Ok(s2) {
+        repo = str_own(after_owner[0u64..s2])
+        subdir = str_own(after_owner[s2 + 1u64..after_owner.len()])
+        if !is_safe_git_token(subdir) { return .Err("unsafe action subdir in '${uses}'") }
+    } else {
+        repo = str_own(after_owner)
+    }
+    if !is_safe_git_token(owner) || !is_safe_git_token(repo) {
+        return .Err("unsafe owner/repo in '${uses}'")
+    }
+
+    let key_hex = sha256_hex_str("${owner}/${repo}@${ref_s}")
+    let actions_root = std.path.join(cache_dir, "actions")
+    let repo_dir = std.path.join(actions_root, key_hex)
+    let ready_marker = std.path.join(repo_dir, ".bloodrun-ready")
+
+    if !file_exists(ready_marker) {
+        // Per-key singleflight fetch: never holds global mutex across a 60s git clone!
+        let claim: i64 = 1
+        while claim == 1 {
+            claim = std.sync.Shared.with_mutex(locks) { mut st =>
+                if file_exists(ready_marker) {
+                    0
+                } else if st.action_inflight.contains(key_hex) {
+                    1
+                } else {
+                    st.action_inflight.push(key_hex.clone())
+                    2
+                }
+            }
+            if claim == 1 { let _ = BrCore.sleep_ms(20) }
+        }
+        if claim == 2 {
+            let _ = try std.sys.Fs.make_dir_all(actions_root)
+            let rnd = ffi_random_hex(4)
+            let stage = "${repo_dir}.${rnd}.tmp"
+            let _ = ffi_rm_rf(stage)
+            let _ = try std.sys.Fs.make_dir_all(stage)
+            let url = "https://github.com/${owner}/${repo}.git"
+            let fetched: bool = if is_40_hex(ref_s) {
+                let gcmd = "git -c core.symlinks=false init -q && git remote add origin ${url} && git -c core.symlinks=false fetch -q --depth 1 origin ${ref_s} && git -c core.symlinks=false checkout -q FETCH_HEAD"
+                run_quiet_shell(gcmd, stage, 60000)
+            } else {
+                let gcmd1 = "git -c core.symlinks=false clone -q --depth 1 --branch ${ref_s} ${url} ."
+                if run_quiet_shell(gcmd1, stage, 60000) {
+                    true
+                } else {
+                    let _ = ffi_rm_rf(stage)
+                    let _ = try std.sys.Fs.make_dir_all(stage)
+                    let gcmd2 = "git -c core.symlinks=false init -q && git remote add origin ${url} && git -c core.symlinks=false fetch -q --depth 1 origin ${ref_s} && git -c core.symlinks=false checkout -q FETCH_HEAD"
+                    run_quiet_shell(gcmd2, stage, 60000)
+                }
+            }
+            let pub_err: str = ""
+            if fetched {
+                if !publish_staged_dir(stage, repo_dir, ".bloodrun-ready", false) {
+                    pub_err = "failed to publish cached GitHub action '${uses}'"
+                }
+            } else {
+                let _ = ffi_rm_rf(stage)
+                pub_err = "failed to fetch GitHub action '${uses}'"
+            }
+            std.sync.Shared.with_mutex(locks) { mut st =>
+                st.action_inflight = vec_remove_str(st.action_inflight.view_of(), key_hex)
+            }
+            if !pub_err.is_empty() { return .Err(pub_err) }
+        }
+    }
+
+    if !subdir.is_empty() {
+        let .Some(sub_abs) = ffi_resolve_confined(repo_dir, subdir) else {
+            return .Err("action subdir escaped cache: '${subdir}'")
+        }
+        if !dir_exists(sub_abs) { return .Err("action subdir not found: '${subdir}'") }
+        return .Ok(sub_abs)
+    }
+    if !dir_exists(repo_dir) { return .Err("action dir not found: '${repo_dir}'") }
+    .Ok(repo_dir)
+}
+
+priv fn run_node_action(
+    uses: str,
+    action_dir: str,
+    script_rel: str,
+    merged_inputs: KvMap,
+    base_env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    workspace: str,
+    timeout_ms: i64,
+    sandbox: bool,
+    stream_live: bool,
+    log_prefix: str,
+) -> ActionResult needs { std.sys.Fs, BrCore } {
+    let .Some(script_abs) = ffi_resolve_confined(action_dir, script_rel) else {
+        return ActionResult {
+            handled: true, ok: false, ms: 0.0, err: "node action entrypoint not found: '${script_rel}'",
+            out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+            out_masks: [], out_summary: "", out_log: "",
+        }
+    }
+    if !file_exists(script_abs) {
+        return ActionResult {
+            handled: true, ok: false, ms: 0.0, err: "node action entrypoint not found: '${script_rel}'",
+            out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+            out_masks: [], out_summary: "", out_log: "",
+        }
+    }
+    let env = kv_clone(base_env)
+    kv_set(mut env, "GITHUB_ACTION_PATH", action_dir)
+    let i: u64 = 0u64
+    while i < merged_inputs.items.len() {
+        let .Some(ikey) = format_input_env_key(merged_inputs.items[i].key) else {
+            return ActionResult {
+                handled: true, ok: false, ms: 0.0, err: "unsafe action input name '${merged_inputs.items[i].key}'",
+                out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+                out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        kv_set(mut env, ikey, merged_inputs.items[i].val)
+        i += 1u64
+    }
+    let er = ffi_exec_run(script_abs, "node-direct", workspace, env, extra_path, masks, timeout_ms, sandbox, stream_live, log_prefix)
+    let ok = er.ran && er.exit_code == 0
+    let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "node action '${uses}' exited with code ${er.exit_code}" }
+    ActionResult {
+        handled: true, ok: ok, ms: er.elapsed_ms, err: err,
+        out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs,
+        out_state: er.out_state, out_masks: er.out_masks, out_summary: er.out_summary, out_log: er.out_log,
+    }
+}
+
+priv fn run_docker_action(
+    image: str,
+    args_list: [str],
+    entrypoint: str,
+    merged_inputs: KvMap,
+    base_env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    workspace: str,
+    timeout_ms: i64,
+    stream_live: bool,
+    log_prefix: str,
+) -> ActionResult needs { BrCore } {
+    if !is_safe_docker_image(image) {
+        return ActionResult {
+            handled: true, ok: false, ms: 0.0, err: "unsafe docker image reference '${image}'",
+            out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+            out_masks: [], out_summary: "", out_log: "",
+        }
+    }
+    let cmd = std.bytes.Bytes.new()
+    cmd.push_str("docker run --rm -w /github/workspace -v ")
+    let .Some(vol_q) = shell_quote_arg("${workspace}:/github/workspace") else {
+        return ActionResult {
+            handled: true, ok: false, ms: 0.0, err: "unsafe workspace path for docker mount",
+            out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+            out_masks: [], out_summary: "", out_log: "",
+        }
+    }
+    cmd.push_str(vol_q)
+    cmd.push_str(" -e CI=true -e GITHUB_ACTIONS=true -e GITHUB_WORKSPACE=/github/workspace")
+
+    let env = kv_clone(base_env)
+    let i: u64 = 0u64
+    while i < merged_inputs.items.len() {
+        let .Some(ikey) = format_input_env_key(merged_inputs.items[i].key) else {
+            return ActionResult {
+                handled: true, ok: false, ms: 0.0, err: "unsafe action input name '${merged_inputs.items[i].key}'",
+                out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+                out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        cmd.push_str(" -e ${ikey}")
+        kv_set(mut env, ikey, merged_inputs.items[i].val)
+        i += 1u64
+    }
+    if !entrypoint.is_empty() {
+        let .Some(ep_q) = shell_quote_arg(entrypoint) else {
+            return ActionResult {
+                handled: true, ok: false, ms: 0.0, err: "unsafe docker entrypoint",
+                out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+                out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        cmd.push_str(" --entrypoint ${ep_q}")
+    }
+    cmd.push_str(" ${image}")
+    let ai: u64 = 0u64
+    while ai < args_list.len() {
+        let .Some(aq) = shell_quote_arg(args_list[ai]) else {
+            return ActionResult {
+                handled: true, ok: false, ms: 0.0, err: "unsafe docker action argument",
+                out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+                out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        cmd.push_str(" ${aq}")
+        ai += 1u64
+    }
+    let sh = if is_windows_target() { "cmd" } else { "sh" }
+    let er = ffi_exec_run(cmd.to_str() ?? "", sh, workspace, env, extra_path, masks, timeout_ms, false, stream_live, log_prefix)
+    let ok = er.ran && er.exit_code == 0
+    let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "docker action '${image}' exited with code ${er.exit_code}" }
+    ActionResult {
+        handled: true, ok: ok, ms: er.elapsed_ms, err: err,
+        out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs,
+        out_state: er.out_state, out_masks: er.out_masks, out_summary: er.out_summary, out_log: er.out_log,
+    }
+}
+
+priv struct PostCacheSave {
+    pub path: str
+    pub key: str
+}
+
+pub fn action_run_external(
+    uses: str,
+    with_map: KvMap,
+    step_env: KvMap,
+    parent_ctx: ExprCtx,
+    extra_path: [str],
+    masks: [str],
+    repo_root: str,
+    workspace: str,
+    cache_dir: str,
+    artifact_dir: str,
+    timeout_ms: i64,
+    depth: i64,
+    sandbox: bool,
+    stream_live: bool,
+    log_prefix: str,
+    host_path: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> ActionResult needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if uses.is_empty() { return action_result_unhandled("") }
+    if depth >= 10 {
+        return ActionResult {
+            handled: true, ok: false, ms: 0.0,
+            err: "composite action recursion depth exceeded (max 10) at '${uses}'",
+            out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+            out_masks: [], out_summary: "", out_log: "",
+        }
+    }
+    let t0 = now_ms_f64()
+
+    // Direct docker://image:tag action
+    if uses.len() >= 9u64 && std.text.eq_ignore_ascii_case(uses[0u64..9u64], "docker://") {
+        let img = str_own(uses[9u64..uses.len()])
+        let r = run_docker_action(img, [], "", with_map, step_env, extra_path, masks, workspace, timeout_ms, stream_live, log_prefix)
+        return ActionResult {
+            handled: true, ok: r.ok, ms: now_ms_f64() - t0, err: r.err,
+            out_env: r.out_env, out_path: r.out_path, out_outputs: r.out_outputs,
+            out_state: r.out_state, out_masks: r.out_masks, out_summary: r.out_summary, out_log: r.out_log,
+        }
+    }
+
+    let dir_r = resolve_action_dir(uses, workspace, cache_dir, locks)
+    let .Ok(action_dir) = dir_r else {
+        let err_s = if dir_r is .Err(e) { e } else { "action not found" }
+        return action_result_unhandled(err_s)
+    }
+
+    let manifest = std.path.join(action_dir, "action.yml")
+    if !file_exists(manifest) { manifest = std.path.join(action_dir, "action.yaml") }
+    if !file_exists(manifest) {
+        return action_result_unhandled("action manifest action.yml not found in '${action_dir}'")
+    }
+    let mraw = std.sys.Fs.read_text(manifest) catch { _ => return action_result_unhandled("cannot read ${manifest}") }
+    let doc = yaml_parse(mraw) catch { YamlError { message } => return action_result_unhandled(message) }
+    if doc.nodes[doc.root].kind != .Map { return action_result_unhandled("invalid action.yml") }
+
+    // Merge inputs.<k>.default with caller's with_map
+    let merged_inputs = kv_new()
+    if yaml_get(doc, doc.root, "inputs") is .Some(in_id) {
+        if doc.nodes[in_id].kind == .Map {
+            let i: u64 = 0u64
+            while i < doc.nodes[in_id].keys.len() {
+                let k = doc.nodes[in_id].keys[i]
+                let vm = doc.nodes[in_id].vals[i]
+                if doc.nodes[vm].kind == .Map {
+                    let def_v = yaml_str(doc, vm, "default", "")
+                    if !def_v.is_empty() {
+                        let dv = expr_interpolate(def_v, parent_ctx) catch { _ => def_v.clone() }
+                        kv_set(mut merged_inputs, k, dv)
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    kv_copy(mut merged_inputs, with_map)
+
+    let .Some(runs_id) = yaml_get(doc, doc.root, "runs") else {
+        return action_result_unhandled("action.yml missing 'runs'")
+    }
+    let using_rt = yaml_str(doc, runs_id, "using", "")
+    if using_rt.is_empty() { return action_result_unhandled("action.yml missing 'runs.using'") }
+
+    if std.text.eq_ignore_ascii_case(using_rt, "composite") {
+        let act_ctx = expr_ctx_new()
+        act_ctx.workspace = workspace.clone()
+        kv_copy(mut act_ctx.github, parent_ctx.github)
+        kv_copy(mut act_ctx.env, parent_ctx.env)
+        kv_copy(mut act_ctx.vars, parent_ctx.vars)
+        kv_copy(mut act_ctx.secrets, parent_ctx.secrets)
+        kv_copy(mut act_ctx.runner, parent_ctx.runner)
+        kv_copy(mut act_ctx.matrix, parent_ctx.matrix)
+        kv_set(mut act_ctx.github, "action_path", action_dir)
+        kv_copy(mut act_ctx.inputs, merged_inputs)
+        kv_copy(mut act_ctx.env, step_env)
+        kv_set(mut act_ctx.env, "GITHUB_ACTION_PATH", action_dir)
+
+        let cur_path: Vec<str> = []
+        let pi: u64 = 0u64
+        while pi < extra_path.len() { cur_path.push(extra_path[pi].clone()); pi += 1u64 }
+        let cur_masks: Vec<str> = []
+        let mi: u64 = 0u64
+        while mi < masks.len() { cur_masks.push(masks[mi].clone()); mi += 1u64 }
+
+        let total_out_env = kv_new()
+        let total_out_outputs = kv_new()
+        let total_out_state = kv_new()
+        let total_new_masks: Vec<str> = []
+        let total_summary = std.bytes.Bytes.new()
+        let total_log = std.bytes.Bytes.new()
+        let post_caches: Vec<PostCacheSave> = []
+        let all_ok: bool = true
+        let last_err: str = ""
+
+        if yaml_get(doc, runs_id, "steps") is .Some(steps_id) {
+            if doc.nodes[steps_id].kind == .Seq {
+                let si: u64 = 0u64
+                while si < doc.nodes[steps_id].vals.len() {
+                    let sn = doc.nodes[steps_id].vals[si]
+                    if doc.nodes[sn].kind != .Map { si += 1u64; continue }
+                    let sid = yaml_str(doc, sn, "id", "")
+                    let srun = yaml_str(doc, sn, "run", "")
+                    let suses = yaml_str(doc, sn, "uses", "")
+                    let sshell = yaml_str(doc, sn, "shell", "")
+                    let sif = yaml_str(doc, sn, "if", "")
+                    let swd = yaml_str(doc, sn, "working-directory", "")
+
+                    let should_r = try expr_eval_if(sif, act_ctx)
+                    let should: bool = if should_r is .Ok(b) { b } else {
+                        all_ok = false
+                        act_ctx.job_failed = true
+                        si += 1u64
+                        continue
+                    }
+                    if !should {
+                        if !sid.is_empty() {
+                            kv_set(mut act_ctx.steps, "${sid}.outcome", "skipped")
+                            kv_set(mut act_ctx.steps, "${sid}.conclusion", "skipped")
+                        }
+                        si += 1u64
+                        continue
+                    }
+
+                    let senv = kv_clone(act_ctx.env)
+                    if yaml_get(doc, sn, "env") is .Some(en_id) {
+                        if doc.nodes[en_id].kind == .Map {
+                            let ek: u64 = 0u64
+                            while ek < doc.nodes[en_id].keys.len() {
+                                let ev_id = doc.nodes[en_id].vals[ek]
+                                if doc.nodes[ev_id].kind == .Scalar {
+                                    let val = expr_interpolate(doc.nodes[ev_id].scalar, act_ctx) catch { _ => doc.nodes[ev_id].scalar.clone() }
+                                    kv_set(mut senv, doc.nodes[en_id].keys[ek], val)
+                                }
+                                ek += 1u64
+                            }
+                        }
+                    }
+
+                    let workdir: str = if !swd.is_empty() {
+                        let wdi = expr_interpolate(swd, act_ctx) catch { _ => swd.clone() }
+                        let .Some(wd_abs) = ffi_resolve_confined(workspace, wdi) else {
+                            all_ok = false
+                            act_ctx.job_failed = true
+                            last_err = "composite step working-directory escapes workspace"
+                            si += 1u64
+                            continue
+                        }
+                        wd_abs
+                    } else {
+                        workspace.clone()
+                    }
+
+                    let step_ok: bool = true
+                    let step_env_out = kv_new()
+                    let step_out = kv_new()
+
+                    if !suses.is_empty() {
+                        let swith = kv_new()
+                        if yaml_get(doc, sn, "with") is .Some(wn_id) {
+                            if doc.nodes[wn_id].kind == .Map {
+                                let wk: u64 = 0u64
+                                while wk < doc.nodes[wn_id].keys.len() {
+                                    let wv_id = doc.nodes[wn_id].vals[wk]
+                                    if doc.nodes[wv_id].kind == .Scalar {
+                                        let wv = expr_interpolate(doc.nodes[wv_id].scalar, act_ctx) catch { _ => doc.nodes[wv_id].scalar.clone() }
+                                        kv_set(mut swith, doc.nodes[wn_id].keys[wk], wv)
+                                    }
+                                    wk += 1u64
+                                }
+                            }
+                        }
+                        let nr = action_try_native(suses, swith, repo_root, workspace, cache_dir, artifact_dir, true, host_path, locks)
+                        if nr.handled {
+                            step_ok = nr.ok
+                            if !nr.ok && !nr.err.is_empty() { last_err = nr.err.clone() }
+                            kv_copy(mut step_env_out, nr.out_env)
+                            kv_copy(mut step_out, nr.out_outputs)
+                            let npi: u64 = 0u64
+                            while npi < nr.out_path.len() { cur_path.push(nr.out_path[npi].clone()); npi += 1u64 }
+                            total_log.push_str(nr.out_log)
+                            if step_ok && uses_matches(suses, "actions/cache") && post_caches.len() < 8u64 {
+                                let hit = kv_get_ci(step_out, "cache-hit") ?? ""
+                                let cp = kv_get_ci(swith, "path") ?? ""
+                                let ck = kv_get_ci(swith, "key") ?? ""
+                                if hit != "true" && !cp.is_empty() && !ck.is_empty() {
+                                    post_caches.push(PostCacheSave { path: cp, key: ck })
+                                }
+                            }
+                        } else {
+                            let sr = action_run_external(
+                                suses, swith, senv, act_ctx, cur_path.view_of(), cur_masks.view_of(),
+                                repo_root, workspace, cache_dir, artifact_dir, timeout_ms, depth + 1,
+                                sandbox, stream_live, log_prefix, host_path, locks,
+                            )
+                            if !sr.handled || !sr.ok {
+                                step_ok = false
+                                last_err = if !sr.err.is_empty() { sr.err } else { "composite sub-action '${suses}' failed" }
+                            }
+                            kv_copy(mut step_env_out, sr.out_env)
+                            kv_copy(mut step_out, sr.out_outputs)
+                            kv_copy(mut total_out_state, sr.out_state)
+                            let spi: u64 = 0u64
+                            while spi < sr.out_path.len() { cur_path.push(sr.out_path[spi].clone()); spi += 1u64 }
+                            let smi: u64 = 0u64
+                            while smi < sr.out_masks.len() {
+                                cur_masks.push(sr.out_masks[smi].clone())
+                                total_new_masks.push(sr.out_masks[smi].clone())
+                                smi += 1u64
+                            }
+                            total_summary.push_str(sr.out_summary)
+                            total_log.push_str(sr.out_log)
+                        }
+                    } else if !srun.is_empty() {
+                        let cmd_r = try expr_interpolate(srun, act_ctx)
+                        if cmd_r is .Ok(cmd_str) {
+                            let er = ffi_exec_run(cmd_str, sshell, workdir, senv, cur_path.view_of(), cur_masks.view_of(), timeout_ms, sandbox, stream_live, log_prefix)
+                            if !er.ran || er.exit_code != 0 {
+                                step_ok = false
+                                last_err = if !er.err.is_empty() { er.err } else { "composite step exited with code ${er.exit_code}" }
+                            }
+                            kv_copy(mut step_env_out, er.out_env)
+                            kv_copy(mut step_out, er.out_outputs)
+                            kv_copy(mut total_out_state, er.out_state)
+                            let epi: u64 = 0u64
+                            while epi < er.out_path.len() { cur_path.push(er.out_path[epi].clone()); epi += 1u64 }
+                            let emi: u64 = 0u64
+                            while emi < er.out_masks.len() {
+                                cur_masks.push(er.out_masks[emi].clone())
+                                total_new_masks.push(er.out_masks[emi].clone())
+                                emi += 1u64
+                            }
+                            total_summary.push_str(er.out_summary)
+                            total_log.push_str(er.out_log)
+                        } else {
+                            step_ok = false
+                            last_err = "composite step expression error"
+                        }
+                    }
+
+                    kv_copy(mut act_ctx.env, step_env_out)
+                    kv_copy(mut total_out_env, step_env_out)
+                    if !sid.is_empty() {
+                        let oi: u64 = 0u64
+                        while oi < step_out.items.len() {
+                            kv_set(mut act_ctx.steps, "${sid}.outputs.${step_out.items[oi].key}", step_out.items[oi].val)
+                            oi += 1u64
+                        }
+                        let st_s = if step_ok { "success" } else { "failure" }
+                        kv_set(mut act_ctx.steps, "${sid}.outcome", st_s)
+                        kv_set(mut act_ctx.steps, "${sid}.conclusion", st_s)
+                    }
+                    if !step_ok { all_ok = false; act_ctx.job_failed = true }
+                    si += 1u64
+                }
+            }
+        }
+
+        // Post-save missed `actions/cache` slots created by subsequent steps in this composite action!
+        if all_ok && !post_caches.is_empty() {
+            let pci: u64 = 0u64
+            while pci < post_caches.len() {
+                let sw = kv_new()
+                kv_set(mut sw, "path", post_caches[pci].path)
+                kv_set(mut sw, "key", post_caches[pci].key)
+                let sr = action_try_native("actions/cache/save@v4", sw, repo_root, workspace, cache_dir, artifact_dir, true, host_path, locks)
+                total_log.push_str(sr.out_log)
+                pci += 1u64
+            }
+        }
+
+        // Evaluate composite outputs
+        if all_ok {
+            if yaml_get(doc, doc.root, "outputs") is .Some(out_id) {
+                if doc.nodes[out_id].kind == .Map {
+                    let oi: u64 = 0u64
+                    while oi < doc.nodes[out_id].keys.len() {
+                        let k = doc.nodes[out_id].keys[oi]
+                        let on = doc.nodes[out_id].vals[oi]
+                        if doc.nodes[on].kind == .Map {
+                            let vexpr = yaml_str(doc, on, "value", "")
+                            if !vexpr.is_empty() {
+                                let ov = expr_interpolate(vexpr, act_ctx) catch { _ => "" }
+                                kv_set(mut total_out_outputs, k, ov)
+                            }
+                        }
+                        oi += 1u64
+                    }
+                }
+            }
+        }
+
+        let new_paths: Vec<str> = []
+        let npi = extra_path.len()
+        while npi < cur_path.len() { new_paths.push(cur_path[npi].clone()); npi += 1u64 }
+
+        return ActionResult {
+            handled: true, ok: all_ok, ms: now_ms_f64() - t0, err: last_err,
+            out_env: total_out_env, out_path: new_paths, out_outputs: total_out_outputs,
+            out_state: total_out_state, out_masks: total_new_masks,
+            out_summary: total_summary.to_str() ?? "", out_log: total_log.to_str() ?? "",
+        }
+    }
+
+    if using_rt.len() >= 4u64 && std.text.eq_ignore_ascii_case(using_rt[0u64..4u64], "node") {
+        let pre_s = yaml_str(doc, runs_id, "pre", "")
+        let main_s = yaml_str(doc, runs_id, "main", "")
+        let post_s = yaml_str(doc, runs_id, "post", "")
+        let cur_env = kv_clone(step_env)
+        let cur_path: Vec<str> = []
+        let pi0: u64 = 0u64
+        while pi0 < extra_path.len() { cur_path.push(extra_path[pi0].clone()); pi0 += 1u64 }
+        let cur_masks: Vec<str> = []
+        let mi0: u64 = 0u64
+        while mi0 < masks.len() { cur_masks.push(masks[mi0].clone()); mi0 += 1u64 }
+
+        let total_env = kv_new()
+        let total_out = kv_new()
+        let total_state = kv_new()
+        let total_path: Vec<str> = []
+        let total_masks: Vec<str> = []
+        let total_sum = std.bytes.Bytes.new()
+        let total_log = std.bytes.Bytes.new()
+        let ok: bool = true
+        let err: str = ""
+
+        if !pre_s.is_empty() {
+            let r = run_node_action(uses, action_dir, pre_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, timeout_ms, sandbox, stream_live, log_prefix)
+            ok = r.ok; err = r.err
+            kv_copy(mut cur_env, r.out_env); kv_copy(mut total_env, r.out_env)
+            kv_copy(mut total_out, r.out_outputs); kv_copy(mut total_state, r.out_state)
+            let sk: u64 = 0u64
+            while sk < r.out_state.items.len() {
+                kv_set(mut cur_env, "STATE_${r.out_state.items[sk].key}", r.out_state.items[sk].val)
+                sk += 1u64
+            }
+            total_sum.push_str(r.out_summary); total_log.push_str(r.out_log)
+            let i: u64 = 0u64
+            while i < r.out_path.len() { cur_path.push(r.out_path[i].clone()); total_path.push(r.out_path[i].clone()); i += 1u64 }
+            let j: u64 = 0u64
+            while j < r.out_masks.len() { cur_masks.push(r.out_masks[j].clone()); total_masks.push(r.out_masks[j].clone()); j += 1u64 }
+        }
+        if ok && !main_s.is_empty() {
+            let r = run_node_action(uses, action_dir, main_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, timeout_ms, sandbox, stream_live, log_prefix)
+            ok = r.ok; err = r.err
+            kv_copy(mut cur_env, r.out_env); kv_copy(mut total_env, r.out_env)
+            kv_copy(mut total_out, r.out_outputs); kv_copy(mut total_state, r.out_state)
+            let sk: u64 = 0u64
+            while sk < r.out_state.items.len() {
+                kv_set(mut cur_env, "STATE_${r.out_state.items[sk].key}", r.out_state.items[sk].val)
+                sk += 1u64
+            }
+            total_sum.push_str(r.out_summary); total_log.push_str(r.out_log)
+            let i: u64 = 0u64
+            while i < r.out_path.len() { cur_path.push(r.out_path[i].clone()); total_path.push(r.out_path[i].clone()); i += 1u64 }
+            let j: u64 = 0u64
+            while j < r.out_masks.len() { cur_masks.push(r.out_masks[j].clone()); total_masks.push(r.out_masks[j].clone()); j += 1u64 }
+        }
+        if !post_s.is_empty() {
+            let r = run_node_action(uses, action_dir, post_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, timeout_ms, sandbox, stream_live, log_prefix)
+            total_log.push_str(r.out_log)
+        }
+        return ActionResult {
+            handled: true, ok: ok, ms: now_ms_f64() - t0, err: err,
+            out_env: total_env, out_path: total_path, out_outputs: total_out,
+            out_state: total_state, out_masks: total_masks,
+            out_summary: total_sum.to_str() ?? "", out_log: total_log.to_str() ?? "",
+        }
+    }
+
+    if std.text.eq_ignore_ascii_case(using_rt, "docker") {
+        let img_raw = yaml_str(doc, runs_id, "image", "")
+        if img_raw.is_empty() { return action_result_unhandled("docker action missing 'runs.image'") }
+        let img = if img_raw.len() >= 9u64 && std.text.eq_ignore_ascii_case(img_raw[0u64..9u64], "docker://") {
+            str_own(img_raw[9u64..img_raw.len()])
+        } else {
+            if ffi_resolve_confined(action_dir, img_raw) is .Some(df) {
+                if file_exists(df) {
+                    return action_result_unhandled("docker action builds local '${img_raw}' (Dockerfile builds not yet supported)")
+                }
+            }
+            img_raw.clone()
+        }
+        let dctx = expr_ctx_new()
+        kv_copy(mut dctx.github, parent_ctx.github)
+        kv_copy(mut dctx.inputs, merged_inputs)
+        let args_list: Vec<str> = []
+        if yaml_get(doc, runs_id, "args") is .Some(aid) {
+            if doc.nodes[aid].kind == .Seq {
+                let i: u64 = 0u64
+                while i < doc.nodes[aid].vals.len() {
+                    let vn = doc.nodes[aid].vals[i]
+                    if doc.nodes[vn].kind == .Scalar {
+                        let av = expr_interpolate(doc.nodes[vn].scalar, dctx) catch { _ => doc.nodes[vn].scalar.clone() }
+                        args_list.push(av)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        let ep = yaml_str(doc, runs_id, "entrypoint", "")
+        let r = run_docker_action(img, args_list.view_of(), ep, merged_inputs, step_env, extra_path, masks, workspace, timeout_ms, stream_live, log_prefix)
+        return ActionResult {
+            handled: true, ok: r.ok, ms: now_ms_f64() - t0, err: r.err,
+            out_env: r.out_env, out_path: r.out_path, out_outputs: r.out_outputs,
+            out_state: r.out_state, out_masks: r.out_masks, out_summary: r.out_summary, out_log: r.out_log,
+        }
+    }
+
+    action_result_unhandled("unsupported action runtime 'using: ${using_rt}'")
+}
+
+// ============================================================================
+// Instant Lockfile-Keyed `npm ci` Singleflight Cache (All Safe Flags Supported!)
+// ============================================================================
+
+pub struct NpmCiTarget {
+    pub pkg_rel: str
+    pub pkg_dir: str
+}
+
+pub fn parse_npm_ci_target(cmd: str, workdir: str) -> Option<NpmCiTarget> needs { BrCore } {
+    let s = cmd.trim()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 10u8 || c == 13u8 || c == 38u8 || c == 59u8 || c == 124u8 || c == 62u8 || c == 60u8 ||
+           c == 36u8 || c == 96u8 || c == 40u8 || c == 41u8 || c == 34u8 || c == 39u8 || c == 37u8 || c == 126u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    if !s.starts_with("npm ci") { return .None }
+    if s.len() > 6u64 && !is_ws_byte(s.byte(6u64)) { return .None }
+
+    let prefix: str = ""
+    let rest = if s.len() > 6u64 { str_own(s[6u64..s.len()]).replace("\t", " ") } else { "" }
+    let toks = rest.split(" ")
+    let ti: u64 = 0u64
+    while ti < toks.len() {
+        let tok = toks[ti].trim()
+        if tok.is_empty() { ti += 1u64; continue }
+        if tok == "--prefix" {
+            ti += 1u64
+            while ti < toks.len() && toks[ti].trim().is_empty() { ti += 1u64 }
+            if ti >= toks.len() { return .None }
+            prefix = str_own(toks[ti].trim())
+        } else if tok.starts_with("--prefix=") {
+            prefix = str_own(tok[9u64..tok.len()])
+        } else if !tok.starts_with("-") {
+            return .None
+        }
+        ti += 1u64
+    }
+
+    if !prefix.is_empty() {
+        let .Some(pkg_dir) = ffi_resolve_confined(workdir, prefix) else { return .None }
+        return .Some(NpmCiTarget { pkg_rel: prefix, pkg_dir: pkg_dir })
+    }
+    .Some(NpmCiTarget { pkg_rel: ".", pkg_dir: workdir.clone() })
+}
+
+pub struct NpmCiKey {
+    pub pkg_rel: str
+    pub key: str
+}
+
+pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str], host_node_env: str) -> Option<NpmCiKey> needs { std.sys.Fs, BrCore } {
+    let .Some(tgt) = parse_npm_ci_target(cmd, workdir) else { return .None }
+    let lock_path = std.path.join(tgt.pkg_dir, "package-lock.json")
+    if !file_exists(lock_path) { return .None }
+    let lock_bytes = std.sys.Fs.read(lock_path) catch { _ => return .None }
+    let lock_hash = std.enc.hex_32(std.crypto.sha256(lock_bytes.view_of()))
+
+    let h = std.crypto.Sha256.new()
+    let tag = "npm-ci-v2-${platform_tag()}\n"
+    let tb = std.bytes.of_str(tag)
+    h.update(tb.view_of())
+    let lhb = std.bytes.of_str(lock_hash)
+    h.update(lhb.view_of())
+    sha_update_cstr(mut h, cmd)
+
+    let pi: u64 = 0u64
+    while pi < extra_path.len() {
+        let pb = std.bytes.of_str("P:")
+        h.update(pb.view_of())
+        sha_update_cstr(mut h, extra_path[pi])
+        pi += 1u64
+    }
+
+    if !env.items.is_empty() {
+        let keys: Vec<str> = []
+        let i: u64 = 0u64
+        while i < env.items.len() { keys.push(env.items[i].key.clone()); i += 1u64 }
+        keys.sort()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let k = keys[ki]
+            if std.text.eq_ignore_ascii_case(k, "NODE_ENV") || (k.len() >= 11u64 && std.text.eq_ignore_ascii_case(k[0u64..11u64], "NPM_CONFIG_")) {
+                let eb = std.bytes.of_str("E:")
+                h.update(eb.view_of())
+                sha_update_cstr(mut h, k)
+                sha_update_cstr(mut h, kv_get(env, k) ?? "")
+            }
+            ki += 1u64
+        }
+    }
+    if kv_get(env, "NODE_ENV") is .None && !host_node_env.is_empty() {
+        let peb = std.bytes.of_str("PE:NODE_ENV=")
+        h.update(peb.view_of())
+        sha_update_cstr(mut h, host_node_env)
+    }
+    .Some(NpmCiKey { pkg_rel: tgt.pkg_rel, key: std.enc.hex_32(h.finish()) })
+}
+
+pub fn npm_ci_has_slot(cache_dir: str, key: str) -> bool needs { std.sys.Fs } {
+    if cache_dir.is_empty() || key.is_empty() { return false }
+    let slot = std.path.join(std.path.join(cache_dir, "npm-ci-v2"), key)
+    let ready = std.path.join(slot, ".bloodrun-npm-ro-ready")
+    let nm = std.path.join(slot, "node_modules")
+    file_exists(ready) && dir_exists(nm)
+}
+
+pub fn npm_ci_begin(cache_dir: str, key: str, locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>) -> bool needs { std.sys.Fs, BrCore } {
+    if cache_dir.is_empty() || key.is_empty() { return true }
+    while true {
+        let state: i64 = std.sync.Shared.with_mutex(locks) { mut st =>
+            if npm_ci_has_slot(cache_dir, key) {
+                0
+            } else if st.npm_inflight.contains(key) {
+                1
+            } else {
+                st.npm_inflight.push(key.clone())
+                2
+            }
+        }
+        if state == 0 { return false }
+        if state == 2 { return true }
+        let _ = BrCore.sleep_ms(15)
+    }
+    true
+}
+
+pub fn npm_ci_end(key: str, locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>) {
+    if key.is_empty() { return }
+    std.sync.Shared.with_mutex(locks) { mut st =>
+        let kept: Vec<str> = []
+        let i: u64 = 0u64
+        while i < st.npm_inflight.len() {
+            if st.npm_inflight[i] != key { kept.push(st.npm_inflight[i].clone()) }
+            i += 1u64
+        }
+        st.npm_inflight = kept
+    }
+}
+
+pub fn npm_ci_restore_slot(cache_dir: str, key: str, dst_pkg_dir: str) -> Option<f64> needs { std.sys.Fs, BrCore } {
+    if !npm_ci_has_slot(cache_dir, key) { return .None }
+    let t0 = now_ms_f64()
+    let slot = std.path.join(std.path.join(cache_dir, "npm-ci-v2"), key)
+    let nm_src = std.path.join(slot, "node_modules")
+    let nm_dst = std.path.join(dst_pkg_dir, "node_modules")
+    let _ = ffi_rm_rf(nm_dst)
+    let try_hl = !is_windows_target()
+    if !ffi_copy_tree_fast(nm_src, nm_dst, try_hl, false) { return .None }
+    .Some(now_ms_f64() - t0)
+}
+
+pub fn npm_ci_save(cmd: str, workdir: str, cache_dir: str, key: str, locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>) needs { std.sys.Fs, BrCore } {
+    if key.is_empty() { return }
+    let .Some(tgt) = parse_npm_ci_target(cmd, workdir) else { return }
+    let nm_src = std.path.join(tgt.pkg_dir, "node_modules")
+    if !dir_exists(nm_src) { return }
+    let store = std.path.join(cache_dir, "npm-ci-v2")
+    let slot = std.path.join(store, key)
+    let ready = std.path.join(slot, ".bloodrun-npm-ro-ready")
+    if file_exists(ready) { return }
+
+    let save_key = "npm-save:${key}"
+    let claim: i64 = std.sync.Shared.with_mutex(locks) { mut st =>
+        if file_exists(ready) || st.cache_inflight.contains(save_key) { 0 } else {
+            st.cache_inflight.push(save_key.clone())
+            2
+        }
+    }
+    if claim == 2 {
+        let _ = try std.sys.Fs.make_dir_all(store)
+        let rnd = ffi_random_hex(4)
+        let stage = "${slot}.${rnd}.tmp"
+        let _ = ffi_rm_rf(stage)
+        let _ = try std.sys.Fs.make_dir_all(stage)
+        let stage_nm = std.path.join(stage, "node_modules")
+        let save_hl = !is_windows_target()
+        if ffi_copy_tree_fast(nm_src, stage_nm, save_hl, false) {
+            if ffi_chmod_tree_ro(stage_nm) {
+                let _ = publish_staged_dir(stage, slot, ".bloodrun-npm-ro-ready", false)
+            } else {
+                let _ = ffi_rm_rf(stage)
+            }
+        } else {
+            let _ = ffi_rm_rf(stage)
+        }
+        std.sync.Shared.with_mutex(locks) { mut st =>
+            st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), save_key)
+        }
+    }
+}
