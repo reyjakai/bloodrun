@@ -39,7 +39,7 @@ test('1. CLI --version, --help, and bench work cleanly', async () => {
   assert.equal(v.stdout.trim(), '0.9.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.8\.0/);
+  assert.match(h.stdout, /bloodrun 0\.9\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -2306,7 +2306,7 @@ jobs:
   await symlink(outside, join(dir2, '.github', 'workflows', 'evil.yml'));
   const m2 = await runBr(['migrate', '-C', dir2]);
   assert.equal(m2.code, 1);
-  assert.match(m2.stderr, /refusing symlink|escapes/i);
+  assert.match(m2.stderr, /refusing (symlink|unsafe)|escapes/i);
 });
 
 test('44. bloodrun server full E2E: HMAC webhook, fork PR guard, secret strip, live GitHub statuses, HTML UI & embedded CAS', async (t) => {
