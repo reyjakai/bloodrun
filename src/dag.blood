@@ -54,10 +54,22 @@ pub struct Job {
     pub line: i64
 }
 
+pub struct EventTrigger {
+    pub event: str
+    pub branches: Vec<str>
+    pub branches_ignore: Vec<str>
+    pub tags: Vec<str>
+    pub tags_ignore: Vec<str>
+    pub paths: Vec<str>
+    pub paths_ignore: Vec<str>
+    pub types: Vec<str>
+}
+
 pub struct Workflow {
     pub path: str
     pub name: str
     pub events: Vec<str>
+    pub triggers: Vec<EventTrigger>
     pub env: KvMap
     pub defaults_shell: str
     pub defaults_workdir: str
@@ -345,6 +357,176 @@ priv fn parse_steps_from_yaml(doc: YamlDoc, steps_opt: Option<u64>) -> Vec<Step>
     out
 }
 
+priv fn parse_str_seq_yaml(doc: YamlDoc, map_id: u64, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(vid) = yaml_get(doc, map_id, key) else { return out }
+    if doc.nodes[vid].kind == .Scalar {
+        let s = doc.nodes[vid].scalar.trim()
+        if !s.is_empty() { out.push(str_own(s)) }
+    } else if doc.nodes[vid].kind == .Seq {
+        let i: u64 = 0u64
+        while i < doc.nodes[vid].vals.len() {
+            let item = doc.nodes[vid].vals[i]
+            if doc.nodes[item].kind == .Scalar {
+                let s = doc.nodes[item].scalar.trim()
+                if !s.is_empty() { out.push(str_own(s)) }
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn event_trigger_bare(ev: str) -> EventTrigger {
+    EventTrigger {
+        event: ev.clone(), branches: [], branches_ignore: [], tags: [], tags_ignore: [],
+        paths: [], paths_ignore: [], types: [],
+    }
+}
+
+pub fn gh_glob_match(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    if pn > 512u64 || tn > 4096u64 { return false }
+    let stride = tn + 1u64
+    let dp: Vec<bool> = Vec.filled((pn + 1u64) * stride, false)
+    dp[0u64] = true
+    let i: u64 = 1u64
+    while i <= pn {
+        let pc = pat.byte(i - 1u64)
+        if pc == 42u8 {
+            dp[i * stride] = dp[(i - 1u64) * stride]
+        } else if pc == 47u8 && i >= 3u64 && pat.byte(i - 2u64) == 42u8 && pat.byte(i - 3u64) == 42u8 {
+            // Leading `**/` matches zero directory prefixes (e.g. `**/*.ts` -> `index.ts`)
+            dp[i * stride] = dp[(i - 3u64) * stride]
+        }
+        i += 1u64
+    }
+    let r: u64 = 1u64
+    while r <= pn {
+        let pc = pat.byte(r - 1u64)
+        let is_double_star = pc == 42u8 && ((r < pn && pat.byte(r) == 42u8) || (r >= 2u64 && pat.byte(r - 2u64) == 42u8))
+        let is_slash_after_dstar = pc == 47u8 && r >= 3u64 && pat.byte(r - 2u64) == 42u8 && pat.byte(r - 3u64) == 42u8
+        let c: u64 = 1u64
+        while c <= tn {
+            let tc = text.byte(c - 1u64)
+            let ok: bool = false
+            if is_slash_after_dstar {
+                // `**/` matches 0 directories (skip `**/` completely) OR matches literal `/`
+                ok = dp[(r - 3u64) * stride + c] || (tc == 47u8 && dp[(r - 1u64) * stride + (c - 1u64)])
+            } else if pc == 42u8 {
+                let prev_row = dp[(r - 1u64) * stride + c]
+                let prev_col = dp[r * stride + (c - 1u64)]
+                if is_double_star {
+                    ok = prev_row || prev_col
+                } else {
+                    ok = prev_row || (tc != 47u8 && prev_col)
+                }
+            } else if pc == 63u8 {
+                ok = tc != 47u8 && dp[(r - 1u64) * stride + (c - 1u64)]
+            } else {
+                ok = pc == tc && dp[(r - 1u64) * stride + (c - 1u64)]
+            }
+            dp[r * stride + c] = ok
+            c += 1u64
+        }
+        r += 1u64
+    }
+    dp[pn * stride + tn]
+}
+
+priv fn match_filter_list(patterns: [str], candidate: str) -> bool {
+    let matched: bool = false
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        let p = patterns[i]
+        if p.starts_with("!") {
+            if gh_glob_match(str_own(p[1u64..p.len()]), candidate) { matched = false }
+        } else {
+            if gh_glob_match(p, candidate) { matched = true }
+        }
+        i += 1u64
+    }
+    matched
+}
+
+pub fn workflow_matches_event(
+    wf: Workflow,
+    event: str,
+    ref_name: str,
+    is_tag: bool,
+    pr_action: str,
+    changed_files: [str],
+) -> bool {
+    let i: u64 = 0u64
+    while i < wf.triggers.len() {
+        let tr = wf.triggers[i]
+        if !std.text.eq_ignore_ascii_case(tr.event, event) {
+            i += 1u64
+            continue
+        }
+        // PR activity type filter (GitHub defaults to opened/synchronize/reopened)
+        if std.text.eq_ignore_ascii_case(event, "pull_request") && !pr_action.is_empty() {
+            if !tr.types.is_empty() {
+                let tok: bool = false
+                let ti: u64 = 0u64
+                while ti < tr.types.len() {
+                    if std.text.eq_ignore_ascii_case(tr.types[ti], pr_action) { tok = true; break }
+                    ti += 1u64
+                }
+                if !tok { i += 1u64; continue }
+            } else {
+                if pr_action != "opened" && pr_action != "synchronize" && pr_action != "reopened" {
+                    i += 1u64
+                    continue
+                }
+            }
+        }
+        // Branch / tag filters
+        if is_tag {
+            if !tr.tags.is_empty() {
+                if !match_filter_list(tr.tags.view_of(), ref_name) { i += 1u64; continue }
+            } else if !tr.tags_ignore.is_empty() {
+                if match_filter_list(tr.tags_ignore.view_of(), ref_name) { i += 1u64; continue }
+            } else if !tr.branches.is_empty() {
+                i += 1u64
+                continue
+            }
+        } else {
+            if !tr.branches.is_empty() {
+                if !match_filter_list(tr.branches.view_of(), ref_name) { i += 1u64; continue }
+            } else if !tr.branches_ignore.is_empty() {
+                if match_filter_list(tr.branches_ignore.view_of(), ref_name) { i += 1u64; continue }
+            } else if !tr.tags.is_empty() {
+                i += 1u64
+                continue
+            }
+        }
+        // Path filters (only enforced when changed_files is non-empty; fail-open to run when diff unavailable)
+        if !changed_files.is_empty() {
+            if !tr.paths.is_empty() {
+                let any_hit: bool = false
+                let fi: u64 = 0u64
+                while fi < changed_files.len() {
+                    if match_filter_list(tr.paths.view_of(), changed_files[fi]) { any_hit = true; break }
+                    fi += 1u64
+                }
+                if !any_hit { i += 1u64; continue }
+            } else if !tr.paths_ignore.is_empty() {
+                let any_non_ignored: bool = false
+                let fi: u64 = 0u64
+                while fi < changed_files.len() {
+                    if !match_filter_list(tr.paths_ignore.view_of(), changed_files[fi]) { any_non_ignored = true; break }
+                    fi += 1u64
+                }
+                if !any_non_ignored { i += 1u64; continue }
+            }
+        }
+        return true
+    }
+    false
+}
+
 pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowError } {
     let doc = yaml_parse(raw) catch { YamlError { message } => fail WorkflowError { message: message } }
     if doc.nodes[doc.root].kind != .Map {
@@ -366,21 +548,44 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
     }
 
     let events: Vec<str> = []
+    let triggers: Vec<EventTrigger> = []
     if yaml_get(doc, doc.root, "on") is .Some(on_id) {
         let okind = doc.nodes[on_id].kind
         if okind == .Scalar {
-            events.push(doc.nodes[on_id].scalar.clone())
+            let ev = doc.nodes[on_id].scalar.clone()
+            events.push(ev.clone())
+            triggers.push(event_trigger_bare(ev))
         } else if okind == .Seq {
             let ei: u64 = 0u64
             while ei < doc.nodes[on_id].vals.len() {
                 let vid = doc.nodes[on_id].vals[ei]
-                if doc.nodes[vid].kind == .Scalar { events.push(doc.nodes[vid].scalar.clone()) }
+                if doc.nodes[vid].kind == .Scalar {
+                    let ev = doc.nodes[vid].scalar.clone()
+                    events.push(ev.clone())
+                    triggers.push(event_trigger_bare(ev))
+                }
                 ei += 1u64
             }
         } else if okind == .Map {
             let ei: u64 = 0u64
             while ei < doc.nodes[on_id].keys.len() {
-                events.push(doc.nodes[on_id].keys[ei].clone())
+                let ev = doc.nodes[on_id].keys[ei].clone()
+                let ev_node = doc.nodes[on_id].vals[ei]
+                events.push(ev.clone())
+                if doc.nodes[ev_node].kind == .Map {
+                    triggers.push(EventTrigger {
+                        event: ev,
+                        branches: parse_str_seq_yaml(doc, ev_node, "branches"),
+                        branches_ignore: parse_str_seq_yaml(doc, ev_node, "branches-ignore"),
+                        tags: parse_str_seq_yaml(doc, ev_node, "tags"),
+                        tags_ignore: parse_str_seq_yaml(doc, ev_node, "tags-ignore"),
+                        paths: parse_str_seq_yaml(doc, ev_node, "paths"),
+                        paths_ignore: parse_str_seq_yaml(doc, ev_node, "paths-ignore"),
+                        types: parse_str_seq_yaml(doc, ev_node, "types"),
+                    })
+                } else {
+                    triggers.push(event_trigger_bare(ev))
+                }
                 ei += 1u64
             }
         }
@@ -424,7 +629,21 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                 jid.clone()
             }
 
-            let jname = yaml_str(doc, jn, "name", inst_id)
+            let jname_raw = yaml_str(doc, jn, "name", inst_id)
+            let jname = if jname_raw.contains("$${{") && !combos[ci].items.is_empty() {
+                let res = jname_raw.clone()
+                let mki: u64 = 0u64
+                while mki < combos[ci].items.len() {
+                    let mk = combos[ci].items[mki].key
+                    let mv = combos[ci].items[mki].val
+                    res = res.replace("$${{ matrix.${mk} }}", mv)
+                    res = res.replace("$${{matrix.${mk}}}", mv)
+                    mki += 1u64
+                }
+                if res.is_empty() { inst_id.clone() } else { res }
+            } else {
+                jname_raw
+            }
             let runs_on = ynode_scalar_str(doc, yaml_get(doc, jn, "runs-on"))
             let if_cond = yaml_str(doc, jn, "if", "")
             let timeout_m = yaml_int(doc, jn, "timeout-minutes", 0)
@@ -491,6 +710,7 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
         path: path.clone(),
         name: wf_name,
         events: events,
+        triggers: triggers,
         env: wf_env,
         defaults_shell: def_shell,
         defaults_workdir: def_wd,
@@ -568,6 +788,32 @@ pub fn dag_validate(wf: Workflow) fails { WorkflowError } {
     }
 }
 
+pub fn discover_workflows_confined(rel_dir: str, work_dir: str) -> Vec<str> needs { std.sys.Fs, BrCore } {
+    let out: Vec<str> = []
+    if rel_dir.is_empty() || path_is_abs(rel_dir) || rel_dir.contains("..") { return out }
+    let .Some(target) = ffi_resolve_confined(work_dir, rel_dir) else { return out }
+    let lst = try std.sys.Fs.lstat(target)
+    let .Ok(meta) = lst else { return out }
+    if meta.kind != .Dir { return out }
+    let entries = std.sys.Fs.list(target) catch { _ => return out }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        let low = std.text.ascii_lower_str(name)
+        if (low.ends_with(".yml") && name.len() > 4u64) || (low.ends_with(".yaml") && name.len() > 5u64) {
+            let rel_f = std.path.join(rel_dir, name)
+            if ffi_resolve_confined(work_dir, rel_f) is .Some(abs_f) {
+                if (try std.sys.Fs.lstat(abs_f)) is .Ok(fm) {
+                    if fm.kind == .File { out.push(abs_f) }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.sort()
+    out
+}
+
 pub fn discover_workflows(workflow_path: str, repo_root: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let target: str = if !workflow_path.is_empty() {
@@ -579,7 +825,10 @@ pub fn discover_workflows(workflow_path: str, repo_root: str) -> Vec<str> needs 
             workflow_path.clone()
         }
     } else {
-        std.path.join(std.path.join(repo_root, ".github"), "workflows")
+        let gh_dir = std.path.join(std.path.join(repo_root, ".github"), "workflows")
+        let br_dir = std.path.join(std.path.join(repo_root, ".bloodrun"), "workflows")
+        let gh_ex = std.sys.Fs.exists(gh_dir) catch { _ => false }
+        if gh_ex { gh_dir } else { br_dir }
     }
 
     let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))
@@ -838,6 +1087,132 @@ pub fn cmd_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     write_stdout_str("  YAML workflow parse (${iters}x):  ${fmt_f64_2(yaml_ms)} ms (${yaml_us} us/op)\n")
     write_stdout_str("  Expression eval (${expr_iters}x):     ${fmt_f64_2(expr_ms)} ms (${expr_us} us/op)\n")
     0u8
+}
+
+pub fn cmd_migrate(repo_root: str, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, BrCore } {
+    let gh_dir = std.path.join(repo_root, ".github")
+    let br_dir = std.path.join(repo_root, ".bloodrun")
+    if (try std.sys.Fs.lstat(gh_dir)) is .Ok(gm) {
+        if gm.kind != .Dir {
+            write_stderr_str("bloodrun migrate: .github is not a real directory (symlinks refused)")
+            return 2u8
+        }
+    } else {
+        write_stderr_str("bloodrun migrate: no .github directory found in ${repo_root}")
+        return 2u8
+    }
+    let .Some(src_dir) = ffi_resolve_confined(repo_root, ".github/workflows") else {
+        write_stderr_str("bloodrun migrate: .github/workflows escapes repo root")
+        return 2u8
+    }
+    let dst_dir = std.path.join(br_dir, "workflows")
+    let st = try std.sys.Fs.lstat(src_dir)
+    let .Ok(meta) = st else {
+        write_stderr_str("bloodrun migrate: no .github/workflows directory found in ${repo_root}")
+        return 2u8
+    }
+    if meta.kind != .Dir {
+        write_stderr_str("bloodrun migrate: .github/workflows is not a real directory (symlinks refused)")
+        return 2u8
+    }
+    if (try std.sys.Fs.lstat(br_dir)) is .Ok(bm) {
+        if bm.kind != .Dir {
+            write_stderr_str("bloodrun migrate: .bloodrun is not a real directory (symlinks refused)")
+            return 2u8
+        }
+    }
+    if (try std.sys.Fs.lstat(dst_dir)) is .Ok(dm) {
+        if dm.kind != .Dir {
+            write_stderr_str("bloodrun migrate: .bloodrun/workflows is not a real directory (symlinks refused)")
+            return 2u8
+        }
+    }
+    let entries = std.sys.Fs.list(src_dir) catch {
+        _ => {
+            write_stderr_str("bloodrun migrate: failed to list ${src_dir}")
+            return 1u8
+        }
+    }
+    let files: Vec<str> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        let low = std.text.ascii_lower_str(name)
+        if (low.ends_with(".yml") && name.len() > 4u64) || (low.ends_with(".yaml") && name.len() > 5u64) {
+            files.push(name.clone())
+        }
+        i += 1u64
+    }
+    files.sort()
+    if files.is_empty() {
+        write_stderr_str("bloodrun migrate: no workflow YAML files found in .github/workflows/")
+        return 2u8
+    }
+    if !dry_run {
+        if (try std.sys.Fs.make_dir_all(dst_dir)).is_err() {
+            write_stderr_str("bloodrun migrate: failed to create ${dst_dir}")
+            return 1u8
+        }
+    }
+    let moved: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let fname = files[fi]
+        let .Some(sp) = ffi_resolve_confined(repo_root, ".github/workflows/${fname}") else {
+            write_stderr_str("bloodrun migrate: refusing unsafe source path '${fname}'")
+            return 1u8
+        }
+        if (try std.sys.Fs.lstat(sp)) is .Ok(fm) {
+            if fm.kind != .File {
+                write_stderr_str("bloodrun migrate: refusing symlink/non-file .github/workflows/${fname}")
+                return 1u8
+            }
+        } else {
+            write_stderr_str("bloodrun migrate: cannot stat .github/workflows/${fname}")
+            return 1u8
+        }
+        let dp = std.path.join(dst_dir, fname)
+        if (try std.sys.Fs.lstat(dp)).is_ok() {
+            write_stderr_str("bloodrun migrate: destination already exists (refusing to overwrite): .bloodrun/workflows/${fname}")
+            return 1u8
+        }
+        if dry_run {
+            write_stdout_str("[dry-run] move .github/workflows/${fname} -> .bloodrun/workflows/${fname}\n")
+        } else {
+            if (try std.sys.Fs.rename(sp, dp)).is_err() {
+                write_stderr_str("bloodrun migrate: failed to move .github/workflows/${fname}")
+                return 1u8
+            }
+            write_stdout_str("moved .github/workflows/${fname} -> .bloodrun/workflows/${fname}\n")
+        }
+        moved += 1u64
+        fi += 1u64
+    }
+    if dry_run {
+        write_stdout_str("bloodrun migrate: ${moved} workflow(s) ready to move (re-run without --dry-run to apply)\n")
+    } else {
+        write_stdout_str("bloodrun migrate: moved ${moved} workflow(s) into .bloodrun/workflows/ (GitHub Actions disabled; run 'bloodrun server' to orchestrate)\n")
+    }
+    0u8
+}
+
+test "workflow_matches_event evaluates branches, paths, zero-dir double-star, negations and PR types" {
+    assert gh_glob_match("**/*.ts", "index.ts")
+    assert gh_glob_match("**/*.ts", "src/a/b.ts")
+    assert gh_glob_match("docs/**/*.md", "docs/readme.md")
+    assert gh_glob_match("docs/**/*.md", "docs/a/b/readme.md")
+    assert !gh_glob_match("docs/**/*.md", "src/readme.md")
+    let src = "name: CI\non:\n  push:\n    branches:\n      - main\n      - 'release/**'\n      - '!release/legacy'\n    paths-ignore:\n      - '**.md'\n      - 'docs/**'\n  pull_request:\n    branches: [main]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+    let wf = workflow_parse_text("ci.yml", src) catch { WorkflowError { .. } => { assert false; return } }
+    let code_files: Vec<str> = ["src/app.ts"]
+    let doc_files: Vec<str> = ["README.md", "docs/guide.md"]
+    assert workflow_matches_event(wf, "push", "main", false, "", code_files.view_of())
+    assert !workflow_matches_event(wf, "push", "main", false, "", doc_files.view_of())
+    assert workflow_matches_event(wf, "push", "release/v1/hotfix", false, "", code_files.view_of())
+    assert !workflow_matches_event(wf, "push", "release/legacy", false, "", code_files.view_of())
+    assert !workflow_matches_event(wf, "push", "feature/foo", false, "", code_files.view_of())
+    assert workflow_matches_event(wf, "pull_request", "main", false, "opened", code_files.view_of())
+    assert !workflow_matches_event(wf, "pull_request", "main", false, "labeled", code_files.view_of())
 }
 
 test "dag_validate catches cycles and unknown needs targets" {

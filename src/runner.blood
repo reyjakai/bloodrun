@@ -38,6 +38,44 @@ pub struct RunOpts {
     pub secrets: KvMap
     pub vars: KvMap
     pub inputs: KvMap
+    pub gh_repo: str
+    pub gh_ref: str
+    pub gh_ref_name: str
+    pub gh_sha: str
+    pub gh_actor: str
+    pub gh_run_id: str
+    pub gh_run_number: str
+    pub capture_logs: bool
+    pub extra_masks: Vec<str>
+}
+
+pub struct LiveStatusConfig {
+    pub enabled: bool
+    pub api_base: str
+    pub token: str
+    pub repo: str
+    pub sha: str
+    pub wf_name: str
+    pub target_url: str
+    pub masks: Vec<str>
+}
+
+pub fn live_status_disabled() -> LiveStatusConfig {
+    LiveStatusConfig { enabled: false, api_base: "", token: "", repo: "", sha: "", wf_name: "", target_url: "", masks: [] }
+}
+
+pub struct WorkflowExecReport {
+    pub wf_name: str
+    pub wf_path: str
+    pub elapsed_ms: f64
+    pub passed: u64
+    pub failed: u64
+    pub skipped: u64
+    pub cached_steps: u64
+    pub job_ids: Vec<str>
+    pub job_names: Vec<str>
+    pub results: Vec<JobRunResult>
+    pub selected: Vec<bool>
 }
 
 @derive(std.Eq, Copy)
@@ -55,6 +93,7 @@ pub struct StepReport {
     pub ms: f64
     pub cached: bool
     pub native_action: bool
+    pub log: str
 }
 
 pub struct JobRunResult {
@@ -89,6 +128,14 @@ priv struct SchedState {
     pub results: Vec<JobRunResult>
     pub remaining: u64
     pub abort_all: bool
+}
+
+priv fn cap_masked_log(raw: str, masks: [str], enabled: bool) -> str {
+    if !enabled || raw.is_empty() { return "" }
+    let masked = mask_text_with(raw, masks)
+    if masked.len() <= 16384u64 { return masked }
+    let cut = masked.floor_char_boundary(16384u64)
+    "${masked[0u64..cut]}\n...[truncated]\n"
 }
 
 priv fn job_result_empty() -> JobRunResult {
@@ -421,8 +468,13 @@ priv fn build_step_env(
     kv_set(mut env, "GITHUB_WORKSPACE", workspace)
     kv_set(mut env, "GITHUB_WORKFLOW", wf_name)
     kv_set(mut env, "GITHUB_JOB", job_id)
-    kv_set(mut env, "GITHUB_REF", "refs/heads/main")
-    kv_set(mut env, "GITHUB_SHA", repo_hash)
+    kv_set(mut env, "GITHUB_REF", kv_get(ectx.github, "ref") ?? "refs/heads/main")
+    kv_set(mut env, "GITHUB_REF_NAME", kv_get(ectx.github, "ref_name") ?? "main")
+    kv_set(mut env, "GITHUB_SHA", kv_get(ectx.github, "sha") ?? repo_hash)
+    kv_set(mut env, "GITHUB_REPOSITORY", kv_get(ectx.github, "repository") ?? "local/repo")
+    kv_set(mut env, "GITHUB_ACTOR", kv_get(ectx.github, "actor") ?? "bloodrun")
+    kv_set(mut env, "GITHUB_RUN_ID", kv_get(ectx.github, "run_id") ?? "1")
+    kv_set(mut env, "GITHUB_RUN_NUMBER", kv_get(ectx.github, "run_number") ?? "1")
     kv_set(mut env, "GITHUB_EVENT_NAME", event_name)
     let k: u64 = 0u64
     while k < st.env.items.len() {
@@ -1079,16 +1131,16 @@ priv fn execute_single_job(
     let ectx = expr_ctx_new()
     ectx.workspace = repo_root.clone()
     kv_set(mut ectx.github, "event_name", if opts.event.is_empty() { "push" } else { opts.event })
-    kv_set(mut ectx.github, "ref", "refs/heads/main")
-    kv_set(mut ectx.github, "ref_name", "main")
-    kv_set(mut ectx.github, "sha", repo_hash)
+    kv_set(mut ectx.github, "ref", if opts.gh_ref.is_empty() { "refs/heads/main" } else { opts.gh_ref })
+    kv_set(mut ectx.github, "ref_name", if opts.gh_ref_name.is_empty() { "main" } else { opts.gh_ref_name })
+    kv_set(mut ectx.github, "sha", if opts.gh_sha.is_empty() { repo_hash } else { opts.gh_sha })
     kv_set(mut ectx.github, "workspace", workspace)
     kv_set(mut ectx.github, "workflow", wf.name)
     kv_set(mut ectx.github, "job", job.id)
-    kv_set(mut ectx.github, "actor", "bloodrun")
-    kv_set(mut ectx.github, "repository", "local/repo")
-    kv_set(mut ectx.github, "run_id", "1")
-    kv_set(mut ectx.github, "run_number", "1")
+    kv_set(mut ectx.github, "actor", if opts.gh_actor.is_empty() { "bloodrun" } else { opts.gh_actor })
+    kv_set(mut ectx.github, "repository", if opts.gh_repo.is_empty() { "local/repo" } else { opts.gh_repo })
+    kv_set(mut ectx.github, "run_id", if opts.gh_run_id.is_empty() { "1" } else { opts.gh_run_id })
+    kv_set(mut ectx.github, "run_number", if opts.gh_run_number.is_empty() { "1" } else { opts.gh_run_number })
     kv_set(mut ectx.runner, "os", if is_windows_target() { "Windows" } else { "Linux" })
     kv_set(mut ectx.runner, "arch", "X64")
     kv_set(mut ectx.runner, "name", "bloodrun")
@@ -1137,6 +1189,11 @@ priv fn execute_single_job(
         mki += 1u64
     }
     if opts.remote_token.len() >= 3u64 { masks.push(opts.remote_token.clone()) }
+    let emi0: u64 = 0u64
+    while emi0 < opts.extra_masks.len() {
+        if opts.extra_masks[emi0].len() >= 3u64 { masks.push(opts.extra_masks[emi0].clone()) }
+        emi0 += 1u64
+    }
     let extra_path: Vec<str> = []
     let deferred_npm: Vec<DeferredNpm> = []
     let deferred_arts: Vec<DeferredArt> = []
@@ -1189,7 +1246,7 @@ priv fn execute_single_job(
             b
         } else {
             let em = if sr_r is .Err(ExprError { message }) { message } else { "invalid expression" }
-            step_reports.push(StepReport { name: sname.clone(), outcome: "failure", ms: 0.0, cached: false, native_action: false })
+            step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: "failure", ms: 0.0, cached: false, native_action: false, log: "" })
             job_ok = false
             ectx.job_failed = true
             kv_set(mut ectx.job, "status", "failure")
@@ -1198,7 +1255,7 @@ priv fn execute_single_job(
             continue
         }
         if !step_run {
-            step_reports.push(StepReport { name: sname, outcome: "skipped", ms: 0.0, cached: false, native_action: false })
+            step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false, log: "" })
             if !st.id.is_empty() {
                 kv_set(mut ectx.steps, "${st.id}.outcome", "skipped")
                 kv_set(mut ectx.steps, "${st.id}.conclusion", "skipped")
@@ -1207,7 +1264,7 @@ priv fn execute_single_job(
             continue
         }
         if opts.dry_run {
-            step_reports.push(StepReport { name: sname, outcome: "success", ms: 0.0, cached: false, native_action: false })
+            step_reports.push(StepReport { name: sname, outcome: "success", ms: 0.0, cached: false, native_action: false, log: "" })
             si += 1u64
             continue
         }
@@ -1229,7 +1286,7 @@ priv fn execute_single_job(
             } else { true }
             let wd_abs_opt = if pre_check_ok { ffi_resolve_confined(workspace, wdi) } else { Option<str>.None }
             let .Some(wd_abs) = wd_abs_opt else {
-                step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: "failure", ms: 0.0, cached: false, native_action: false })
+                step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: "failure", ms: 0.0, cached: false, native_action: false, log: "" })
                 job_ok = false
                 ectx.job_failed = true
                 kv_set(mut ectx.job, "status", "failure")
@@ -1248,6 +1305,7 @@ priv fn execute_single_job(
         let step_native: bool = false
         let step_unsupported: bool = false
         let step_ms: f64 = 0.0
+        let step_cap_log: str = ""
         let st0 = now_ms_f64()
 
         if !st.uses.is_empty() {
@@ -1287,6 +1345,7 @@ priv fn execute_single_job(
                 step_native = true
                 step_ok = nr.ok
                 step_ms = nr.ms
+                step_cap_log = nr.out_log.clone()
                 if !nr.ok { job_err = nr.err }
                 kv_copy(mut out_env, nr.out_env)
                 kv_copy(mut out_outputs, nr.out_outputs)
@@ -1332,6 +1391,7 @@ priv fn execute_single_job(
                     step_cached = true
                     step_ms = now_ms_f64() - st0
                     step_ok = centry.exit_code == 0
+                    step_cap_log = centry.log.clone()
                     kv_copy(mut out_env, centry.env_delta)
                     kv_copy(mut out_outputs, centry.outputs)
                     let pi: u64 = 0u64
@@ -1364,6 +1424,7 @@ priv fn execute_single_job(
                     if xr.handled {
                         step_ok = xr.ok
                         step_ms = xr.ms
+                        step_cap_log = xr.out_log.clone()
                         kv_copy(mut out_env, xr.out_env)
                         kv_copy(mut out_outputs, xr.out_outputs)
                         let pi: u64 = 0u64
@@ -1489,6 +1550,7 @@ priv fn execute_single_job(
                     step_cached = true
                     step_ms = now_ms_f64() - st0
                     step_ok = centry.exit_code == 0
+                    step_cap_log = centry.log.clone()
                     kv_copy(mut out_env, centry.env_delta)
                     kv_copy(mut out_outputs, centry.outputs)
                     let pi: u64 = 0u64
@@ -1758,7 +1820,7 @@ priv fn execute_single_job(
                                                         kv_set(mut ectx.steps, "${st.id}.outcome", oc)
                                                         kv_set(mut ectx.steps, "${st.id}.conclusion", oc)
                                                     }
-                                                    step_reports.push(StepReport { name: sname, outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false })
+                                                    step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false, log: cap_masked_log(br.out_log, masks.view_of(), opts.capture_logs) })
 
                                                     if !step_ok {
                                                         job_ok = false
@@ -1769,7 +1831,7 @@ priv fn execute_single_job(
                                                             kv_set(mut ectx.steps, "${nst.id}.outcome", "skipped")
                                                             kv_set(mut ectx.steps, "${nst.id}.conclusion", "skipped")
                                                         }
-                                                        step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false })
+                                                        step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false, log: "" })
                                                     } else {
                                                         if stream_live && !n_log.is_empty() { write_stdout_str(mask_text_with(n_log, masks.view_of())) }
                                                         kv_copy(mut ectx.env, n_out_env)
@@ -1802,9 +1864,10 @@ priv fn execute_single_job(
                                                             job_err = n_err
                                                         }
                                                         step_reports.push(StepReport {
-                                                            name: nsname,
+                                                            name: mask_text_with(nsname, masks.view_of()),
                                                             outcome: if n_cached { "cached" } else if n_ok { "success" } else { "failure" },
                                                             ms: n_ms, cached: n_cached, native_action: false,
+                                                            log: cap_masked_log(n_log, masks.view_of(), opts.capture_logs),
                                                         })
                                                     }
                                                     si += 2u64
@@ -1891,7 +1954,7 @@ priv fn execute_single_job(
                                             remote_push_marker(cache_dir, dc_ok_sig, opts.remote_cache, opts.remote_token)
                                         }
                                     }
-                                    step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false })
+                                    step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false, log: cap_masked_log(dcr.out_log, masks.view_of(), opts.capture_logs) })
 
                                     if !step_ok {
                                         job_ok = false
@@ -1902,7 +1965,7 @@ priv fn execute_single_job(
                                             kv_set(mut ectx.steps, "${nst.id}.outcome", "skipped")
                                             kv_set(mut ectx.steps, "${nst.id}.conclusion", "skipped")
                                         }
-                                        step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false })
+                                        step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false, log: "" })
                                     } else {
                                         let nmi2: u64 = 0u64
                                         while nmi2 < xr2.out_masks.len() { masks.push(xr2.out_masks[nmi2].clone()); nmi2 += 1u64 }
@@ -1931,7 +1994,7 @@ priv fn execute_single_job(
                                             kv_set(mut ectx.job, "status", "failure")
                                             job_err = if !xr2.err.is_empty() { xr2.err } else { "step '${nsname}' failed" }
                                         }
-                                        step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: if n_ok2 { "success" } else { "failure" }, ms: xr2.ms, cached: false, native_action: false })
+                                        step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: if n_ok2 { "success" } else { "failure" }, ms: xr2.ms, cached: false, native_action: false, log: cap_masked_log(xr2.out_log, masks.view_of(), opts.capture_logs) })
                                     }
                                     si += 2u64
                                     continue
@@ -2051,7 +2114,7 @@ priv fn execute_single_job(
                                                         safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, ckey, isolated_ws, masks.view_of(), esr.out_env, esr.out_path.view_of(), esr.out_outputs, [], esr.out_log)
                                                     }
                                                 }
-                                                step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false })
+                                                step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false, log: cap_masked_log(esr.out_log, masks.view_of(), opts.capture_logs) })
 
                                                 if !step_ok {
                                                     job_ok = false
@@ -2062,7 +2125,7 @@ priv fn execute_single_job(
                                                         kv_set(mut ectx.steps, "${nst.id}.outcome", "skipped")
                                                         kv_set(mut ectx.steps, "${nst.id}.conclusion", "skipped")
                                                     }
-                                                    step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false })
+                                                    step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: "skipped", ms: 0.0, cached: false, native_action: false, log: "" })
                                                 } else {
                                                     let pmi: u64 = 0u64
                                                     while pmi < pr_out_masks.len() { masks.push(pr_out_masks[pmi].clone()); pmi += 1u64 }
@@ -2094,7 +2157,7 @@ priv fn execute_single_job(
                                                         kv_set(mut ectx.job, "status", "failure")
                                                         job_err = if !pr_err.is_empty() { pr_err } else { "step '${nsname}' failed" }
                                                     }
-                                                    step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: if pr_cached { "cached" } else if pr_ok { "success" } else { "failure" }, ms: pr_ms, cached: pr_cached, native_action: false })
+                                                    step_reports.push(StepReport { name: mask_text_with(nsname, masks.view_of()), outcome: if pr_cached { "cached" } else if pr_ok { "success" } else { "failure" }, ms: pr_ms, cached: pr_cached, native_action: false, log: cap_masked_log(pr_log, masks.view_of(), opts.capture_logs) })
                                                 }
                                                 si += 2u64
                                                 continue
@@ -2169,6 +2232,7 @@ priv fn execute_single_job(
                                 if npm_sf_leader {
                                     npm_ci_end(npm_key, locks)
                                 }
+                                step_cap_log = step_log.clone()
 
                                 if step_ok {
                                     if is_dc_up && opts.use_cache && !dc_ok_sig.is_empty() {
@@ -2211,7 +2275,7 @@ priv fn execute_single_job(
             kv_set(mut ectx.steps, "${st.id}.outcome", ctx_outcome)
             kv_set(mut ectx.steps, "${st.id}.conclusion", conclusion)
         }
-        step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: rep_outcome, ms: step_ms, cached: step_cached, native_action: step_native })
+        step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: rep_outcome, ms: step_ms, cached: step_cached, native_action: step_native, log: cap_masked_log(step_cap_log, masks.view_of(), opts.capture_logs) })
 
         if !step_ok && !st.continue_on_error {
             job_ok = false
@@ -2399,14 +2463,36 @@ priv fn clone_workflow(wf: Workflow) -> Workflow {
     let evs: Vec<str> = []
     let ei: u64 = 0u64
     while ei < wf.events.len() { evs.push(wf.events[ei].clone()); ei += 1u64 }
+    let trs: Vec<EventTrigger> = []
+    let ti: u64 = 0u64
+    while ti < wf.triggers.len() {
+        let tr = wf.triggers[ti]
+        let br: Vec<str> = []; let bri: Vec<str> = []; let tg: Vec<str> = []; let tgi: Vec<str> = []
+        let pt: Vec<str> = []; let pti: Vec<str> = []; let tp: Vec<str> = []
+        let k0: u64 = 0u64; while k0 < tr.branches.len() { br.push(tr.branches[k0].clone()); k0 += 1u64 }
+        let k1: u64 = 0u64; while k1 < tr.branches_ignore.len() { bri.push(tr.branches_ignore[k1].clone()); k1 += 1u64 }
+        let k2: u64 = 0u64; while k2 < tr.tags.len() { tg.push(tr.tags[k2].clone()); k2 += 1u64 }
+        let k3: u64 = 0u64; while k3 < tr.tags_ignore.len() { tgi.push(tr.tags_ignore[k3].clone()); k3 += 1u64 }
+        let k4: u64 = 0u64; while k4 < tr.paths.len() { pt.push(tr.paths[k4].clone()); k4 += 1u64 }
+        let k5: u64 = 0u64; while k5 < tr.paths_ignore.len() { pti.push(tr.paths_ignore[k5].clone()); k5 += 1u64 }
+        let k6: u64 = 0u64; while k6 < tr.types.len() { tp.push(tr.types[k6].clone()); k6 += 1u64 }
+        trs.push(EventTrigger {
+            event: tr.event.clone(), branches: br, branches_ignore: bri, tags: tg, tags_ignore: tgi,
+            paths: pt, paths_ignore: pti, types: tp,
+        })
+        ti += 1u64
+    }
     Workflow {
-        path: wf.path.clone(), name: wf.name.clone(), events: evs, env: kv_clone(wf.env),
+        path: wf.path.clone(), name: wf.name.clone(), events: evs, triggers: trs, env: kv_clone(wf.env),
         defaults_shell: wf.defaults_shell.clone(), defaults_workdir: wf.defaults_workdir.clone(),
         jobs: jobs,
     }
 }
 
 priv fn clone_run_opts(o: RunOpts) -> RunOpts {
+    let em_c: Vec<str> = []
+    let emi: u64 = 0u64
+    while emi < o.extra_masks.len() { em_c.push(o.extra_masks[emi].clone()); emi += 1u64 }
     RunOpts {
         workflow_path: o.workflow_path.clone(), repo_root: o.repo_root.clone(), event: o.event.clone(),
         job_filter: o.job_filter.clone(), cache_dir: o.cache_dir.clone(),
@@ -2416,6 +2502,10 @@ priv fn clone_run_opts(o: RunOpts) -> RunOpts {
         dry_run: o.dry_run, json_out: o.json_out, quiet: o.quiet,
         native_actions: o.native_actions, allow_unsupported: o.allow_unsupported, isolate_jobs: o.isolate_jobs,
         secrets: kv_clone(o.secrets), vars: kv_clone(o.vars), inputs: kv_clone(o.inputs),
+        gh_repo: o.gh_repo.clone(), gh_ref: o.gh_ref.clone(), gh_ref_name: o.gh_ref_name.clone(),
+        gh_sha: o.gh_sha.clone(), gh_actor: o.gh_actor.clone(),
+        gh_run_id: o.gh_run_id.clone(), gh_run_number: o.gh_run_number.clone(),
+        capture_logs: o.capture_logs, extra_masks: em_c,
     }
 }
 
@@ -2434,8 +2524,38 @@ priv fn clone_repo_index(idx: RepoIndex) -> RepoIndex {
     RepoIndex { valid: idx.valid, head_sha: idx.head_sha.clone(), full_hash: idx.full_hash.clone(), files: files }
 }
 
-pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore } {
-    let wall0 = now_ms_f64()
+priv fn format_job_status_desc(jr: JobRunResult) -> str {
+    let secs = fmt_f64_2(jr.ms / 1000.0)
+    let csteps: u64 = 0u64
+    let nsteps = jr.steps.len()
+    let i: u64 = 0u64
+    while i < nsteps {
+        if jr.steps[i].cached { csteps += 1u64 }
+        i += 1u64
+    }
+    if jr.state == .Success {
+        if csteps > 0u64 {
+            return "Passed in ${secs}s (${csteps}/${nsteps} cached) via bloodrun"
+        }
+        return "Passed in ${secs}s via bloodrun"
+    }
+    if jr.state == .Skipped {
+        return "Skipped via bloodrun"
+    }
+    if !jr.error.is_empty() {
+        return "Failed in ${secs}s: ${jr.error}"
+    }
+    "Failed in ${secs}s via bloodrun"
+}
+
+pub fn run_workflow_loaded(
+    wf: Workflow,
+    opts_in: RunOpts,
+    status_cfg: LiveStatusConfig,
+    host_path: str,
+    host_node_env: str,
+) -> WorkflowExecReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore } {
+    let t0 = now_ms_f64()
     let opts = clone_run_opts(opts_in)
     let cpus = BrCore.cpu_count().to_i64()
     if opts.shard_tests < 0 {
@@ -2447,12 +2567,243 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     if opts.workers > 1024 { opts.workers = 1024 }
 
     let repo_root = ffi_realpath(opts.repo_root)
+    let cache_dir = if !opts.cache_dir.is_empty() { opts.cache_dir.clone() } else { std.path.join(ffi_temp_dir(), "bloodrun-cache") }
+    let rnd = ffi_random_hex(8)
+    let artifact_dir = std.path.join(ffi_temp_dir(), "br-art-${rnd}")
+    let _ = try std.sys.Fs.make_dir_all(artifact_dir)
+
+    let repo_idx = build_repo_index(repo_root)
+    let priorities = load_job_priorities(cache_dir, repo_root, wf)
+    let selected = select_job_with_deps(wf, opts.job_filter)
+    let remaining: u64 = 0u64
+    let si: u64 = 0u64
+    while si < selected.len() { if selected[si] { remaining += 1u64 }; si += 1u64 }
+
+    let job_ids: Vec<str> = []
+    let job_names: Vec<str> = []
+    let jmi: u64 = 0u64
+    while jmi < wf.jobs.len() {
+        job_ids.push(wf.jobs[jmi].instance_id.clone())
+        let disp_name = if !wf.jobs[jmi].name.is_empty() && wf.jobs[jmi].name != wf.jobs[jmi].instance_id {
+            wf.jobs[jmi].name.clone()
+        } else {
+            wf.jobs[jmi].instance_id.clone()
+        }
+        job_names.push(disp_name)
+        jmi += 1u64
+    }
+
+    // Disambiguate any duplicate matrix job names so statuses never overwrite each other on GitHub!
+    let d_i: u64 = 0u64
+    while d_i < job_names.len() {
+        let dup: bool = false
+        let d_j: u64 = 0u64
+        while d_j < job_names.len() {
+            if d_j != d_i && job_names[d_j] == job_names[d_i] { dup = true; break }
+            d_j += 1u64
+        }
+        if dup && job_names[d_i] != wf.jobs[d_i].instance_id {
+            job_names[d_i] = "${job_names[d_i]} (${wf.jobs[d_i].instance_id})"
+        }
+        d_i += 1u64
+    }
+
+    // Immediately post `pending` GitHub Commit Status for every selected job before running!
+    if status_cfg.enabled {
+        let psi: u64 = 0u64
+        while psi < wf.jobs.len() {
+            if selected[psi] {
+                let ctx_name = "${status_cfg.wf_name} / ${job_names[psi]}"
+                let _ = github_post_status(
+                    status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                    "pending", ctx_name, "Running on bloodrun...", status_cfg.target_url, status_cfg.masks.view_of(),
+                )
+            }
+            psi += 1u64
+        }
+    }
+
+    let init_results: Vec<JobRunResult> = []
+    let ri: u64 = 0u64
+    while ri < wf.jobs.len() { init_results.push(job_result_empty()); ri += 1u64 }
+    let sched = std.sync.Shared.new_mutex(SchedState {
+        states: Vec.filled(wf.jobs.len(), JobState.Pending),
+        results: init_results,
+        remaining: remaining,
+        abort_all: false,
+    })
+    let locks = std.sync.Shared.new_mutex(runtime_locks_new())
+
+    if remaining > 0u64 {
+        let nworkers_i = if opts.workers > 0 { opts.workers } else { cpus }
+        let nworkers: u64 = if nworkers_i < 1 { 1u64 } else { nworkers_i.to_u64() }
+        if nworkers > remaining { nworkers = remaining }
+        let has_host_nm = has_host_node_modules(repo_root, 0)
+        let isolate_this_run = opts.isolate_jobs && !opts.dry_run && (remaining > 1u64 || (opts.use_cache && !has_host_nm))
+
+        scope {
+            let workers_h = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            let w: u64 = 0u64
+            while w < nworkers {
+                let t = fork {
+                    let w_sched = sched.share()
+                    let w_locks = locks.share()
+                    while true {
+                        let picked = std.sync.Shared.with_mutex(w_sched) { mut st =>
+                            if st.remaining == 0u64 || st.abort_all {
+                                (true, Option<(u64, KvMap, KvMap, bool, bool)>.None)
+                            } else {
+                                (false, pick_ready_job(wf, selected.view_of(), priorities.view_of(), mut st))
+                            }
+                        }
+                        let (done, task_opt) = picked
+                        if done { break }
+                        let .Some((jidx, dst, dout, df, ds)) = task_opt else {
+                            let _ = BrCore.sleep_ms(5)
+                            continue
+                        }
+                        let jres = execute_single_job(
+                            wf, opts, jidx, repo_root, cache_dir, artifact_dir, repo_idx,
+                            isolate_this_run, nworkers, host_path, host_node_env, dst, dout, df, ds, w_locks,
+                        )
+                        // Report live per-job status to GitHub the instant this job finishes!
+                        // Never report green `success` for a downstream job skipped due to an upstream dependency failure!
+                        if status_cfg.enabled {
+                            let gh_state = if jres.state == .Success { "success" }
+                                else if jres.state == .Skipped && !df { "success" }
+                                else { "failure" }
+                            let ctx_name = "${status_cfg.wf_name} / ${job_names[jidx]}"
+                            let desc = if jres.state == .Skipped && df {
+                                "Skipped (upstream dependency failed) via bloodrun"
+                            } else {
+                                format_job_status_desc(jres)
+                            }
+                            let _ = github_post_status(
+                                status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                                gh_state, ctx_name, desc, status_cfg.target_url, status_cfg.masks.view_of(),
+                            )
+                        }
+                        let skipped_fast: Vec<u64> = []
+                        std.sync.Shared.with_mutex(w_sched) { mut st =>
+                            st.states[jidx] = jres.state
+                            st.results[jidx] = jres
+                            if st.remaining > 0u64 { st.remaining -= 1u64 }
+                            if st.states[jidx] == .Failure && wf.jobs[jidx].fail_fast {
+                                let k: u64 = 0u64
+                                while k < wf.jobs.len() {
+                                    if k != jidx && selected[k] && wf.jobs[k].id == wf.jobs[jidx].id && st.states[k] == .Pending {
+                                        st.states[k] = .Skipped
+                                        st.results[k].state = .Skipped
+                                        skipped_fast.push(k)
+                                        if st.remaining > 0u64 { st.remaining -= 1u64 }
+                                    }
+                                    k += 1u64
+                                }
+                            }
+                        }
+                        if status_cfg.enabled && !skipped_fast.is_empty() {
+                            let ski: u64 = 0u64
+                            while ski < skipped_fast.len() {
+                                let sk_idx = skipped_fast[ski]
+                                let ctx_name = "${status_cfg.wf_name} / ${job_names[sk_idx]}"
+                                let _ = github_post_status(
+                                    status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                                    "error", ctx_name, "Cancelled (fail-fast)", status_cfg.target_url, status_cfg.masks.view_of(),
+                                )
+                                ski += 1u64
+                            }
+                        }
+                    }
+                    std.sync.Shared.release_mutex(move w_sched)
+                    std.sync.Shared.release_mutex(move w_locks)
+                    0u64
+                }
+                workers_h.push_linear(move t)
+                w += 1u64
+            }
+            workers_h.drain_with { move t =>
+                let _ = std.tasks.Task.join_ok(move t)
+            }
+        }
+    }
+
+    let final_results: Vec<JobRunResult> = std.sync.Shared.with_mutex(sched) { mut st =>
+        let out: Vec<JobRunResult> = []
+        let i: u64 = 0u64
+        while i < st.results.len() {
+            let r = st.results[i]
+            let steps_c: Vec<StepReport> = []
+            let k: u64 = 0u64
+            while k < r.steps.len() {
+                steps_c.push(StepReport {
+                    name: r.steps[k].name.clone(), outcome: r.steps[k].outcome.clone(),
+                    ms: r.steps[k].ms, cached: r.steps[k].cached, native_action: r.steps[k].native_action,
+                    log: r.steps[k].log.clone(),
+                })
+                k += 1u64
+            }
+            out.push(JobRunResult {
+                state: r.state, ms: r.ms, outputs: kv_clone(r.outputs), steps: steps_c, error: r.error.clone(),
+            })
+            i += 1u64
+        }
+        out
+    }
+    std.sync.Shared.release_mutex(move sched)
+    std.sync.Shared.release_mutex(move locks)
+
+    let wf_ms = now_ms_f64() - t0
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let skipped: u64 = 0u64
+    let cached_steps: u64 = 0u64
+    let ji: u64 = 0u64
+    while ji < wf.jobs.len() {
+        if selected[ji] {
+            let jr = final_results[ji]
+            if jr.state == .Success { passed += 1u64 }
+            else if jr.state == .Skipped { skipped += 1u64 }
+            else { failed += 1u64 }
+            let k: u64 = 0u64
+            while k < jr.steps.len() {
+                if jr.steps[k].cached { cached_steps += 1u64 }
+                k += 1u64
+            }
+        }
+        ji += 1u64
+    }
+
+    if !opts.dry_run && failed == 0u64 && passed > 0u64 {
+        persist_job_timings(cache_dir, repo_root, wf, selected.view_of(), final_results.view_of())
+    }
+    let _ = ffi_rm_rf(artifact_dir)
+
+    WorkflowExecReport {
+        wf_name: wf.name.clone(),
+        wf_path: wf.path.clone(),
+        elapsed_ms: wf_ms,
+        passed: passed,
+        failed: failed,
+        skipped: skipped,
+        cached_steps: cached_steps,
+        job_ids: job_ids,
+        job_names: job_names,
+        results: final_results,
+        selected: selected,
+    }
+}
+
+pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore } {
+    let wall0 = now_ms_f64()
+    let opts_eff = clone_run_opts(opts_in)
     let host_path = std.sys.Env.var("PATH") ?? ""
     let host_node_env = std.sys.Env.var("NODE_ENV") ?? ""
-    if opts.remote_token.is_empty() && !opts.remote_cache.is_empty() {
-        opts.remote_token = std.sys.Env.var("BLOODRUN_REMOTE_TOKEN") ?? ""
+    if opts_eff.cache_dir.is_empty() { opts_eff.cache_dir = default_cache_dir() }
+    if opts_eff.remote_token.is_empty() && !opts_eff.remote_cache.is_empty() {
+        opts_eff.remote_token = std.sys.Env.var("BLOODRUN_REMOTE_TOKEN") ?? ""
     }
-    let wfs = discover_workflows(opts.workflow_path, repo_root)
+    let repo_root = ffi_realpath(opts_eff.repo_root)
+    let wfs = discover_workflows(opts_eff.workflow_path, repo_root)
     if wfs.is_empty() {
         write_stderr_str("bloodrun: no workflow files found")
         return 2u8
@@ -2460,7 +2811,7 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
 
     let overall_exit: u8 = 0u8
     let json_rep = std.bytes.Bytes.new()
-    if opts.json_out { json_rep.push_str("{\"workflows\":[") }
+    if opts_in.json_out { json_rep.push_str("{\"workflows\":[") }
 
     let wi: u64 = 0u64
     let first_wf: bool = true
@@ -2482,149 +2833,37 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             continue
         }
 
-        let cache_dir = if !opts.cache_dir.is_empty() { opts.cache_dir.clone() } else { default_cache_dir() }
-        let rnd = ffi_random_hex(8)
-        let artifact_dir = std.path.join(ffi_temp_dir(), "br-art-${rnd}")
-        let _ = try std.sys.Fs.make_dir_all(artifact_dir)
-
-        let repo_idx = build_repo_index(repo_root)
-        let priorities = load_job_priorities(cache_dir, repo_root, wf)
-        let selected = select_job_with_deps(wf, opts.job_filter)
-        let remaining: u64 = 0u64
+        let rep = run_workflow_loaded(wf, opts_eff, live_status_disabled(), host_path, host_node_env)
+        let any_sel: bool = false
         let si: u64 = 0u64
-        while si < selected.len() { if selected[si] { remaining += 1u64 }; si += 1u64 }
-
-        let init_results: Vec<JobRunResult> = []
-        let ri: u64 = 0u64
-        while ri < wf.jobs.len() { init_results.push(job_result_empty()); ri += 1u64 }
-        let sched = std.sync.Shared.new_mutex(SchedState {
-            states: Vec.filled(wf.jobs.len(), JobState.Pending),
-            results: init_results,
-            remaining: remaining,
-            abort_all: false,
-        })
-        let locks = std.sync.Shared.new_mutex(runtime_locks_new())
-
-        if remaining == 0u64 {
+        while si < rep.selected.len() { if rep.selected[si] { any_sel = true; break }; si += 1u64 }
+        if !any_sel {
             write_stderr_str("bloodrun: no matching jobs in ${wp}")
             overall_exit = 2u8
-        } else {
-            let nworkers_i = if opts.workers > 0 { opts.workers } else { cpus }
-            let nworkers: u64 = if nworkers_i < 1 { 1u64 } else { nworkers_i.to_u64() }
-            if nworkers > remaining { nworkers = remaining }
-            let has_host_nm = has_host_node_modules(repo_root, 0)
-            let isolate_this_run = opts.isolate_jobs && !opts.dry_run && (remaining > 1u64 || (opts.use_cache && !has_host_nm))
-
-            scope {
-                let workers_h = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
-                let w: u64 = 0u64
-                while w < nworkers {
-                    let t = fork {
-                        let w_sched = sched.share()
-                        let w_locks = locks.share()
-                        while true {
-                            let picked = std.sync.Shared.with_mutex(w_sched) { mut st =>
-                                if st.remaining == 0u64 || st.abort_all {
-                                    (true, Option<(u64, KvMap, KvMap, bool, bool)>.None)
-                                } else {
-                                    (false, pick_ready_job(wf, selected.view_of(), priorities.view_of(), mut st))
-                                }
-                            }
-                            let (done, task_opt) = picked
-                            if done { break }
-                            let .Some((jidx, dst, dout, df, ds)) = task_opt else {
-                                let _ = BrCore.sleep_ms(5)
-                                continue
-                            }
-                            let jres = execute_single_job(
-                                wf, opts, jidx, repo_root, cache_dir, artifact_dir, repo_idx,
-                                isolate_this_run, nworkers, host_path, host_node_env, dst, dout, df, ds, w_locks,
-                            )
-                            std.sync.Shared.with_mutex(w_sched) { mut st =>
-                                st.states[jidx] = jres.state
-                                st.results[jidx] = jres
-                                if st.remaining > 0u64 { st.remaining -= 1u64 }
-                                if st.states[jidx] == .Failure && wf.jobs[jidx].fail_fast {
-                                    let k: u64 = 0u64
-                                    while k < wf.jobs.len() {
-                                        if k != jidx && selected[k] && wf.jobs[k].id == wf.jobs[jidx].id && st.states[k] == .Pending {
-                                            st.states[k] = .Skipped
-                                            st.results[k].state = .Skipped
-                                            if st.remaining > 0u64 { st.remaining -= 1u64 }
-                                        }
-                                        k += 1u64
-                                    }
-                                }
-                            }
-                        }
-                        std.sync.Shared.release_mutex(move w_sched)
-                        std.sync.Shared.release_mutex(move w_locks)
-                        0u64
-                    }
-                    workers_h.push_linear(move t)
-                    w += 1u64
-                }
-                workers_h.drain_with { move t =>
-                    let _ = std.tasks.Task.join_ok(move t)
-                }
-            }
         }
+        if rep.failed > 0u64 { overall_exit = 1u8 }
 
-        let final_results: Vec<JobRunResult> = std.sync.Shared.with_mutex(sched) { mut st =>
-            let out: Vec<JobRunResult> = []
-            let i: u64 = 0u64
-            while i < st.results.len() {
-                let r = st.results[i]
-                let steps_c: Vec<StepReport> = []
-                let k: u64 = 0u64
-                while k < r.steps.len() {
-                    steps_c.push(StepReport {
-                        name: r.steps[k].name.clone(), outcome: r.steps[k].outcome.clone(),
-                        ms: r.steps[k].ms, cached: r.steps[k].cached, native_action: r.steps[k].native_action,
-                    })
-                    k += 1u64
-                }
-                out.push(JobRunResult {
-                    state: r.state, ms: r.ms, outputs: kv_clone(r.outputs), steps: steps_c, error: r.error.clone(),
-                })
-                i += 1u64
-            }
-            out
-        }
-        std.sync.Shared.release_mutex(move sched)
-        std.sync.Shared.release_mutex(move locks)
-
-        let wf_ms = now_ms_f64() - wall0
-        let passed: u64 = 0u64
-        let failed: u64 = 0u64
-        let skipped: u64 = 0u64
-        let cached_steps: u64 = 0u64
-
-        if opts.json_out {
+        if opts_in.json_out {
             if !first_wf { json_rep.push_byte(44u8) }
             first_wf = false
             json_rep.push_str("{\"name\":")
-            json_rep.push_str(std.json.encode<str>(wf.name))
-            json_rep.push_str(",\"elapsed_ms\":${fmt_f64_2(wf_ms)},\"jobs\":[")
-        } else if !opts.quiet {
-            write_stdout_str("bloodrun ${APP_VERSION} — ${wf.name} (${wf.jobs.len()} jobs, ${fmt_f64_1(wf_ms)} ms wall)\n")
+            json_rep.push_str(std.json.encode<str>(rep.wf_name))
+            json_rep.push_str(",\"elapsed_ms\":${fmt_f64_2(rep.elapsed_ms)},\"jobs\":[")
+        } else if !opts_in.quiet {
+            write_stdout_str("bloodrun ${APP_VERSION} — ${rep.wf_name} (${rep.results.len()} jobs, ${fmt_f64_1(rep.elapsed_ms)} ms wall)\n")
         }
 
         let first_j: bool = true
         let ji: u64 = 0u64
-        while ji < wf.jobs.len() {
-            if !selected[ji] { ji += 1u64; continue }
-            let jr = final_results[ji]
+        while ji < rep.results.len() {
+            if !rep.selected[ji] { ji += 1u64; continue }
+            let jr = rep.results[ji]
             let st_str = if jr.state == .Success { "success" } else if jr.state == .Skipped { "skipped" } else { "failure" }
-            if jr.state == .Success { passed += 1u64 }
-            else if jr.state == .Skipped { skipped += 1u64 }
-            else { failed += 1u64; overall_exit = 1u8 }
-
-            if opts.json_out {
+            if opts_in.json_out {
                 if !first_j { json_rep.push_byte(44u8) }
                 first_j = false
                 json_rep.push_str("{\"id\":")
-                json_rep.push_str(std.json.encode<str>(wf.jobs[ji].instance_id))
+                json_rep.push_str(std.json.encode<str>(rep.job_ids[ji]))
                 json_rep.push_str(",\"status\":\"${st_str}\",\"ms\":${fmt_f64_2(jr.ms)},\"error\":")
                 json_rep.push_str(std.json.encode<str>(jr.error))
                 json_rep.push_str(",\"outputs\":")
@@ -2634,7 +2873,6 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
                 while k < jr.steps.len() {
                     if k > 0u64 { json_rep.push_byte(44u8) }
                     let sr = jr.steps[k]
-                    if sr.cached { cached_steps += 1u64 }
                     let cb = if sr.cached { "true" } else { "false" }
                     let nb = if sr.native_action { "true" } else { "false" }
                     json_rep.push_str("{\"name\":")
@@ -2645,13 +2883,12 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
                     k += 1u64
                 }
                 json_rep.push_str("]}")
-            } else if !opts.quiet {
+            } else if !opts_in.quiet {
                 let badge = if jr.state == .Success { "PASS" } else if jr.state == .Skipped { "SKIP" } else { "FAIL" }
-                write_stdout_str("  [${badge}] ${wf.jobs[ji].instance_id} (${fmt_f64_1(jr.ms)} ms)\n")
+                write_stdout_str("  [${badge}] ${rep.job_ids[ji]} (${fmt_f64_1(jr.ms)} ms)\n")
                 let k: u64 = 0u64
                 while k < jr.steps.len() {
                     let sr = jr.steps[k]
-                    if sr.cached { cached_steps += 1u64 }
                     let ct = if sr.cached { " [cached]" } else { "" }
                     let nt = if sr.native_action { " [native]" } else { "" }
                     write_stdout_str("        ${sr.outcome}  ${sr.name}  ${fmt_f64_1(sr.ms)} ms${ct}${nt}\n")
@@ -2664,21 +2901,16 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             ji += 1u64
         }
 
-        if opts.json_out {
-            json_rep.push_str("],\"passed\":${passed},\"failed\":${failed},\"skipped\":${skipped},\"cached_steps\":${cached_steps}}")
-        } else if !opts.quiet {
-            let ch = if cached_steps > 0u64 { " (cached hits)" } else { "" }
-            write_stdout_str("Summary: ${passed} passed, ${failed} failed, ${skipped} skipped${ch} (${fmt_f64_1(wf_ms)} ms total)\n")
+        if opts_in.json_out {
+            json_rep.push_str("],\"passed\":${rep.passed},\"failed\":${rep.failed},\"skipped\":${rep.skipped},\"cached_steps\":${rep.cached_steps}}")
+        } else if !opts_in.quiet {
+            let ch = if rep.cached_steps > 0u64 { " (cached hits)" } else { "" }
+            write_stdout_str("Summary: ${rep.passed} passed, ${rep.failed} failed, ${rep.skipped} skipped${ch} (${fmt_f64_1(rep.elapsed_ms)} ms total)\n")
         }
-
-        if !opts.dry_run && failed == 0u64 && passed > 0u64 {
-            persist_job_timings(cache_dir, repo_root, wf, selected.view_of(), final_results.view_of())
-        }
-        let _ = ffi_rm_rf(artifact_dir)
         wi += 1u64
     }
 
-    if opts.json_out {
+    if opts_in.json_out {
         let ok_s = if overall_exit == 0u8 { "true" } else { "false" }
         json_rep.push_str("],\"total_ms\":${fmt_f64_2(now_ms_f64() - wall0)},\"ok\":${ok_s}}\n")
         write_stdout_str(json_rep.to_str() ?? "")

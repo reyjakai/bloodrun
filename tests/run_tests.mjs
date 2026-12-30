@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile, mkdir, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir, readFile, readdir, symlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,7 +36,7 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.8.0');
+  assert.equal(v.stdout.trim(), '0.9.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
   assert.match(h.stdout, /bloodrun 0\.8\.0/);
@@ -2245,4 +2246,486 @@ jobs:
   const r = await runBr(['run', wf, '-C', dir, '--cache-dir', cdir, '--json']);
   assert.equal(r.code, 0, r.stderr + r.stdout);
   assert.equal(JSON.parse(r.stdout).workflows[0].passed, 1);
+});
+
+async function startServerAndWait(t, args, env = process.env) {
+  const srv = spawn(BIN, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  let err = '';
+  srv.stdout.on('data', (d) => { out += d.toString(); });
+  srv.stderr.on('data', (d) => { err += d.toString(); });
+  t.after(() => { try { srv.kill('SIGKILL'); } catch {} });
+  let port = 0;
+  for (let i = 0; i < 60; i++) {
+    const m = out.match(/listening on http:\/\/127\.0\.0\.1:(\d+)/);
+    if (m) { port = Number(m[1]); break; }
+    if (srv.exitCode !== null) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(port > 0, `server failed to start: stdout=${out} stderr=${err}`);
+  return { srv, port, getOut: () => out, getErr: () => err };
+}
+
+test('43. bloodrun migrate moves .github/workflows -> .bloodrun/workflows safely and refuses symlinks', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  await mkdir(join(dir, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(dir, '.github', 'workflows', 'ci.yml'), `name: Migrated
+on: push
+jobs:
+  ok:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo migrated-ok
+`);
+
+  // Dry-run does not move
+  const d = await runBr(['migrate', '--dry-run', '-C', dir]);
+  assert.equal(d.code, 0, d.stderr + d.stdout);
+  assert.match(d.stdout, /\[dry-run\] move \.github\/workflows\/ci\.yml/);
+  assert.equal(existsSync(join(dir, '.github', 'workflows', 'ci.yml')), true);
+
+  // Real migrate moves cleanly
+  const m = await runBr(['migrate', '-C', dir]);
+  assert.equal(m.code, 0, m.stderr + m.stdout);
+  assert.equal(existsSync(join(dir, '.github', 'workflows', 'ci.yml')), false);
+  assert.equal(existsSync(join(dir, '.bloodrun', 'workflows', 'ci.yml')), true);
+
+  // Plain `bloodrun run -C dir` discovers .bloodrun/workflows when .github/workflows is empty/absent!
+  await rm(join(dir, '.github', 'workflows'), { recursive: true, force: true });
+  const r = await runBr(['run', '-C', dir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.equal(JSON.parse(r.stdout).workflows[0].name, 'Migrated');
+
+  // Symlink inside .github/workflows is refused fail-closed
+  const dir2 = await mkWork(t);
+  const outside = join(await mkWork(t), 'secret.yml');
+  await writeFile(outside, 'name: Leak\n');
+  await mkdir(join(dir2, '.github', 'workflows'), { recursive: true });
+  await symlink(outside, join(dir2, '.github', 'workflows', 'evil.yml'));
+  const m2 = await runBr(['migrate', '-C', dir2]);
+  assert.equal(m2.code, 1);
+  assert.match(m2.stderr, /refusing symlink|escapes/i);
+});
+
+test('44. bloodrun server full E2E: HMAC webhook, fork PR guard, secret strip, live GitHub statuses, HTML UI & embedded CAS', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'demo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, 'app.txt'), 'hello-v1\n');
+  await writeFile(join(srcRepo, 'README.md'), 'docs\n');
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'ci.yml'), `name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY" = "acme/demo"
+          test "$GITHUB_REF" = "refs/heads/main"
+          test -z "$GITHUB_TOKEN"
+          test -z "$BLOODRUN_WEBHOOK_SECRET"
+          echo "lint-ok-$GITHUB_SHA"
+  build:
+    name: Build
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: cat app.txt
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  const sha1 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+
+  // Mock GitHub REST API recording every Commit Status POST
+  const statuses = [];
+  const ghMock = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString(); });
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url.includes('/statuses/')) {
+        statuses.push({ url: req.url, auth: req.headers.authorization || '', body: JSON.parse(body || '{}') });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end('{"id":1}');
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => ghMock.listen(0, '127.0.0.1', r));
+  t.after(() => ghMock.close());
+  const ghPort = ghMock.address().port;
+
+  const secret = 'whsec_test_999';
+  const ghTok = 'ghp_super_secret_token_xyz';
+  const casTok = 'cas_secret_tok_888';
+  const env = { ...process.env, GITHUB_TOKEN: ghTok, BLOODRUN_WEBHOOK_SECRET: secret };
+  const { port } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--repo', 'acme/demo',
+    '--api-base', `http://127.0.0.1:${ghPort}`,
+    '--git-base', gitBase,
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+    '--serve-cas', '--cas-token', casTok,
+    '--public-url', 'https://ci.example.test',
+  ], env);
+
+  const sign = (raw) => 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex');
+
+  // 1. Bad HMAC rejected pre-body -> 401
+  const badRes = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'd-bad', 'X-Hub-Signature-256': 'sha256=' + '0'.repeat(64) },
+    body: '{}',
+  });
+  assert.equal(badRes.status, 401);
+
+  // 2. Unlisted repo rejected -> 403
+  const evilBody = JSON.stringify({ repository: { full_name: 'evil/repo' }, ref: 'refs/heads/main', after: sha1 });
+  const evilRes = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'd-evil', 'X-Hub-Signature-256': sign(evilBody) },
+    body: evilBody,
+  });
+  assert.equal(evilRes.status, 403);
+
+  // 3. Fork PR with head.repo: null MUST be blocked fail-closed!
+  const forkBody = JSON.stringify({
+    action: 'opened',
+    repository: { full_name: 'acme/demo' },
+    pull_request: { number: 7, head: { sha: sha1, repo: null }, base: { ref: 'main', sha: sha1 }, user: { login: 'outsider' } },
+  });
+  const forkRes = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'pull_request', 'X-GitHub-Delivery': 'd-fork', 'X-Hub-Signature-256': sign(forkBody) },
+    body: forkBody,
+  });
+  assert.equal(forkRes.status, 200);
+  assert.equal((await forkRes.json()).blocked, 'fork_pr');
+
+  // 4. Valid HMAC-signed push webhook -> 202 Accepted + live statuses + HTML UI!
+  const pushBody = JSON.stringify({
+    ref: 'refs/heads/main',
+    after: sha1,
+    before: '0'.repeat(40),
+    deleted: false,
+    pusher: { name: 'chase' },
+    repository: { full_name: 'acme/demo', clone_url: 'https://attacker.invalid/steal.git' },
+    commits: [{ added: ['app.txt'], modified: [], removed: [] }],
+  });
+  const pushRes = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'd-push-1', 'X-Hub-Signature-256': sign(pushBody) },
+    body: pushBody,
+  });
+  assert.equal(pushRes.status, 202);
+  const queued = await pushRes.json();
+  assert.equal(queued.queued, true);
+  const runId = queued.run_id;
+
+  // Duplicate delivery returns 200 duplicate:true
+  const dupRes = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'd-push-1', 'X-Hub-Signature-256': sign(pushBody) },
+    body: pushBody,
+  });
+  assert.equal(dupRes.status, 200);
+  assert.equal((await dupRes.json()).duplicate, true);
+
+  // Wait for run completion
+  let detail = null;
+  for (let i = 0; i < 100; i++) {
+    const dr = await fetch(`http://127.0.0.1:${port}/api/runs/${runId}`);
+    if (dr.status === 200) {
+      const j = await dr.json();
+      if (j.status === 'success' || j.status === 'failure') { detail = j; break; }
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(detail, 'run did not complete in time');
+  assert.equal(detail.status, 'success', JSON.stringify(detail));
+  assert.equal(detail.workflows.length, 1);
+  assert.equal(detail.workflows[0].passed, 2);
+
+  // Verify GitHub received pending + success for BOTH CI / Lint and CI / Build with Bearer auth & target_url!
+  const lintSt = statuses.filter((s) => s.body.context === 'CI / Lint');
+  const buildSt = statuses.filter((s) => s.body.context === 'CI / Build');
+  assert.ok(lintSt.some((s) => s.body.state === 'pending'), 'missing pending for Lint');
+  assert.ok(lintSt.some((s) => s.body.state === 'success'), 'missing success for Lint');
+  assert.ok(buildSt.some((s) => s.body.state === 'pending'), 'missing pending for Build');
+  assert.ok(buildSt.some((s) => s.body.state === 'success'), 'missing success for Build');
+  assert.equal(lintSt[0].auth, `Bearer ${ghTok}`);
+  assert.equal(lintSt[0].body.target_url, `https://ci.example.test/runs/${runId}`);
+
+  // Verify HTML UI + security headers + embedded CAS health
+  const htmlRes = await fetch(`http://127.0.0.1:${port}/runs/${runId}`);
+  assert.equal(htmlRes.status, 200);
+  assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.ok((htmlRes.headers.get('content-security-policy') || '').includes("default-src 'none'"));
+  const html = await htmlRes.text();
+  assert.ok(html.includes('Lint') && html.includes('Build') && html.includes(`lint-ok-${sha1}`));
+  assert.ok(!html.includes(ghTok) && !html.includes(secret), 'server secrets must NEVER appear in HTML');
+
+  const casHealth = await fetch(`http://127.0.0.1:${port}/v1/health`);
+  assert.equal(casHealth.status, 200);
+
+  // 5. Doc-only push skipped by paths-ignore: ['**.md']
+  const docBody = JSON.stringify({
+    ref: 'refs/heads/main', after: sha1, before: sha1, deleted: false,
+    pusher: { name: 'docs' }, repository: { full_name: 'acme/demo' },
+    commits: [{ added: [], modified: ['README.md'], removed: [] }],
+  });
+  const docRes = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'd-doc-1', 'X-Hub-Signature-256': sign(docBody) },
+    body: docBody,
+  });
+  assert.equal(docRes.status, 202);
+  const docRunId = (await docRes.json()).run_id;
+  let docDetail = null;
+  for (let i = 0; i < 60; i++) {
+    const dr = await fetch(`http://127.0.0.1:${port}/api/runs/${docRunId}`);
+    if (dr.status === 200) {
+      const j = await dr.json();
+      if (j.status === 'success' || j.status === 'failure') { docDetail = j; break; }
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  assert.ok(docDetail && docDetail.workflows.length === 0, 'doc-only push must be skipped by paths-ignore');
+});
+
+test('45. bloodrun server --poll zero-tunnel polling + restart history persistence', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'pollrepo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, 'v.txt'), '1\n');
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'ci.yml'), `name: PollCI
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: cat v.txt
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'c1'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  let curSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+
+  const statuses = [];
+  const ghMock = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString(); });
+    req.on('end', () => {
+      if (req.method === 'GET' && req.url.startsWith('/repos/acme/pollrepo/branches')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([{ name: 'main', commit: { sha: curSha } }]));
+        return;
+      }
+      if (req.method === 'POST' && req.url.includes('/statuses/')) {
+        statuses.push(JSON.parse(body || '{}'));
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end('{"id":1}');
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => ghMock.listen(0, '127.0.0.1', r));
+  t.after(() => ghMock.close());
+  const ghPort = ghMock.address().port;
+
+  const s1 = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/pollrepo',
+    '--poll', '1', '--run-initial', '--token', 'poll_tok',
+    '--api-base', `http://127.0.0.1:${ghPort}`, '--git-base', gitBase,
+    '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  for (let i = 0; i < 80; i++) {
+    const r = await (await fetch(`http://127.0.0.1:${s1.port}/api/runs`)).json();
+    if (r.runs.length >= 1 && r.runs[0].status === 'success') break;
+    await new Promise((res) => setTimeout(res, 100));
+  }
+  assert.ok(statuses.some((s) => s.state === 'success' && s.context === 'PollCI / check'));
+
+  // Push commit 2 and let poller detect it automatically
+  await writeFile(join(srcRepo, 'v.txt'), '2\n');
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'c2'], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  curSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+
+  let runs2 = [];
+  for (let i = 0; i < 80; i++) {
+    const r = await (await fetch(`http://127.0.0.1:${s1.port}/api/runs`)).json();
+    if (r.runs.length >= 2 && r.runs[0].status === 'success') { runs2 = r.runs; break; }
+    await new Promise((res) => setTimeout(res, 100));
+  }
+  assert.equal(runs2.length, 2, 'poller must detect and execute commit 2');
+  s1.srv.kill('SIGKILL');
+  await new Promise((r) => setTimeout(r, 150));
+
+  // Restart server on same stateDir -> historical runs MUST survive!
+  const s2 = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/pollrepo',
+    '--api-base', `http://127.0.0.1:${ghPort}`, '--git-base', gitBase,
+    '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const hist = await (await fetch(`http://127.0.0.1:${s2.port}/api/runs`)).json();
+  assert.equal(hist.runs.length, 2, 'run history must persist across server restart');
+  assert.equal(hist.runs[0].run_number, 2);
+});
+
+test('46. bloodrun server posts failure (never green) for downstream job skipped after upstream failure + matrix disambiguation', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'failrepo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'ci.yml'), `name: Gate
+on: push
+jobs:
+  broken:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: exit 1
+  deploy:
+    needs: broken
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo should-not-run
+  mat:
+    name: Leg \${{ matrix.v }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        v: [a, b]
+    steps:
+      - shell: bash
+        run: echo \${{ matrix.v }}
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  const sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+
+  const statuses = [];
+  const ghMock = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString(); });
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url.includes('/statuses/')) {
+        statuses.push(JSON.parse(body || '{}'));
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end('{"id":1}');
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => ghMock.listen(0, '127.0.0.1', r));
+  t.after(() => ghMock.close());
+  const ghPort = ghMock.address().port;
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/failrepo',
+    '--token', 'tok_fail', '--api-base', `http://127.0.0.1:${ghPort}`,
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const pushBody = JSON.stringify({
+    ref: 'refs/heads/main', after: sha, before: '0'.repeat(40), deleted: false,
+    pusher: { name: 'dev' }, repository: { full_name: 'acme/failrepo' }, commits: [],
+  });
+  const pr = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST', headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'd-f1' }, body: pushBody,
+  });
+  assert.equal(pr.status, 202);
+  const rid = (await pr.json()).run_id;
+  for (let i = 0; i < 80; i++) {
+    const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`)).json();
+    if (j.status === 'failure' || j.status === 'success') break;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  const deployFinal = statuses.filter((s) => s.context === 'Gate / deploy' && s.state !== 'pending');
+  assert.equal(deployFinal.length, 1);
+  assert.equal(deployFinal[0].state, 'failure', 'downstream skipped after dep_failed must NEVER post green success!');
+  assert.ok(statuses.some((s) => s.context === 'Gate / Leg a' && s.state === 'success'), 'matrix leg a name interpolated');
+  assert.ok(statuses.some((s) => s.context === 'Gate / Leg b' && s.state === 'success'), 'matrix leg b name interpolated');
+});
+
+test('47. bloodrun server --ui-token auth & fail-closed non-loopback startup guards', async (t) => {
+  if (isWin) return;
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+
+  // Non-loopback without --webhook-secret MUST fail closed with exit 2
+  const rBad = await runBr(['server', '--bind', '0.0.0.0:19991', '--repo', 'acme/demo', '--state-dir', stateDir, '--cache-dir', cacheDir]);
+  assert.equal(rBad.code, 2);
+  assert.match(rBad.stderr, /without --webhook-secret/i);
+
+  // Non-loopback --serve-cas without --cas-token MUST fail closed with exit 2
+  const rCas = await runBr(['server', '--bind', '0.0.0.0:19992', '--repo', 'acme/demo', '--webhook-secret', 's', '--serve-cas', '--state-dir', stateDir, '--cache-dir', cacheDir]);
+  assert.equal(rCas.code, 2);
+  assert.match(rCas.stderr, /without --cas-token/i);
+
+  // --ui-token protects /api/runs and hides repos on /health
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/private-repo',
+    '--ui-token', 'ui_tok_777', '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const unauthApi = await fetch(`http://127.0.0.1:${port}/api/runs`);
+  assert.equal(unauthApi.status, 401);
+  const unauthHealth = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
+  assert.equal(unauthHealth.ok, true);
+  assert.equal(unauthHealth.repos, undefined, 'unauthenticated /health must not leak private repo names');
+
+  const authApi = await fetch(`http://127.0.0.1:${port}/api/runs`, { headers: { Authorization: 'Bearer ui_tok_777' } });
+  assert.equal(authApi.status, 200);
 });

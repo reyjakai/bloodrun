@@ -262,11 +262,21 @@ static void lp_flush(log_processor *lp) {
     }
 }
 
+static bool is_stripped_host_env_key(const char *k) {
+    return br_strcasecmp(k, "NODE_TEST_CONTEXT") == 0 ||
+           br_strcasecmp(k, "BLOODRUN_GITHUB_TOKEN") == 0 ||
+           br_strcasecmp(k, "GITHUB_TOKEN") == 0 ||
+           br_strcasecmp(k, "BLOODRUN_WEBHOOK_SECRET") == 0 ||
+           br_strcasecmp(k, "BLOODRUN_REMOTE_TOKEN") == 0 ||
+           br_strcasecmp(k, "BLOODRUN_CAS_TOKEN") == 0 ||
+           br_strcasecmp(k, "BLOODRUN_UI_TOKEN") == 0;
+}
+
 static void build_merged_env(const br_kvmap *overlay, const br_strlist *extra_path,
                              const char *env_file, const char *path_file,
                              const char *out_file, const char *state_file, const char *sum_file,
                              br_kvmap *merged) {
-    /* Inherit host environment */
+    /* Inherit host environment (stripping server-internal credentials & NODE_TEST_CONTEXT) */
 #ifdef _WIN32
     LPCH block = GetEnvironmentStringsA();
     if (block) {
@@ -274,7 +284,7 @@ static void build_merged_env(const br_kvmap *overlay, const br_strlist *extra_pa
             const char *eq = strchr(p, '=');
             if (eq && eq > p) {
                 char *k = br_strndup(p, (size_t)(eq - p));
-                if (br_strcasecmp(k, "NODE_TEST_CONTEXT") != 0) br_kv_set_ci(merged, k, eq + 1);
+                if (!is_stripped_host_env_key(k)) br_kv_set_ci(merged, k, eq + 1);
                 free(k);
             }
         }
@@ -286,7 +296,7 @@ static void build_merged_env(const br_kvmap *overlay, const br_strlist *extra_pa
             const char *eq = strchr(*e, '=');
             if (eq && eq > *e) {
                 char *k = br_strndup(*e, (size_t)(eq - *e));
-                if (strcmp(k, "NODE_TEST_CONTEXT") != 0) br_kv_set(merged, k, eq + 1);
+                if (!is_stripped_host_env_key(k)) br_kv_set(merged, k, eq + 1);
                 free(k);
             }
         }

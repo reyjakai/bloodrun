@@ -217,6 +217,8 @@ static bool http_plain_request(const parsed_url *u, const char *method,
     if (body && body_len > 0) {
         br_sb_append_fmt(&req, "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n", body_len);
         br_sb_append(&req, body, body_len);
+    } else if (br_strncasecmp(method, "GET", 4) == 0 || br_strncasecmp(method, "HEAD", 5) == 0) {
+        br_sb_append_str(&req, "\r\n");
     } else {
         br_sb_append_str(&req, "Content-Length: 0\r\n\r\n");
     }
@@ -365,7 +367,7 @@ bool br_http_request(const char *url, const char *method,
     MultiByteToWideChar(CP_UTF8, 0, u.path, -1, wpath, 2048);
     MultiByteToWideChar(CP_UTF8, 0, method, -1, wmethod, 32);
 
-    HINTERNET hSess = WinHttpOpen(L"bloodrun/0.7.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET hSess = WinHttpOpen(L"bloodrun/0.9.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) { snprintf(err, err_cap, "WinHttpOpen failed"); return false; }
     int tms = timeout_ms > 0 ? timeout_ms : 60000;
@@ -485,6 +487,8 @@ bool br_http_request(const char *url, const char *method,
     if (body && body_len > 0) {
         br_sb_append_fmt(&req, "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n", body_len);
         br_sb_append(&req, body, body_len);
+    } else if (br_strncasecmp(method, "GET", 4) == 0 || br_strncasecmp(method, "HEAD", 5) == 0) {
+        br_sb_append_str(&req, "\r\n");
     } else {
         br_sb_append_str(&req, "Content-Length: 0\r\n\r\n");
     }

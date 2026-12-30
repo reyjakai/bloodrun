@@ -11,7 +11,7 @@ namespace bloodrun
 //     computed step + blob entries on pass (never uploads dangling steps or secrets).
 // ============================================================================
 
-priv fn normalize_remote_url(u: str) -> str {
+pub fn normalize_remote_url(u: str) -> str {
     let s = str_own(u.trim())
     while s.len() > 1u64 && s.ends_with("/") {
         s = str_own(s[0u64..s.len() - 1u64])
@@ -19,12 +19,12 @@ priv fn normalize_remote_url(u: str) -> str {
     s
 }
 
-priv fn make_bearer_auth(tok: str) -> str {
+pub fn make_bearer_auth(tok: str) -> str {
     if tok.is_empty() { return "" }
     "Bearer ${tok}"
 }
 
-priv fn is_valid_lower_sha256(s: str) -> bool {
+pub fn is_valid_lower_sha256(s: str) -> bool {
     if s.len() != 64u64 { return false }
     let i: u64 = 0u64
     while i < 64u64 {
@@ -35,7 +35,7 @@ priv fn is_valid_lower_sha256(s: str) -> bool {
     true
 }
 
-priv fn ct_eq_str(a: str, b: str) -> bool {
+pub fn ct_eq_str(a: str, b: str) -> bool {
     let na = a.len()
     let nb = b.len()
     let max_n = if na > nb { na } else { nb }
@@ -290,7 +290,7 @@ pub fn remote_cache_push_step(
 // Pure-Blood HTTP/1.1 CAS Cache Server (`bloodrun cache serve`)
 // ============================================================================
 
-priv fn find_header_end(buf: [u8]) -> Option<u64> {
+pub fn find_header_end(buf: [u8]) -> Option<u64> {
     let n = buf.len()
     if n < 4u64 { return .None }
     let i: u64 = 0u64
@@ -303,11 +303,57 @@ priv fn find_header_end(buf: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn send_http_resp(fd: std.os.Fd, status: i64, reason: str, ctype: str, body: str) needs { std.sys.Net } {
-    let sb = std.bytes.Bytes.with_capacity(body.len() + 160u64)
-    sb.push_str("HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+pub fn recv_with_deadline(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> Option<u64> needs { std.sys.Net, BrCore } {
+    while true {
+        let rr = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+        match rr {
+            .Ok(n) => return .Some(n)
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    if std.perf.now_ns() >= deadline_ns { return .None }
+                    let _ = BrCore.sleep_ms(5)
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn send_http_resp(fd: std.os.Fd, status: i64, reason: str, ctype: str, body: str) needs { std.sys.Net, BrCore } {
+    let sb = std.bytes.Bytes.with_capacity(body.len() + 320u64)
+    sb.push_str("HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n")
+    if ctype.starts_with("text/html") {
+        sb.push_str("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n")
+    }
+    sb.push_str("Connection: close\r\n\r\n")
     sb.push_str(body)
-    let _ = try std.sys.Net.send(fd, sb.view_of())
+    let deadline_ns = std.perf.now_ns() + 15000000000u64
+    let off: u64 = 0u64
+    let total = sb.len()
+    while off < total {
+        let sr = try std.sys.Net.send_from(fd, sb, off)
+        match sr {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                off += n
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    if std.perf.now_ns() >= deadline_ns { break }
+                    let _ = BrCore.sleep_ms(5)
+                } else {
+                    break
+                }
+            }
+        }
+    }
 }
 
 priv fn handle_cache_http_conn(
@@ -316,10 +362,14 @@ priv fn handle_cache_http_conn(
     auth_token: str,
 ) needs { std.sys.Net, std.sys.Fs, BrCore } {
     let req_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let hdr_deadline = std.perf.now_ns() + 10000000000u64
     let hdr_end: u64 = 0u64
     let found_hdr: bool = false
     while req_buf.len() < 16384u64 {
-        let got = std.sys.Net.recv(client_fd, mut req_buf) catch { _ => 0u64 }
+        let .Some(got) = recv_with_deadline(client_fd, mut req_buf, 16384u64 - req_buf.len(), hdr_deadline) else {
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
         if got == 0u64 { break }
         if find_header_end(req_buf.view_of()) is .Some(he) {
             hdr_end = he
@@ -403,6 +453,20 @@ priv fn handle_cache_http_conn(
         return
     }
 
+    handle_cache_http_route(move client_fd, method, path, got_auth, content_len, hdr_end, mut req_buf, cache_dir, auth_token)
+}
+
+pub fn handle_cache_http_route(
+    move client_fd: std.os.Fd,
+    method: str,
+    path: str,
+    got_auth: str,
+    content_len: u64,
+    hdr_end: u64,
+    mut req_buf: std.bytes.Bytes,
+    cache_dir: str,
+    auth_token: str,
+) needs { std.sys.Net, std.sys.Fs, BrCore } {
     // Authenticate BEFORE reading any request body bytes!
     if !auth_token.is_empty() {
         let expect_auth = "Bearer ${auth_token}"
@@ -434,15 +498,18 @@ priv fn handle_cache_http_conn(
         return
     }
 
-    // Read full request body for PUTs; reject truncated uploads!
+    // Read full request body for PUTs with deadline; reject truncated uploads!
     let want_total = hdr_end + content_len
     if method == "PUT" {
+        let body_deadline = std.perf.now_ns() + 30000000000u64
         while req_buf.len() < want_total {
-            let got = std.sys.Net.recv(client_fd, mut req_buf) catch { _ => 0u64 }
+            let need = want_total - req_buf.len()
+            let chunk = if need > 65536u64 { 65536u64 } else { need }
+            let .Some(got) = recv_with_deadline(client_fd, mut req_buf, chunk, body_deadline) else { break }
             if got == 0u64 { break }
         }
         if req_buf.len() < want_total {
-            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"truncated body\"}")
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"truncated or timed-out body\"}")
             std.sys.Net.close_quiet(move client_fd)
             return
         }
@@ -576,7 +643,8 @@ pub fn cmd_cache_serve(
         }
     }
     if auth_token.is_empty() && !bind_addr.starts_with("127.0.0.1:") && !bind_addr.starts_with("[::1]:") {
-        write_stderr_str("bloodrun cache serve: WARNING: serving unauthenticated on non-loopback '${bind_addr}' (pass --token)")
+        write_stderr_str("bloodrun cache serve: refusing to bind on non-loopback '${bind_addr}' without --token")
+        return 2u8
     }
     let _ = try std.sys.Fs.make_dir_all(std.path.join(cache_dir, "steps"))
     let _ = try std.sys.Fs.make_dir_all(std.path.join(cache_dir, "blobs"))
@@ -612,7 +680,7 @@ pub fn cmd_cache_serve(
             workers.push_linear(move t)
         }
         while true {
-            let cr = try std.sys.Net.accept(listener)
+            let cr = try std.sys.Net.accept_nonblocking(listener)
             let .Ok(cfd) = cr else { continue }
             match std.sync.Channel.try_send(ch, move cfd) {
                 .Ok(_) => {}

@@ -12,7 +12,7 @@ namespace bloodrun
 //   • Minimal C OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
 // ============================================================================
 
-const APP_VERSION: str = "0.8.0"
+const APP_VERSION: str = "0.9.0"
 
 priv fn is_nonneg_int_str(s: str) -> bool {
     if s.is_empty() { return false }
@@ -46,6 +46,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("bloodrun ${APP_VERSION} — Pure-Blood GitHub Actions Runner & Local CI Engine\n\n")
     write_stdout_str("USAGE:\n")
     write_stdout_str("  bloodrun run [workflow.yml] [options]       Run workflow(s) with parallel DAG scheduler\n")
+    write_stdout_str("  bloodrun server [options]                   Zero-GHA CI server (webhooks/poll + GitHub statuses + UI)\n")
+    write_stdout_str("  bloodrun migrate [--dry-run] [-C <dir>]     Move .github/workflows/*.yml -> .bloodrun/workflows/\n")
     write_stdout_str("  bloodrun list [workflow.yml] [--json]       List workflows, jobs, matrix & DAG deps\n")
     write_stdout_str("  bloodrun validate [workflow.yml]            Validate YAML syntax & job dependency DAG\n")
     write_stdout_str("  bloodrun graph [workflow.yml]               Print Mermaid job dependency graph\n")
@@ -78,7 +80,11 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("  -q, --quiet                 Suppress live logs & human summary\n\n")
     write_stdout_str("AGENT OPTIONS:\n")
     write_stdout_str("  bloodrun agent config --url <repo> --token <tok> [--name <n>] [--labels <csv>] [--api-url <u>] [--config <f>]\n")
-    write_stdout_str("  bloodrun agent run [--slots N] [--once] [--sandbox] [--cache] [--config <f>] [--json]\n")
+    write_stdout_str("  bloodrun agent run [--slots N] [--once] [--sandbox] [--cache] [--config <f>] [--json]\n\n")
+    write_stdout_str("SERVER OPTIONS (Zero-GitHub-Orchestration CI):\n")
+    write_stdout_str("  bloodrun server --repo <owner/name> [--bind 127.0.0.1:8788] [--webhook-secret <sec>]\n")
+    write_stdout_str("                  [--poll <sec>] [--run-initial] [--token <gh_tok>] [--public-url <url>]\n")
+    write_stdout_str("                  [--workflows-dir .bloodrun/workflows] [--cache] [--serve-cas] [--allow-fork-prs]\n")
 }
 
 priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
@@ -105,6 +111,15 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
         secrets: kv_new(),
         vars: kv_new(),
         inputs: kv_new(),
+        gh_repo: "",
+        gh_ref: "",
+        gh_ref_name: "",
+        gh_sha: "",
+        gh_actor: "",
+        gh_run_id: "",
+        gh_run_number: "",
+        capture_logs: false,
+        extra_masks: [],
     }
 
     let i = start_idx
@@ -231,6 +246,100 @@ priv fn parse_agent_opts(args: [str], start_idx: u64) -> AgentCliOpts {
     opts
 }
 
+priv fn parse_server_opts(args: [str], start_idx: u64) -> ServerOpts {
+    let opts = ServerOpts {
+        bind_addr: "127.0.0.1:8788",
+        repos: [],
+        token: "",
+        webhook_secret: "",
+        poll_sec: 0u64,
+        run_initial: false,
+        allow_fork_prs: false,
+        workflows_dir: ".bloodrun/workflows",
+        state_dir: "",
+        cache_dir: "",
+        remote_cache: "",
+        remote_token: "",
+        serve_cas: false,
+        cas_token: "",
+        ui_token: "",
+        public_ui: false,
+        public_url: "",
+        api_base: "https://api.github.com",
+        git_base: "https://github.com",
+        workers: 0,
+        shard_tests: -1,
+        use_cache: true,
+        sandbox: false,
+        allow_unsupported: false,
+        secrets: kv_new(),
+        vars: kv_new(),
+    }
+    let i = start_idx
+    while i < args.len() {
+        let a = args[i]
+        if a == "--bind" && i + 1u64 < args.len() { i += 1u64; opts.bind_addr = args[i].clone() }
+        else if a == "--port" && i + 1u64 < args.len() { i += 1u64; opts.bind_addr = "127.0.0.1:${args[i]}" }
+        else if a == "--repo" && i + 1u64 < args.len() { i += 1u64; opts.repos.push(args[i].clone()) }
+        else if a == "--token" && i + 1u64 < args.len() { i += 1u64; opts.token = args[i].clone() }
+        else if a == "--webhook-secret" && i + 1u64 < args.len() { i += 1u64; opts.webhook_secret = args[i].clone() }
+        else if a == "--poll" && i + 1u64 < args.len() {
+            i += 1u64
+            if is_nonneg_int_str(args[i]) {
+                let p: Option<u64> = try std.num.parse_u64(args[i])
+                if p is .Some(v) { opts.poll_sec = v }
+            }
+        }
+        else if a == "--run-initial" { opts.run_initial = true }
+        else if a == "--allow-fork-prs" { opts.allow_fork_prs = true }
+        else if a == "--workflows-dir" && i + 1u64 < args.len() { i += 1u64; opts.workflows_dir = args[i].clone() }
+        else if a == "--state-dir" && i + 1u64 < args.len() { i += 1u64; opts.state_dir = args[i].clone() }
+        else if a == "--cache-dir" && i + 1u64 < args.len() { i += 1u64; opts.cache_dir = args[i].clone() }
+        else if a == "--remote-cache" && i + 1u64 < args.len() { i += 1u64; opts.remote_cache = args[i].clone() }
+        else if a == "--remote-token" && i + 1u64 < args.len() { i += 1u64; opts.remote_token = args[i].clone() }
+        else if a == "--serve-cas" { opts.serve_cas = true }
+        else if a == "--cas-token" && i + 1u64 < args.len() { i += 1u64; opts.cas_token = args[i].clone() }
+        else if a == "--ui-token" && i + 1u64 < args.len() { i += 1u64; opts.ui_token = args[i].clone() }
+        else if a == "--public-ui" { opts.public_ui = true }
+        else if a == "--public-url" && i + 1u64 < args.len() { i += 1u64; opts.public_url = args[i].clone() }
+        else if a == "--api-base" && i + 1u64 < args.len() { i += 1u64; opts.api_base = args[i].clone() }
+        else if a == "--git-base" && i + 1u64 < args.len() { i += 1u64; opts.git_base = args[i].clone() }
+        else if (a == "-W" || a == "--workers") && i + 1u64 < args.len() {
+            i += 1u64
+            if is_nonneg_int_str(args[i]) {
+                let p: Option<i64> = try std.num.parse_i64(args[i])
+                if p is .Some(v) { opts.workers = v }
+            }
+        }
+        else if a == "--shard-tests" && i + 1u64 < args.len() {
+            i += 1u64
+            if args[i] == "auto" { opts.shard_tests = -1 }
+            else if is_nonneg_int_str(args[i]) {
+                let p: Option<i64> = try std.num.parse_i64(args[i])
+                if p is .Some(v) { opts.shard_tests = v }
+            }
+        }
+        else if a == "--no-cache" { opts.use_cache = false }
+        else if a == "--cache" { opts.use_cache = true }
+        else if a == "--sandbox" { opts.sandbox = true }
+        else if a == "--allow-unsupported-actions" { opts.allow_unsupported = true }
+        else if (a == "-s" || a == "--secret") && i + 1u64 < args.len() {
+            i += 1u64
+            if find_eq(args[i]) is .Some(eq) {
+                kv_set(mut opts.secrets, kv_key(args[i], eq), kv_val(args[i], eq))
+            }
+        }
+        else if a == "--var" && i + 1u64 < args.len() {
+            i += 1u64
+            if find_eq(args[i]) is .Some(eq) {
+                kv_set(mut opts.vars, kv_key(args[i], eq), kv_val(args[i], eq))
+            }
+        }
+        i += 1u64
+    }
+    opts
+}
+
 pub fn main() -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
 {
@@ -253,6 +362,15 @@ pub fn main() -> u8
         if cmd == "run" {
             let opts = parse_run_opts(raw_args.view_of(), 1u64)
             return cmd_run(opts)
+        }
+        if cmd == "server" || cmd == "serve" {
+            let opts = parse_server_opts(raw_args.view_of(), 1u64)
+            return cmd_server(move opts)
+        }
+        if cmd == "migrate" {
+            let opts = parse_run_opts(raw_args.view_of(), 1u64)
+            let repo_root = ffi_realpath(opts.repo_root)
+            return cmd_migrate(repo_root, opts.dry_run)
         }
         if cmd == "list" || cmd == "ls" {
             let opts = parse_run_opts(raw_args.view_of(), 1u64)
