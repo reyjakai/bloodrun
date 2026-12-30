@@ -1,5 +1,6 @@
 #include "br_core.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,7 +9,9 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 /* ============================================================================
@@ -74,10 +77,30 @@ static int cmp_kv_key(const void *a, const void *b) {
 
 void br_cache_compute_key(const char *job_id, const char *step_name, const char *run_or_uses,
                           const char *shell, const char *workdir, const br_kvmap *env,
+                          const br_strlist *extra_path, bool exclude_default_github_sha,
                           const char *repo_tree_hash, char out_key[65]) {
     br_sha256_ctx ctx;
     br_sha256_init(&ctx);
-    const char *ver = "bloodrun-step-cache-v2\n";
+    const char *ver =
+#if defined(_WIN32)
+#  if defined(_M_ARM64) || defined(__aarch64__)
+        "bloodrun-step-cache-v3-win-arm64\n";
+#  else
+        "bloodrun-step-cache-v3-win-x64\n";
+#  endif
+#elif defined(__APPLE__)
+#  if defined(__aarch64__)
+        "bloodrun-step-cache-v3-macos-arm64\n";
+#  else
+        "bloodrun-step-cache-v3-macos-x64\n";
+#  endif
+#else
+#  if defined(__aarch64__)
+        "bloodrun-step-cache-v3-linux-arm64\n";
+#  else
+        "bloodrun-step-cache-v3-linux-x64\n";
+#  endif
+#endif
     br_sha256_update(&ctx, ver, strlen(ver));
     const char *parts[] = {
         job_id ? job_id : "",
@@ -90,6 +113,12 @@ void br_cache_compute_key(const char *job_id, const char *step_name, const char 
     for (int i = 0; i < 6; i++) {
         br_sha256_update(&ctx, parts[i], strlen(parts[i]) + 1);
     }
+    if (extra_path && extra_path->len > 0) {
+        for (size_t i = 0; i < extra_path->len; i++) {
+            br_sha256_update(&ctx, "P:", 2);
+            br_sha256_update(&ctx, extra_path->items[i], strlen(extra_path->items[i]) + 1);
+        }
+    }
     if (env && env->len > 0) {
         br_kv *sorted = (br_kv *)malloc(env->len * sizeof(br_kv));
         if (sorted) {
@@ -97,7 +126,7 @@ void br_cache_compute_key(const char *job_id, const char *step_name, const char 
             qsort(sorted, env->len, sizeof(br_kv), cmp_kv_key);
             for (size_t i = 0; i < env->len; i++) {
                 if (strcmp(sorted[i].key, "GITHUB_WORKSPACE") == 0) continue;
-                if (strcmp(sorted[i].key, "GITHUB_SHA") == 0) continue;
+                if (exclude_default_github_sha && strcmp(sorted[i].key, "GITHUB_SHA") == 0) continue;
                 br_sha256_update(&ctx, sorted[i].key, strlen(sorted[i].key) + 1);
                 br_sha256_update(&ctx, sorted[i].val, strlen(sorted[i].val) + 1);
             }
@@ -132,22 +161,93 @@ static void blob_file_path(const char *cache_dir, const char sha[65], char *out,
     br_path_join(out, cap, blobs_dir, sha);
 }
 
+/* Single-pass, TOCTOU-free, O_NOFOLLOW content-addressed blob store:
+ * Reads src_path once, hashes the EXACT bytes written to tmp (0600), and atomically
+ * publishes to <cache_dir>/blobs/<sha256>. */
 bool br_cache_store_blob(const char *cache_dir, const char *src_path, char out_sha[65]) {
-    if (!cache_dir || !src_path || !br_file_exists(src_path)) return false;
-    if (!br_sha256_file(src_path, out_sha)) return false;
-
-    char blobs_dir[4096], dst[4096];
+    if (!cache_dir || !src_path) return false;
+    char blobs_dir[4096];
     br_path_join(blobs_dir, sizeof(blobs_dir), cache_dir, "blobs");
-    br_path_join(dst, sizeof(dst), blobs_dir, out_sha);
-    if (br_file_exists(dst)) return true;
-
     if (!br_mkdir_p(blobs_dir)) return false;
-    char rnd[9], tmp[4096];
-    br_random_hex(rnd, 4);
-    snprintf(tmp, sizeof(tmp), "%s.%s.tmp", dst, rnd);
-    if (!br_copy_file_fast(src_path, tmp, false)) {
+
+    char rnd[17], tmp[4096];
+    br_random_hex(rnd, 8);
+    snprintf(tmp, sizeof(tmp), "%s%s.tmp-%s", blobs_dir,
+#ifdef _WIN32
+        "\\",
+#else
+        "/",
+#endif
+        rnd);
+
+    br_sha256_ctx ctx;
+    br_sha256_init(&ctx);
+
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(src_path);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    FILE *in = fopen(src_path, "rb");
+    if (!in) return false;
+    FILE *out = fopen(tmp, "wb");
+    if (!out) { fclose(in); return false; }
+    uint8_t *buf = (uint8_t *)malloc(262144);
+    if (!buf) { fclose(in); fclose(out); br_rm_rf(tmp); return false; }
+    bool ok = true;
+    size_t n;
+    while ((n = fread(buf, 1, 262144, in)) > 0) {
+        br_sha256_update(&ctx, buf, n);
+        if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+    }
+    if (ferror(in) || fflush(out) != 0) ok = false;
+    free(buf);
+    fclose(in);
+    if (fclose(out) != 0) ok = false;
+    if (!ok) { br_rm_rf(tmp); return false; }
+#else
+    int in_fd = open(src_path, O_RDONLY | O_NOFOLLOW);
+    if (in_fd < 0) return false;
+    struct stat st;
+    if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(in_fd); return false; }
+    int out_fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (out_fd < 0) { close(in_fd); return false; }
+    uint8_t *buf = (uint8_t *)malloc(262144);
+    if (!buf) { close(in_fd); close(out_fd); unlink(tmp); return false; }
+    bool ok = true;
+    for (;;) {
+        ssize_t n = read(in_fd, buf, 262144);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false; break;
+        }
+        if (n == 0) break;
+        br_sha256_update(&ctx, buf, (size_t)n);
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false; break;
+            }
+            if (w == 0) { ok = false; break; }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    free(buf);
+    close(in_fd);
+    if (close(out_fd) != 0) ok = false;
+    if (!ok) { unlink(tmp); return false; }
+#endif
+
+    uint8_t digest[32];
+    br_sha256_final(&ctx, digest);
+    br_hex_encode(digest, 32, out_sha);
+
+    char dst[4096];
+    br_path_join(dst, sizeof(dst), blobs_dir, out_sha);
+    if (br_file_exists(dst)) {
         br_rm_rf(tmp);
-        return false;
+        return true;
     }
 #ifdef _WIN32
     if (!MoveFileExA(tmp, dst, 0)) {
@@ -159,8 +259,8 @@ bool br_cache_store_blob(const char *cache_dir, const char *src_path, char out_s
     }
 #else
     if (rename(tmp, dst) != 0) {
-        if (!br_file_exists(dst)) { br_rm_rf(tmp); return false; }
-        br_rm_rf(tmp);
+        if (!br_file_exists(dst)) { unlink(tmp); return false; }
+        unlink(tmp);
     }
 #endif
     return true;
@@ -210,14 +310,14 @@ bool br_cache_lookup(const char *cache_dir, const char key[65], br_cache_entry *
     if (art_arr && art_arr->type == BR_J_ARR) {
         for (size_t i = 0; i < art_arr->len; i++) {
             const br_jval *ao = art_arr->items[i];
-            if (!ao || ao->type != BR_J_OBJ) continue;
+            if (!ao || ao->type != BR_J_OBJ) { br_art_free(&out->artifacts); br_json_free(jv); return false; }
             const char *rp = br_json_str(ao, "path", NULL);
             const char *sh = br_json_str(ao, "sha256", NULL);
             uint32_t md = (uint32_t)br_json_num(ao, "mode", 0);
-            if (!rp || !*rp || !is_valid_sha256_hex(sh)) { br_json_free(jv); return false; }
+            if (!rp || !*rp || !is_valid_sha256_hex(sh)) { br_art_free(&out->artifacts); br_json_free(jv); return false; }
             char bp[4096];
             blob_file_path(cache_dir, sh, bp, sizeof(bp));
-            if (!br_file_exists(bp)) { br_json_free(jv); return false; }
+            if (!br_file_exists(bp)) { br_art_free(&out->artifacts); br_json_free(jv); return false; }
             br_art_push(&out->artifacts, rp, sh, md);
         }
     }
@@ -310,7 +410,8 @@ bool br_cache_store(const char *cache_dir, const char key[65], int exit_code,
     br_sb_append_json_str(&sb, (log && log->data) ? log->data : "", log ? log->len : 0);
     br_sb_append_char(&sb, '}');
 
-    bool ok = br_write_file(tmp, sb.data, sb.len);
+    /* Write step cache files with private 0600 permissions */
+    bool ok = br_write_file_private(tmp, sb.data, sb.len);
     br_sb_free(&sb);
     if (!ok) { br_rm_rf(tmp); return false; }
 #ifdef _WIN32
@@ -327,7 +428,8 @@ bool br_cache_store(const char *cache_dir, const char key[65], int exit_code,
     return true;
 }
 
-static void dir_stats_recursive(const char *dir, size_t *entries, uint64_t *bytes) {
+static void dir_stats_recursive(const char *dir, size_t *entries, uint64_t *bytes, int depth) {
+    if (depth > 32) return;
 #ifdef _WIN32
     char pat[4096];
     snprintf(pat, sizeof(pat), "%s\\*", dir);
@@ -336,10 +438,11 @@ static void dir_stats_recursive(const char *dir, size_t *entries, uint64_t *byte
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
         char child[4096];
         snprintf(child, sizeof(child), "%s\\%s", dir, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            dir_stats_recursive(child, entries, bytes);
+            dir_stats_recursive(child, entries, bytes, depth + 1);
         } else {
             (*entries)++;
             uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
@@ -357,7 +460,7 @@ static void dir_stats_recursive(const char *dir, size_t *entries, uint64_t *byte
         snprintf(child, sizeof(child), "%s/%s", dir, de->d_name);
         struct stat st;
         if (lstat(child, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) dir_stats_recursive(child, entries, bytes);
+        if (S_ISDIR(st.st_mode)) dir_stats_recursive(child, entries, bytes, depth + 1);
         else if (S_ISREG(st.st_mode)) { (*entries)++; *bytes += (uint64_t)st.st_size; }
     }
     closedir(d);
@@ -368,7 +471,7 @@ bool br_cache_stats(const char *cache_dir, size_t *out_entries, uint64_t *out_by
     *out_entries = 0;
     *out_bytes = 0;
     if (!br_dir_exists(cache_dir)) return true;
-    dir_stats_recursive(cache_dir, out_entries, out_bytes);
+    dir_stats_recursive(cache_dir, out_entries, out_bytes, 0);
     return true;
 }
 

@@ -1,6 +1,7 @@
 #include "br_core.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -807,7 +808,7 @@ static void build_repo_index(const char *repo_root, br_repo_index *idx) {
                                 size_t olen = orig_end - orig_start;
                                 br_sha256_update(&ctx, st.data + orig_start,
                                                  olen + (orig_end < st.len ? 1 : 0));
-                                if (idx->valid && olen > 0) {
+                                if (idx->valid && olen > 0 && (xy0 == 'R' || xy1 == 'R')) {
                                     repo_index_push(idx, st.data + orig_start, olen, "RENAMED", true, true);
                                     has_dirty = true;
                                 }
@@ -845,7 +846,8 @@ static void build_repo_index(const char *repo_root, br_repo_index *idx) {
     br_hex_encode(digest, 32, idx->full_hash);
 }
 
-/* Binary search in sorted idx->files: returns 1 for exact file, 2 for directory prefix, 0 for not found */
+/* Binary search in sorted idx->files: returns 1 for exact file, 2 for directory prefix, 0 for not found.
+ * Runs a second lower-bound search for `tok + "/"` so `<tok>-*` / `<tok>.*` (ASCII < '/') never shadow `<tok>/`. */
 static int repo_index_match_path(const br_repo_index *idx, const char *tok) {
     if (!idx || !idx->valid || !tok || !*tok || idx->file_len == 0) return 0;
     size_t tlen = strlen(tok);
@@ -855,11 +857,21 @@ static int repo_index_match_path(const br_repo_index *idx, const char *tok) {
         if (strcmp(idx->files[mid].path, tok) < 0) lo = mid + 1;
         else hi = mid;
     }
-    if (lo < idx->file_len) {
-        const char *p = idx->files[lo].path;
-        if (strcmp(p, tok) == 0) return 1;
-        if (strncmp(p, tok, tlen) == 0 && p[tlen] == '/') return 2;
+    if (lo < idx->file_len && strcmp(idx->files[lo].path, tok) == 0) return 1;
+
+    /* Second lower-bound for `tok + "/"` to skip entries like `driver-util.c` or `docs.md` */
+    char dir_pfx[1024];
+    if (tlen + 2 >= sizeof(dir_pfx)) return 0;
+    memcpy(dir_pfx, tok, tlen);
+    dir_pfx[tlen] = '/';
+    dir_pfx[tlen + 1] = '\0';
+    lo = 0; hi = idx->file_len;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (strcmp(idx->files[mid].path, dir_pfx) < 0) lo = mid + 1;
+        else hi = mid;
     }
+    if (lo < idx->file_len && strncmp(idx->files[lo].path, dir_pfx, tlen + 1) == 0) return 2;
     return 0;
 }
 
@@ -994,11 +1006,14 @@ static bool cmd_invokes_git(const char *cmd) {
     if (!cmd) return false;
     for (const char *p = cmd; *p; p++) {
         if (strncmp(p, "git", 3) == 0) {
-            bool prev_ok = (p == cmd) || !(isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '-' || p[-1] == '.' || p[-1] == '/');
-            char nxt = p[3];
+            bool prev_ok = (p == cmd) || !(isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '-' || p[-1] == '.');
+            const char *after = p + 3;
+            if (br_strncasecmp(after, ".exe", 4) == 0) after += 4;
+            if (*after == '"' || *after == '\'') after++;
+            char nxt = *after;
             bool next_ok = (nxt == '\0' || nxt == ' ' || nxt == '\t' || nxt == '\r' || nxt == '\n');
             if (prev_ok && next_ok) {
-                const char *a = p + 3;
+                const char *a = after;
                 while (*a == ' ' || *a == '\t') a++;
                 if (strncmp(a, "--version", 9) != 0) return true;
             }
@@ -1011,20 +1026,76 @@ static bool is_pure_github_path_echo(const char *cmd) {
     if (!cmd) return false;
     while (*cmd == ' ' || *cmd == '\t') cmd++;
     if (strncmp(cmd, "echo ", 5) != 0) return false;
+    if (strstr(cmd, "GITHUB_SHA") != NULL || strstr(cmd, "GITHUB_WORKSPACE") != NULL || strstr(cmd, "$PWD") != NULL) return false;
     for (const char *p = cmd; *p; p++) {
-        if (*p == '\n' || *p == '\r' || *p == ';' || *p == '&' || *p == '|' || *p == '`') return false;
+        if (*p == '\n' || *p == '\r' || *p == ';' || *p == '&' || *p == '|' || *p == '`' || *p == '*' || *p == '?' || *p == '[') return false;
         if (*p == '$' && p[1] == '(') return false;
     }
-    return strstr(cmd, ">>") != NULL && strstr(cmd, "GITHUB_PATH") != NULL;
+    const char *redir = strstr(cmd, ">>");
+    if (!redir) return false;
+    const char *t = redir + 2;
+    while (*t == ' ' || *t == '\t') t++;
+    /* Require redirect target to literally be $GITHUB_PATH / "$GITHUB_PATH" / ${GITHUB_PATH} / "${GITHUB_PATH}" */
+    size_t tl = strlen(t);
+    while (tl > 0 && (t[tl - 1] == ' ' || t[tl - 1] == '\t')) tl--;
+    if (tl >= 2 && ((t[0] == '"' && t[tl - 1] == '"') || (t[0] == '\'' && t[tl - 1] == '\''))) { t++; tl -= 2; }
+    return (tl == 12 && memcmp(t, "$GITHUB_PATH", 12) == 0) ||
+           (tl == 14 && memcmp(t, "${GITHUB_PATH}", 14) == 0);
 }
 
 static bool is_playwright_install_step(const char *cmd) {
     if (!cmd || !strstr(cmd, "playwright install")) return false;
-    /* Only match clean playwright install (+ optional GITHUB_ENV executablePath export) */
-    for (const char *p = cmd; *p; p++) {
-        if (*p == '`' || *p == ';') return false;
+    bool saw_install = false;
+    const char *p = cmd;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t n = eol ? (size_t)(eol - p) : strlen(p);
+        while (n > 0 && (p[n - 1] == '\r' || p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
+        while (n > 0 && (*p == ' ' || *p == '\t')) { p++; n--; }
+        if (n > 0 && p[0] != '#') {
+            char line[1024];
+            if (n >= sizeof(line)) return false;
+            memcpy(line, p, n); line[n] = '\0';
+            if (strchr(line, '`') || strchr(line, ';') || strchr(line, '|') || strstr(line, "&&")) return false;
+            if (strstr(line, "playwright install") != NULL &&
+                (strncmp(line, "npm exec", 8) == 0 || strncmp(line, "npx ", 4) == 0 || strncmp(line, "playwright install", 18) == 0)) {
+                saw_install = true;
+            } else if (strncmp(line, "echo ", 5) == 0 && strstr(line, ">>") != NULL &&
+                       strstr(line, "GITHUB_ENV") != NULL && strstr(line, "playwright") != NULL) {
+                /* OK: exporting chromium executablePath() to GITHUB_ENV */
+            } else {
+                return false;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
     }
-    return strstr(cmd, "npm test") == NULL && strstr(cmd, "node --test") == NULL && strstr(cmd, "tsc ") == NULL;
+    return saw_install;
+}
+
+static bool is_standalone_build_cmd(const char *cmd) {
+    if (!cmd) return false;
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+    return strstr(cmd, "blood build") != NULL ||
+           strncmp(cmd, "cargo build", 11) == 0 ||
+           strncmp(cmd, "cargo check", 11) == 0 ||
+           strncmp(cmd, "go build", 8) == 0 ||
+           strncmp(cmd, "make ", 5) == 0 || strcmp(cmd, "make") == 0 ||
+           strncmp(cmd, "cmake --build", 13) == 0;
+}
+
+static bool is_safe_root_scoped_cmd(const char *cmd) {
+    if (!cmd) return false;
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+    return strncmp(cmd, "python -m pip install ", 22) == 0 ||
+           strncmp(cmd, "python3 -m pip install ", 23) == 0 ||
+           strncmp(cmd, "python -m unittest discover ", 28) == 0 ||
+           strncmp(cmd, "python3 -m unittest discover ", 29) == 0 ||
+           strncmp(cmd, "python3 - <<", 12) == 0 ||
+           strncmp(cmd, "python - <<", 11) == 0 ||
+           strncmp(cmd, "node ", 5) == 0 ||
+           strncmp(cmd, "cat ", 4) == 0 ||
+           strncmp(cmd, "Get-Content ", 12) == 0;
 }
 
 /* Sound, general-purpose step scope inference for `--cache` (Tier 3).
@@ -1049,21 +1120,23 @@ static void infer_step_scope(const br_repo_index *idx, const char *cmd, const ch
             if (n > 0 && n < 512) {
                 char buf[512]; memcpy(buf, s, n); buf[n] = '\0';
                 normalize_rel_slashes(buf);
-                sl_push_unique(out_scopes, buf);
+                const char *b = buf;
+                while (b[0] == '.' && b[1] == '/') b += 2;
+                if (*b) sl_push_unique(out_scopes, b);
             }
         }
-        *out_use_full = false;
+        if (out_scopes->len > 0) *out_use_full = false;
         return;
     }
+
+    /* Never scope if command reads GITHUB_SHA or invokes git */
+    if (strstr(cmd, "GITHUB_SHA") != NULL || cmd_invokes_git(cmd)) return;
 
     /* 2. Pure `echo "..." >> "$GITHUB_PATH"` touches zero repo files */
     if (is_pure_github_path_echo(cmd)) {
         *out_use_full = false;
         return;
     }
-
-    /* Never scope if command reads GITHUB_SHA or invokes git */
-    if (strstr(cmd, "GITHUB_SHA") != NULL || cmd_invokes_git(cmd)) return;
 
     char wd_norm[512] = {0};
     if (wd_rel && *wd_rel && strcmp(wd_rel, ".") != 0) {
@@ -1090,50 +1163,59 @@ static void infer_step_scope(const br_repo_index *idx, const char *cmd, const ch
 
     /* 4. Subdirectory `working-directory: <wd>` */
     if (wd_norm[0] && repo_index_match_path(idx, wd_norm) > 0) {
+        if (strstr(cmd, "GITHUB_WORKSPACE") != NULL) return; /* may reference arbitrary root path */
         char wd_bucket[512];
         canonicalize_scope_bucket(wd_norm, 2, wd_bucket, sizeof(wd_bucket));
         sl_push_unique(out_scopes, wd_bucket);
 
-        /* Scan command for any `../...` relative path arguments */
+        bool saw_parent_ref = false;
+        /* Scan command for any `..` / `../...` relative path arguments */
         const char *p = cmd;
         while (*p) {
-            while (*p && (isspace((unsigned char)*p) || *p == '"' || *p == '\'' || *p == '=' || *p == ',' || *p == '(' || *p == ')')) p++;
+            while (*p && (isspace((unsigned char)*p) || *p == '"' || *p == '\'' || *p == '=' || *p == ',' || *p == '(' || *p == ')' || *p == ':')) p++;
             if (!*p) break;
             const char *s = p;
-            while (*p && !isspace((unsigned char)*p) && *p != '"' && *p != '\'' && *p != '=' && *p != ',' && *p != '(' && *p != ')') p++;
+            while (*p && !isspace((unsigned char)*p) && *p != '"' && *p != '\'' && *p != '=' && *p != ',' && *p != '(' && *p != ')' && *p != ':') p++;
             size_t n = (size_t)(p - s);
-            if (n >= 3 && n < 512 && memcmp(s, "../", 3) == 0) {
+            if (n >= 2 && n < 512 && (strstr(s, "..") != NULL) && (size_t)(strstr(s, "..") - s) < n) {
+                saw_parent_ref = true;
                 char tok[512]; memcpy(tok, s, n); tok[n] = '\0';
-                /* Strip trailing glob like /*.mjs */
-                char *star = strchr(tok, '*');
+                /* Strip flag prefix like -I../inc if present */
+                const char *tp = tok;
+                if (tp[0] == '-' && strstr(tp, "../") != NULL) tp = strstr(tp, "../");
+                char *star = strchr((char *)tp, '*');
                 if (star) {
-                    while (star > tok && star[-1] != '/') star--;
-                    if (star > tok) star[-1] = '\0';
+                    while (star > tp && star[-1] != '/') star--;
+                    if (star > tp) star[-1] = '\0';
                     else *star = '\0';
                 }
                 char res[512];
-                if (normalize_joined_rel(wd_norm, tok, res, sizeof(res))) {
-                    int mk = repo_index_match_path(idx, res);
-                    if (mk > 0) {
-                        char b[512];
-                        canonicalize_scope_bucket(res, mk, b, sizeof(b));
-                        sl_push_unique(out_scopes, b);
-                    }
+                if (!normalize_joined_rel(wd_norm, tp, res, sizeof(res))) {
+                    /* Unresolved parent escape (e.g. `cd ..` to repo root) -> fall back to full repo! */
+                    return;
                 }
+                int mk = repo_index_match_path(idx, res);
+                if (mk <= 0) return; /* Referenced parent path unknown -> conservative full repo */
+                char b[512];
+                canonicalize_scope_bucket(res, mk, b, sizeof(b));
+                sl_push_unique(out_scopes, b);
             }
         }
 
-        /* Inherit prior job scopes ONLY if this step shares its working-directory with prior steps
-         * (so a standalone build in `driver/` doesn't inherit `packages/bloodwright/`, while
-         * `npm test` in `packages/bloodwright/` DOES inherit `driver/` built earlier in the job!). */
-        if (job_scopes && sl_contains_str(job_scopes, wd_bucket)) {
+        /* Inherit prior job scopes unless this is a standalone build step in a distinct directory
+         * with zero `..` references (e.g. `blood build` in `driver/` doesn't depend on `packages/bloodwright/`). */
+        bool isolated_build = !saw_parent_ref && is_standalone_build_cmd(cmd) &&
+                              (!job_scopes || !sl_contains_str(job_scopes, wd_bucket));
+        if (!isolated_build && job_scopes) {
             for (size_t i = 0; i < job_scopes->len; i++) sl_push_unique(out_scopes, job_scopes->items[i]);
         }
         *out_use_full = false;
         return;
     }
 
-    /* 5. Root-level step: match referenced repo files/directories against `idx->files` */
+    /* 5. Root-level step: ONLY scope recognized safe root commands (never arbitrary shell/make/pytest!) */
+    if (!is_safe_root_scoped_cmd(cmd)) return;
+
     bool saw_bare_dot = false;
     br_strlist matched; br_sl_init(&matched);
     const char *p = cmd;
@@ -1208,10 +1290,12 @@ static bool dir_snap_push(dir_snap *ds, const char *rel, uint64_t sz, int64_t ms
     if (ds->len == ds->cap) {
         size_t nc = ds->cap ? ds->cap * 2 : 64;
         snap_file *ni = (snap_file *)realloc(ds->items, nc * sizeof(snap_file));
-        if (!ni) return false;
+        if (!ni) { ds->overflow = true; return false; }
         ds->items = ni; ds->cap = nc;
     }
-    ds->items[ds->len].rel = br_strdup(rel);
+    char *rcopy = br_strdup(rel);
+    if (!rcopy) { ds->overflow = true; return false; }
+    ds->items[ds->len].rel = rcopy;
     ds->items[ds->len].size = sz;
     ds->items[ds->len].mtime_sec = ms;
     ds->items[ds->len].mtime_nsec = mn;
@@ -1227,7 +1311,8 @@ static bool snap_skip_dir(const char *name) {
 }
 
 static void dir_snap_walk(const char *root, const char *rel_prefix, dir_snap *ds, int depth) {
-    if (depth > 4 || ds->overflow) return;
+    if (ds->overflow) return;
+    if (depth > 8) { ds->overflow = true; return; }
     char dir[4096];
     if (rel_prefix && *rel_prefix) br_path_join(dir, sizeof(dir), root, rel_prefix);
     else snprintf(dir, sizeof(dir), "%s", root);
@@ -1294,12 +1379,13 @@ static void dir_snap_take(const char *root, dir_snap *ds) {
     if (ds->len > 1) qsort(ds->items, ds->len, sizeof(snap_file), cmp_snap_file);
 }
 
-static void dir_snap_capture_diff(const char *root, const dir_snap *pre, const char *cache_dir, br_artifact_list *out_arts) {
-    if (!pre || pre->overflow || !root || !br_dir_exists(root)) return;
+static bool dir_snap_capture_diff(const char *root, const dir_snap *pre, const char *cache_dir, br_artifact_list *out_arts) {
+    if (!pre || pre->overflow || !root || !br_dir_exists(root)) return false;
     dir_snap post;
     dir_snap_take(root, &post);
-    if (post.overflow) { dir_snap_free(&post); return; }
+    if (post.overflow) { dir_snap_free(&post); return false; }
 
+    bool ok = true;
     size_t pi = 0;
     for (size_t i = 0; i < post.len; i++) {
         const snap_file *pf = &post.items[i];
@@ -1307,50 +1393,88 @@ static void dir_snap_capture_diff(const char *root, const dir_snap *pre, const c
         bool changed = true;
         if (pi < pre->len && strcmp(pre->items[pi].rel, pf->rel) == 0) {
             const snap_file *bf = &pre->items[pi];
-            if (bf->size == pf->size && bf->mtime_sec == pf->mtime_sec && bf->mtime_nsec == pf->mtime_nsec) {
+            if (bf->size == pf->size && bf->mtime_sec == pf->mtime_sec &&
+                bf->mtime_nsec == pf->mtime_nsec && bf->mode == pf->mode) {
                 changed = false;
             }
         }
         if (changed) {
-            /* Guard against huge/bulk writes: cap at 64 artifacts and 64 MiB per file */
+            /* Guard against huge/bulk writes: fail closed so caller skips caching incomplete artifacts */
             if (pf->size > 64ULL * 1024ULL * 1024ULL || out_arts->len >= 64) {
                 br_art_free(out_arts);
+                ok = false;
                 break;
             }
             char full[4096];
-            if (br_resolve_confined_path(root, pf->rel, full, sizeof(full))) {
-                char sha[65];
-                if (br_cache_store_blob(cache_dir, full, sha)) {
-                    br_art_push(out_arts, pf->rel, sha, pf->mode);
-                }
+            char sha[65];
+            if (!br_resolve_confined_path(root, pf->rel, full, sizeof(full)) ||
+                !br_cache_store_blob(cache_dir, full, sha) ||
+                !br_art_push(out_arts, pf->rel, sha, pf->mode)) {
+                br_art_free(out_arts);
+                ok = false;
+                break;
             }
         }
     }
     dir_snap_free(&post);
+    return ok;
+}
+
+static bool deltas_contain_ephemeral_ws(const char *ws, const br_kvmap *env_delta,
+                                        const br_strlist *path_delta, const br_kvmap *outputs) {
+    if (!ws || !*ws) return false;
+    if (env_delta) {
+        for (size_t i = 0; i < env_delta->len; i++) {
+            if (strstr(env_delta->items[i].val, ws) != NULL) return true;
+        }
+    }
+    if (path_delta) {
+        for (size_t i = 0; i < path_delta->len; i++) {
+            if (strstr(path_delta->items[i], ws) != NULL) return true;
+        }
+    }
+    if (outputs) {
+        for (size_t i = 0; i < outputs->len; i++) {
+            if (strstr(outputs->items[i].val, ws) != NULL) return true;
+        }
+    }
+    return false;
 }
 
 /* ---- Historical Job Timings for Critical-Path-First (LPT) Scheduling ---- */
-static void load_job_priorities(const char *cache_dir, const br_workflow *wf, double *priorities) {
-    for (size_t i = 0; i < wf->job_count; i++) priorities[i] = 1.0;
+static void load_job_priorities(const char *cache_dir, const char *repo_root, const br_workflow *wf, double *priorities) {
+    double *base_ms = (double *)calloc(wf->job_count ? wf->job_count : 1, sizeof(double));
+    for (size_t i = 0; i < wf->job_count; i++) {
+        priorities[i] = 1.0;
+        if (base_ms) base_ms[i] = 1.0;
+    }
+    char rhex[65];
+    br_sha256_hex(repo_root ? repo_root : "", repo_root ? strlen(repo_root) : 0, rhex);
+
     char tpath[4096];
     br_path_join(tpath, sizeof(tpath), cache_dir, "job-timings.json");
-    if (!br_file_exists(tpath)) return;
-    size_t len = 0;
-    char *raw = br_read_file(tpath, &len);
-    if (!raw) return;
-    br_jval *jv = br_json_parse(raw, len);
-    free(raw);
-    if (!jv || jv->type != BR_J_OBJ) { br_json_free(jv); return; }
-
-    for (size_t i = 0; i < wf->job_count; i++) {
-        char key[512];
-        snprintf(key, sizeof(key), "%s::%s", wf->name ? wf->name : "", wf->jobs[i].instance_id);
-        double v = br_json_num(jv, key, 1.0);
-        if (v > 0.0) priorities[i] = v;
+    if (br_file_exists(tpath)) {
+        size_t len = 0;
+        char *raw = br_read_file(tpath, &len);
+        if (raw) {
+            br_jval *jv = br_json_parse(raw, len);
+            free(raw);
+            if (jv && jv->type == BR_J_OBJ) {
+                for (size_t i = 0; i < wf->job_count; i++) {
+                    char key[600];
+                    snprintf(key, sizeof(key), "%.12s::%s::%s", rhex, wf->name ? wf->name : "", wf->jobs[i].instance_id);
+                    double v = br_json_num(jv, key, 1.0);
+                    if (isfinite(v) && v > 0.0) {
+                        priorities[i] = v;
+                        if (base_ms) base_ms[i] = v;
+                    }
+                }
+            }
+            br_json_free(jv);
+        }
     }
-    br_json_free(jv);
 
-    /* Propagate critical path length bottom-up through `needs:` edges */
+    /* Propagate true critical path length bottom-up through `needs:` edges: base_ms[j] + priorities[i] */
     for (size_t iter = 0; iter < wf->job_count; iter++) {
         bool changed = false;
         for (size_t i = 0; i < wf->job_count; i++) {
@@ -1358,7 +1482,7 @@ static void load_job_priorities(const char *cache_dir, const br_workflow *wf, do
                 const char *dep = wf->jobs[i].needs.items[n];
                 for (size_t j = 0; j < wf->job_count; j++) {
                     if (strcmp(wf->jobs[j].id, dep) == 0) {
-                        double cand = priorities[i] + 1.0;
+                        double cand = (base_ms ? base_ms[j] : 1.0) + priorities[i];
                         if (cand > priorities[j]) { priorities[j] = cand; changed = true; }
                     }
                 }
@@ -1366,6 +1490,7 @@ static void load_job_priorities(const char *cache_dir, const br_workflow *wf, do
         }
         if (!changed) break;
     }
+    free(base_ms);
 }
 
 /* ---- Parallel Job Execution State ---- */
@@ -1406,6 +1531,7 @@ typedef struct {
     job_run_result    *results;
     bool              *selected;
     bool               isolate_this_run;
+    int                nworkers;
     size_t             remaining;
     bool               abort_all;
 #ifdef _WIN32
@@ -1554,6 +1680,9 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
 
     br_expr_ctx ectx;
     init_expr_context(&ectx, s, job, s->repo_root);
+    /* Expose the job's true workspace path via ${{ github.workspace }} from the start,
+     * while keeping ectx.workspace = s->repo_root until materialized so hashFiles() works! */
+    br_kv_set(&ectx.github, "workspace", workspace);
     ectx.job_failed = dep_failed;
 
     /* Evaluate job-level `if:` */
@@ -1803,7 +1932,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                         br_sb_append_char(&ukey, '=');
                         br_sb_append_str(&ukey, with_resolved.items[k].val);
                     }
-                    br_cache_compute_key(job->instance_id, sr->name, ukey.data, "uses", ".", &step_env, s->repo_hash, ckey);
+                    br_cache_compute_key(job->instance_id, sr->name, ukey.data, "uses", ".", &step_env, &extra_path, false, s->repo_hash, ckey);
                     br_sb_free(&ukey);
                     cache_hit = br_cache_lookup(s->cache_dir, ckey, &centry);
                 }
@@ -1846,16 +1975,19 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                     xreq.out_log = &step_log;
 
                     size_t path_before = extra_path.len;
+                    size_t masks_before = masks.len;
                     double xms = 0.0;
                     int ext_handled = br_action_run_external(&xreq, &step_ok, &xms, err, sizeof(err));
                     if (ext_handled == 1) {
                         sr->ms = xms;
                         if (!step_ok) {
                             snprintf(jres->error, sizeof(jres->error), "%s", err[0] ? err : "external action failed");
-                        } else if (s->opts->use_cache && ckey[0]) {
+                        } else if (s->opts->use_cache && ckey[0] && masks.len == masks_before) {
                             br_strlist pdelta; br_sl_init(&pdelta);
                             for (size_t pi = path_before; pi < extra_path.len; pi++) br_sl_push(&pdelta, extra_path.items[pi]);
-                            br_cache_store(s->cache_dir, ckey, 0, &out_env, &pdelta, &out_outputs, NULL, &step_log);
+                            if (!deltas_contain_ephemeral_ws(isolated_ws, &out_env, &pdelta, &out_outputs)) {
+                                br_cache_store(s->cache_dir, ckey, 0, &out_env, &pdelta, &out_outputs, NULL, &step_log);
+                            }
                             br_sl_free(&pdelta);
                         }
                     } else {
@@ -1947,8 +2079,10 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                 br_cache_entry_init(&centry);
                 bool cache_hit = false;
                 if (s->opts->use_cache && !is_npm_ci) {
+                    bool exclude_default_sha = !use_full && !br_kv_get(&st->env, "GITHUB_SHA");
                     br_cache_compute_key(job->instance_id, sr->name, cmd_str,
-                                         shell, logical_wd_buf, &step_env, step_repo_hash, ckey);
+                                         shell, logical_wd_buf, &step_env, &extra_path,
+                                         exclude_default_sha, step_repo_hash, ckey);
                     cache_hit = br_cache_lookup(s->cache_dir, ckey, &centry);
                 }
                 if (cache_hit) {
@@ -1968,6 +2102,8 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                             deferred_arts[deferred_arts_len].mode = centry.artifacts.items[ai].mode;
                             deferred_arts_len++;
                         } else {
+                            /* If deferred buffer overflowed on unmaterialized isolated_ws, materialize first! */
+                            if (isolated_ws[0] && !isolated_materialized) FLUSH_DEFERRED_MATERIALIZE();
                             char dst_art[4096];
                             if (br_resolve_confined_path(workdir, centry.artifacts.items[ai].rel_path, dst_art, sizeof(dst_art))) {
                                 (void)br_cache_restore_blob(s->cache_dir, centry.artifacts.items[ai].sha256, dst_art, centry.artifacts.items[ai].mode);
@@ -1997,6 +2133,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                         sr->ms = br_now_ms() - st0;
                         step_ok = true;
                     } else {
+                        if (isolated_ws[0] && !isolated_materialized) FLUSH_DEFERRED_MATERIALIZE();
                         char dst_pkg[4096];
                         if (strcmp(npm_pkg_rel, ".") == 0) snprintf(dst_pkg, sizeof(dst_pkg), "%s", workdir);
                         else if (!br_resolve_confined_path(workdir, npm_pkg_rel, dst_pkg, sizeof(dst_pkg))) {
@@ -2016,13 +2153,15 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                     /* Lazily materialize isolated workspace on first cache miss + flush deferred npm & artifact restores! */
                     FLUSH_DEFERRED_MATERIALIZE();
 
-                    /* Snapshot workdir before build steps in subdirectories so produced artifacts (e.g. binaries) can be cached! */
+                    /* Snapshot workdir before build steps in subdirectories (only when not racing in shared workdir!) */
                     dir_snap pre_snap;
                     memset(&pre_snap, 0, sizeof(pre_snap));
-                    bool take_art_snap = (s->opts->use_cache && s->opts->smart_cache && !is_npm_ci && strcmp(logical_wd_buf, ".") != 0);
+                    bool take_art_snap = (s->opts->use_cache && s->opts->smart_cache && !is_npm_ci &&
+                                          strcmp(logical_wd_buf, ".") != 0 && (s->isolate_this_run || s->nworkers <= 1));
                     if (take_art_snap) dir_snap_take(workdir, &pre_snap);
 
                     size_t path_before = extra_path.len;
+                    size_t masks_before = masks.len;
                     char prefix[128];
                     snprintf(prefix, sizeof(prefix), "[%s] ", job->instance_id);
                     br_exec_req ereq;
@@ -2060,12 +2199,15 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                         } else if (s->opts->use_cache) {
                             if (is_npm_ci && npm_key[0]) {
                                 br_npm_ci_save(cmd_str, workdir, s->cache_dir, npm_key);
-                            } else if (ckey[0]) {
+                            } else if (ckey[0] && masks.len == masks_before) {
                                 br_strlist pdelta; br_sl_init(&pdelta);
                                 for (size_t pi = path_before; pi < extra_path.len; pi++) br_sl_push(&pdelta, extra_path.items[pi]);
                                 br_artifact_list produced; br_art_init(&produced);
-                                if (take_art_snap) dir_snap_capture_diff(workdir, &pre_snap, s->cache_dir, &produced);
-                                br_cache_store(s->cache_dir, ckey, 0, &out_env, &pdelta, &out_outputs, &produced, &step_log);
+                                bool art_ok = true;
+                                if (take_art_snap) art_ok = dir_snap_capture_diff(workdir, &pre_snap, s->cache_dir, &produced);
+                                if (art_ok && !deltas_contain_ephemeral_ws(isolated_ws, &out_env, &pdelta, &out_outputs)) {
+                                    br_cache_store(s->cache_dir, ckey, 0, &out_env, &pdelta, &out_outputs, &produced, &step_log);
+                                }
                                 br_art_free(&produced);
                                 br_sl_free(&pdelta);
                             }
@@ -2400,7 +2542,7 @@ int32_t br_cli_run(const uint8_t *args_json, size_t args_len) {
         snprintf(sched.repo_hash, sizeof(sched.repo_hash), "%s", sched.repo_idx.full_hash);
 
         sched.job_priority = (double *)calloc(wf.job_count ? wf.job_count : 1, sizeof(double));
-        if (sched.job_priority) load_job_priorities(sched.cache_dir, &wf, sched.job_priority);
+        if (sched.job_priority) load_job_priorities(sched.cache_dir, repo_root, &wf, sched.job_priority);
 
         sched.results = (job_run_result *)calloc(wf.job_count, sizeof(job_run_result));
         sched.selected = (bool *)calloc(wf.job_count, sizeof(bool));
@@ -2415,6 +2557,7 @@ int32_t br_cli_run(const uint8_t *args_json, size_t args_len) {
             int nworkers = opts.workers > 0 ? opts.workers : detect_cpus();
             if ((size_t)nworkers > sched.remaining) nworkers = (int)sched.remaining;
             if (nworkers < 1) nworkers = 1;
+            sched.nworkers = nworkers;
             /* Automatically isolate per-job workspaces when multiple jobs execute concurrently! */
             sched.isolate_this_run = (opts.isolate_jobs && nworkers > 1 && sched.remaining > 1 && !opts.dry_run);
 
@@ -2545,6 +2688,8 @@ int32_t br_cli_run(const uint8_t *args_json, size_t args_len) {
                     br_json_free(tj);
                 }
             }
+            char rhex[65];
+            br_sha256_hex(repo_root, strlen(repo_root), rhex);
             bool any_updated = false;
             for (size_t i = 0; i < wf.job_count; i++) {
                 if (!sched.selected[i] || sched.results[i].state != JS_SUCCESS) continue;
@@ -2556,8 +2701,8 @@ int32_t br_cli_run(const uint8_t *args_json, size_t args_len) {
                     }
                 }
                 if (any_uncached && sched.results[i].ms >= 10.0) {
-                    char key[512], nb[64];
-                    snprintf(key, sizeof(key), "%s::%s", wf.name ? wf.name : "", wf.jobs[i].instance_id);
+                    char key[600], nb[64];
+                    snprintf(key, sizeof(key), "%.12s::%s::%s", rhex, wf.name ? wf.name : "", wf.jobs[i].instance_id);
                     snprintf(nb, sizeof(nb), "%.2f", sched.results[i].ms);
                     br_kv_set(&tmap, key, nb);
                     any_updated = true;

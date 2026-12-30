@@ -366,6 +366,7 @@ void br_cache_entry_init(br_cache_entry *e);
 void br_cache_entry_free(br_cache_entry *e);
 void br_cache_compute_key(const char *job_id, const char *step_name, const char *run_or_uses,
                           const char *shell, const char *workdir, const br_kvmap *env,
+                          const br_strlist *extra_path, bool exclude_default_github_sha,
                           const char *repo_tree_hash, char out_key[65]);
 bool br_cache_lookup(const char *cache_dir, const char key[65], br_cache_entry *out);
 bool br_cache_store(const char *cache_dir, const char key[65], int exit_code,

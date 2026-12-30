@@ -472,7 +472,10 @@ static bool br_canonical_prefix_inside(const char *base_dir, const char *candida
         if (attr != INVALID_FILE_ATTRIBUTES) {
             HANDLE h = CreateFileA(probe, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-            if (h != INVALID_HANDLE_VALUE) {
+            if (h == INVALID_HANDLE_VALUE) {
+                /* Reject dangling reparse points / symlinks */
+                if (attr & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+            } else {
                 char final_p[4096];
                 DWORD n = GetFinalPathNameByHandleA(h, final_p, sizeof(final_p), FILE_NAME_NORMALIZED);
                 CloseHandle(h);
@@ -517,6 +520,9 @@ static bool br_canonical_prefix_inside(const char *base_dir, const char *candida
             if (p_real[blen] != '\0' && p_real[blen] != '/') return false;
             return true;
         }
+        /* Reject dangling symlinks (lstat succeeds with S_ISLNK while realpath fails ENOENT) */
+        struct stat lst;
+        if (lstat(probe, &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
         char *sep = strrchr(probe, '/');
         if (!sep || sep == probe) break;
         *sep = '\0';
@@ -736,11 +742,13 @@ bool br_copy_file_fast(const char *src, const char *dst, bool try_hardlink) {
         unlink(dst);
         if (link(src, dst) == 0) return true;
     }
-    int in_fd = open(src, O_RDONLY);
+    int in_fd = open(src, O_RDONLY | O_NOFOLLOW);
     if (in_fd < 0) return false;
     struct stat st;
-    if (fstat(in_fd, &st) != 0) { close(in_fd); return false; }
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
+    if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(in_fd); return false; }
+    /* Unlink dst first + O_EXCL|O_NOFOLLOW: never follow dangling symlinks or overwrite hardlinks in place */
+    unlink(dst);
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, st.st_mode & 0777);
     if (out_fd < 0) { close(in_fd); return false; }
     bool ok = true;
     bool done = false;
@@ -769,9 +777,10 @@ bool br_copy_file_fast(const char *src, const char *dst, bool try_hardlink) {
         if (cfr_ok) {
             done = true;
         } else {
-            lseek(in_fd, 0, SEEK_SET);
-            lseek(out_fd, 0, SEEK_SET);
-            if (ftruncate(out_fd, 0) != 0) {}
+            if (lseek(in_fd, 0, SEEK_SET) < 0 || lseek(out_fd, 0, SEEK_SET) < 0 || ftruncate(out_fd, 0) != 0) {
+                ok = false;
+                done = true;
+            }
         }
     } else if (!done && st.st_size == 0) {
         done = true;
@@ -779,22 +788,36 @@ bool br_copy_file_fast(const char *src, const char *dst, bool try_hardlink) {
 #endif
     if (!done) {
         char *buf = (char *)malloc(262144);
-        if (!buf) { close(in_fd); close(out_fd); return false; }
-        ssize_t n;
-        while ((n = read(in_fd, buf, 262144)) > 0) {
-            ssize_t off = 0;
-            while (off < n) {
-                ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
-                if (w <= 0) { ok = false; break; }
-                off += w;
+        if (!buf) { ok = false; }
+        else {
+            ssize_t n;
+            for (;;) {
+                n = read(in_fd, buf, 262144);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+                if (n == 0) break;
+                ssize_t off = 0;
+                while (off < n) {
+                    ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+                    if (w < 0) {
+                        if (errno == EINTR) continue;
+                        ok = false;
+                        break;
+                    }
+                    if (w == 0) { ok = false; break; }
+                    off += w;
+                }
+                if (!ok) break;
             }
-            if (!ok) break;
+            free(buf);
         }
-        if (n < 0) ok = false;
-        free(buf);
     }
     close(in_fd);
-    close(out_fd);
+    if (close(out_fd) != 0) ok = false;
+    if (!ok) unlink(dst);
     return ok;
 #endif
 }
@@ -1254,6 +1277,10 @@ void br_sha256_hex(const void *data, size_t len, char out[65]) {
 }
 
 bool br_sha256_file(const char *path, char out[65]) {
+#ifndef _WIN32
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+#endif
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     br_sha256_ctx ctx;
@@ -1263,7 +1290,9 @@ bool br_sha256_file(const char *path, char out[65]) {
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
         br_sha256_update(&ctx, buf, n);
     }
+    bool io_err = (ferror(f) != 0);
     fclose(f);
+    if (io_err) return false;
     uint8_t h[32];
     br_sha256_final(&ctx, h);
     br_hex_encode(h, 32, out);
