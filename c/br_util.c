@@ -1277,10 +1277,9 @@ void br_sha256_hex(const void *data, size_t len, char out[65]) {
 }
 
 bool br_sha256_file(const char *path, char out[65]) {
-#ifndef _WIN32
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
-#endif
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     br_sha256_ctx ctx;
@@ -1293,6 +1292,26 @@ bool br_sha256_file(const char *path, char out[65]) {
     bool io_err = (ferror(f) != 0);
     fclose(f);
     if (io_err) return false;
+#else
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
+    br_sha256_ctx ctx;
+    br_sha256_init(&ctx);
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        br_sha256_update(&ctx, buf, (size_t)n);
+    }
+    close(fd);
+#endif
     uint8_t h[32];
     br_sha256_final(&ctx, h);
     br_hex_encode(h, 32, out);

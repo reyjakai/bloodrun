@@ -1,6 +1,7 @@
 #include "br_core.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -21,11 +23,25 @@
 
 static bool is_safe_accel_cmd(const char *cmd) {
     if (!cmd || !*cmd) return false;
-    for (const char *p = cmd; *p; p++) {
-        char c = *p;
-        if (c == '\n' || c == '\r' || c == '&' || c == ';' || c == '|' ||
-            c == '>' || c == '<' || c == '`' || c == '$' || c == '(' || c == ')' ||
-            c == '"' || c == '\'') {
+    for (const unsigned char *p = (const unsigned char *)cmd; *p; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f) return false;
+        if (c == '&' || c == ';' || c == '|' || c == '>' || c == '<' ||
+            c == '`' || c == '$' || c == '(' || c == ')' || c == '"' || c == '\'' ||
+            c == '#' || c == '%' || c == '!' || c == '^' || c == '\\' ||
+            c == '{' || c == '}' || c == '~' || c == '?' || c == '[' || c == ']') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_safe_test_token(const char *s) {
+    if (!s || !*s || strlen(s) > 1024) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        if (!(isalnum(c) || c == '_' || c == '.' || c == '/' || c == ':' ||
+              c == '@' || c == '+' || c == '=' || c == '-')) {
             return false;
         }
     }
@@ -52,9 +68,24 @@ static int cmp_kv_accel(const void *a, const void *b) {
     return strcmp(((const br_kv *)a)->key, ((const br_kv *)b)->key);
 }
 
-/* Hash OS/arch + extra_path + step_env (excluding ephemeral workspace/sha) + optional package-lock.json */
-static void compute_accel_env_hash(const char *tag, const char *workdir, const char *logical_wd,
-                                   const char *extra_key, const br_kvmap *env, const br_strlist *extra_path,
+static void append_percent_encoded_url_path(br_strbuf *sb, const char *path) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        unsigned char c = *p;
+        if (isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' ||
+            (c == ':' && p == (const unsigned char *)path + 1)) {
+            br_sb_append_char(sb, (char)c);
+        } else {
+            char enc[4] = { '%', hex[(c >> 4) & 0xF], hex[c & 0xF], '\0' };
+            br_sb_append_str(sb, enc);
+        }
+    }
+}
+
+/* Hash OS/arch + extra_path + step_env (excluding ephemeral workspace/sha) + lockfiles + host NODE_OPTIONS */
+static void compute_accel_env_hash(const char *tag, const char *workspace, const char *workdir,
+                                   const char *logical_wd, const char *extra_key,
+                                   const br_kvmap *env, const br_strlist *extra_path,
                                    char out_hex[65]) {
     br_sha256_ctx ctx;
     br_sha256_init(&ctx);
@@ -75,14 +106,27 @@ static void compute_accel_env_hash(const char *tag, const char *workdir, const c
     if (logical_wd) br_sha256_update(&ctx, logical_wd, strlen(logical_wd) + 1);
     if (extra_key) br_sha256_update(&ctx, extra_key, strlen(extra_key) + 1);
 
-    if (workdir) {
-        char lock_p[4096], lh[65];
-        br_path_join(lock_p, sizeof(lock_p), workdir, "package-lock.json");
-        if (br_sha256_file(lock_p, lh)) {
-            br_sha256_update(&ctx, "LOCK:", 5);
-            br_sha256_update(&ctx, lh, 64);
+    const char *locks[] = { "package-lock.json", "yarn.lock", "pnpm-lock.yaml" };
+    const char *dirs[2] = { workdir, workspace };
+    for (int d = 0; d < 2; d++) {
+        if (!dirs[d] || (d == 1 && workdir && strcmp(dirs[0], dirs[1]) == 0)) continue;
+        for (int l = 0; l < 3; l++) {
+            char lp[4096], lh[65];
+            br_path_join(lp, sizeof(lp), dirs[d], locks[l]);
+            if (br_sha256_file(lp, lh)) {
+                br_sha256_update(&ctx, "LOCK:", 5);
+                br_sha256_update(&ctx, locks[l], strlen(locks[l]) + 1);
+                br_sha256_update(&ctx, lh, 64);
+            }
         }
     }
+
+    const char *host_no = getenv("NODE_OPTIONS");
+    if (host_no && *host_no) {
+        br_sha256_update(&ctx, "HNO:", 4);
+        br_sha256_update(&ctx, host_no, strlen(host_no) + 1);
+    }
+
     if (extra_path) {
         for (size_t i = 0; i < extra_path->len; i++) {
             br_sha256_update(&ctx, "P:", 2);
@@ -108,7 +152,7 @@ static void compute_accel_env_hash(const char *tag, const char *workdir, const c
     br_hex_encode(dig, 32, out_hex);
 }
 
-/* Read `scripts.<name>` from `<workdir>/package.json` */
+/* Read `scripts.<name>` from `<workdir>/package.json`; bail if `pre<name>` or `post<name>` hooks exist! */
 static bool read_pkg_script(const char *workdir, const char *script_name, char *out, size_t cap) {
     char ppath[4096];
     br_path_join(ppath, sizeof(ppath), workdir, "package.json");
@@ -120,11 +164,18 @@ static bool read_pkg_script(const char *workdir, const char *script_name, char *
     free(raw);
     if (!jv || jv->type != BR_J_OBJ) { br_json_free(jv); return false; }
     const br_jval *scripts = br_json_get(jv, "scripts");
-    const char *val = (scripts && scripts->type == BR_J_OBJ) ? br_json_str(scripts, script_name, NULL) : NULL;
     bool ok = false;
-    if (val && *val && strlen(val) < cap) {
-        snprintf(out, cap, "%s", val);
-        ok = true;
+    if (scripts && scripts->type == BR_J_OBJ) {
+        char pre_k[128], post_k[128];
+        snprintf(pre_k, sizeof(pre_k), "pre%s", script_name);
+        snprintf(post_k, sizeof(post_k), "post%s", script_name);
+        if (!br_json_get(scripts, pre_k) && !br_json_get(scripts, post_k)) {
+            const char *val = br_json_str(scripts, script_name, NULL);
+            if (val && *val && strlen(val) < cap) {
+                snprintf(out, cap, "%s", val);
+                ok = true;
+            }
+        }
     }
     br_json_free(jv);
     return ok;
@@ -132,8 +183,8 @@ static bool read_pkg_script(const char *workdir, const char *script_name, char *
 
 /* ============================================================================
  * Part 1: Incremental TypeScript Accelerator (`tsc --noEmit --incremental`)
- * Copies cached `.tsbuildinfo` INTO `<workdir>/.bloodrun.tsbuildinfo` so all
- * relative paths stay 100% portable across ephemeral isolated workspaces!
+ * Copies cached `.tsbuildinfo` INTO `<workdir>/.bloodrun.<rnd>.tsbuildinfo`
+ * so relative paths stay 100% portable across isolated workspaces & concurrent jobs!
  * ============================================================================ */
 
 static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_args, size_t cap) {
@@ -145,7 +196,7 @@ static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_arg
     if (strncmp(c, "npm run ", 8) == 0) {
         const char *sn = c + 8;
         while (*sn == ' ' || *sn == '\t') sn++;
-        /* Must be a single script name with no extra args */
+        if (!*sn) return false;
         for (const char *p = sn; *p; p++) {
             if (*p == ' ' || *p == '\t') return false;
         }
@@ -162,22 +213,38 @@ static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_arg
     else if (strncmp(c, "tsc ", 4) == 0) args = c + 4;
     else return false;
 
-    if (strstr(args, "--noEmit") == NULL) return false;
-    if (strstr(args, "--incremental") != NULL || strstr(args, "--tsBuildInfoFile") != NULL ||
-        strstr(args, "--watch") != NULL || strstr(args, " -w") != NULL) {
-        return false;
+    /* Tokenize and require exact `--noEmit` while rejecting emitting/incompatible flags */
+    br_strlist toks; br_sl_init(&toks);
+    if (!split_ws_tokens(args, &toks) || toks.len == 0) { br_sl_free(&toks); return false; }
+    bool has_no_emit = false;
+    bool safe = true;
+    for (size_t i = 0; i < toks.len; i++) {
+        const char *t = toks.items[i];
+        if (strcmp(t, "--noEmit") == 0) {
+            has_no_emit = true;
+        } else if (strcmp(t, "-i") == 0 || strcmp(t, "--incremental") == 0 ||
+                   strcmp(t, "--tsBuildInfoFile") == 0 || strncmp(t, "--tsBuildInfoFile=", 18) == 0 ||
+                   strcmp(t, "-w") == 0 || strcmp(t, "--watch") == 0 ||
+                   strcmp(t, "-b") == 0 || strcmp(t, "--build") == 0 ||
+                   strcmp(t, "--composite") == 0 || strcmp(t, "--init") == 0 ||
+                   strcmp(t, "--showConfig") == 0 || strcmp(t, "--listFilesOnly") == 0 ||
+                   strcmp(t, "--noEmitOnError") == 0) {
+            safe = false;
+            break;
+        }
     }
-    if (strlen(args) >= cap) return false;
+    br_sl_free(&toks);
+    if (!has_no_emit || !safe || strlen(args) >= cap) return false;
     snprintf(out_args, cap, "%s", args);
     return true;
 }
 
 int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap) {
     if (!req || !req->cmd || !req->workdir || !req->cache_dir) return 0;
+    if (err && err_cap > 0) err[0] = '\0';
     char tsc_args[2048];
     if (!extract_tsc_args(req->cmd, req->workdir, tsc_args, sizeof(tsc_args))) return 0;
 
-    /* Locate local ./node_modules/.bin/tsc */
     char tsc_bin[4096];
 #ifdef _WIN32
     br_path_join(tsc_bin, sizeof(tsc_bin), req->workdir, "node_modules\\.bin\\tsc.cmd");
@@ -187,18 +254,24 @@ int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, 
     if (!br_file_exists(tsc_bin)) return 0;
 
     char ts_key[65];
-    char key_extra[2560];
-    snprintf(key_extra, sizeof(key_extra), "%s::%s", req->job_id ? req->job_id : "", tsc_args);
-    compute_accel_env_hash("tsbuild-v1", req->workdir, req->logical_wd, key_extra, req->env, req->extra_path, ts_key);
+    char key_extra[2800];
+    char ts_pkg[4096], ts_ver_h[65] = {0};
+    br_path_join(ts_pkg, sizeof(ts_pkg), req->workdir, "node_modules/typescript/package.json");
+    (void)br_sha256_file(ts_pkg, ts_ver_h);
+    snprintf(key_extra, sizeof(key_extra), "%s::%s::%s",
+             req->job_id ? req->job_id : "", ts_ver_h, tsc_args);
+    compute_accel_env_hash("tsbuild-v2", req->workspace, req->workdir, req->logical_wd,
+                           key_extra, req->env, req->extra_path, ts_key);
 
-    char ts_dir[4096], cached_info[4096], local_info[4096];
+    char ts_dir[4096], cached_info[4096], local_info[4096], local_name[64], rnd_id[9];
+    br_random_hex(rnd_id, 4);
+    snprintf(local_name, sizeof(local_name), ".bloodrun.%s.tsbuildinfo", rnd_id);
     br_path_join(ts_dir, sizeof(ts_dir), req->cache_dir, "tsbuild");
     char fname[96];
     snprintf(fname, sizeof(fname), "%s.tsbuildinfo", ts_key);
     br_path_join(cached_info, sizeof(cached_info), ts_dir, fname);
-    br_path_join(local_info, sizeof(local_info), req->workdir, ".bloodrun.tsbuildinfo");
+    br_path_join(local_info, sizeof(local_info), req->workdir, local_name);
 
-    /* Copy cached .tsbuildinfo into workdir (relative paths match across isolated workspaces!) */
     br_rm_rf(local_info);
     if (br_file_exists(cached_info)) {
         (void)br_copy_file_fast(cached_info, local_info, false);
@@ -206,9 +279,11 @@ int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, 
 
     br_strbuf full_cmd; br_sb_init(&full_cmd);
 #ifdef _WIN32
-    br_sb_append_str(&full_cmd, "node_modules\\.bin\\tsc.cmd --incremental --tsBuildInfoFile .bloodrun.tsbuildinfo ");
+    bool win_bash = req->shell && (br_strcasecmp(req->shell, "bash") == 0 || br_strcasecmp(req->shell, "sh") == 0);
+    if (win_bash) br_sb_append_fmt(&full_cmd, "./node_modules/.bin/tsc.cmd --incremental --tsBuildInfoFile %s ", local_name);
+    else br_sb_append_fmt(&full_cmd, "node_modules\\.bin\\tsc.cmd --incremental --tsBuildInfoFile %s ", local_name);
 #else
-    br_sb_append_str(&full_cmd, "./node_modules/.bin/tsc --incremental --tsBuildInfoFile .bloodrun.tsbuildinfo ");
+    br_sb_append_fmt(&full_cmd, "./node_modules/.bin/tsc --incremental --tsBuildInfoFile %s ", local_name);
 #endif
     br_sb_append_str(&full_cmd, tsc_args);
 
@@ -251,7 +326,6 @@ int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, 
             br_rm_rf(tmp);
         }
     }
-    /* Always remove .bloodrun.tsbuildinfo from workdir so it never pollutes workspace/artifacts */
     br_rm_rf(local_info);
 
     if (!ok && ran && !err[0]) {
@@ -273,30 +347,53 @@ static const char *BR_DEP_TRACER_MJS =
     "import { fileURLToPath } from 'node:url';\n"
     "import cp from 'node:child_process';\n"
     "const logFile = process.env.BR_DEP_LOG;\n"
-    "const wsRoot = process.env.BR_WS_ROOT ? path.resolve(process.env.BR_WS_ROOT) : '';\n"
-    "if (logFile && wsRoot && typeof module.registerHooks === 'function') {\n"
+    "const wsRaw = process.env.BR_WS_ROOT;\n"
+    "if (logFile && wsRaw && typeof module.registerHooks === 'function') {\n"
     "  const seen = new Set();\n"
-    "  const wsPrefix = wsRoot.endsWith(path.sep) ? wsRoot : wsRoot + path.sep;\n"
     "  const isWin = process.platform === 'win32';\n"
-    "  const wsCmp = isWin ? wsPrefix.toLowerCase() : wsPrefix;\n"
+    "  const wsRoots = [];\n"
+    "  const addRoot = r => {\n"
+    "    const abs = path.resolve(r);\n"
+    "    const pfx = abs.endsWith(path.sep) ? abs : abs + path.sep;\n"
+    "    const cmp = isWin ? pfx.toLowerCase() : pfx;\n"
+    "    if (!wsRoots.some(x => x.cmp === cmp)) wsRoots.push({ abs, pfx, cmp, absCmp: isWin ? abs.toLowerCase() : abs });\n"
+    "  };\n"
+    "  addRoot(wsRaw);\n"
+    "  try { addRoot(fs.realpathSync(wsRaw)); } catch {}\n"
     "  const origAppend = fs.appendFileSync.bind(fs);\n"
-    "  const rec = (tag, p) => {\n"
+    "  const emit = line => {\n"
+    "    if (seen.has(line)) return;\n"
+    "    seen.add(line);\n"
+    "    try { origAppend(logFile, line + '\\n'); } catch {}\n"
+    "  };\n"
+    "  const toStr = p => {\n"
+    "    if (typeof p === 'string') return p;\n"
+    "    if (Buffer.isBuffer(p)) return p.toString('utf8');\n"
+    "    if (p instanceof URL) return p.href;\n"
+    "    return '';\n"
+    "  };\n"
+    "  const rec = (tag, p, baseDir) => {\n"
     "    try {\n"
     "      if (!p || typeof p !== 'string') return;\n"
     "      if (p.startsWith('file://')) p = fileURLToPath(p);\n"
-    "      const abs = path.resolve(p);\n"
+    "      const abs = baseDir ? path.resolve(baseDir, p) : path.resolve(p);\n"
     "      const cmp = isWin ? abs.toLowerCase() : abs;\n"
-    "      if (!cmp.startsWith(wsCmp)) return;\n"
-    "      const rel = abs.slice(wsPrefix.length).replace(/\\\\/g, '/');\n"
-    "      if (!rel || rel === '.git' || rel.startsWith('.git/') || rel === 'node_modules' ||\n"
-    "          rel.startsWith('node_modules/') || rel.includes('/node_modules/')) return;\n"
-    "      const line = tag + ':' + rel;\n"
-    "      if (seen.has(line)) return;\n"
-    "      seen.add(line);\n"
-    "      origAppend(logFile, line + '\\n');\n"
+    "      for (const r of wsRoots) {\n"
+    "        if (cmp === r.absCmp) {\n"
+    "          if (tag === 'D') emit('D:.');\n"
+    "          return;\n"
+    "        }\n"
+    "        if (cmp.startsWith(r.cmp)) {\n"
+    "          const rel = abs.slice(r.pfx.length).replace(/\\\\/g, '/');\n"
+    "          if (!rel || rel === '.git' || rel.startsWith('.git/') || rel === 'node_modules' ||\n"
+    "              rel.startsWith('node_modules/') || rel.includes('/node_modules/')) return;\n"
+    "          emit(tag + ':' + rel);\n"
+    "          return;\n"
+    "        }\n"
+    "      }\n"
     "    } catch {}\n"
     "  };\n"
-    "  try { origAppend(logFile, 'OK:1\\n'); } catch {}\n"
+    "  emit('OK:1');\n"
     "  module.registerHooks({\n"
     "    load(url, ctx, nextLoad) {\n"
     "      if (url && url.startsWith('file://')) rec('F', url);\n"
@@ -312,24 +409,30 @@ static const char *BR_DEP_TRACER_MJS =
     "      return r;\n"
     "    };\n"
     "  }\n"
-    "  const toStr = p => (typeof p === 'string' ? p : (p instanceof URL ? p.href : ''));\n"
-    "  for (const fn of ['readFileSync', 'openSync', 'statSync', 'lstatSync', 'accessSync']) {\n"
-    "    const orig = fs[fn];\n"
-    "    if (typeof orig === 'function') fs[fn] = function(p, ...a) { rec('F', toStr(p)); return orig.call(this, p, ...a); };\n"
-    "  }\n"
-    "  if (typeof fs.readdirSync === 'function') {\n"
-    "    const orig = fs.readdirSync;\n"
-    "    fs.readdirSync = function(p, ...a) { rec('D', toStr(p)); return orig.call(this, p, ...a); };\n"
-    "  }\n"
+    "  const PROM = Symbol.for('nodejs.util.promisify.custom');\n"
+    "  const wrapFn = (obj, fn, hook) => {\n"
+    "    const orig = obj && obj[fn];\n"
+    "    if (typeof orig !== 'function') return;\n"
+    "    const wrapped = function(...a) { hook(a); return orig.apply(this, a); };\n"
+    "    if (orig[PROM]) wrapped[PROM] = function(...a) { hook(a); return orig[PROM].apply(this, a); };\n"
+    "    if (orig.native) wrapped.native = function(...a) { hook(a); return orig.native.apply(this, a); };\n"
+    "    obj[fn] = wrapped;\n"
+    "  };\n"
+    "  const fHook = a => rec('F', toStr(a[0]));\n"
+    "  const dHook = a => {\n"
+    "    const o = a[1];\n"
+    "    if (o && typeof o === 'object' && o.recursive) emit('UNTRACED:1');\n"
+    "    else rec('D', toStr(a[0]));\n"
+    "  };\n"
+    "  for (const fn of ['readFileSync','readFile','openSync','open','statSync','stat','lstatSync','lstat',\n"
+    "                    'accessSync','access','existsSync','exists','realpathSync','realpath','readlinkSync',\n"
+    "                    'readlink','createReadStream','copyFileSync','copyFile']) wrapFn(fs, fn, fHook);\n"
+    "  for (const fn of ['readdirSync','readdir','opendirSync','opendir']) wrapFn(fs, fn, dHook);\n"
+    "  for (const fn of ['cpSync','cp','globSync','glob']) wrapFn(fs, fn, () => emit('UNTRACED:1'));\n"
     "  if (fs.promises) {\n"
-    "    for (const fn of ['readFile', 'open', 'stat', 'lstat', 'access']) {\n"
-    "      const orig = fs.promises[fn];\n"
-    "      if (typeof orig === 'function') fs.promises[fn] = function(p, ...a) { rec('F', toStr(p)); return orig.call(this, p, ...a); };\n"
-    "    }\n"
-    "    if (typeof fs.promises.readdir === 'function') {\n"
-    "      const orig = fs.promises.readdir;\n"
-    "      fs.promises.readdir = function(p, ...a) { rec('D', toStr(p)); return orig.call(this, p, ...a); };\n"
-    "    }\n"
+    "    for (const fn of ['readFile','open','stat','lstat','access','realpath','readlink','copyFile']) wrapFn(fs.promises, fn, fHook);\n"
+    "    for (const fn of ['readdir','opendir']) wrapFn(fs.promises, fn, dHook);\n"
+    "    for (const fn of ['cp','glob']) wrapFn(fs.promises, fn, () => emit('UNTRACED:1'));\n"
     "  }\n"
     "  const isNodeBin = f => {\n"
     "    if (typeof f !== 'string') return false;\n"
@@ -337,55 +440,75 @@ static const char *BR_DEP_TRACER_MJS =
     "    const b = path.basename(f).toLowerCase();\n"
     "    return b === 'node' || b === 'node.exe';\n"
     "  };\n"
-    "  for (const fn of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'fork']) {\n"
-    "    const orig = cp[fn];\n"
-    "    if (typeof orig === 'function') {\n"
-    "      cp[fn] = function(file, args, opts, ...rest) {\n"
-    "        rec('F', file);\n"
-    "        const arr = Array.isArray(args) ? args : null;\n"
-    "        const o = arr ? opts : args;\n"
-    "        if (arr) { for (const a of arr) if (typeof a === 'string' && !a.startsWith('-')) rec('F', a); }\n"
-    "        if ((fn === 'fork' || isNodeBin(file)) && o && typeof o === 'object' && o.env && !o.env.NODE_OPTIONS) {\n"
-    "          try { origAppend(logFile, 'UNTRACED:1\\n'); } catch {}\n"
-    "        }\n"
-    "        return orig.call(this, file, args, opts, ...rest);\n"
-    "      };\n"
+    "  const cpHook = fn => a => {\n"
+    "    const file = a[0];\n"
+    "    const arr = Array.isArray(a[1]) ? a[1] : null;\n"
+    "    const o = arr ? a[2] : a[1];\n"
+    "    const cwd = (o && typeof o === 'object' && typeof o.cwd === 'string') ? o.cwd : undefined;\n"
+    "    rec('F', toStr(file), cwd);\n"
+    "    if (arr) { for (const x of arr) if (typeof x === 'string' && !x.startsWith('-')) rec('F', x, cwd); }\n"
+    "    if (o && typeof o === 'object' && o.shell) { emit('UNTRACED:1'); return; }\n"
+    "    if (fn === 'fork' || isNodeBin(file)) {\n"
+    "      if (o && typeof o === 'object' && o.env) {\n"
+    "        const no = o.env.NODE_OPTIONS || '';\n"
+    "        if (!no.includes('br-dep-trace.mjs') || !o.env.BR_DEP_LOG || !o.env.BR_WS_ROOT) emit('UNTRACED:1');\n"
+    "      }\n"
+    "    } else if (typeof file === 'string') {\n"
+    "      const b = path.basename(file).toLowerCase();\n"
+    "      if (b === 'sh' || b === 'bash' || b === 'cmd' || b === 'cmd.exe' || b === 'npm' || b === 'npm.cmd' ||\n"
+    "          b === 'npx' || b === 'npx.cmd' || b === 'python' || b === 'python3' || b === 'git') {\n"
+    "        emit('UNTRACED:1');\n"
+    "      }\n"
     "    }\n"
-    "  }\n"
+    "  };\n"
+    "  for (const fn of ['spawn','spawnSync','execFile','execFileSync','fork']) wrapFn(cp, fn, cpHook(fn));\n"
+    "  for (const fn of ['exec','execSync']) wrapFn(cp, fn, () => emit('UNTRACED:1'));\n"
+    "  if (typeof module.syncBuiltinESMExports === 'function') module.syncBuiltinESMExports();\n"
     "}\n";
 
-/* Simple wildcard glob matcher for a single path segment (`*.test.js`, `foo*.mjs`) */
+/* Iterative O(N*M) wildcard matcher for a single path segment (`*` only) */
 static bool seg_glob_match(const char *pat, const char *str) {
-    while (*pat) {
+    const char *star = NULL, *ss = NULL;
+    while (*str) {
         if (*pat == '*') {
-            while (*pat == '*') pat++;
-            if (!*pat) return true;
-            for (const char *s = str; *s; s++) {
-                if (seg_glob_match(pat, s)) return true;
-            }
+            star = pat++;
+            ss = str;
+        } else if (*pat == *str) {
+            pat++; str++;
+        } else if (star) {
+            pat = star + 1;
+            str = ++ss;
+        } else {
             return false;
         }
-        if (*pat != *str) return false;
-        pat++; str++;
     }
-    return *str == '\0';
+    while (*pat == '*') pat++;
+    return *pat == '\0';
 }
 
-/* Expand a pattern like `test/*.test.js` or literal file `test/foo.test.js` inside workdir */
+/* Expand a pattern like `test/*.test.js` or literal file `test/foo.test.js` inside workdir.
+ * Bails out (returns false) on `?`, `[`, `]`, `**`, symlinked test files, or unsafe filenames! */
 static bool expand_test_pattern(const char *workdir, const char *pat, br_strlist *out) {
     if (!pat || !*pat || strstr(pat, "..") != NULL) return false;
+    if (strchr(pat, '?') || strchr(pat, '[') || strchr(pat, ']')) return false;
     const char *star = strchr(pat, '*');
     if (!star) {
+        if (!is_safe_test_token(pat)) return false;
         char full[4096];
         if (!br_resolve_confined_path(workdir, pat, full, sizeof(full))) return false;
-        if (!br_file_exists(full)) return false;
+#ifdef _WIN32
+        DWORD attr = GetFileAttributesA(full);
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+#else
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+#endif
         br_sl_push(out, pat);
         return true;
     }
-    /* Support single-level directory globs like `test/*.test.js` or `*.test.js` (no `**`) */
     if (strstr(pat, "**") != NULL) return false;
     const char *slash = strrchr(pat, '/');
-    if (slash && star < slash) return false; /* glob in dir component not supported */
+    if (slash && star < slash) return false;
 
     char dir_rel[1024] = {0};
     const char *file_pat = pat;
@@ -402,19 +525,22 @@ static bool expand_test_pattern(const char *workdir, const char *pat, br_strlist
     if (!br_dir_exists(scan_dir)) return false;
 
     br_strlist found; br_sl_init(&found);
+    bool unsafe_hit = false;
 #ifdef _WIN32
     char wp[4096]; snprintf(wp, sizeof(wp), "%s\\*", scan_dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(wp, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
-            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-            if (seg_glob_match(file_pat, fd.cFileName)) {
-                char rel[2048];
-                if (dir_rel[0]) snprintf(rel, sizeof(rel), "%s/%s", dir_rel, fd.cFileName);
-                else snprintf(rel, sizeof(rel), "%s", fd.cFileName);
-                br_sl_push(&found, rel);
-            }
+            if (fd.cFileName[0] == '.' && file_pat[0] != '.') continue;
+            if (!seg_glob_match(file_pat, fd.cFileName)) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { unsafe_hit = true; break; }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            char rel[2048];
+            if (dir_rel[0]) snprintf(rel, sizeof(rel), "%s/%s", dir_rel, fd.cFileName);
+            else snprintf(rel, sizeof(rel), "%s", fd.cFileName);
+            if (!is_safe_test_token(rel)) { unsafe_hit = true; break; }
+            br_sl_push(&found, rel);
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
@@ -423,26 +549,31 @@ static bool expand_test_pattern(const char *workdir, const char *pat, br_strlist
     if (d) {
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
-            if (de->d_name[0] == '.') continue;
+            if (de->d_name[0] == '.' && file_pat[0] != '.') continue;
             if (!seg_glob_match(file_pat, de->d_name)) continue;
             char full[4096];
             br_path_join(full, sizeof(full), scan_dir, de->d_name);
             struct stat st;
-            if (lstat(full, &st) == 0 && S_ISREG(st.st_mode)) {
-                char rel[2048];
-                if (dir_rel[0]) snprintf(rel, sizeof(rel), "%s/%s", dir_rel, de->d_name);
-                else snprintf(rel, sizeof(rel), "%s", de->d_name);
-                br_sl_push(&found, rel);
-            }
+            if (lstat(full, &st) != 0) continue;
+            if (S_ISLNK(st.st_mode)) { unsafe_hit = true; break; }
+            if (!S_ISREG(st.st_mode)) continue;
+            char rel[2048];
+            if (dir_rel[0]) snprintf(rel, sizeof(rel), "%s/%s", dir_rel, de->d_name);
+            else snprintf(rel, sizeof(rel), "%s", de->d_name);
+            if (!is_safe_test_token(rel)) { unsafe_hit = true; break; }
+            br_sl_push(&found, rel);
         }
         closedir(d);
     }
 #endif
+    if (unsafe_hit || found.len == 0) {
+        br_sl_free(&found);
+        return false;
+    }
     if (found.len > 1) qsort(found.items, found.len, sizeof(char *), cmp_str_accel);
     for (size_t i = 0; i < found.len; i++) br_sl_push(out, found.items[i]);
-    bool ok = found.len > 0;
     br_sl_free(&found);
-    return ok;
+    return true;
 }
 
 /* Hash sorted entry names of a directory (catches added/removed files in watched fixture dirs) */
@@ -453,7 +584,10 @@ static bool hash_dir_listing(const char *dir, char out_hex[65]) {
     char wp[4096]; snprintf(wp, sizeof(wp), "%s\\*", dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(wp, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        if (e != ERROR_FILE_NOT_FOUND) { br_sl_free(&names); return false; }
+    } else {
         do {
             if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
             br_sl_push(&names, fd.cFileName);
@@ -484,7 +618,28 @@ static bool hash_dir_listing(const char *dir, char out_hex[65]) {
     return true;
 }
 
-/* Parse `npm test` or `node --test [flags...] <files/globs...>` */
+static bool is_allowed_node_test_flag_noarg(const char *t) {
+    return strcmp(t, "--test-only") == 0 ||
+           strcmp(t, "--test-force-exit") == 0 ||
+           strcmp(t, "--no-warnings") == 0 ||
+           strcmp(t, "--experimental-strip-types") == 0 ||
+           strncmp(t, "--test-concurrency=", 19) == 0 ||
+           strncmp(t, "--test-reporter=", 16) == 0 ||
+           strncmp(t, "--test-timeout=", 15) == 0 ||
+           strncmp(t, "--test-name-pattern=", 20) == 0 ||
+           strncmp(t, "--test-skip-pattern=", 20) == 0 ||
+           strncmp(t, "--disable-warning=", 18) == 0;
+}
+
+static bool is_allowed_node_test_flag_with_val(const char *t) {
+    return strcmp(t, "--test-concurrency") == 0 ||
+           strcmp(t, "--test-reporter") == 0 ||
+           strcmp(t, "--test-timeout") == 0 ||
+           strcmp(t, "--test-name-pattern") == 0 ||
+           strcmp(t, "--test-skip-pattern") == 0;
+}
+
+/* Parse `npm test` or `node --test [safe allowlisted flags...] <files/globs...>` */
 static bool parse_node_test_cmd(const char *cmd, const char *workdir,
                                 br_strbuf *out_flags, br_strlist *out_files) {
     if (!is_safe_accel_cmd(cmd)) return false;
@@ -510,17 +665,17 @@ static bool parse_node_test_cmd(const char *cmd, const char *workdir,
         if (strcmp(t, "--test") == 0) {
             has_test_flag = true;
         } else if (t[0] == '-') {
-            /* Keep user flags (e.g. --test-concurrency=1, --test-reporter=spec); reject --watch */
-            if (strcmp(t, "--watch") == 0 || strcmp(t, "--test-shard") == 0) {
-                br_sl_free(&pats); br_sl_free(&toks); return false;
-            }
-            if (out_flags->len > 0) br_sb_append_char(out_flags, ' ');
-            br_sb_append_str(out_flags, t);
-            /* Flags taking a separate value argument */
-            if ((strcmp(t, "--test-concurrency") == 0 || strcmp(t, "--test-reporter") == 0 ||
-                 strcmp(t, "--test-name-pattern") == 0 || strcmp(t, "--import") == 0) && i + 1 < toks.len) {
+            if (is_allowed_node_test_flag_noarg(t) && is_safe_test_token(t)) {
+                if (out_flags->len > 0) br_sb_append_char(out_flags, ' ');
+                br_sb_append_str(out_flags, t);
+            } else if (is_allowed_node_test_flag_with_val(t) && i + 1 < toks.len && is_safe_test_token(toks.items[i + 1])) {
+                if (out_flags->len > 0) br_sb_append_char(out_flags, ' ');
+                br_sb_append_str(out_flags, t);
                 br_sb_append_char(out_flags, ' ');
                 br_sb_append_str(out_flags, toks.items[++i]);
+            } else {
+                /* Unknown/unsupported flag (e.g. coverage, reporter-destination, env-file, shard, watch) -> fall back! */
+                br_sl_free(&pats); br_sl_free(&toks); return false;
             }
         } else {
             br_sl_push(&pats, t);
@@ -529,25 +684,35 @@ static bool parse_node_test_cmd(const char *cmd, const char *workdir,
     br_sl_free(&toks);
 
     if (!has_test_flag || pats.len == 0) { br_sl_free(&pats); return false; }
+    br_strlist raw_files; br_sl_init(&raw_files);
     for (size_t i = 0; i < pats.len; i++) {
-        if (!expand_test_pattern(workdir, pats.items[i], out_files)) {
+        if (!expand_test_pattern(workdir, pats.items[i], &raw_files)) {
+            br_sl_free(&raw_files);
             br_sl_free(&pats);
             return false;
         }
     }
     br_sl_free(&pats);
-    /* Only accelerate multi-file suites (>= 2 files); 1-file suites use normal step cache */
+
+    /* Sort & deduplicate expanded test files */
+    if (raw_files.len > 1) qsort(raw_files.items, raw_files.len, sizeof(char *), cmp_str_accel);
+    for (size_t i = 0; i < raw_files.len; i++) {
+        if (i > 0 && strcmp(raw_files.items[i], raw_files.items[i - 1]) == 0) continue;
+        br_sl_push(out_files, raw_files.items[i]);
+    }
+    br_sl_free(&raw_files);
     return out_files->len >= 2;
 }
 
 typedef struct {
-    char   *file;        /* workdir-relative test file, e.g. "test/runner.test.js" */
+    char   *file;
     char    key[65];
     bool    cached;
-    double  hist_ms;     /* historical duration for LPT ordering */
+    double  hist_ms;
     double  run_ms;
     bool    ok;
     bool    need_retry;
+    bool    emitted_side_effects;
     char   *log;
     char    err[256];
 } test_file_item;
@@ -567,7 +732,57 @@ static void test_cache_path(const char *cache_dir, const char key[65], char *out
     br_path_join(out, cap, dir, fn);
 }
 
-/* Check per-file test cache: verifies EVERY recorded file & dir dep still matches current workspace! */
+/* Bounded, O_NOFOLLOW read of dep_log (guards against symlink/FIFO/flood DoS by untrusted tests) */
+static char *read_dep_log_safe(const char *path, size_t *out_len) {
+    *out_len = 0;
+    const size_t MAX_LOG = 4 * 1024 * 1024;
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0 || (size_t)sz > MAX_LOG) { fclose(f); return NULL; }
+    fseek(f, 0, SEEK_SET);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    bool io_err = (ferror(f) != 0);
+    fclose(f);
+    if (io_err) { free(buf); return NULL; }
+    buf[n] = '\0';
+    *out_len = n;
+    return buf;
+#else
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (size_t)st.st_size > MAX_LOG) {
+        close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = (char *)malloc(sz + 1);
+    if (!buf) { close(fd); return NULL; }
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t n = read(fd, buf + got, sz - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf); close(fd); return NULL;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    buf[got] = '\0';
+    *out_len = got;
+    return buf;
+#endif
+}
+
+/* Check per-file test cache: verifies EVERY recorded file ('F'), dir ('D'), and negative ('M') dep! */
 static bool lookup_test_file_cache(const char *cache_dir, const char *workspace,
                                    const char key[65], double *out_hist_ms) {
     char path[4096];
@@ -592,14 +807,17 @@ static bool lookup_test_file_cache(const char *cache_dir, const char *workspace,
         const char *dt = br_json_str(d, "t", "");
         const char *dp = br_json_str(d, "p", "");
         const char *dh = br_json_str(d, "h", "");
-        if (!dp[0] || strlen(dh) != 64) { all_match = false; break; }
+        if (!dp[0]) { all_match = false; break; }
         char full[4096];
         if (!br_resolve_confined_path(workspace, dp, full, sizeof(full))) { all_match = false; break; }
         char cur_h[65];
         if (dt[0] == 'F') {
-            if (!br_sha256_file(full, cur_h) || strcmp(cur_h, dh) != 0) { all_match = false; break; }
+            if (strlen(dh) != 64 || !br_sha256_file(full, cur_h) || strcmp(cur_h, dh) != 0) { all_match = false; break; }
         } else if (dt[0] == 'D') {
-            if (!hash_dir_listing(full, cur_h) || strcmp(cur_h, dh) != 0) { all_match = false; break; }
+            if (strlen(dh) != 64 || !hash_dir_listing(full, cur_h) || strcmp(cur_h, dh) != 0) { all_match = false; break; }
+        } else if (dt[0] == 'M') {
+            /* Negative lookup: verify path STILL does not exist! */
+            if (br_file_exists(full) || br_dir_exists(full)) { all_match = false; break; }
         } else {
             all_match = false;
             break;
@@ -613,21 +831,21 @@ static void save_test_file_cache(const char *cache_dir, const char *workspace, c
                                  const char *test_file_rel, const char key[65], double ms,
                                  const char *dep_log_path) {
     size_t llen = 0;
-    char *raw = br_read_file(dep_log_path, &llen);
+    char *raw = read_dep_log_safe(dep_log_path, &llen);
     if (!raw) return;
 
     bool saw_ok = false, saw_untraced = false;
     br_strlist entries; br_sl_init(&entries);
 
-    /* Parse lines of BR_DEP_LOG */
     const char *p = raw;
     while (*p) {
         const char *eol = strchr(p, '\n');
         size_t n = eol ? (size_t)(eol - p) : strlen(p);
-        while (n > 0 && (p[n - 1] == '\r' || p[n - 1] == ' ')) n--;
+        if (n > 0 && p[n - 1] == '\r') n--;
         if (n == 4 && memcmp(p, "OK:1", 4) == 0) saw_ok = true;
         else if (n == 10 && memcmp(p, "UNTRACED:1", 10) == 0) saw_untraced = true;
         else if (n > 2 && (p[0] == 'F' || p[0] == 'D') && p[1] == ':') {
+            if (entries.len >= 16384) { saw_untraced = true; break; }
             br_sl_push_n(&entries, p, n);
         }
         if (!eol) break;
@@ -640,7 +858,6 @@ static void save_test_file_cache(const char *cache_dir, const char *workspace, c
         return;
     }
 
-    /* Always include the test file itself + package.json + package-lock.json */
     char ws_pfx[4096];
     snprintf(ws_pfx, sizeof(ws_pfx), "%s", workspace);
     size_t wlen = strlen(ws_pfx);
@@ -650,7 +867,12 @@ static void save_test_file_cache(const char *cache_dir, const char *workspace, c
     for (int a = 0; a < 3; a++) {
         char full[4096];
         if (!br_resolve_confined_path(workdir, always_files[a], full, sizeof(full)) || !br_file_exists(full)) continue;
-        if (strncmp(full, ws_pfx, wlen) == 0 && (full[wlen] == '/' || full[wlen] == '\\')) {
+#ifdef _WIN32
+        bool pfx_match = (br_strncasecmp(full, ws_pfx, wlen) == 0);
+#else
+        bool pfx_match = (strncmp(full, ws_pfx, wlen) == 0);
+#endif
+        if (pfx_match && (full[wlen] == '/' || full[wlen] == '\\')) {
             char line[4096];
             snprintf(line, sizeof(line), "F:%s", full + wlen + 1);
             for (char *q = line + 2; *q; q++) if (*q == '\\') *q = '/';
@@ -664,26 +886,51 @@ static void save_test_file_cache(const char *cache_dir, const char *workspace, c
     br_strbuf js; br_sb_init(&js);
     br_sb_append_fmt(&js, "{\"ok\":true,\"ms\":%.2f,\"deps\":[", ms);
     size_t written = 0;
+    bool abort_cache = false;
     for (size_t i = 0; i < entries.len; i++) {
         if (i > 0 && strcmp(entries.items[i], entries.items[i - 1]) == 0) continue;
         char dt = entries.items[i][0];
         const char *rel = entries.items[i] + 2;
         char full[4096], h[65];
-        if (!br_resolve_confined_path(workspace, rel, full, sizeof(full))) continue;
-        bool hashed = (dt == 'F') ? br_sha256_file(full, h) : hash_dir_listing(full, h);
-        if (!hashed) continue;
+        if (!br_resolve_confined_path(workspace, rel, full, sizeof(full))) {
+            abort_cache = true;
+            break;
+        }
+        char out_t = dt;
+        bool has_hash = false;
+        if (dt == 'F') {
+            if (br_sha256_file(full, h)) {
+                has_hash = true;
+            } else if (br_dir_exists(full)) {
+                if (hash_dir_listing(full, h)) { out_t = 'D'; has_hash = true; }
+            } else if (!br_file_exists(full)) {
+                /* Negative lookup (ENOENT) -> record 'M' so creating this file later invalidates cache! */
+                out_t = 'M';
+                snprintf(h, sizeof(h), "missing");
+                has_hash = true;
+            }
+        } else {
+            if (hash_dir_listing(full, h)) {
+                has_hash = true;
+            } else if (!br_file_exists(full) && !br_dir_exists(full)) {
+                out_t = 'M';
+                snprintf(h, sizeof(h), "missing");
+                has_hash = true;
+            }
+        }
+        if (!has_hash) continue;
         if (written > 0) br_sb_append_char(&js, ',');
-        br_sb_append_fmt(&js, "{\"t\":\"%c\",\"p\":", dt);
+        br_sb_append_fmt(&js, "{\"t\":\"%c\",\"p\":", out_t);
         br_sb_append_json_str(&js, rel, strlen(rel));
         br_sb_append_str(&js, ",\"h\":");
-        br_sb_append_json_str(&js, h, 64);
+        br_sb_append_json_str(&js, h, strlen(h));
         br_sb_append_char(&js, '}');
         written++;
     }
     br_sb_append_str(&js, "]}");
     br_sl_free(&entries);
 
-    if (written == 0) { br_sb_free(&js); return; }
+    if (abort_cache || written == 0) { br_sb_free(&js); return; }
 
     char tdir[4096], dst[4096], tmp[4096], rnd[9];
     br_path_join(tdir, sizeof(tdir), cache_dir, "test-files");
@@ -704,42 +951,42 @@ static void save_test_file_cache(const char *cache_dir, const char *workspace, c
 }
 
 static void run_one_test_file(const br_accel_req *req, const char *flags, const char *tracer_url,
-                              const char *tmp_base, bool isolate_tmp, test_file_item *it) {
-    char rnd[17], dep_log[4096], sub_tmp[4096] = {0};
+                              const char *tmp_base, bool is_parallel, double deadline_ms, test_file_item *it) {
+    char rnd[17], dep_log[4096] = {0};
     br_random_hex(rnd, 8);
-    snprintf(dep_log, sizeof(dep_log), "%s%sdeps-%s.log", tmp_base,
-#ifdef _WIN32
-        "\\",
-#else
-        "/",
-#endif
-        rnd);
-    br_write_file_private(dep_log, "", 0);
 
     br_kvmap tenv; br_kv_init(&tenv);
     br_kv_copy(&tenv, req->env);
-    br_kv_set(&tenv, "BR_DEP_LOG", dep_log);
-    br_kv_set(&tenv, "BR_WS_ROOT", req->workspace);
 
-    const char *prev_no = br_kv_get(&tenv, "NODE_OPTIONS");
-    if (!prev_no) prev_no = getenv("NODE_OPTIONS");
-    char node_opts[4096];
-    if (prev_no && *prev_no) snprintf(node_opts, sizeof(node_opts), "%s --import=%s", prev_no, tracer_url);
-    else snprintf(node_opts, sizeof(node_opts), "--import=%s", tracer_url);
-    br_kv_set(&tenv, "NODE_OPTIONS", node_opts);
-
-    if (isolate_tmp) {
-        snprintf(sub_tmp, sizeof(sub_tmp), "%s%stmp-%s", tmp_base,
+    if (req->use_cache && tracer_url && tracer_url[0]) {
+        snprintf(dep_log, sizeof(dep_log), "%s%sdeps-%s.log", tmp_base,
 #ifdef _WIN32
             "\\",
 #else
             "/",
 #endif
             rnd);
-        br_mkdir_private(sub_tmp);
-        br_kv_set(&tenv, "TMPDIR", sub_tmp);
-        br_kv_set(&tenv, "TEMP", sub_tmp);
-        br_kv_set(&tenv, "TMP", sub_tmp);
+        if (br_write_file_private(dep_log, "", 0)) {
+            br_kv_set(&tenv, "BR_DEP_LOG", dep_log);
+            br_kv_set(&tenv, "BR_WS_ROOT", req->workspace);
+#ifdef _WIN32
+            const char *prev_no = br_kv_get_ci(&tenv, "NODE_OPTIONS");
+#else
+            const char *prev_no = br_kv_get(&tenv, "NODE_OPTIONS");
+#endif
+            if (!prev_no) prev_no = getenv("NODE_OPTIONS");
+            br_strbuf no_sb; br_sb_init(&no_sb);
+            if (prev_no && *prev_no) {
+                br_sb_append_str(&no_sb, prev_no);
+                br_sb_append_char(&no_sb, ' ');
+            }
+            br_sb_append_str(&no_sb, "--import=");
+            br_sb_append_str(&no_sb, tracer_url);
+            br_kv_set(&tenv, "NODE_OPTIONS", no_sb.data ? no_sb.data : "");
+            br_sb_free(&no_sb);
+        } else {
+            dep_log[0] = '\0';
+        }
     }
 
     br_strbuf cmd; br_sb_init(&cmd);
@@ -748,7 +995,18 @@ static void run_one_test_file(const br_accel_req *req, const char *flags, const 
     br_sb_append_char(&cmd, ' ');
     br_sb_append_str(&cmd, it->file);
 
+    int64_t rem_to = 0;
+    if (deadline_ms > 0.0) {
+        double left = deadline_ms - br_now_ms();
+        rem_to = left > 100.0 ? (int64_t)left : 100;
+    }
+
+    br_kvmap loc_env, loc_out, loc_state;
+    br_kv_init(&loc_env); br_kv_init(&loc_out); br_kv_init(&loc_state);
+    br_strlist loc_path, loc_masks;
+    br_sl_init(&loc_path); br_sl_init(&loc_masks);
     br_strbuf tlog; br_sb_init(&tlog);
+
     br_exec_req ereq;
     memset(&ereq, 0, sizeof(ereq));
     ereq.command = cmd.data;
@@ -757,10 +1015,15 @@ static void run_one_test_file(const br_accel_req *req, const char *flags, const 
     ereq.env = &tenv;
     ereq.extra_path = req->extra_path;
     ereq.masks = req->masks;
-    ereq.timeout_ms = req->timeout_ms;
+    ereq.timeout_ms = rem_to;
     ereq.sandbox = req->sandbox;
-    ereq.stream_live = !isolate_tmp && req->stream_live;
+    ereq.stream_live = !is_parallel && req->stream_live;
     ereq.log_prefix = req->log_prefix;
+    ereq.out_env = &loc_env;
+    ereq.out_path = &loc_path;
+    ereq.out_outputs = &loc_out;
+    ereq.out_state = &loc_state;
+    ereq.out_masks = &loc_masks;
     ereq.out_log = &tlog;
 
     br_exec_res eres;
@@ -768,18 +1031,22 @@ static void run_one_test_file(const br_accel_req *req, const char *flags, const 
     bool ran = br_exec_run(&ereq, &eres, lerr, sizeof(lerr));
     it->run_ms = eres.elapsed_ms;
     it->ok = ran && eres.exit_code == 0;
+    if (loc_env.len > 0 || loc_path.len > 0 || loc_out.len > 0 || loc_masks.len > 0) {
+        it->emitted_side_effects = true;
+    }
     if (!it->ok) {
         if (lerr[0]) snprintf(it->err, sizeof(it->err), "%s", lerr);
         else snprintf(it->err, sizeof(it->err), "test file '%s' exited with code %d%s",
                       it->file, eres.exit_code, eres.timed_out ? " (timed out)" : "");
-    } else if (req->use_cache) {
+    } else if (req->use_cache && dep_log[0] && !it->emitted_side_effects) {
         save_test_file_cache(req->cache_dir, req->workspace, req->workdir, it->file, it->key, eres.elapsed_ms, dep_log);
     }
     free(it->log);
     it->log = br_sb_take(&tlog);
 
-    br_rm_rf(dep_log);
-    if (sub_tmp[0]) br_rm_rf(sub_tmp);
+    br_kv_free(&loc_env); br_kv_free(&loc_out); br_kv_free(&loc_state);
+    br_sl_free(&loc_path); br_sl_free(&loc_masks);
+    if (dep_log[0]) br_rm_rf(dep_log);
     br_sb_free(&cmd);
     br_kv_free(&tenv);
 }
@@ -789,6 +1056,7 @@ typedef struct {
     const char         *flags;
     const char         *tracer_url;
     const char         *tmp_base;
+    double              deadline_ms;
     test_file_item    **queue;
     size_t              queue_len;
     size_t              next_idx;
@@ -819,7 +1087,7 @@ static void *shard_worker(void *arg)
 #endif
         if (idx >= sp->queue_len) break;
         test_file_item *it = sp->queue[idx];
-        run_one_test_file(sp->req, sp->flags, sp->tracer_url, sp->tmp_base, true, it);
+        run_one_test_file(sp->req, sp->flags, sp->tracer_url, sp->tmp_base, true, sp->deadline_ms, it);
         if (!it->ok) it->need_retry = true;
     }
 #ifdef _WIN32
@@ -832,6 +1100,7 @@ static void *shard_worker(void *arg)
 int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap) {
     if (!req || !req->cmd || !req->workdir || !req->workspace) return 0;
     if (!req->use_cache && req->shard_tests <= 1) return 0;
+    if (err && err_cap > 0) err[0] = '\0';
 
     br_strbuf flags; br_sb_init(&flags);
     br_strlist files; br_sl_init(&files);
@@ -842,8 +1111,9 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
     }
 
     double t0 = br_now_ms();
+    double deadline_ms = (req->timeout_ms > 0) ? (t0 + (double)req->timeout_ms) : 0.0;
     char base_env_hash[65];
-    compute_accel_env_hash("node-test-v1", req->workdir, req->logical_wd,
+    compute_accel_env_hash("node-test-v2", req->workspace, req->workdir, req->logical_wd,
                            flags.data ? flags.data : "", req->env, req->extra_path, base_env_hash);
 
     test_file_item *items = (test_file_item *)calloc(files.len, sizeof(test_file_item));
@@ -872,11 +1142,9 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
 
     bool all_ok = true;
     if (missed_cnt > 0) {
-        /* Sort missed test files by historical duration descending (LPT) */
         if (missed_cnt > 1) qsort(missed, missed_cnt, sizeof(test_file_item *), cmp_tfi_lpt);
 
-        /* Write runtime dependency tracer once to a private temp dir */
-        char tmp_root[2048], tmp_base[4096], tracer_path[4096], tracer_url[4200], rnd[17];
+        char tmp_root[2048], tmp_base[4096], rnd[17];
         br_temp_dir(tmp_root, sizeof(tmp_root));
         br_random_hex(rnd, 8);
         snprintf(tmp_base, sizeof(tmp_base), "%s%sbr-tacc-%s", tmp_root,
@@ -886,48 +1154,71 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
             "/",
 #endif
             rnd);
-        br_mkdir_private(tmp_base);
-        br_path_join(tracer_path, sizeof(tracer_path), tmp_base, "br-dep-trace.mjs");
-        br_write_file_private(tracer_path, BR_DEP_TRACER_MJS, strlen(BR_DEP_TRACER_MJS));
+        if (!br_mkdir_private(tmp_base)) {
+            free(items); free(missed); br_sb_free(&flags); br_sl_free(&files);
+            return 0;
+        }
 
-        char norm_tr[4096];
-        snprintf(norm_tr, sizeof(norm_tr), "%s", tracer_path);
-        for (char *p = norm_tr; *p; p++) if (*p == '\\') *p = '/';
+        br_strbuf tracer_url; br_sb_init(&tracer_url);
+        if (req->use_cache) {
+            char tracer_path[4096];
+            br_path_join(tracer_path, sizeof(tracer_path), tmp_base, "br-dep-trace.mjs");
+            if (!br_write_file_private(tracer_path, BR_DEP_TRACER_MJS, strlen(BR_DEP_TRACER_MJS))) {
+                br_sb_free(&tracer_url);
+                br_rm_rf(tmp_base);
+                free(items); free(missed); br_sb_free(&flags); br_sl_free(&files);
+                return 0;
+            }
+            char norm_tr[4096];
+            snprintf(norm_tr, sizeof(norm_tr), "%s", tracer_path);
+            for (char *p = norm_tr; *p; p++) if (*p == '\\') *p = '/';
 #ifdef _WIN32
-        snprintf(tracer_url, sizeof(tracer_url), "file:///%s", norm_tr);
+            br_sb_append_str(&tracer_url, "file:///");
 #else
-        snprintf(tracer_url, sizeof(tracer_url), "file://%s", norm_tr);
+            br_sb_append_str(&tracer_url, "file://");
 #endif
+            append_percent_encoded_url_path(&tracer_url, norm_tr);
+        }
 
         int nshards = req->shard_tests;
         if (nshards > (int)missed_cnt) nshards = (int)missed_cnt;
         if (nshards > 8) nshards = 8;
 
+        const char *turl = tracer_url.data ? tracer_url.data : "";
         if (nshards > 1) {
             shard_pool sp;
             memset(&sp, 0, sizeof(sp));
             sp.req = req;
             sp.flags = flags.data ? flags.data : "";
-            sp.tracer_url = tracer_url;
+            sp.tracer_url = turl;
             sp.tmp_base = tmp_base;
+            sp.deadline_ms = deadline_ms;
             sp.queue = missed;
             sp.queue_len = missed_cnt;
 #ifdef _WIN32
             InitializeCriticalSection(&sp.mu);
             HANDLE *ths = (HANDLE *)calloc((size_t)nshards, sizeof(HANDLE));
-            for (int t = 0; t < nshards; t++) ths[t] = CreateThread(NULL, 0, shard_worker, &sp, 0, NULL);
-            for (int t = 0; t < nshards; t++) {
-                if (ths[t]) { WaitForSingleObject(ths[t], INFINITE); CloseHandle(ths[t]); }
+            int created = 0;
+            if (ths) {
+                for (int t = 0; t < nshards; t++) {
+                    HANDLE h = CreateThread(NULL, 0, shard_worker, &sp, 0, NULL);
+                    if (h) ths[created++] = h;
+                }
             }
+            if (created == 0) shard_worker(&sp);
+            for (int t = 0; t < created; t++) { WaitForSingleObject(ths[t], INFINITE); CloseHandle(ths[t]); }
             free(ths);
             DeleteCriticalSection(&sp.mu);
 #else
             pthread_mutex_init(&sp.mu, NULL);
             pthread_t *ths = (pthread_t *)calloc((size_t)nshards, sizeof(pthread_t));
             int created = 0;
-            for (int t = 0; t < nshards; t++) {
-                if (pthread_create(&ths[created], NULL, shard_worker, &sp) == 0) created++;
+            if (ths) {
+                for (int t = 0; t < nshards; t++) {
+                    if (pthread_create(&ths[created], NULL, shard_worker, &sp) == 0) created++;
+                }
             }
+            if (created == 0) shard_worker(&sp);
             for (int t = 0; t < created; t++) pthread_join(ths[t], NULL);
             free(ths);
             pthread_mutex_destroy(&sp.mu);
@@ -937,15 +1228,16 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
                 if (missed[i]->need_retry) {
                     missed[i]->need_retry = false;
                     missed[i]->err[0] = '\0';
-                    run_one_test_file(req, flags.data ? flags.data : "", tracer_url, tmp_base, false, missed[i]);
+                    run_one_test_file(req, flags.data ? flags.data : "", turl, tmp_base, false, deadline_ms, missed[i]);
                 }
             }
         } else {
             for (size_t i = 0; i < missed_cnt; i++) {
-                run_one_test_file(req, flags.data ? flags.data : "", tracer_url, tmp_base, false, missed[i]);
+                run_one_test_file(req, flags.data ? flags.data : "", turl, tmp_base, false, deadline_ms, missed[i]);
             }
         }
 
+        br_sb_free(&tracer_url);
         br_rm_rf(tmp_base);
     }
 

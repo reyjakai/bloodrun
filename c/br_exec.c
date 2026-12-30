@@ -274,7 +274,7 @@ static void build_merged_env(const br_kvmap *overlay, const br_strlist *extra_pa
             const char *eq = strchr(p, '=');
             if (eq && eq > p) {
                 char *k = br_strndup(p, (size_t)(eq - p));
-                br_kv_set_ci(merged, k, eq + 1);
+                if (br_strcasecmp(k, "NODE_TEST_CONTEXT") != 0) br_kv_set_ci(merged, k, eq + 1);
                 free(k);
             }
         }
@@ -286,7 +286,7 @@ static void build_merged_env(const br_kvmap *overlay, const br_strlist *extra_pa
             const char *eq = strchr(*e, '=');
             if (eq && eq > *e) {
                 char *k = br_strndup(*e, (size_t)(eq - *e));
-                br_kv_set(merged, k, eq + 1);
+                if (strcmp(k, "NODE_TEST_CONTEXT") != 0) br_kv_set(merged, k, eq + 1);
                 free(k);
             }
         }

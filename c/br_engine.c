@@ -1773,6 +1773,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
     bool job_ok = true;
 
     for (size_t si = 0; si < job->step_count; si++) {
+        err[0] = '\0';
         const br_step *st = &job->steps[si];
         step_report *sr = &jres->steps[si];
 
@@ -2191,7 +2192,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                     bool accel_ran = false;
                     bool accel_ok = false;
                     double accel_ms = 0.0;
-                    if (s->opts->smart_cache && (s->opts->use_cache || s->opts->shard_tests > 1) && !is_npm_ci) {
+                    if (((s->opts->smart_cache && s->opts->use_cache) || s->opts->shard_tests > 1) && !is_npm_ci) {
                         br_accel_req areq;
                         memset(&areq, 0, sizeof(areq));
                         areq.job_id = job->instance_id;
@@ -2205,7 +2206,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                         areq.extra_path = &extra_path;
                         areq.masks = &masks;
                         areq.timeout_ms = ereq.timeout_ms;
-                        areq.use_cache = s->opts->use_cache;
+                        areq.use_cache = (s->opts->use_cache && s->opts->smart_cache);
                         areq.shard_tests = s->opts->shard_tests;
                         areq.sandbox = s->opts->sandbox;
                         areq.stream_live = ereq.stream_live;
@@ -2217,7 +2218,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                         areq.out_summary = &summary;
                         areq.out_masks = &masks;
                         areq.out_log = &step_log;
-                        if (s->opts->use_cache && br_accel_tsc_try_run(&areq, &accel_ok, &accel_ms, err, sizeof(err)) == 1) {
+                        if (areq.use_cache && br_accel_tsc_try_run(&areq, &accel_ok, &accel_ms, err, sizeof(err)) == 1) {
                             accel_ran = true;
                         } else if (br_accel_node_test_try_run(&areq, &accel_ok, &accel_ms, err, sizeof(err)) == 1) {
                             accel_ran = true;
@@ -2496,8 +2497,10 @@ static void parse_opts_from_json(const uint8_t *args_json, size_t args_len, br_r
     opts->event         = br_json_str(doc, "event", "push");
     opts->job_filter    = br_json_str(doc, "job", NULL);
     opts->cache_dir     = br_json_str(doc, "cache_dir", NULL);
-    opts->workers       = (int)br_json_num(doc, "workers", 0);
-    opts->shard_tests   = (int)br_json_num(doc, "shard_tests", 0);
+    double wn = br_json_num(doc, "workers", 0);
+    opts->workers       = (isfinite(wn) && wn > 0.0) ? (wn > 1024.0 ? 1024 : (int)wn) : 0;
+    double sn = br_json_num(doc, "shard_tests", 0);
+    opts->shard_tests   = (isfinite(sn) && sn > 0.0) ? (sn > 1024.0 ? 1024 : (int)sn) : 0;
     opts->use_cache     = br_json_bool(doc, "cache", false);
     opts->smart_cache   = br_json_bool(doc, "smart_cache", true);
     opts->sandbox       = br_json_bool(doc, "sandbox", false);
