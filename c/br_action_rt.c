@@ -408,23 +408,18 @@ static bool run_node_action(const char *action_dir, const char *script_rel,
         }
     }
 
-    br_strbuf cmd; br_sb_init(&cmd);
-    br_sb_append_str(&cmd, "node ");
-    if (!sb_append_shell_arg(&cmd, script_abs)) {
-        snprintf(err, err_cap, "unsafe node action script path");
-        br_kv_free(&env);
-        br_sb_free(&cmd);
-        return false;
+    for (const unsigned char *p = (const unsigned char *)script_abs; *p; p++) {
+        if (*p == '\r' || *p == '\n' || *p == '"') {
+            snprintf(err, err_cap, "unsafe node action script path");
+            br_kv_free(&env);
+            return false;
+        }
     }
 
     br_exec_req ereq;
     memset(&ereq, 0, sizeof(ereq));
-    ereq.command = cmd.data;
-#ifdef _WIN32
-    ereq.shell = "cmd";
-#else
-    ereq.shell = "sh";
-#endif
+    ereq.command = script_abs;
+    ereq.shell = "node-direct";
     ereq.workdir = req->workspace;
     ereq.env = &env;
     ereq.extra_path = req->extra_path;
@@ -445,7 +440,6 @@ static bool run_node_action(const char *action_dir, const char *script_rel,
     bool ok = br_exec_run(&ereq, &eres, err, err_cap) && eres.exit_code == 0;
     if (!ok && !err[0]) snprintf(err, err_cap, "node action '%s' exited with code %d", req->uses, eres.exit_code);
     br_kv_free(&env);
-    br_sb_free(&cmd);
     return ok;
 }
 

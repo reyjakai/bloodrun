@@ -407,60 +407,67 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
 #endif
     }
 
-    /* Write script file to avoid quoting hell on multiline commands */
-    char script_path[4096];
-    const char *ext = ".sh";
-    if (br_strcasecmp(shell, "pwsh") == 0 || br_strcasecmp(shell, "powershell") == 0) ext = ".ps1";
-    else if (br_strcasecmp(shell, "cmd") == 0) ext = ".cmd";
-    else if (br_strcasecmp(shell, "python") == 0) ext = ".py";
-    char sname[32];
-    snprintf(sname, sizeof(sname), "run%s", ext);
-    br_path_join(script_path, sizeof(script_path), step_dir, sname);
+    bool direct_node = (br_strcasecmp(shell, "node-direct") == 0);
 
-    br_strbuf script_body; br_sb_init(&script_body);
-    if (br_strcasecmp(shell, "bash") == 0) {
-        br_sb_append_str(&script_body, "set -eo pipefail\n");
-    } else if (br_strcasecmp(shell, "sh") == 0) {
-        br_sb_append_str(&script_body, "set -e\n");
-    } else if (br_strcasecmp(shell, "pwsh") == 0 || br_strcasecmp(shell, "powershell") == 0) {
-        br_sb_append_str(&script_body, "$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n");
-    } else if (br_strcasecmp(shell, "cmd") == 0) {
-        br_sb_append_str(&script_body, "@echo off\r\n");
-    }
-    br_sb_append_str(&script_body, req->command ? req->command : "");
-    br_sb_append_char(&script_body, '\n');
+    /* Write script file to avoid quoting hell on multiline commands */
+    char script_path[4096] = {0};
+    char *ps_encoded = NULL;
+    if (!direct_node) {
+        const char *ext = ".sh";
+        if (br_strcasecmp(shell, "pwsh") == 0 || br_strcasecmp(shell, "powershell") == 0) ext = ".ps1";
+        else if (br_strcasecmp(shell, "cmd") == 0) ext = ".cmd";
+        else if (br_strcasecmp(shell, "python") == 0) ext = ".py";
+        char sname[32];
+        snprintf(sname, sizeof(sname), "run%s", ext);
+        br_path_join(script_path, sizeof(script_path), step_dir, sname);
+
+        br_strbuf script_body; br_sb_init(&script_body);
+        if (br_strcasecmp(shell, "bash") == 0) {
+            br_sb_append_str(&script_body, "set -eo pipefail\n");
+        } else if (br_strcasecmp(shell, "sh") == 0) {
+            br_sb_append_str(&script_body, "set -e\n");
+        } else if (br_strcasecmp(shell, "pwsh") == 0 || br_strcasecmp(shell, "powershell") == 0) {
+            br_sb_append_str(&script_body, "$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n");
+        } else if (br_strcasecmp(shell, "cmd") == 0) {
+            br_sb_append_str(&script_body, "@echo off\r\n");
+        }
+        br_sb_append_str(&script_body, req->command ? req->command : "");
+        br_sb_append_char(&script_body, '\n');
 
 #ifdef _WIN32
-    char *ps_encoded = NULL;
-    if ((br_strcasecmp(shell, "pwsh") == 0 || br_strcasecmp(shell, "powershell") == 0) && script_body.len < 5000) {
-        int wchars = MultiByteToWideChar(CP_UTF8, 0, script_body.data, (int)script_body.len, NULL, 0);
-        if (wchars > 0) {
-            wchar_t *wbuf = (wchar_t *)malloc((size_t)wchars * sizeof(wchar_t));
-            if (wbuf) {
-                MultiByteToWideChar(CP_UTF8, 0, script_body.data, (int)script_body.len, wbuf, wchars);
-                size_t b64_cap = ((size_t)wchars * 2 * 4) / 3 + 16;
-                ps_encoded = (char *)malloc(b64_cap);
-                if (ps_encoded) {
-                    br_base64_encode((const uint8_t *)wbuf, (size_t)wchars * 2, ps_encoded, b64_cap);
+        if ((br_strcasecmp(shell, "pwsh") == 0 || br_strcasecmp(shell, "powershell") == 0) && script_body.len < 5000) {
+            int wchars = MultiByteToWideChar(CP_UTF8, 0, script_body.data, (int)script_body.len, NULL, 0);
+            if (wchars > 0) {
+                wchar_t *wbuf = (wchar_t *)malloc((size_t)wchars * sizeof(wchar_t));
+                if (wbuf) {
+                    MultiByteToWideChar(CP_UTF8, 0, script_body.data, (int)script_body.len, wbuf, wchars);
+                    size_t b64_cap = ((size_t)wchars * 2 * 4) / 3 + 16;
+                    ps_encoded = (char *)malloc(b64_cap);
+                    if (ps_encoded) {
+                        br_base64_encode((const uint8_t *)wbuf, (size_t)wchars * 2, ps_encoded, b64_cap);
+                    }
+                    free(wbuf);
                 }
-                free(wbuf);
             }
         }
-    }
-    if (!ps_encoded) {
-        br_write_file_private(script_path, script_body.data, script_body.len);
-    }
+        if (!ps_encoded) {
+            br_write_file_private(script_path, script_body.data, script_body.len);
+        }
 #else
-    br_write_file_private(script_path, script_body.data, script_body.len);
+        (void)ps_encoded;
+        br_write_file_private(script_path, script_body.data, script_body.len);
 #endif
-    br_sb_free(&script_body);
+        br_sb_free(&script_body);
+    }
 
     log_processor lp;
     lp_init(&lp, req, res);
 
 #ifdef _WIN32
     br_strbuf cmdbuf; br_sb_init(&cmdbuf);
-    if (br_strcasecmp(shell, "bash") == 0 || br_strcasecmp(shell, "sh") == 0) {
+    if (direct_node) {
+        br_sb_append_fmt(&cmdbuf, "node \"%s\"", req->command ? req->command : "");
+    } else if (br_strcasecmp(shell, "bash") == 0 || br_strcasecmp(shell, "sh") == 0) {
         char bash_exe[2048];
         if (find_bash_win(bash_exe, sizeof(bash_exe))) {
             br_sb_append_fmt(&cmdbuf, "\"%s\" --noprofile --norc \"%s\"", bash_exe, script_path);
@@ -646,7 +653,10 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
         }
         /* Apply envp via environ for execvp */
         environ = envp;
-        if (br_strcasecmp(shell, "bash") == 0) {
+        if (direct_node) {
+            char *argv[] = { "node", (char *)(req->command ? req->command : ""), NULL };
+            execvp("node", argv);
+        } else if (br_strcasecmp(shell, "bash") == 0) {
             char *argv[] = { "bash", "--noprofile", "--norc", script_path, NULL };
             execvp("bash", argv);
         } else if (br_strcasecmp(shell, "sh") == 0) {
