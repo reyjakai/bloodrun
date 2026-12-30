@@ -1354,7 +1354,7 @@ jobs:
         working-directory: pkg
     steps:
       - shell: bash
-        run: mkdir -p node_modules/.bin && cp ../stub-tsc node_modules/.bin/tsc
+        run: mkdir -p node_modules/.bin && cp "$GITHUB_WORKSPACE/stub-tsc" node_modules/.bin/tsc
       - shell: bash
         working-directory: driver
         run: ./fake-blood build -o ./outbin
