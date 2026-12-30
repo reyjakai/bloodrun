@@ -608,9 +608,21 @@ pub fn action_try_native(
         }
         let req_major = parse_node_major_req(ver)
         let allow_dl = (kv_get_ci(with_map, "__no_download") ?? "") != "true"
-        if matched_dir.is_empty() && req_major >= 16 && allow_dl {
-            if provision_node_toolchain(req_major, cache_dir, locks) is .Some(prov_dir) {
-                matched_dir = prov_dir
+        let predicted_only: bool = false
+        if matched_dir.is_empty() && req_major >= 16 {
+            let tc_dest = std.path.join(std.path.join(cache_dir, "toolchains"), "node-v${req_major}")
+            let tc_ready = std.path.join(tc_dest, ".bloodrun-tc-ready")
+            let tc_bin = std.path.join(tc_dest, "bin")
+            if file_exists(tc_ready) && file_exists(std.path.join(tc_bin, "node")) {
+                matched_dir = tc_bin
+            } else if allow_dl {
+                if provision_node_toolchain(req_major, cache_dir, locks) is .Some(prov_dir) {
+                    matched_dir = prov_dir
+                }
+            } else if std.os.target() is .Linux {
+                // Dry peek-ahead: predict the exact portable toolchain path without network I/O
+                matched_dir = tc_bin
+                predicted_only = true
             }
         }
         let chosen = if !matched_dir.is_empty() { matched_dir } else { first_dir }
@@ -621,7 +633,7 @@ pub fn action_try_native(
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
-        if !matched_dir.is_empty() || ver.is_empty() {
+        if !predicted_only && (!matched_dir.is_empty() || ver.is_empty()) {
             std.sync.Shared.with_mutex(locks) { mut st =>
                 st.tool_memo.insert(mkey.clone(), chosen.clone())
             }

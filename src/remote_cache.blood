@@ -118,6 +118,51 @@ priv fn remote_fetch_blob_verified(
     true
 }
 
+priv fn remote_pushed_marker_path(cache_dir: str, base_url: str, key: str) -> str {
+    let uhex = str_own(sha256_hex_str(base_url)[0u64..12u64])
+    std.path.join(std.path.join(std.path.join(cache_dir, "remote-pushed"), uhex), key)
+}
+
+pub fn remote_push_marker(
+    cache_dir: str,
+    sig_in: str,
+    remote_url: str,
+    remote_token: str,
+) needs { std.sys.Fs, BrCore } {
+    let sig = std.text.ascii_lower_str(sig_in)
+    if remote_url.is_empty() || !is_valid_lower_sha256(sig) { return }
+    let base = normalize_remote_url(remote_url)
+    let mpath = remote_pushed_marker_path(cache_dir, base, sig)
+    if file_exists(mpath) { return }
+    let auth = make_bearer_auth(remote_token)
+    let body = "{\"exit_code\":0,\"env_delta\":{},\"path_delta\":[],\"outputs\":{},\"artifacts\":[],\"log\":\"\"}"
+    let resp = ffi_http_req("${base}/v1/steps/${sig}", "PUT", auth, body, 5000)
+    if resp.ok && (resp.status == 200 || resp.status == 201) {
+        let uhex = str_own(sha256_hex_str(base)[0u64..12u64])
+        let _ = try std.sys.Fs.make_dir_all(std.path.join(std.path.join(cache_dir, "remote-pushed"), uhex))
+        let _ = ffi_write_file_private(mpath, "1")
+    }
+}
+
+pub fn remote_check_marker(
+    cache_dir: str,
+    sig_in: str,
+    remote_url: str,
+    remote_token: str,
+) -> bool needs { std.sys.Fs, BrCore } {
+    let sig = std.text.ascii_lower_str(sig_in)
+    if remote_url.is_empty() || !is_valid_lower_sha256(sig) { return false }
+    let base = normalize_remote_url(remote_url)
+    let auth = make_bearer_auth(remote_token)
+    let resp = ffi_http_req("${base}/v1/steps/${sig}", "GET", auth, "", 5000)
+    if !resp.ok || resp.status != 200 || resp.body.is_empty() { return false }
+    if validate_remote_step_json(resp.body).is_none() { return false }
+    let ok_dir = std.path.join(cache_dir, "compose-ok")
+    let _ = try std.sys.Fs.make_dir_all(ok_dir)
+    let _ = ffi_write_file_private(std.path.join(ok_dir, "${sig}.ok"), "1")
+    true
+}
+
 pub fn cache_lookup_with_remote(
     cache_dir: str,
     key_in: str,
@@ -126,7 +171,18 @@ pub fn cache_lookup_with_remote(
 ) -> CacheEntry needs { std.sys.Fs, BrCore } {
     let key = std.text.ascii_lower_str(key_in)
     let local = cache_lookup(cache_dir, key)
-    if local.hit || remote_url.is_empty() || !is_valid_lower_sha256(key) {
+    if local.hit {
+        // Backfill warm local hits into remote CAS once (1 local stat on repeat runs)
+        if !remote_url.is_empty() && is_valid_lower_sha256(key) && local.exit_code == 0 {
+            let base = normalize_remote_url(remote_url)
+            let mpath = remote_pushed_marker_path(cache_dir, base, key)
+            if !file_exists(mpath) {
+                remote_cache_push_step(cache_dir, key, local.artifacts.view_of(), [], remote_url, remote_token)
+            }
+        }
+        return local
+    }
+    if remote_url.is_empty() || !is_valid_lower_sha256(key) {
         return local
     }
     let base = normalize_remote_url(remote_url)
@@ -156,6 +212,9 @@ pub fn cache_lookup_with_remote(
             let _ = ffi_rm_rf(tmp)
         }
     }
+    let uhex = str_own(sha256_hex_str(base)[0u64..12u64])
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(std.path.join(cache_dir, "remote-pushed"), uhex))
+    let _ = ffi_write_file_private(remote_pushed_marker_path(cache_dir, base, key), "1")
     cache_lookup(cache_dir, key)
 }
 
@@ -217,7 +276,12 @@ pub fn remote_cache_push_step(
     let sj_opt: Option<str> = try std.sys.Fs.read_text(spath)
     if sj_opt is .Some(step_json) {
         if step_json.len() <= 8388608u64 {
-            let _ = ffi_http_req("${base}/v1/steps/${key}", "PUT", auth, step_json, 5000)
+            let sr = ffi_http_req("${base}/v1/steps/${key}", "PUT", auth, step_json, 5000)
+            if sr.ok && (sr.status == 200 || sr.status == 201) {
+                let uhex = str_own(sha256_hex_str(base)[0u64..12u64])
+                let _ = try std.sys.Fs.make_dir_all(std.path.join(std.path.join(cache_dir, "remote-pushed"), uhex))
+                let _ = ffi_write_file_private(remote_pushed_marker_path(cache_dir, base, key), "1")
+            }
         }
     }
 }

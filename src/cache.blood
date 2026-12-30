@@ -81,6 +81,14 @@ priv fn sha_update_cstr(mut h: std.crypto.Sha256, s: str) {
     h.update(nul)
 }
 
+pub fn normalize_toolchain_path_for_key(p: str) -> str {
+    let n = normalize_slashes(p)
+    if (try n.find("/toolchains/")) is .Ok(ti) {
+        return "$$BLOODRUN_CACHE${n[ti..n.len()]}"
+    }
+    p.clone()
+}
+
 pub fn cache_compute_key(
     platform_tag: str,
     job_id: str,
@@ -108,7 +116,7 @@ pub fn cache_compute_key(
     while pi < extra_path.len() {
         let pb = std.bytes.of_str("P:")
         h.update(pb.view_of())
-        sha_update_cstr(mut h, extra_path[pi])
+        sha_update_cstr(mut h, normalize_toolchain_path_for_key(extra_path[pi]))
         pi += 1u64
     }
 

@@ -726,7 +726,7 @@ priv fn compute_compose_ok_sig(
         "compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml",
         "compose.override.yml", "docker-compose.override.yml", ".env",
     ]
-    compute_blood_accel_key("compose-ok-v1", plat, repo_root, "", logical_wd, "${shell}::${cmd_str}", repo_root, base_dir, step_env, extra_path, cfgs.view_of())
+    compute_blood_accel_key("compose-ok-v1", plat, "", "", logical_wd, "${shell}::${cmd_str}", repo_root, base_dir, step_env, extra_path, cfgs.view_of())
 }
 
 priv fn compose_ok_path(cache_dir: str, sig: str) -> str {
@@ -896,7 +896,8 @@ priv fn peek_downstream_all_cached(
                 cw
             } else { repo_root.clone() }
             if npm_ci_compute_key(dcmd_str, check_wd, d_step_env, sim_path.view_of(), host_node_env) is .Some(nk) {
-                if !npm_ci_has_slot(cache_dir, nk.key) { return false }
+                let has_local_npm = npm_ci_has_slot(cache_dir, nk.key)
+                if !has_local_npm && (opts.remote_cache.is_empty() || k + 1u64 >= job.steps.len()) { return false }
                 let full_rel = if d_logical_wd != "." {
                     if nk.pkg_rel == "." { d_logical_wd.clone() } else { "${d_logical_wd}/${nk.pkg_rel}" }
                 } else { nk.pkg_rel.clone() }
@@ -916,7 +917,7 @@ priv fn peek_downstream_all_cached(
                     kv_set(mut sim_ectx.steps, "${dst.id}.outcome", "success")
                     kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "success")
                 }
-                verified_run_hits += 1u64
+                if has_local_npm { verified_run_hits += 1u64 }
             } else {
                 let d_sdec = if opts.smart_cache && repo_idx.valid {
                     infer_step_scope(repo_idx, dcmd_str, d_logical_wd, d_step_env, sim_scopes.view_of())
@@ -1154,7 +1155,9 @@ priv fn execute_single_job(
     if !opts.dry_run && !job.services.is_empty() {
         svc_sig = compute_services_sig(plat, job, ectx)
         kv_set(mut ectx.env, "__BLOODRUN_SERVICES_SIG", svc_sig)
-        let can_skip_svcs = opts.use_cache && file_exists(compose_ok_path(cache_dir, svc_sig)) &&
+        let svc_ok_cached = file_exists(compose_ok_path(cache_dir, svc_sig)) ||
+            remote_check_marker(cache_dir, svc_sig, opts.remote_cache, opts.remote_token)
+        let can_skip_svcs = opts.use_cache && svc_ok_cached &&
             peek_downstream_all_cached(
                 wf, job, 0u64, opts, repo_root, workspace, cache_dir, artifact_dir,
                 repo_idx, plat, host_path, host_node_env, event_name, ectx,
@@ -1162,6 +1165,9 @@ priv fn execute_single_job(
             )
         if can_skip_svcs {
             deferred_services = true
+            if !opts.remote_cache.is_empty() {
+                remote_push_marker(cache_dir, svc_sig, opts.remote_cache, opts.remote_token)
+            }
         } else {
             if start_job_services(job, ectx, mut started_services) is .Err(se) {
                 stop_job_services(started_services.view_of())
@@ -1267,6 +1273,15 @@ priv fn execute_single_job(
                 job_err = "deferred setup/service replay failed"
             } else {
             let eff_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+            if opts.native_actions && opts.use_cache && !opts.remote_cache.is_empty() && uses_matches(st.uses, "actions/setup-node") && si + 1u64 < job.steps.len() {
+                if peek_downstream_all_cached(
+                    wf, job, si, opts, repo_root, workspace, cache_dir, artifact_dir,
+                    repo_idx, plat, host_path, host_node_env, event_name, ectx,
+                    extra_path.view_of(), job_scopes.view_of(), locks,
+                ) {
+                    kv_set(mut with_res, "__no_download", "true")
+                }
+            }
             let nr = action_try_native(st.uses, with_res, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, host_path, locks)
             if nr.handled {
                 step_native = true
@@ -1432,13 +1447,18 @@ priv fn execute_single_job(
                     compute_compose_ok_sig(plat, repo_root, logical_wd, cmd_str, shell, step_env, extra_path.view_of())
                 } else { "" }
                 let dc_peek_skipped: bool = false
-                if is_dc_up && opts.use_cache && !dc_ok_sig.is_empty() && file_exists(compose_ok_path(cache_dir, dc_ok_sig)) &&
+                if is_dc_up && opts.use_cache && !dc_ok_sig.is_empty() &&
                    !st.continue_on_error && st.id.is_empty() && si + 1u64 < job.steps.len() {
-                    if peek_downstream_all_cached(
+                    let dc_ok_hit = file_exists(compose_ok_path(cache_dir, dc_ok_sig)) ||
+                        remote_check_marker(cache_dir, dc_ok_sig, opts.remote_cache, opts.remote_token)
+                    if dc_ok_hit && peek_downstream_all_cached(
                         wf, job, si + 1u64, opts, repo_root, workspace, cache_dir, artifact_dir,
                         repo_idx, plat, host_path, host_node_env, event_name, ectx,
                         extra_path.view_of(), job_scopes.view_of(), locks,
                     ) {
+                        if !opts.remote_cache.is_empty() {
+                            remote_push_marker(cache_dir, dc_ok_sig, opts.remote_cache, opts.remote_token)
+                        }
                         let ep_snap: Vec<str> = []
                         let epi_dc: u64 = 0u64
                         while epi_dc < extra_path.len() { ep_snap.push(extra_path[epi_dc].clone()); epi_dc += 1u64 }
@@ -1521,6 +1541,28 @@ priv fn execute_single_job(
                                 step_ok = true
                                 npm_hit_handled = true
                             }
+                        }
+                    } else if is_npm_ci && opts.use_cache && !opts.remote_cache.is_empty() &&
+                              !st.continue_on_error && st.id.is_empty() && si + 1u64 < job.steps.len() {
+                        // Brand-new machine with empty local cache: if every downstream step is already in Remote CAS, defer `npm ci`!
+                        if peek_downstream_all_cached(
+                            wf, job, si + 1u64, opts, repo_root, workspace, cache_dir, artifact_dir,
+                            repo_idx, plat, host_path, host_node_env, event_name, ectx,
+                            extra_path.view_of(), job_scopes.view_of(), locks,
+                        ) {
+                            let ep_snap_n: Vec<str> = []
+                            let epi_n: u64 = 0u64
+                            while epi_n < extra_path.len() { ep_snap_n.push(extra_path[epi_n].clone()); epi_n += 1u64 }
+                            let tmin_n = if st.timeout_minutes > 0 { st.timeout_minutes } else { job.timeout_minutes }
+                            let tms_n: i64 = if tmin_n > 0 { (if tmin_n > 35000 { 35000 } else { tmin_n }) * 60000 } else { 0 }
+                            deferred_dc_up.push(DeferredDcUp {
+                                cmd: cmd_str.clone(), shell: shell.clone(), wd_rel: logical_wd.clone(),
+                                env: kv_clone(step_env), extra_path: ep_snap_n, timeout_ms: tms_n,
+                            })
+                            step_cached = true
+                            step_ms = now_ms_f64() - st0
+                            step_ok = true
+                            npm_hit_handled = true
                         }
                     }
 
@@ -1845,6 +1887,9 @@ priv fn execute_single_job(
                                         let ok_dir = std.path.join(cache_dir, "compose-ok")
                                         let _ = try std.sys.Fs.make_dir_all(ok_dir)
                                         let _ = ffi_write_file_private(compose_ok_path(cache_dir, dc_ok_sig), "1")
+                                        if !opts.remote_cache.is_empty() {
+                                            remote_push_marker(cache_dir, dc_ok_sig, opts.remote_cache, opts.remote_token)
+                                        }
                                     }
                                     step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: if step_ok { "success" } else { "failure" }, ms: step_ms, cached: false, native_action: false })
 
@@ -1947,9 +1992,10 @@ priv fn execute_single_job(
                                                 let pr_out_path: Vec<str> = []
                                                 let pr_out_masks: Vec<str> = []
 
+                                                let es_nw: u64 = if wf.jobs.len() <= 1u64 { 1u64 } else { nworkers }
                                                 scope {
                                                     let es_task = fork {
-                                                        let ar_es = accel_try_eslint(plat, repo_root, job.instance_id, e_cmd, e_sh, workspace, e_wd, e_lwd, cache_dir, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, false, log_pfx)
+                                                        let ar_es = accel_try_eslint(plat, repo_root, job.instance_id, e_cmd, e_sh, workspace, e_wd, e_lwd, cache_dir, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, false, log_pfx, es_nw)
                                                         if ar_es.handled { ar_es } else {
                                                             let fx = ffi_exec_run(e_cmd, e_sh, e_wd, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, false, log_pfx)
                                                             AccelOutput { handled: true, ok: fx.ran && fx.exit_code == 0, ms: fx.elapsed_ms, err: if fx.ran && fx.exit_code == 0 { "" } else { fx.err }, out_env: fx.out_env, out_path: fx.out_path, out_outputs: fx.out_outputs, out_state: fx.out_state, out_masks: fx.out_masks, out_summary: fx.out_summary, out_log: fx.out_log }
@@ -2069,7 +2115,8 @@ priv fn execute_single_job(
                                         ffi_accel_tsc(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, true, opts.shard_tests, opts.no_subshard, opts.sandbox, stream_live, log_pfx)
                                     } else { empty_acc }
                                     if !ar.handled && opts.use_cache && opts.smart_cache {
-                                        ar = accel_try_eslint(plat, repo_root, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
+                                        let es_nw2: u64 = if wf.jobs.len() <= 1u64 { 1u64 } else { nworkers }
+                                        ar = accel_try_eslint(plat, repo_root, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx, es_nw2)
                                     }
                                     if !ar.handled && opts.use_cache && opts.smart_cache {
                                         ar = accel_try_prettier(plat, repo_root, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
@@ -2128,6 +2175,9 @@ priv fn execute_single_job(
                                         let ok_dir = std.path.join(cache_dir, "compose-ok")
                                         let _ = try std.sys.Fs.make_dir_all(ok_dir)
                                         let _ = ffi_write_file_private(compose_ok_path(cache_dir, dc_ok_sig), "1")
+                                        if !opts.remote_cache.is_empty() {
+                                            remote_push_marker(cache_dir, dc_ok_sig, opts.remote_cache, opts.remote_token)
+                                        }
                                     }
                                     if !scope_dec.use_full {
                                         let isc: u64 = 0u64
@@ -2200,6 +2250,9 @@ priv fn execute_single_job(
             let ok_dir = std.path.join(cache_dir, "compose-ok")
             let _ = try std.sys.Fs.make_dir_all(ok_dir)
             let _ = ffi_write_file_private(compose_ok_path(cache_dir, svc_sig), "1")
+            if !opts.remote_cache.is_empty() {
+                remote_push_marker(cache_dir, svc_sig, opts.remote_cache, opts.remote_token)
+            }
         }
         stop_job_services(started_services.view_of())
     }
