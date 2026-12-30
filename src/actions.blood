@@ -87,13 +87,29 @@ priv fn now_ms_f64() -> f64 {
     std.perf.now_ns().to_f64() / 1000000.0
 }
 
-priv fn atomic_save_cache_slot(target: str, slot_dir: str) -> bool needs { std.sys.Fs, BrCore } {
+priv fn is_node_modules_cache_path(p: str) -> bool {
+    let s = normalize_slashes(p.trim())
+    while s.len() > 1u64 && s.ends_with("/") { s = str_own(s[0u64..s.len() - 1u64]) }
+    s == "node_modules" || s.ends_with("/node_modules")
+}
+
+priv fn atomic_save_cache_slot_ex(target: str, slot_dir: str, make_ro_hl: bool) -> bool needs { std.sys.Fs, BrCore } {
     let rnd = ffi_random_hex(4)
     let stage = "${slot_dir}.${rnd}.tmp"
     let _ = ffi_rm_rf(stage)
     let ok: bool = false
     if dir_exists(target) {
+        // Always copy (never hardlink) from live workspace on save so chmod_tree_ro NEVER mutates workspace inodes!
         ok = ffi_copy_tree_fast(target, stage, false, false)
+        if ok && make_ro_hl && !is_windows_target() {
+            if ffi_chmod_tree_ro(stage) {
+                let marker = std.path.join(stage, ".bloodrun-cache-ro")
+                let one: Vec<u8> = [49u8]
+                let _ = try std.sys.Fs.write(marker, one)
+            } else {
+                ok = false
+            }
+        }
     } else if file_exists(target) {
         if (try std.sys.Fs.make_dir_all(stage)) is .Ok(_) {
             let dstf = std.path.join(stage, "__file__")
@@ -109,6 +125,10 @@ priv fn atomic_save_cache_slot(target: str, slot_dir: str) -> bool needs { std.s
     let _ = ffi_rm_rf(old_dir)
     if !moved { let _ = ffi_rm_rf(stage) }
     moved
+}
+
+priv fn atomic_save_cache_slot(target: str, slot_dir: str) -> bool needs { std.sys.Fs, BrCore } {
+    atomic_save_cache_slot_ex(target, slot_dir, false)
 }
 
 priv fn find_exe_on_path(exe_name: str, host_path: str) -> Option<str> needs { std.sys.Fs } {
@@ -248,6 +268,8 @@ pub fn action_try_native(
         let store_root = std.path.join(cache_dir, "action-cache")
         let _ = try std.sys.Fs.make_dir_all(store_root)
         let slot_dir = std.path.join(store_root, key_hash)
+        let is_isolated_ws = !repo_root.is_empty() && workspace != repo_root
+        let ro_nm = is_isolated_ws && is_node_modules_cache_path(first_line)
 
         if save_only {
             // Per-key singleflight first-writer-wins: never holds global mutex across multi-GB disk I/O!
@@ -269,7 +291,7 @@ pub fn action_try_native(
             let ok_save: bool = if already {
                 true
             } else {
-                let res = atomic_save_cache_slot(target, slot_dir)
+                let res = atomic_save_cache_slot_ex(target, slot_dir, ro_nm)
                 std.sync.Shared.with_mutex(locks) { mut st =>
                     st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), key_hash)
                 }
@@ -293,13 +315,21 @@ pub fn action_try_native(
 
         if dir_exists(slot_dir) {
             let single_file = std.path.join(slot_dir, "__file__")
+            let is_ro_slot = file_exists(std.path.join(slot_dir, ".bloodrun-cache-ro"))
             let rest_ok: bool = if file_exists(single_file) {
                 if (try std.path.parent(target)) is .Ok(par) {
                     if !par.is_empty() { let _ = try std.sys.Fs.make_dir_all(par) }
                 }
                 ffi_copy_file_fast(single_file, target, false)
+            } else if is_ro_slot && is_isolated_ws && !is_windows_target() {
+                let _ = ffi_rm_rf(target)
+                let ok_hl = ffi_copy_tree_fast(slot_dir, target, true, false)
+                if ok_hl { let _ = ffi_rm_rf(std.path.join(target, ".bloodrun-cache-ro")) }
+                ok_hl
             } else {
-                ffi_copy_tree_fast(slot_dir, target, false, false)
+                let ok_cp = ffi_copy_tree_fast(slot_dir, target, false, false)
+                if ok_cp && is_ro_slot { let _ = ffi_rm_rf(std.path.join(target, ".bloodrun-cache-ro")) }
+                ok_cp
             }
             if !rest_ok {
                 return ActionResult {
@@ -328,7 +358,7 @@ pub fn action_try_native(
                 }
             }
             if claim_m == 2 {
-                let _ = atomic_save_cache_slot(target, slot_dir)
+                let _ = atomic_save_cache_slot_ex(target, slot_dir, ro_nm)
                 std.sync.Shared.with_mutex(locks) { mut st =>
                     st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), key_hash)
                 }
@@ -932,10 +962,12 @@ pub fn action_run_external(
     artifact_dir: str,
     timeout_ms: i64,
     depth: i64,
+    use_cache: bool,
     sandbox: bool,
     stream_live: bool,
     log_prefix: str,
     host_path: str,
+    host_node_env: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
 ) -> ActionResult needs { std.sys.Fs, std.sys.Process, BrCore } {
     if uses.is_empty() { return action_result_unhandled("") }
@@ -1131,7 +1163,7 @@ pub fn action_run_external(
                             let sr = action_run_external(
                                 suses, swith, senv, act_ctx, cur_path.view_of(), cur_masks.view_of(),
                                 repo_root, workspace, cache_dir, artifact_dir, timeout_ms, depth + 1,
-                                sandbox, stream_live, log_prefix, host_path, locks,
+                                use_cache, sandbox, stream_live, log_prefix, host_path, host_node_env, locks,
                             )
                             if !sr.handled || !sr.ok {
                                 step_ok = false
@@ -1154,24 +1186,49 @@ pub fn action_run_external(
                     } else if !srun.is_empty() {
                         let cmd_r = try expr_interpolate(srun, act_ctx)
                         if cmd_r is .Ok(cmd_str) {
-                            let er = ffi_exec_run(cmd_str, sshell, workdir, senv, cur_path.view_of(), cur_masks.view_of(), timeout_ms, sandbox, stream_live, log_prefix)
-                            if !er.ran || er.exit_code != 0 {
-                                step_ok = false
-                                last_err = if !er.err.is_empty() { er.err } else { "composite step exited with code ${er.exit_code}" }
+                            // Singleflight RO-hardlink `npm ci` coalescing inside composite actions!
+                            let comp_npm_restored: bool = false
+                            let comp_npm_leader: bool = false
+                            let comp_npm_key: str = ""
+                            let comp_npm_rel: str = "."
+                            if use_cache && !cache_dir.is_empty() {
+                                if npm_ci_compute_key(cmd_str, workdir, senv, cur_path.view_of(), host_node_env) is .Some(nk) {
+                                    comp_npm_key = nk.key.clone()
+                                    comp_npm_rel = nk.pkg_rel.clone()
+                                    comp_npm_leader = npm_ci_begin(cache_dir, comp_npm_key, locks)
+                                    if !comp_npm_leader {
+                                        let dst_pkg = if comp_npm_rel == "." { workdir.clone() } else { ffi_resolve_confined(workdir, comp_npm_rel) ?? workdir.clone() }
+                                        if npm_ci_restore_slot(cache_dir, comp_npm_key, dst_pkg) is .Some(_) {
+                                            comp_npm_restored = true
+                                        }
+                                    }
+                                }
                             }
-                            kv_copy(mut step_env_out, er.out_env)
-                            kv_copy(mut step_out, er.out_outputs)
-                            kv_copy(mut total_out_state, er.out_state)
-                            let epi: u64 = 0u64
-                            while epi < er.out_path.len() { cur_path.push(er.out_path[epi].clone()); epi += 1u64 }
-                            let emi: u64 = 0u64
-                            while emi < er.out_masks.len() {
-                                cur_masks.push(er.out_masks[emi].clone())
-                                total_new_masks.push(er.out_masks[emi].clone())
-                                emi += 1u64
+                            if !comp_npm_restored {
+                                let er = ffi_exec_run(cmd_str, sshell, workdir, senv, cur_path.view_of(), cur_masks.view_of(), timeout_ms, sandbox, stream_live, log_prefix)
+                                if !er.ran || er.exit_code != 0 {
+                                    step_ok = false
+                                    last_err = if !er.err.is_empty() { er.err } else { "composite step exited with code ${er.exit_code}" }
+                                } else if !comp_npm_key.is_empty() && !cache_dir.is_empty() {
+                                    npm_ci_save(cmd_str, workdir, cache_dir, comp_npm_key, locks)
+                                }
+                                if comp_npm_leader {
+                                    npm_ci_end(comp_npm_key, locks)
+                                }
+                                kv_copy(mut step_env_out, er.out_env)
+                                kv_copy(mut step_out, er.out_outputs)
+                                kv_copy(mut total_out_state, er.out_state)
+                                let epi: u64 = 0u64
+                                while epi < er.out_path.len() { cur_path.push(er.out_path[epi].clone()); epi += 1u64 }
+                                let emi: u64 = 0u64
+                                while emi < er.out_masks.len() {
+                                    cur_masks.push(er.out_masks[emi].clone())
+                                    total_new_masks.push(er.out_masks[emi].clone())
+                                    emi += 1u64
+                                }
+                                total_summary.push_str(er.out_summary)
+                                total_log.push_str(er.out_log)
                             }
-                            total_summary.push_str(er.out_summary)
-                            total_log.push_str(er.out_log)
                         } else {
                             step_ok = false
                             last_err = "composite step expression error"
@@ -1418,6 +1475,13 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
     h.update(tb.view_of())
     let lhb = std.bytes.of_str(lock_hash)
     h.update(lhb.view_of())
+    let pkg_path = std.path.join(tgt.pkg_dir, "package.json")
+    if file_exists(pkg_path) {
+        if (try std.sys.Fs.read(pkg_path)) is .Ok(pkg_bytes) {
+            let ph = std.enc.hex_32(std.crypto.sha256(pkg_bytes.view_of()))
+            sha_update_cstr(mut h, "PKG:${ph}")
+        }
+    }
     sha_update_cstr(mut h, cmd)
 
     let pi: u64 = 0u64

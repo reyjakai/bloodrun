@@ -426,15 +426,287 @@ priv struct JobPostCache {
     pub key: str
 }
 
+priv struct DeferredDcUp {
+    pub cmd: str
+    pub shell: str
+    pub wd_rel: str
+    pub env: KvMap
+    pub extra_path: Vec<str>
+    pub timeout_ms: i64
+}
+
+priv fn has_host_node_modules(dir: str, depth: i64) -> bool needs { std.sys.Fs } {
+    if depth > 2 { return false }
+    if dir_exists(std.path.join(dir, "node_modules")) { return true }
+    if depth == 2 { return false }
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm != "." && nm != ".." && nm != ".git" && nm != ".bloodrun" {
+            let child = std.path.join(dir, nm)
+            let st = std.sys.Fs.lstat(child) catch { _ => { i += 1u64; continue } }
+            if st.kind == .Dir {
+                if has_host_node_modules(child, depth + 1) { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn compute_compose_ok_sig(
+    plat: str,
+    repo_root: str,
+    logical_wd: str,
+    cmd_str: str,
+    shell: str,
+    step_env: KvMap,
+    extra_path: [str],
+) -> str needs { std.sys.Fs, BrCore } {
+    let base_dir = if !logical_wd.is_empty() && logical_wd != "." {
+        ffi_resolve_confined(repo_root, logical_wd) ?? repo_root.clone()
+    } else { repo_root.clone() }
+    let cfgs: Vec<str> = [
+        "compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml",
+        "compose.override.yml", "docker-compose.override.yml", ".env",
+    ]
+    compute_blood_accel_key("compose-ok-v1", plat, repo_root, "", logical_wd, "${shell}::${cmd_str}", repo_root, base_dir, step_env, extra_path, cfgs.view_of())
+}
+
+priv fn compose_ok_path(cache_dir: str, sig: str) -> str {
+    std.path.join(std.path.join(cache_dir, "compose-ok"), "${sig}.ok")
+}
+
+priv fn replay_deferred_dc_up(
+    ws: str,
+    job_instance_id: str,
+    masks: [str],
+    sandbox: bool,
+    mut deferred_dc_up: Vec<DeferredDcUp>,
+) -> bool needs { std.sys.Fs, BrCore } {
+    if deferred_dc_up.is_empty() { return true }
+    let ok_all: bool = true
+    let di: u64 = 0u64
+    while di < deferred_dc_up.len() {
+        let d = deferred_dc_up[di]
+        let dwd: str = if !d.wd_rel.is_empty() && d.wd_rel != "." {
+            let .Some(abs_wd) = ffi_resolve_confined(ws, d.wd_rel) else {
+                ok_all = false
+                break
+            }
+            abs_wd
+        } else { ws.clone() }
+        let denv = kv_clone(d.env)
+        kv_set(mut denv, "GITHUB_WORKSPACE", ws)
+        let er = ffi_exec_run(d.cmd, d.shell, dwd, denv, d.extra_path.view_of(), masks, d.timeout_ms, sandbox, false, "[${job_instance_id}] ")
+        if !er.ran || er.exit_code != 0 { ok_all = false; break }
+        di += 1u64
+    }
+    deferred_dc_up.clear()
+    ok_all
+}
+
+priv fn peek_downstream_all_cached(
+    wf: Workflow,
+    job: Job,
+    start_si: u64,
+    opts: RunOpts,
+    repo_root: str,
+    workspace: str,
+    cache_dir: str,
+    artifact_dir: str,
+    repo_idx: RepoIndex,
+    plat: str,
+    host_path: str,
+    host_node_env: str,
+    event_name: str,
+    ectx_in: ExprCtx,
+    extra_path_in: [str],
+    job_scopes_in: [str],
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> bool needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if !opts.use_cache || start_si >= job.steps.len() { return false }
+    let sim_ectx = expr_ctx_clone(ectx_in)
+    let sim_path: Vec<str> = []
+    let pi0: u64 = 0u64
+    while pi0 < extra_path_in.len() { sim_path.push(extra_path_in[pi0].clone()); pi0 += 1u64 }
+    let sim_scopes: Vec<str> = []
+    let si0: u64 = 0u64
+    while si0 < job_scopes_in.len() { sim_scopes.push(job_scopes_in[si0].clone()); si0 += 1u64 }
+
+    let repo_hash = repo_idx.full_hash
+    let verified_run_hits: u64 = 0u64
+    let k = start_si
+    while k < job.steps.len() {
+        let dst = job.steps[k]
+        let dsname = step_display_name(dst, k, sim_ectx)
+        let sr_r = try expr_eval_if(dst.if_cond, sim_ectx)
+        let .Ok(step_run) = sr_r else { return false }
+        if !step_run {
+            if !dst.id.is_empty() {
+                kv_set(mut sim_ectx.steps, "${dst.id}.outcome", "skipped")
+                kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "skipped")
+            }
+            k += 1u64
+            continue
+        }
+
+        let d_step_env = build_step_env(sim_ectx, dst, workspace, wf.name, job.id, repo_hash, event_name)
+        let wd_tmpl = if !dst.working_dir.is_empty() { dst.working_dir.clone() }
+            else if !job.defaults_workdir.is_empty() { job.defaults_workdir.clone() }
+            else { wf.defaults_workdir.clone() }
+        let d_logical_wd: str = "."
+        if !wd_tmpl.is_empty() {
+            let wdi = expr_interpolate(wd_tmpl, sim_ectx) catch { _ => return false }
+            if !wdi.is_empty() { d_logical_wd = wdi }
+        }
+
+        if !dst.uses.is_empty() {
+            let with_res = kv_new()
+            let wi: u64 = 0u64
+            while wi < dst.with.items.len() {
+                let wv = expr_interpolate(dst.with.items[wi].val, sim_ectx) catch { _ => return false }
+                kv_set(mut with_res, dst.with.items[wi].key, wv)
+                wi += 1u64
+            }
+            let co_path = kv_get_ci(with_res, "path") ?? ""
+            let is_ro_checkout = uses_matches(dst.uses, "actions/checkout") && (co_path.is_empty() || co_path == ".")
+            let is_ro_setup = uses_matches(dst.uses, "actions/setup-node") || uses_matches(dst.uses, "actions/setup-python")
+            if opts.native_actions && is_ro_checkout {
+                if !dst.id.is_empty() {
+                    kv_set(mut sim_ectx.steps, "${dst.id}.outcome", "success")
+                    kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "success")
+                }
+            } else if opts.native_actions && is_ro_setup {
+                let nr = action_try_native(dst.uses, with_res, repo_root, repo_root, cache_dir, artifact_dir, true, host_path, locks)
+                if !nr.handled || !nr.ok { return false }
+                kv_copy(mut sim_ectx.env, nr.out_env)
+                let npi: u64 = 0u64
+                while npi < nr.out_path.len() { sim_path.push(nr.out_path[npi].clone()); npi += 1u64 }
+                if !dst.id.is_empty() {
+                    let oi: u64 = 0u64
+                    while oi < nr.out_outputs.items.len() {
+                        kv_set(mut sim_ectx.steps, "${dst.id}.outputs.${nr.out_outputs.items[oi].key}", nr.out_outputs.items[oi].val)
+                        oi += 1u64
+                    }
+                    kv_set(mut sim_ectx.steps, "${dst.id}.outcome", "success")
+                    kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "success")
+                }
+            } else if opts.native_actions && (uses_matches(dst.uses, "actions/cache") || uses_matches(dst.uses, "actions/cache/restore") || uses_matches(dst.uses, "actions/cache/save") || uses_matches(dst.uses, "actions/upload-artifact") || uses_matches(dst.uses, "actions/download-artifact") || uses_matches(dst.uses, "actions/checkout")) {
+                return false
+            } else {
+                let uk = std.bytes.Bytes.new()
+                uk.push_str(dst.uses)
+                let ki: u64 = 0u64
+                while ki < with_res.items.len() {
+                    uk.push_byte(10u8)
+                    uk.push_str(with_res.items[ki].key)
+                    uk.push_byte(61u8)
+                    uk.push_str(with_res.items[ki].val)
+                    ki += 1u64
+                }
+                let ukey = cache_compute_key(plat, job.instance_id, dsname, uk.to_str() ?? "", "uses", ".", d_step_env, sim_path.view_of(), false, repo_hash)
+                let uce = cache_lookup(cache_dir, ukey)
+                if !uce.hit || uce.exit_code != 0 { return false }
+                kv_copy(mut sim_ectx.env, uce.env_delta)
+                let pi: u64 = 0u64
+                while pi < uce.path_delta.len() { sim_path.push(uce.path_delta[pi].clone()); pi += 1u64 }
+                if !dst.id.is_empty() {
+                    let oi: u64 = 0u64
+                    while oi < uce.outputs.items.len() {
+                        kv_set(mut sim_ectx.steps, "${dst.id}.outputs.${uce.outputs.items[oi].key}", uce.outputs.items[oi].val)
+                        oi += 1u64
+                    }
+                    kv_set(mut sim_ectx.steps, "${dst.id}.outcome", "success")
+                    kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "success")
+                }
+            }
+        } else if !dst.run.is_empty() {
+            let dcmd_r = try expr_interpolate(dst.run, sim_ectx)
+            let .Ok(dcmd_str) = dcmd_r else { return false }
+            if is_docker_compose_down(dcmd_str) {
+                if !dst.id.is_empty() {
+                    kv_set(mut sim_ectx.steps, "${dst.id}.outcome", "success")
+                    kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "success")
+                }
+                k += 1u64
+                continue
+            }
+            if is_docker_compose_up(dcmd_str) { return false }
+            let dshell = resolve_effective_shell(dst, job, wf)
+            let check_wd: str = if d_logical_wd != "." {
+                let .Some(cw) = ffi_resolve_confined(repo_root, d_logical_wd) else { return false }
+                cw
+            } else { repo_root.clone() }
+            if npm_ci_compute_key(dcmd_str, check_wd, d_step_env, sim_path.view_of(), host_node_env) is .Some(nk) {
+                if !npm_ci_has_slot(cache_dir, nk.key) { return false }
+                let full_rel = if d_logical_wd != "." {
+                    if nk.pkg_rel == "." { d_logical_wd.clone() } else { "${d_logical_wd}/${nk.pkg_rel}" }
+                } else { nk.pkg_rel.clone() }
+                let full_norm = normalize_slashes(full_rel)
+                if full_norm != "." {
+                    let s1_r = try full_norm.find("/")
+                    let bucket = if s1_r is .Ok(s1) {
+                        let top = full_norm[0u64..s1]
+                        if top == "packages" || top == "apps" || top == "crates" || top == "services" {
+                            let s2_r = try full_norm.find_from("/", s1 + 1u64)
+                            if s2_r is .Ok(s2) { str_own(full_norm[0u64..s2]) } else { full_norm.clone() }
+                        } else { str_own(top) }
+                    } else { full_norm.clone() }
+                    vec_push_unique(mut sim_scopes, bucket)
+                }
+                if !dst.id.is_empty() {
+                    kv_set(mut sim_ectx.steps, "${dst.id}.outcome", "success")
+                    kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "success")
+                }
+                verified_run_hits += 1u64
+            } else {
+                let d_sdec = if opts.smart_cache && repo_idx.valid {
+                    infer_step_scope(repo_idx, dcmd_str, d_logical_wd, d_step_env, sim_scopes.view_of())
+                } else {
+                    ScopeDecision { scopes: [], use_full: true }
+                }
+                let d_tree = if !d_sdec.use_full { repo_scope_hash(repo_idx, d_sdec.scopes.view_of()) } else { repo_hash.clone() }
+                let d_excl = !d_sdec.use_full && kv_get(dst.env, "GITHUB_SHA").is_none()
+                let dkey = cache_compute_key(plat, job.instance_id, dsname, dcmd_str, dshell, d_logical_wd, d_step_env, sim_path.view_of(), d_excl, d_tree)
+                let dce = cache_lookup(cache_dir, dkey)
+                if !dce.hit || dce.exit_code != 0 { return false }
+                kv_copy(mut sim_ectx.env, dce.env_delta)
+                let pi: u64 = 0u64
+                while pi < dce.path_delta.len() { sim_path.push(dce.path_delta[pi].clone()); pi += 1u64 }
+                if !dst.id.is_empty() {
+                    let oi: u64 = 0u64
+                    while oi < dce.outputs.items.len() {
+                        kv_set(mut sim_ectx.steps, "${dst.id}.outputs.${dce.outputs.items[oi].key}", dce.outputs.items[oi].val)
+                        oi += 1u64
+                    }
+                    kv_set(mut sim_ectx.steps, "${dst.id}.outcome", "success")
+                    kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "success")
+                }
+                if !d_sdec.use_full {
+                    let isc: u64 = 0u64
+                    while isc < d_sdec.scopes.len() { vec_push_unique(mut sim_scopes, d_sdec.scopes[isc]); isc += 1u64 }
+                }
+                verified_run_hits += 1u64
+            }
+        }
+        k += 1u64
+    }
+    verified_run_hits >= 1u64
+}
+
 priv fn flush_deferred_materialize(
     isolated_ws: str,
     mut isolated_materialized: bool,
     repo_root: str,
     cache_dir: str,
     artifact_dir: str,
+    use_cache: bool,
     sandbox: bool,
     host_path: str,
-    wf_name: str,
+    host_node_env: str,
+    wf: Workflow,
     repo_hash: str,
     event_name: str,
     job: Job,
@@ -444,9 +716,15 @@ priv fn flush_deferred_materialize(
     mut deferred_npm: Vec<DeferredNpm>,
     mut deferred_arts: Vec<DeferredArt>,
     mut deferred_locals: Vec<u64>,
+    mut deferred_dc_up: Vec<DeferredDcUp>,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
-) needs { std.sys.Fs, std.sys.Process, BrCore } {
-    if isolated_ws.is_empty() || isolated_materialized { return }
+) -> bool needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if isolated_ws.is_empty() {
+        return replay_deferred_dc_up(repo_root, job.instance_id, masks.view_of(), sandbox, mut deferred_dc_up)
+    }
+    if isolated_materialized {
+        return replay_deferred_dc_up(isolated_ws, job.instance_id, masks.view_of(), sandbox, mut deferred_dc_up)
+    }
     let _ = ffi_rm_rf(isolated_ws)
     let _ = ffi_copy_tree_workspace(repo_root, isolated_ws)
     isolated_materialized = true
@@ -478,6 +756,7 @@ priv fn flush_deferred_materialize(
     }
     deferred_arts.clear()
 
+    let ok_all: bool = true
     let dl: u64 = 0u64
     while dl < deferred_locals.len() {
         let lst = job.steps[deferred_locals[dl]]
@@ -488,11 +767,12 @@ priv fn flush_deferred_materialize(
             kv_set(mut lwith, lst.with.items[wk].key, wv)
             wk += 1u64
         }
-        let lenv = build_step_env(ectx, lst, isolated_ws, wf_name, job.id, repo_hash, event_name)
+        let lenv = build_step_env(ectx, lst, isolated_ws, wf.name, job.id, repo_hash, event_name)
         let lr = action_run_external(
             lst.uses, lwith, lenv, ectx, extra_path.view_of(), masks.view_of(),
-            repo_root, isolated_ws, cache_dir, artifact_dir, 0, 0, sandbox, false, "", host_path, locks,
+            repo_root, isolated_ws, cache_dir, artifact_dir, 0, 0, use_cache, sandbox, false, "", host_path, host_node_env, locks,
         )
+        if !lr.handled || !lr.ok { ok_all = false }
         kv_copy(mut ectx.env, lr.out_env)
         let pi: u64 = 0u64
         while pi < lr.out_path.len() { vec_push_unique(mut extra_path, lr.out_path[pi]); pi += 1u64 }
@@ -501,6 +781,8 @@ priv fn flush_deferred_materialize(
         dl += 1u64
     }
     deferred_locals.clear()
+    let dc_ok = replay_deferred_dc_up(isolated_ws, job.instance_id, masks.view_of(), sandbox, mut deferred_dc_up)
+    ok_all && dc_ok
 }
 
 priv fn execute_single_job(
@@ -601,6 +883,7 @@ priv fn execute_single_job(
     let deferred_npm: Vec<DeferredNpm> = []
     let deferred_arts: Vec<DeferredArt> = []
     let deferred_locals: Vec<u64> = []
+    let deferred_dc_up: Vec<DeferredDcUp> = []
     let job_post_caches: Vec<JobPostCache> = []
     let job_scopes: Vec<str> = []
     let step_reports: Vec<StepReport> = []
@@ -692,9 +975,14 @@ priv fn execute_single_job(
                 (st.uses.len() >= 25u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..25u64], "actions/download-artifact")) ||
                 (st.uses.len() >= 23u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..23u64], "actions/upload-artifact")) ||
                 (st.uses.len() >= 16u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..16u64], "actions/checkout") && !co_path.is_empty() && co_path != ".")
+            let mutating_mat_ok: bool = true
             if !isolated_ws.is_empty() && !isolated_materialized && (!opts.use_cache || mutating_native) {
-                flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+                mutating_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
             }
+            if !mutating_mat_ok {
+                step_ok = false
+                job_err = "deferred setup/service replay failed"
+            } else {
             let eff_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
             let nr = action_try_native(st.uses, with_res, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, host_path, locks)
             if nr.handled {
@@ -751,15 +1039,19 @@ priv fn execute_single_job(
                     let pi: u64 = 0u64
                     while pi < centry.path_delta.len() { extra_path.push(centry.path_delta[pi].clone()); pi += 1u64 }
                 } else {
-                    flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+                    let ext_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                    if !ext_mat_ok {
+                        step_ok = false
+                        job_err = "deferred setup/service replay failed"
+                    } else {
                     let xws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
                     let tmin = if st.timeout_minutes > 0 { st.timeout_minutes } else { job.timeout_minutes }
                     let tms: i64 = if tmin > 0 { (if tmin > 35000 { 35000 } else { tmin }) * 60000 } else { 0 }
                     let masks_before = masks.len()
                     let xr = action_run_external(
                         st.uses, with_res, step_env, ectx, extra_path.view_of(), masks.view_of(),
-                        repo_root, xws, cache_dir, artifact_dir, tms, 0, opts.sandbox,
-                        !opts.quiet && !opts.json_out, "[${job.instance_id}] ", host_path, locks,
+                        repo_root, xws, cache_dir, artifact_dir, tms, 0, opts.use_cache, opts.sandbox,
+                        !opts.quiet && !opts.json_out, "[${job.instance_id}] ", host_path, host_node_env, locks,
                     )
                     if xr.handled {
                         step_ok = xr.ok
@@ -789,7 +1081,9 @@ priv fn execute_single_job(
                             job_err = "unsupported third-party action '${st.uses}': ${reason} (pass --allow-unsupported-actions to skip)"
                         }
                     }
+                    }
                 }
+            }
             }
         } else if !st.run.is_empty() {
             let cmd_r = try expr_interpolate(st.run, ectx)
@@ -840,13 +1134,45 @@ priv fn execute_single_job(
                 let ckey: str = ""
                 let centry = cache_entry_empty()
                 let is_dc_up = is_docker_compose_up(cmd_str)
-                if opts.use_cache && !is_npm_ci && !is_dc_up {
+                let is_dc_down = is_docker_compose_down(cmd_str)
+                let dc_ok_sig: str = if is_dc_up && opts.use_cache {
+                    compute_compose_ok_sig(plat, repo_root, logical_wd, cmd_str, shell, step_env, extra_path.view_of())
+                } else { "" }
+                let dc_peek_skipped: bool = false
+                if is_dc_up && opts.use_cache && !dc_ok_sig.is_empty() && file_exists(compose_ok_path(cache_dir, dc_ok_sig)) &&
+                   !st.continue_on_error && st.id.is_empty() && si + 1u64 < job.steps.len() {
+                    if peek_downstream_all_cached(
+                        wf, job, si + 1u64, opts, repo_root, workspace, cache_dir, artifact_dir,
+                        repo_idx, plat, host_path, host_node_env, event_name, ectx,
+                        extra_path.view_of(), job_scopes.view_of(), locks,
+                    ) {
+                        let ep_snap: Vec<str> = []
+                        let epi_dc: u64 = 0u64
+                        while epi_dc < extra_path.len() { ep_snap.push(extra_path[epi_dc].clone()); epi_dc += 1u64 }
+                        let tmin_dc = if st.timeout_minutes > 0 { st.timeout_minutes } else { job.timeout_minutes }
+                        let tms_dc: i64 = if tmin_dc > 0 { (if tmin_dc > 35000 { 35000 } else { tmin_dc }) * 60000 } else { 0 }
+                        deferred_dc_up.push(DeferredDcUp {
+                            cmd: cmd_str.clone(), shell: shell.clone(), wd_rel: logical_wd.clone(),
+                            env: kv_clone(step_env), extra_path: ep_snap, timeout_ms: tms_dc,
+                        })
+                        dc_peek_skipped = true
+                    }
+                } else if is_dc_down && !deferred_dc_up.is_empty() {
+                    deferred_dc_up.clear()
+                    dc_peek_skipped = true
+                }
+
+                if opts.use_cache && !is_npm_ci && !is_dc_up && !dc_peek_skipped {
                     let excl_sha = !scope_dec.use_full && kv_get(st.env, "GITHUB_SHA").is_none()
                     ckey = cache_compute_key(plat, job.instance_id, sname, cmd_str, shell, logical_wd, step_env, extra_path.view_of(), excl_sha, step_repo_hash)
                     centry = cache_lookup(cache_dir, ckey)
                 }
 
-                if centry.hit {
+                if dc_peek_skipped {
+                    step_cached = true
+                    step_ms = now_ms_f64() - st0
+                    step_ok = true
+                } else if centry.hit {
                     step_cached = true
                     step_ms = now_ms_f64() - st0
                     step_ok = centry.exit_code == 0
@@ -865,7 +1191,8 @@ priv fn execute_single_job(
                             })
                         } else {
                             if !isolated_ws.is_empty() && !isolated_materialized {
-                                flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+                                let art_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                                if !art_mat_ok { step_ok = false; job_err = "deferred setup/service replay failed"; break }
                             }
                             if ffi_resolve_confined(workdir, centry.artifacts[ai].path) is .Some(dst_art) {
                                 let _ = ffi_cache_restore_blob(cache_dir, centry.artifacts[ai].sha256, dst_art, centry.artifacts[ai].mode)
@@ -891,7 +1218,8 @@ priv fn execute_single_job(
                             npm_hit_handled = true
                         } else {
                             if !isolated_ws.is_empty() && !isolated_materialized {
-                                flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+                                let art_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                                if !art_mat_ok { step_ok = false; job_err = "deferred setup/service replay failed"; break }
                             }
                             let dst_pkg = if npm_pkg_rel == "." { workdir.clone() } else { ffi_resolve_confined(workdir, npm_pkg_rel) ?? workdir.clone() }
                             if npm_ci_restore_slot(cache_dir, npm_key, dst_pkg) is .Some(nms) {
@@ -904,11 +1232,15 @@ priv fn execute_single_job(
                     }
 
                     if !npm_hit_handled {
-                        flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.sandbox, host_path, wf.name, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, locks)
+                        let mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                        if !mat_ok {
+                            step_ok = false
+                            job_err = "deferred setup/service replay failed"
+                        }
 
                         let npm_sf_leader: bool = false
                         let npm_sf_restored: bool = false
-                        if is_npm_ci && opts.use_cache && !npm_key.is_empty() {
+                        if step_ok && is_npm_ci && opts.use_cache && !npm_key.is_empty() {
                             npm_sf_leader = npm_ci_begin(cache_dir, npm_key, locks)
                             if !npm_sf_leader {
                                 let dst_pkg = if npm_pkg_rel == "." { workdir.clone() } else { ffi_resolve_confined(workdir, npm_pkg_rel) ?? workdir.clone() }
@@ -921,7 +1253,7 @@ priv fn execute_single_job(
                             }
                         }
 
-                        if !npm_sf_restored {
+                        if step_ok && !npm_sf_restored {
                             let take_art_snap = opts.use_cache && opts.smart_cache && !is_npm_ci && logical_wd != "." && (isolate_this_run || nworkers <= 1u64)
                             let pre_snap: Vec<SnapFile> = if take_art_snap { take_dir_snap(workdir) } else { [] }
                             let masks_before = masks.len()
@@ -1140,18 +1472,26 @@ priv fn execute_single_job(
                             }
 
                             if !did_spec_pair {
-                                // Try Tier 4/5 accelerators (incremental tsc, per-file/sub-file node --test)
+                                // Try Tier 4/5 + v0.7.1 Pure-Blood accelerators (incremental tsc, eslint, prettier, vitest related, node --test)
                                 let accel_handled: bool = false
                                 let step_path_delta: Vec<str> = []
                                 let step_log: str = ""
                                 if !is_npm_ci && (opts.use_cache || opts.shard_tests > 1) {
-                                    let ar1 = if opts.use_cache && opts.smart_cache {
+                                    let empty_acc = AccelOutput { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
+                                    let ar = if opts.use_cache && opts.smart_cache {
                                         ffi_accel_tsc(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, true, opts.shard_tests, opts.no_subshard, opts.sandbox, stream_live, log_pfx)
-                                    } else {
-                                        AccelOutput { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
+                                    } else { empty_acc }
+                                    if !ar.handled && opts.use_cache && opts.smart_cache {
+                                        ar = accel_try_eslint(plat, repo_root, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
                                     }
-                                    let ar = if ar1.handled { ar1 } else {
-                                        ffi_accel_node_test(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.use_cache, opts.shard_tests, opts.no_subshard, opts.sandbox, stream_live, log_pfx)
+                                    if !ar.handled && opts.use_cache && opts.smart_cache {
+                                        ar = accel_try_prettier(plat, repo_root, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
+                                    }
+                                    if !ar.handled && opts.use_cache && opts.smart_cache {
+                                        ar = accel_try_vitest_related(plat, repo_root, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, repo_idx, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
+                                    }
+                                    if !ar.handled {
+                                        ar = ffi_accel_node_test(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.use_cache, opts.shard_tests, opts.no_subshard, opts.sandbox, stream_live, log_pfx)
                                     }
                                     if ar.handled {
                                         accel_handled = true
@@ -1197,6 +1537,11 @@ priv fn execute_single_job(
                                 }
 
                                 if step_ok {
+                                    if is_dc_up && opts.use_cache && !dc_ok_sig.is_empty() {
+                                        let ok_dir = std.path.join(cache_dir, "compose-ok")
+                                        let _ = try std.sys.Fs.make_dir_all(ok_dir)
+                                        let _ = ffi_write_file_private(compose_ok_path(cache_dir, dc_ok_sig), "1")
+                                    }
                                     if !scope_dec.use_full {
                                         let isc: u64 = 0u64
                                         while isc < scope_dec.scopes.len() { vec_push_unique(mut job_scopes, scope_dec.scopes[isc]); isc += 1u64 }
@@ -1504,7 +1849,8 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             let nworkers_i = if opts.workers > 0 { opts.workers } else { cpus }
             let nworkers: u64 = if nworkers_i < 1 { 1u64 } else { nworkers_i.to_u64() }
             if nworkers > remaining { nworkers = remaining }
-            let isolate_this_run = opts.isolate_jobs && nworkers > 1u64 && remaining > 1u64 && !opts.dry_run
+            let has_host_nm = has_host_node_modules(repo_root, 0)
+            let isolate_this_run = opts.isolate_jobs && !opts.dry_run && (remaining > 1u64 || (opts.use_cache && !has_host_nm))
 
             scope {
                 let workers_h = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()

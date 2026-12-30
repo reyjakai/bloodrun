@@ -35,10 +35,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.7.0');
+  assert.equal(v.stdout.trim(), '0.7.1');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.7\.0/);
+  assert.match(h.stdout, /bloodrun 0\.7\.1/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -1643,4 +1643,305 @@ jobs:
   const rep = JSON.parse(r.stdout);
   assert.equal(rep.workflows[0].passed, 1);
   assert.equal(rep.workflows[0].jobs[0].steps[0].native, true);
+});
+
+test('33. Downstream cache peek-ahead skips docker compose up & deferred setup on warm hit, runs on miss', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const logDir = await mkWork(t);
+  const binDir = join(dir, 'fakebin');
+  const dcLog = join(logDir, 'dc.log');
+  const setupLog = join(logDir, 'setup.log');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(join(dir, '.github', 'actions', 'setup'), { recursive: true });
+  // Fake `docker` CLI that logs `compose up` / `compose down` calls
+  await writeFile(join(binDir, 'docker'), `#!/bin/sh
+echo "DOCKER:$*" >> ${JSON.stringify(dcLog)}
+exit 0
+`, { mode: 0o755 });
+  await writeFile(join(dir, '.github', 'actions', 'setup', 'action.yml'), `name: Setup
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        echo "SETUP_RAN" >> ${JSON.stringify(setupLog)}
+        mkdir -p vendor_env
+        echo "READY" > vendor_env/flag.txt
+`);
+  await writeFile(join(dir, 'app.txt'), 'v1\n');
+  await writeFile(join(dir, '.gitignore'), 'fakebin/\nvendor_env/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'peek.yml');
+  await writeFile(wf, `name: PeekAhead
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --wait
+        shell: bash
+      - uses: $/.github/actions/setup
+      - shell: bash
+        run: test "$(cat vendor_env/flag.txt)" = "READY" && cat app.txt
+      - if: always()
+        shell: bash
+        run: docker compose down
+  peer:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo ok
+`);
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+  // Run 1 (cold): docker compose up, setup, test, and docker compose down ALL run
+  const r1 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json'], { env });
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal((await readFile(dcLog, 'utf8')).trim().split('\n').length, 2);
+  assert.equal((await readFile(setupLog, 'utf8')).trim().split('\n').length, 1);
+
+  // Run 2 (warm, 0 edits): peek-ahead skips docker compose up, deferred setup, AND docker compose down!
+  const r2 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json'], { env });
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const tj2 = JSON.parse(r2.stdout).workflows[0].jobs.find(j => j.id === 'test');
+  assert.equal(tj2.steps[1].cached, true);
+  assert.equal(tj2.steps[2].cached, true);
+  assert.equal(tj2.steps[3].cached, true);
+  assert.equal(tj2.steps[4].cached, true);
+  assert.equal((await readFile(dcLog, 'utf8')).trim().split('\n').length, 2, 'docker must NOT run on warm hit');
+  assert.equal((await readFile(setupLog, 'utf8')).trim().split('\n').length, 1, 'setup must NOT replay on warm hit');
+
+  // Run 3 (edit app.txt): downstream misses -> docker compose up, setup, test, and down MUST run!
+  await writeFile(join(dir, 'app.txt'), 'v2\n');
+  const r3 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json'], { env });
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  assert.equal((await readFile(dcLog, 'utf8')).trim().split('\n').length, 4, 'docker MUST run when downstream misses');
+  assert.equal((await readFile(setupLog, 'utf8')).trim().split('\n').length, 2, 'setup MUST run when downstream misses');
+});
+
+test('34. -W 1 --cache isolates multi-job workspaces so untracked test artifacts do not poison Run 2', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(dir, 'src.py'), 'print("ok")\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'w1-iso.yml');
+  await writeFile(wf, `name: W1 Isolation
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "SSLKEYLOG_STRAY" > ./test && cat src.py
+  b:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: test ! -e ./test && cat src.py
+`);
+  // Run 1 with -W 1 --cache: job a writes stray ./test, must NOT leak into job b or repo root!
+  const r1 = await runBr(['run', wf, '-C', dir, '-W', '1', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal(existsSync(join(dir, 'test')), false, 'Stray ./test must not pollute repo root');
+
+  // Run 2 (0 edits) with -W 1 --cache: BOTH jobs hit cache immediately!
+  const r2 = await runBr(['run', wf, '-C', dir, '-W', '1', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const rep2 = JSON.parse(r2.stdout);
+  assert.equal(rep2.workflows[0].cached_steps, 2);
+});
+
+test('35. Composite npm ci singleflight coalesces parallel cold installs & actions/cache RO-hardlinks node_modules', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const depSrc = await mkWork(t);
+  await writeFile(join(depSrc, 'package.json'), JSON.stringify({ name: 'comp-dep', version: '1.0.0', main: 'index.js' }));
+  await writeFile(join(depSrc, 'index.js'), 'module.exports = "comp-ok";\n');
+  await execFileAsync('npm', ['pack', '--pack-destination', dir], { cwd: depSrc });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'comp-app',
+    version: '1.0.0',
+    dependencies: { 'comp-dep': 'file:comp-dep-1.0.0.tgz' },
+  }));
+  await execFileAsync('npm', ['install', '--package-lock-only', '--ignore-scripts'], { cwd: dir });
+  await mkdir(join(dir, '.github', 'actions', 'setup'), { recursive: true });
+  await writeFile(join(dir, '.github', 'actions', 'setup', 'action.yml'), `name: Setup
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache@v6.1.0
+      with:
+        path: node_modules
+        key: nm-\${{ hashFiles('package-lock.json') }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: npm ci --ignore-scripts
+`);
+  await writeFile(join(dir, 'app.js'), 'console.log(require("comp-dep") + ":1");\n');
+  await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'comp-nm.yml');
+  await writeFile(wf, `name: CompNM
+on: push
+jobs:
+  j1:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: $/.github/actions/setup
+      - shell: bash
+        run: node app.js
+  j2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: $/.github/actions/setup
+      - shell: bash
+        run: node app.js
+`);
+  // Cold run populates both npm-ci-v2 (singleflight) and action-cache (RO hardlinks)
+  const r1 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  // Edit app.js -> setup restores node_modules via RO hardlinks (no .bloodrun-cache-ro leaked inside workspace)
+  await writeFile(join(dir, 'app.js'), 'const fs = require("fs"); if (fs.existsSync("node_modules/.bloodrun-cache-ro")) process.exit(2); console.log(require("comp-dep") + ":2");\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.equal(JSON.parse(r2.stdout).workflows[0].passed, 2);
+});
+
+test('36. Pure-Blood incremental ESLint & Prettier accelerators persist content cache & clean up temp files', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'node_modules', '.bin'), { recursive: true });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'lint-demo',
+    version: '1.0.0',
+    scripts: { lint: 'eslint', 'format:check': 'prettier --check .' },
+  }));
+  await writeFile(join(dir, 'a.ts'), 'export const a = 1;\n');
+  const stubTool = (tag) => `#!/bin/sh
+echo "${tag}_ARGS:$*"
+CL=""
+PREV=""
+for a in "$@"; do
+  if [ "$PREV" = "--cache-location" ]; then CL="$a"; fi
+  PREV="$a"
+done
+if [ -n "$CL" ] && [ -f "$CL" ]; then echo "${tag}_REUSED_CACHE"; fi
+if [ -n "$CL" ]; then echo "cached-v1" > "$CL"; fi
+`;
+  await writeFile(join(dir, 'node_modules', '.bin', 'eslint'), stubTool('ESLINT'), { mode: 0o755 });
+  await writeFile(join(dir, 'node_modules', '.bin', 'prettier'), stubTool('PRETTIER'), { mode: 0o755 });
+  await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'lint.yml');
+  await writeFile(wf, `name: LintAccel
+on: push
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: npm run lint
+      - shell: bash
+        run: npm run format:check
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.match(r1.stdout, /ESLINT_ARGS:--cache --cache-location \.bloodrun\.[0-9a-f]+\.eslintcache --cache-strategy content/);
+  assert.match(r1.stdout, /PRETTIER_ARGS:--cache --cache-location \.bloodrun\.[0-9a-f]+\.prettiercache --cache-strategy content --check \./);
+
+  // Edit a.ts -> both eslint & prettier MUST reuse persisted cache files!
+  await writeFile(join(dir, 'a.ts'), 'export const a = 2;\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.match(r2.stdout, /ESLINT_REUSED_CACHE/);
+  assert.match(r2.stdout, /PRETTIER_REUSED_CACHE/);
+});
+
+test('37. Pure-Blood Vitest related runs full cold, targeted related on 1-file edit, full on config edit & fail-closed on error', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'node_modules', 'vitest'), { recursive: true });
+  await mkdir(join(dir, 'lib'), { recursive: true });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'vitest-demo',
+    version: '1.0.0',
+    scripts: { test: 'vitest run' },
+  }));
+  await writeFile(join(dir, 'vitest.config.ts'), 'export default {};\n');
+  await writeFile(join(dir, 'lib', 'cn.ts'), 'export const cn = () => "ok";\n');
+  // Stub vitest.mjs that echoes its argv and fails if lib/cn.ts contains "BROKEN"
+  await writeFile(join(dir, 'node_modules', 'vitest', 'vitest.mjs'), `import fs from 'node:fs';
+console.log('VITEST_ARGV:' + process.argv.slice(2).join(' '));
+const src = fs.readFileSync('lib/cn.ts', 'utf8');
+if (src.includes('BROKEN')) process.exit(1);
+`);
+  await mkdir(join(dir, 'node_modules', '.bin'), { recursive: true });
+  await writeFile(join(dir, 'node_modules', '.bin', 'vitest'), '#!/bin/sh\nexec node ./node_modules/vitest/vitest.mjs "$@"\n', { mode: 0o755 });
+  await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'vt.yml');
+  await writeFile(wf, `name: VitestAccel
+on: push
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: npm test
+`);
+  // 1. Cold run: runs full `vitest run`
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.match(r1.stdout, /VITEST_ARGV:run/);
+
+  // 2. 1-file edit lib/cn.ts -> runs `vitest related lib/cn.ts --run`!
+  await writeFile(join(dir, 'lib', 'cn.ts'), 'export const cn = () => "v2";\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.match(r2.stdout, /VITEST_ARGV:related lib\/cn\.ts --run/);
+  assert.match(r2.stdout, /\[bloodrun vitest-related\] ran affected tests for 1 changed file/);
+
+  // 3. Edit vitest.config.ts -> MUST fall back to full `vitest run`!
+  await writeFile(join(dir, 'vitest.config.ts'), 'export default { test: {} };\n');
+  const r3 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  assert.match(r3.stdout, /VITEST_ARGV:run/);
+
+  // 4. Break lib/cn.ts -> MUST fail closed!
+  await writeFile(join(dir, 'lib', 'cn.ts'), 'export const cn = () => "BROKEN";\n');
+  const r4 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
+  assert.equal(r4.code, 1);
+  assert.match(r4.stdout, /VITEST_ARGV:related lib\/cn\.ts --run/);
 });

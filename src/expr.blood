@@ -139,6 +139,25 @@ pub fn expr_ctx_new() -> ExprCtx {
     }
 }
 
+pub fn expr_ctx_clone(c: ExprCtx) -> ExprCtx {
+    ExprCtx {
+        github: kv_clone(c.github),
+        env: kv_clone(c.env),
+        vars: kv_clone(c.vars),
+        secrets: kv_clone(c.secrets),
+        runner: kv_clone(c.runner),
+        inputs: kv_clone(c.inputs),
+        matrix: kv_clone(c.matrix),
+        strategy: kv_clone(c.strategy),
+        job: kv_clone(c.job),
+        steps: kv_clone(c.steps),
+        needs: kv_clone(c.needs),
+        workspace: c.workspace.clone(),
+        job_failed: c.job_failed,
+        job_cancelled: c.job_cancelled,
+    }
+}
+
 pub struct ExprError {
     pub message: str
 }

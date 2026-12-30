@@ -499,8 +499,32 @@ pub fn is_standalone_build_cmd(cmd: str) -> bool {
     s.starts_with("go build") || s.starts_with("make ") || s == "make" || s.starts_with("cmake --build")
 }
 
+priv fn has_shell_metachar_dc(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 10u8 || c == 13u8 || c == 38u8 || c == 59u8 || c == 124u8 ||
+           c == 62u8 || c == 60u8 || c == 96u8 || c == 35u8 {
+            return true
+        }
+        if c == 36u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 40u8 { return true }
+        i += 1u64
+    }
+    s.contains("GITHUB_ENV") || s.contains("GITHUB_PATH") || s.contains("GITHUB_OUTPUT")
+}
+
 pub fn is_docker_compose_up(cmd: str) -> bool {
-    cmd.contains("docker compose up") || cmd.contains("docker-compose up")
+    let s = cmd.trim()
+    if has_shell_metachar_dc(s) { return false }
+    s == "docker compose up" || s.starts_with("docker compose up ") ||
+    s == "docker-compose up" || s.starts_with("docker-compose up ")
+}
+
+pub fn is_docker_compose_down(cmd: str) -> bool {
+    let s = cmd.trim()
+    if has_shell_metachar_dc(s) { return false }
+    s == "docker compose down" || s.starts_with("docker compose down ") ||
+    s == "docker-compose down" || s.starts_with("docker-compose down ")
 }
 
 priv fn is_safe_root_scoped_cmd(cmd: str) -> bool {
@@ -713,4 +737,9 @@ test "scope inference isolates monorepo packages and ignores ephemeral files" {
     assert is_ephemeral_untracked("site/index.html")
     assert !is_ephemeral_untracked("src/site.py")
     assert is_docker_compose_up("docker compose up -d")
+    assert !is_docker_compose_up("docker compose up -d && ./seed.sh")
+    assert !is_docker_compose_up("# docker compose up -d")
+    assert is_docker_compose_down("docker compose down -v")
+    assert !is_docker_compose_down("docker compose down && rm -rf foo")
+    assert !is_docker_compose_down("docker compose down > out.log")
 }

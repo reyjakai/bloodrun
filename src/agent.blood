@@ -292,7 +292,7 @@ priv fn execute_acquired_job(
                     } else {
                         let xr = action_run_external(
                             suses, with_m, ectx.env, ectx, extra_path.view_of(), masks.view_of(),
-                            job_ws, job_ws, cache_dir, art_dir, 0, 0, sandbox, !json_out, "[agent] ", host_path, locks,
+                            job_ws, job_ws, cache_dir, art_dir, 0, 0, false, sandbox, !json_out, "[agent] ", host_path, "", locks,
                         )
                         if xr.handled {
                             step_ok = xr.ok

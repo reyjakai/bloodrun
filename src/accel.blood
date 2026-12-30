@@ -1,0 +1,687 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 Build & Test Accelerators (`v0.7.1`)
+//   1. Incremental ESLint (`--cache --cache-location ... --cache-strategy content`)
+//   2. Incremental Prettier (`--cache --cache-location ... --cache-strategy content`)
+//   3. Vitest `related` module-graph incremental testing (`vitest related <files> --run`)
+// All 100% fail-closed, content-hashed, workspace-portable, and opt-in under --cache!
+// ============================================================================
+
+priv fn is_safe_blood_accel_cmd(cmd: str) -> bool {
+    if cmd.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < cmd.len() {
+        let c = cmd.byte(i)
+        if c < 32u8 || c == 127u8 { return false }
+        if c == 38u8 || c == 59u8 || c == 124u8 || c == 62u8 || c == 60u8 ||
+           c == 96u8 || c == 36u8 || c == 40u8 || c == 41u8 || c == 34u8 || c == 39u8 ||
+           c == 35u8 || c == 37u8 || c == 33u8 || c == 94u8 || c == 92u8 ||
+           c == 123u8 || c == 125u8 || c == 126u8 || c == 63u8 || c == 91u8 || c == 93u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn split_space_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let norm = s.replace("\t", " ")
+    let parts = norm.split(" ")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let t = parts[i].trim()
+        if !t.is_empty() { out.push(str_own(t)) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_pkg_script_blood(workdir: str, script_name: str) -> Option<str> needs { std.sys.Fs } {
+    let ppath = std.path.join(workdir, "package.json")
+    if !file_exists(ppath) { return .None }
+    let raw = std.sys.Fs.read(ppath) catch { _ => return .None }
+    let c = std.json.Cursor.new(raw.view_of())
+    let rs = try c.get_field("scripts")
+    let .Ok(opt_s) = rs else { return .None }
+    let .Some(sc) = opt_s else { return .None }
+    let pre_k = "pre${script_name}"
+    let post_k = "post${script_name}"
+    if (try sc.get_field(pre_k)) is .Ok(op) {
+        if op.is_some() { return .None }
+    }
+    if (try sc.get_field(post_k)) is .Ok(op2) {
+        if op2.is_some() { return .None }
+    }
+    let val = sc.str_or(script_name, "") catch { _ => "" }
+    if val.is_empty() { return .None }
+    .Some(val)
+}
+
+priv fn read_pkg_semver_blood(pkg_json_path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+    if !file_exists(pkg_json_path) { return .None }
+    let raw = std.sys.Fs.read(pkg_json_path) catch { _ => return .None }
+    let c = std.json.Cursor.new(raw.view_of())
+    let v = c.str_or("version", "") catch { _ => "" }
+    if v.is_empty() { return .None }
+    let e1: u64 = 0u64
+    while e1 < v.len() && is_ascii_digit(v.byte(e1)) { e1 += 1u64 }
+    if e1 == 0u64 { return .None }
+    let maj_o: Option<i64> = try std.num.parse_i64(v[0u64..e1])
+    let .Some(maj) = maj_o else { return .None }
+    let min_v: i64 = 0
+    if e1 + 1u64 < v.len() && v.byte(e1) == 46u8 {
+        let s2 = e1 + 1u64
+        let e2 = s2
+        while e2 < v.len() && is_ascii_digit(v.byte(e2)) { e2 += 1u64 }
+        if e2 > s2 {
+            let min_o: Option<i64> = try std.num.parse_i64(v[s2..e2])
+            if min_o is .Some(mv) { min_v = mv }
+        }
+    }
+    .Some((maj, min_v))
+}
+
+priv fn sha_update_file_if_exists(mut h: std.crypto.Sha256, label: str, path: str) needs { std.sys.Fs } {
+    if !file_exists(path) { return }
+    let raw = std.sys.Fs.read(path) catch { _ => return }
+    let fh = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+    sha_update_cstr(mut h, label)
+    sha_update_cstr(mut h, fh)
+}
+
+pub fn compute_blood_accel_key(
+    tag: str,
+    plat: str,
+    repo_root: str,
+    job_id: str,
+    logical_wd: str,
+    extra: str,
+    workspace: str,
+    workdir: str,
+    env: KvMap,
+    extra_path: [str],
+    cfg_files: [str],
+) -> str needs { std.sys.Fs } {
+    let h = std.crypto.Sha256.new()
+    sha_update_cstr(mut h, tag)
+    sha_update_cstr(mut h, plat)
+    sha_update_cstr(mut h, repo_root)
+    sha_update_cstr(mut h, job_id)
+    sha_update_cstr(mut h, logical_wd)
+    sha_update_cstr(mut h, extra)
+
+    let locks: Vec<str> = ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"]
+    let li: u64 = 0u64
+    while li < locks.len() {
+        let lp1 = std.path.join(workdir, locks[li])
+        sha_update_file_if_exists(mut h, "W:${locks[li]}", lp1)
+        if workdir != workspace {
+            let lp2 = std.path.join(workspace, locks[li])
+            sha_update_file_if_exists(mut h, "R:${locks[li]}", lp2)
+        }
+        li += 1u64
+    }
+
+    let ci: u64 = 0u64
+    while ci < cfg_files.len() {
+        let cf = cfg_files[ci]
+        let cp = std.path.join(workdir, cf)
+        sha_update_file_if_exists(mut h, "C:${cf}", cp)
+        if workdir != workspace {
+            let cp2 = std.path.join(workspace, cf)
+            sha_update_file_if_exists(mut h, "RC:${cf}", cp2)
+        }
+        ci += 1u64
+    }
+
+    let pi: u64 = 0u64
+    while pi < extra_path.len() {
+        sha_update_cstr(mut h, "P:${extra_path[pi]}")
+        pi += 1u64
+    }
+
+    if !env.items.is_empty() {
+        let keys: Vec<str> = []
+        let i: u64 = 0u64
+        while i < env.items.len() { keys.push(env.items[i].key.clone()); i += 1u64 }
+        keys.sort()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let k = keys[ki]
+            if k == "GITHUB_WORKSPACE" || k == "GITHUB_SHA" { ki += 1u64; continue }
+            sha_update_cstr(mut h, k)
+            sha_update_cstr(mut h, kv_get(env, k) ?? "")
+            ki += 1u64
+        }
+    }
+    std.enc.hex_32(h.finish())
+}
+
+// ============================================================================
+// Part 1: Incremental ESLint (`--cache --cache-location ... --cache-strategy content`)
+// ============================================================================
+
+priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_safe_blood_accel_cmd(cmd) { return .None }
+    let c = str_own(cmd.trim())
+    if c.starts_with("npm run ") {
+        let sn = str_own(c[8u64..c.len()].trim())
+        if sn.is_empty() || sn.contains(" ") || sn.contains("\t") { return .None }
+        let .Some(res) = read_pkg_script_blood(workdir, sn) else { return .None }
+        if !is_safe_blood_accel_cmd(res) { return .None }
+        c = str_own(res.trim())
+    }
+
+    let args: str = ""
+    if c == "eslint" { args = "" }
+    else if c.starts_with("eslint ") { args = str_own(c[7u64..c.len()].trim()) }
+    else if c == "npx eslint" { args = "" }
+    else if c.starts_with("npx eslint ") { args = str_own(c[11u64..c.len()].trim()) }
+    else if c == "npm exec -- eslint" { args = "" }
+    else if c.starts_with("npm exec -- eslint ") { args = str_own(c[19u64..c.len()].trim()) }
+    else { return .None }
+
+    let toks = split_space_tokens(args)
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let t = toks[i]
+        if t == "--cache" || t == "--no-cache" || t == "--cache-location" || t.starts_with("--cache-location=") ||
+           t == "--cache-file" || t.starts_with("--cache-file=") ||
+           t == "--cache-strategy" || t.starts_with("--cache-strategy=") ||
+           t == "-c" || t == "--config" || t.starts_with("--config=") ||
+           t == "--fix" || t == "--fix-dry-run" || t == "--stdin" || t == "--print-config" || t == "--init" {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(args)
+}
+
+pub fn accel_try_eslint(
+    plat: str,
+    repo_root: str,
+    job_id: str,
+    cmd: str,
+    shell: str,
+    workspace: str,
+    workdir: str,
+    logical_wd: str,
+    cache_dir: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    stream_live: bool,
+    log_prefix: str,
+) -> AccelOutput needs { std.sys.Fs, BrCore } {
+    let unhandled = AccelOutput {
+        handled: false, ok: false, ms: 0.0, err: "",
+        out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+        out_masks: [], out_summary: "", out_log: "",
+    }
+    if cache_dir.is_empty() { return unhandled }
+    let .Some(args) = extract_eslint_args(cmd, workdir) else { return unhandled }
+
+    let bin_rel = if is_windows_target() { "node_modules\\.bin\\eslint.cmd" } else { "node_modules/.bin/eslint" }
+    let bin_abs = std.path.join(workdir, bin_rel)
+    if !file_exists(bin_abs) { return unhandled }
+
+    // Ensure ESLint >= 8.15.0 if package.json exists (--cache-strategy content added in 8.15.0)
+    let epkg = std.path.join(workdir, "node_modules/eslint/package.json")
+    if file_exists(epkg) {
+        let .Some((maj, min_v)) = read_pkg_semver_blood(epkg) else { return unhandled }
+        if maj < 8 || (maj == 8 && min_v < 15) { return unhandled }
+    }
+
+    let cfgs: Vec<str> = [
+        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts",
+        ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
+        ".eslintignore", "tsconfig.json", "node_modules/eslint/package.json",
+    ]
+    let ekey = compute_blood_accel_key("eslint-v1", plat, repo_root, job_id, logical_wd, args, workspace, workdir, env, extra_path, cfgs.view_of())
+
+    let edir = std.path.join(cache_dir, "eslint")
+    let cached_file = std.path.join(edir, "${ekey}.eslintcache")
+    let rnd = ffi_random_hex(4)
+    let local_name = ".bloodrun.${rnd}.eslintcache"
+    let local_file = std.path.join(workdir, local_name)
+    let _ = ffi_rm_rf(local_file)
+    if file_exists(cached_file) {
+        let _ = ffi_copy_file_fast(cached_file, local_file, false)
+    }
+
+    let exe_cmd = if is_windows_target() {
+        let win_bash = std.text.eq_ignore_ascii_case(shell, "bash") || std.text.eq_ignore_ascii_case(shell, "sh")
+        if win_bash { "./node_modules/.bin/eslint.cmd" } else { "node_modules\\.bin\\eslint.cmd" }
+    } else {
+        "./node_modules/.bin/eslint"
+    }
+    let full_cmd = if args.is_empty() {
+        "${exe_cmd} --cache --cache-location ${local_name} --cache-strategy content"
+    } else {
+        "${exe_cmd} --cache --cache-location ${local_name} --cache-strategy content ${args}"
+    }
+
+    let er = ffi_exec_run(full_cmd, shell, workdir, env, extra_path, masks, timeout_ms, sandbox, stream_live, log_prefix)
+    let ok = er.ran && er.exit_code == 0
+    if ok && file_exists(local_file) {
+        if (try std.sys.Fs.make_dir_all(edir)).is_ok() {
+            let tmp = "${cached_file}.${rnd}.tmp"
+            if ffi_copy_file_fast(local_file, tmp, false) {
+                let _ = ffi_chmod(tmp, 0o600u32)
+                if (try std.sys.Fs.rename(tmp, cached_file)).is_err() {
+                    let _ = ffi_rm_rf(tmp)
+                }
+            } else {
+                let _ = ffi_rm_rf(tmp)
+            }
+        }
+    }
+    let _ = ffi_rm_rf(local_file)
+
+    let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "eslint exited with code ${er.exit_code}" }
+    AccelOutput {
+        handled: true, ok: ok, ms: er.elapsed_ms, err: err,
+        out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: er.out_state,
+        out_masks: er.out_masks, out_summary: er.out_summary, out_log: er.out_log,
+    }
+}
+
+// ============================================================================
+// Part 2: Incremental Prettier (`--cache --cache-location ... --cache-strategy content`)
+// ============================================================================
+
+priv fn extract_prettier_args(cmd: str, workdir: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_safe_blood_accel_cmd(cmd) { return .None }
+    let c = str_own(cmd.trim())
+    if c.starts_with("npm run ") {
+        let sn = str_own(c[8u64..c.len()].trim())
+        if sn.is_empty() || sn.contains(" ") || sn.contains("\t") { return .None }
+        let .Some(res) = read_pkg_script_blood(workdir, sn) else { return .None }
+        if !is_safe_blood_accel_cmd(res) { return .None }
+        c = str_own(res.trim())
+    }
+
+    let args: str = ""
+    if c.starts_with("prettier ") { args = str_own(c[9u64..c.len()].trim()) }
+    else if c.starts_with("npx prettier ") { args = str_own(c[13u64..c.len()].trim()) }
+    else if c.starts_with("npm exec -- prettier ") { args = str_own(c[21u64..c.len()].trim()) }
+    else { return .None }
+
+    let toks = split_space_tokens(args)
+    let has_check: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let t = toks[i]
+        if t == "--check" || t == "-c" || t == "--list-different" || t == "-l" {
+            has_check = true
+        } else if t == "--write" || t == "-w" || t == "--cache" || t == "--no-cache" ||
+                  t == "--cache-location" || t.starts_with("--cache-location=") ||
+                  t == "--cache-strategy" || t.starts_with("--cache-strategy=") ||
+                  t == "--config" || t.starts_with("--config=") || t == "--ignore-path" || t.starts_with("--ignore-path=") ||
+                  t == "--stdin-filepath" || t.starts_with("--stdin-filepath=") {
+            return .None
+        }
+        i += 1u64
+    }
+    if !has_check { return .None }
+    .Some(args)
+}
+
+pub fn accel_try_prettier(
+    plat: str,
+    repo_root: str,
+    job_id: str,
+    cmd: str,
+    shell: str,
+    workspace: str,
+    workdir: str,
+    logical_wd: str,
+    cache_dir: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    stream_live: bool,
+    log_prefix: str,
+) -> AccelOutput needs { std.sys.Fs, BrCore } {
+    let unhandled = AccelOutput {
+        handled: false, ok: false, ms: 0.0, err: "",
+        out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+        out_masks: [], out_summary: "", out_log: "",
+    }
+    if cache_dir.is_empty() { return unhandled }
+    let .Some(args) = extract_prettier_args(cmd, workdir) else { return unhandled }
+
+    let bin_rel = if is_windows_target() { "node_modules\\.bin\\prettier.cmd" } else { "node_modules/.bin/prettier" }
+    let bin_abs = std.path.join(workdir, bin_rel)
+    if !file_exists(bin_abs) { return unhandled }
+
+    // Prettier >= 3 supports --cache-strategy content natively
+    let ppkg = std.path.join(workdir, "node_modules/prettier/package.json")
+    if file_exists(ppkg) {
+        let .Some((maj, _)) = read_pkg_semver_blood(ppkg) else { return unhandled }
+        if maj < 3 { return unhandled }
+    }
+
+    let cfgs: Vec<str> = [
+        ".prettierrc", ".prettierrc.json", ".prettierrc.yml", ".prettierrc.yaml",
+        ".prettierrc.js", ".prettierrc.cjs", ".prettierrc.mjs",
+        "prettier.config.js", "prettier.config.cjs", "prettier.config.mjs",
+        ".prettierignore", ".editorconfig", "node_modules/prettier/package.json",
+    ]
+    let pkey = compute_blood_accel_key("prettier-v1", plat, repo_root, job_id, logical_wd, args, workspace, workdir, env, extra_path, cfgs.view_of())
+
+    let pdir = std.path.join(cache_dir, "prettier")
+    let cached_file = std.path.join(pdir, "${pkey}.prettiercache")
+    let rnd = ffi_random_hex(4)
+    let local_name = ".bloodrun.${rnd}.prettiercache"
+    let local_file = std.path.join(workdir, local_name)
+    let _ = ffi_rm_rf(local_file)
+    if file_exists(cached_file) {
+        let _ = ffi_copy_file_fast(cached_file, local_file, false)
+    }
+
+    let exe_cmd = if is_windows_target() {
+        let win_bash = std.text.eq_ignore_ascii_case(shell, "bash") || std.text.eq_ignore_ascii_case(shell, "sh")
+        if win_bash { "./node_modules/.bin/prettier.cmd" } else { "node_modules\\.bin\\prettier.cmd" }
+    } else {
+        "./node_modules/.bin/prettier"
+    }
+    let full_cmd = "${exe_cmd} --cache --cache-location ${local_name} --cache-strategy content ${args}"
+
+    let er = ffi_exec_run(full_cmd, shell, workdir, env, extra_path, masks, timeout_ms, sandbox, stream_live, log_prefix)
+    let ok = er.ran && er.exit_code == 0
+    if ok && file_exists(local_file) {
+        if (try std.sys.Fs.make_dir_all(pdir)).is_ok() {
+            let tmp = "${cached_file}.${rnd}.tmp"
+            if ffi_copy_file_fast(local_file, tmp, false) {
+                let _ = ffi_chmod(tmp, 0o600u32)
+                if (try std.sys.Fs.rename(tmp, cached_file)).is_err() {
+                    let _ = ffi_rm_rf(tmp)
+                }
+            } else {
+                let _ = ffi_rm_rf(tmp)
+            }
+        }
+    }
+    let _ = ffi_rm_rf(local_file)
+
+    let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "prettier exited with code ${er.exit_code}" }
+    AccelOutput {
+        handled: true, ok: ok, ms: er.elapsed_ms, err: err,
+        out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: er.out_state,
+        out_masks: er.out_masks, out_summary: er.out_summary, out_log: er.out_log,
+    }
+}
+
+// ============================================================================
+// Part 3: Pure-Blood Vitest `related` Incremental Test Accelerator
+// When a previous full Vitest run passed and only 1..16 safe JS/TS modules
+// changed, runs `vitest related <files...> --run --passWithNoTests` via
+// Vitest's own Vite/Rolldown module-graph analyzer!
+// ============================================================================
+
+priv struct VitestCmd {
+    pub runner_prefix: str
+    pub resolved_cmd: str
+}
+
+priv fn extract_vitest_cmd(cmd: str, workdir: str) -> Option<VitestCmd> needs { std.sys.Fs } {
+    if !is_safe_blood_accel_cmd(cmd) { return .None }
+    let c = str_own(cmd.trim())
+    if c == "npm test" || c == "npm run test" {
+        let .Some(res) = read_pkg_script_blood(workdir, "test") else { return .None }
+        if !is_safe_blood_accel_cmd(res) { return .None }
+        c = str_own(res.trim())
+    }
+
+    let vitest_mjs = std.path.join(workdir, "node_modules/vitest/vitest.mjs")
+    if !file_exists(vitest_mjs) { return .None }
+
+    if c == "vitest run" || c == "npx vitest run" || c == "npm exec -- vitest run" {
+        return .Some(VitestCmd { runner_prefix: "node ./node_modules/vitest/vitest.mjs", resolved_cmd: c })
+    }
+    if c == "node scripts/vitest.mjs run" || c == "node ./scripts/vitest.mjs run" {
+        let sc = std.path.join(workdir, "scripts/vitest.mjs")
+        if file_exists(sc) {
+            let sct = std.sys.Fs.read_text(sc) catch { _ => "" }
+            if sct.contains("vitest.mjs") && sct.contains("process.argv.slice(2)") {
+                return .Some(VitestCmd { runner_prefix: "node scripts/vitest.mjs", resolved_cmd: c })
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_safe_vitest_related_path(rel: str) -> bool {
+    if rel.is_empty() || rel.len() > 300u64 || rel.contains("..") { return false }
+    if rel.starts_with(".") || rel.starts_with("-") || rel.contains("/-") || rel.starts_with("scripts/") { return false }
+    let i: u64 = 0u64
+    while i < rel.len() {
+        let c = rel.byte(i)
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == 47u8 || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    let lo = std.text.ascii_lower_str(rel)
+    let is_js_ts = lo.ends_with(".ts") || lo.ends_with(".tsx") || lo.ends_with(".js") ||
+                   lo.ends_with(".jsx") || lo.ends_with(".mjs") || lo.ends_with(".cjs")
+    if !is_js_ts { return false }
+    if lo.contains("config") || lo.contains("setup") || lo.contains("global") ||
+       lo.contains("vitest") || lo.contains("middleware") || lo.contains("instrumentation") ||
+       lo.contains("polyfill") || lo.contains("tsconfig") {
+        return false
+    }
+    true
+}
+
+priv fn load_vitest_base(path: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    if !file_exists(path) { return .None }
+    let raw = std.sys.Fs.read(path) catch { _ => return .None }
+    let c = std.json.Cursor.new(raw.view_of())
+    let rk = try c.kind()
+    if rk is .Ok(k) {
+        if k != .Object { return .None }
+    } else { return .None }
+    let m = Map.new<str, str>()
+    let cm = c
+    while true {
+        let rf = try cm.next_field()
+        let .Ok(opt_f) = rf else { return .None }
+        let .Some(f) = opt_f else { break }
+        let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
+        kb.push_bytes(f.key_raw)
+        let k = kb.to_str() ?? ""
+        let rv = try f.value.as_str()
+        if rv is .Ok(v) {
+            m.insert(k, v)
+        } else {
+            return .None
+        }
+    }
+    .Some(m)
+}
+
+priv fn save_vitest_base(path: str, idx: RepoIndex) needs { std.sys.Fs, BrCore } {
+    if !idx.valid { return }
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() { let _ = try std.sys.Fs.make_dir_all(dir) }
+    }
+    let sb = std.bytes.Bytes.with_capacity(idx.files.len() * 96u64 + 16u64)
+    sb.push_byte(123u8)
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < idx.files.len() {
+        if !idx.files[i].deleted {
+            if !first { sb.push_byte(44u8) }
+            first = false
+            sb.push_str(std.json.encode<str>(idx.files[i].path))
+            sb.push_byte(58u8)
+            sb.push_str(std.json.encode<str>(idx.files[i].hash))
+        }
+        i += 1u64
+    }
+    sb.push_byte(125u8)
+    let rnd = ffi_random_hex(4)
+    let tmp = "${path}.${rnd}.tmp"
+    let payload = sb.to_str() ?? ""
+    if ffi_write_file_private(tmp, payload) {
+        if (try std.sys.Fs.rename(tmp, path)).is_err() {
+            let _ = ffi_rm_rf(tmp)
+        }
+    }
+}
+
+pub fn accel_try_vitest_related(
+    plat: str,
+    repo_root: str,
+    job_id: str,
+    cmd: str,
+    shell: str,
+    workspace: str,
+    workdir: str,
+    logical_wd: str,
+    cache_dir: str,
+    repo_idx: RepoIndex,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    stream_live: bool,
+    log_prefix: str,
+) -> AccelOutput needs { std.sys.Fs, std.sys.Stdio, BrCore } {
+    let unhandled = AccelOutput {
+        handled: false, ok: false, ms: 0.0, err: "",
+        out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+        out_masks: [], out_summary: "", out_log: "",
+    }
+    if cache_dir.is_empty() || !repo_idx.valid { return unhandled }
+    // Only apply for repo-root vitest commands (where repo_idx paths match workdir directly)
+    if !logical_wd.is_empty() && logical_wd != "." { return unhandled }
+    let .Some(vc) = extract_vitest_cmd(cmd, workdir) else { return unhandled }
+
+    let cfgs: Vec<str> = [
+        "vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs", "vitest.config.cjs",
+        "vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs",
+        "tsconfig.json", "node_modules/vitest/package.json",
+    ]
+    let vkey = compute_blood_accel_key("vitest-base-v1", plat, repo_root, job_id, logical_wd, vc.resolved_cmd, workspace, workdir, env, extra_path, cfgs.view_of())
+    let vdir = std.path.join(cache_dir, "vitest-base")
+    let base_path = std.path.join(vdir, "${vkey}.json")
+
+    let use_related: bool = false
+    let changed_files: Vec<str> = []
+    if load_vitest_base(base_path) is .Some(base_map) {
+        let matched_base: u64 = 0u64
+        let all_safe: bool = true
+        let i: u64 = 0u64
+        while i < repo_idx.files.len() {
+            let rf = repo_idx.files[i]
+            if !rf.deleted {
+                let prev = base_map.lookup(rf.path)
+                if prev is .Some(ph) {
+                    matched_base += 1u64
+                    if ph != rf.hash {
+                        if !is_safe_vitest_related_path(rf.path) { all_safe = false }
+                        changed_files.push(rf.path.clone())
+                    }
+                } else {
+                    if !is_safe_vitest_related_path(rf.path) { all_safe = false }
+                    changed_files.push(rf.path.clone())
+                }
+            }
+            i += 1u64
+        }
+        let deleted_cnt = if base_map.len() > matched_base { base_map.len() - matched_base } else { 0u64 }
+        if deleted_cnt == 0u64 && all_safe && changed_files.len() >= 1u64 && changed_files.len() <= 16u64 {
+            use_related = true
+        }
+    }
+
+    // Preserve npm's `node_modules/.bin` PATH precedence when invoking vitest directly!
+    let eff_path: Vec<str> = []
+    let nm_bin = std.path.join(workdir, if is_windows_target() { "node_modules\\.bin" } else { "node_modules/.bin" })
+    if dir_exists(nm_bin) { eff_path.push(nm_bin) }
+    let pi: u64 = 0u64
+    while pi < extra_path.len() { eff_path.push(extra_path[pi].clone()); pi += 1u64 }
+
+    let run_cmd: str = cmd.clone()
+    if use_related {
+        let sb = std.bytes.Bytes.new()
+        sb.push_str(vc.runner_prefix)
+        sb.push_str(" related")
+        let ci: u64 = 0u64
+        let quote_ok: bool = true
+        while ci < changed_files.len() {
+            if shell_quote_arg(changed_files[ci]) is .Some(q) {
+                sb.push_byte(32u8)
+                sb.push_str(q)
+            } else {
+                quote_ok = false
+                break
+            }
+            ci += 1u64
+        }
+        // Fail-closed: omit `--passWithNoTests` so dynamically-loaded files with 0 static dependents trigger full fallback!
+        sb.push_str(" --run")
+        if quote_ok {
+            run_cmd = sb.to_str() ?? cmd.clone()
+        } else {
+            use_related = false
+        }
+    }
+
+    let er = ffi_exec_run(run_cmd, shell, workdir, env, eff_path.view_of(), masks, timeout_ms, sandbox, stream_live, log_prefix)
+    let ok = er.ran && er.exit_code == 0
+    let total_ms = er.elapsed_ms
+    let log_out = er.out_log
+    // If `vitest related` found 0 statically-linked test files, fall back safely to full `cmd`!
+    if use_related && !ok && er.ran && (log_out.contains("No test files found") || log_out.contains("No tests found")) {
+        use_related = false
+        let er2 = ffi_exec_run(cmd, shell, workdir, env, eff_path.view_of(), masks, timeout_ms, sandbox, stream_live, log_prefix)
+        ok = er2.ran && er2.exit_code == 0
+        total_ms += er2.elapsed_ms
+        log_out.push(er2.out_log)
+        if ok { save_vitest_base(base_path, repo_idx) }
+        let err2 = if ok { "" } else if !er2.err.is_empty() { er2.err } else { "vitest exited with code ${er2.exit_code}" }
+        return AccelOutput {
+            handled: true, ok: ok, ms: total_ms, err: err2,
+            out_env: er2.out_env, out_path: er2.out_path, out_outputs: er2.out_outputs, out_state: er2.out_state,
+            out_masks: er2.out_masks, out_summary: er2.out_summary, out_log: log_out,
+        }
+    }
+    if ok {
+        save_vitest_base(base_path, repo_idx)
+        if use_related {
+            let note = "[bloodrun vitest-related] ran affected tests for ${changed_files.len()} changed file(s) in ${fmt_f64_1(total_ms)} ms\n"
+            log_out.push(note)
+            if stream_live { write_stdout_str("${log_prefix}${note}") }
+        }
+    }
+
+    let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "vitest exited with code ${er.exit_code}" }
+    AccelOutput {
+        handled: true, ok: ok, ms: total_ms, err: err,
+        out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: er.out_state,
+        out_masks: er.out_masks, out_summary: er.out_summary, out_log: log_out,
+    }
+}
+
+test "v0.7.1 accel path safety and command matching" {
+    assert is_safe_vitest_related_path("lib/cn.ts")
+    assert is_safe_vitest_related_path("src/components/Button.tsx")
+    assert !is_safe_vitest_related_path("--root=empty.ts")
+    assert !is_safe_vitest_related_path("lib/-evil.ts")
+    assert !is_safe_vitest_related_path("vitest.config.ts")
+    assert !is_safe_vitest_related_path("test/setup.ts")
+    assert !is_safe_vitest_related_path("package.json")
+    assert !is_safe_vitest_related_path(".github/actions/setup/index.js")
+    assert !is_safe_vitest_related_path("scripts/vitest.mjs")
+    assert !is_safe_vitest_related_path("lib/evil;rm.ts")
+}
