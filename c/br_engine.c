@@ -10,7 +10,9 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -1644,6 +1646,113 @@ static bool str_contains_ci(const char *hay, const char *ned) {
     return false;
 }
 
+/* Deterministic per-(repo, job) isolated workspace path on POSIX so path-keyed incremental
+ * compilers (`blood`, `cargo`, `ccache`, `go`, `cmake`) stay warm across runs while flock
+ * prevents collisions between concurrent bloodrun processes. Falls back to random dir if busy. */
+static bool acquire_job_workspace_path(const char *repo_root, const char *job_id,
+                                       char out_ws[4096], int *out_lock_fd) {
+    *out_lock_fd = -1;
+    char tmp_root[2048];
+    br_temp_dir(tmp_root, sizeof(tmp_root));
+#ifndef _WIN32
+    char user_dir[2560];
+    snprintf(user_dir, sizeof(user_dir), "%s/br-u%u", tmp_root, (unsigned)getuid());
+    (void)mkdir(user_dir, 0700);
+    int dfd = open(user_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd >= 0) {
+        struct stat ust;
+        bool dir_ok = (fstat(dfd, &ust) == 0 && S_ISDIR(ust.st_mode) && ust.st_uid == getuid() && fchmod(dfd, 0700) == 0);
+        close(dfd);
+        if (dir_ok) {
+            char ksrc[4096], kh[65];
+            snprintf(ksrc, sizeof(ksrc), "%s::%s", repo_root ? repo_root : "", job_id ? job_id : "");
+            br_sha256_hex(ksrc, strlen(ksrc), kh);
+            char tag[13];
+            memcpy(tag, kh, 12);
+            tag[12] = '\0';
+            for (int slot = 0; slot < 16; slot++) {
+                char lock_path[4096];
+                snprintf(lock_path, sizeof(lock_path), "%s/ws-%s-%d.lock", user_dir, tag, slot);
+                int fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (fd < 0) continue;
+                if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+                    snprintf(out_ws, 4096, "%s/ws-%s-%d", user_dir, tag, slot);
+                    *out_lock_fd = fd;
+                    return true;
+                }
+                close(fd);
+            }
+        }
+    }
+#else
+    (void)repo_root;
+    (void)job_id;
+#endif
+    char rnd[17];
+    br_random_hex(rnd, 8);
+    snprintf(out_ws, 4096, "%s%sbr-ws-%s", tmp_root,
+#ifdef _WIN32
+        "\\",
+#else
+        "/",
+#endif
+        rnd);
+    return true;
+}
+
+static bool abs_paths_are_disjoint(const char *ws_root, const char *abs_a, const char *abs_b) {
+    if (!ws_root || !abs_a || !abs_b || !*abs_a || !*abs_b) return false;
+    char na[4096], nb[4096], nr[4096];
+    snprintf(na, sizeof(na), "%s", abs_a);
+    snprintf(nb, sizeof(nb), "%s", abs_b);
+    snprintf(nr, sizeof(nr), "%s", ws_root);
+    for (char *p = na; *p; p++) if (*p == '\\') *p = '/';
+    for (char *p = nb; *p; p++) if (*p == '\\') *p = '/';
+    for (char *p = nr; *p; p++) if (*p == '\\') *p = '/';
+    size_t la = strlen(na), lb = strlen(nb), lr = strlen(nr);
+    while (la > 1 && na[la - 1] == '/') na[--la] = '\0';
+    while (lb > 1 && nb[lb - 1] == '/') nb[--lb] = '\0';
+    while (lr > 1 && nr[lr - 1] == '/') nr[--lr] = '\0';
+    /* Neither workdir may equal the workspace root itself */
+    if ((la == lr && strcmp(na, nr) == 0) || (lb == lr && strcmp(nb, nr) == 0)) return false;
+    if (la == lb && strcmp(na, nb) == 0) return false;
+    if (la < lb && strncmp(nb, na, la) == 0 && nb[la] == '/') return false;
+    if (lb < la && strncmp(na, nb, lb) == 0 && na[lb] == '/') return false;
+    return true;
+}
+
+static bool step_refs_steps_ctx(const br_step *st) {
+    if (!st) return true;
+    if (st->run && strstr(st->run, "steps.") != NULL) return true;
+    if (st->name && strstr(st->name, "steps.") != NULL) return true;
+    if (st->working_dir && strstr(st->working_dir, "steps.") != NULL) return true;
+    for (size_t i = 0; i < st->env.len; i++) {
+        if (st->env.items[i].val && strstr(st->env.items[i].val, "steps.") != NULL) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    br_exec_req req;
+    br_exec_res res;
+    bool        ran;
+    char        err[512];
+} async_exec_ctx;
+
+#ifdef _WIN32
+static DWORD WINAPI async_exec_thread(LPVOID arg) {
+    async_exec_ctx *cx = (async_exec_ctx *)arg;
+    cx->ran = br_exec_run(&cx->req, &cx->res, cx->err, sizeof(cx->err));
+    return 0;
+}
+#else
+static void *async_exec_thread(void *arg) {
+    async_exec_ctx *cx = (async_exec_ctx *)arg;
+    cx->ran = br_exec_run(&cx->req, &cx->res, cx->err, sizeof(cx->err));
+    return NULL;
+}
+#endif
+
 static job_state execute_single_job(dag_sched *s, size_t idx) {
     const br_job *job = &s->wf->jobs[idx];
     job_run_result *jres = &s->results[idx];
@@ -1662,19 +1771,11 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
     }
 
     char isolated_ws[4096] = {0};
+    int ws_lock_fd = -1;
     bool isolated_materialized = false;
     const char *workspace = s->repo_root;
     if (s->isolate_this_run && !s->opts->dry_run) {
-        char tmp_root[2048], rnd[17];
-        br_temp_dir(tmp_root, sizeof(tmp_root));
-        br_random_hex(rnd, 8);
-        snprintf(isolated_ws, sizeof(isolated_ws), "%s%sbr-ws-%s", tmp_root,
-#ifdef _WIN32
-            "\\",
-#else
-            "/",
-#endif
-            rnd);
+        acquire_job_workspace_path(s->repo_root, job->instance_id, isolated_ws, &ws_lock_fd);
         workspace = isolated_ws;
     }
 
@@ -1693,6 +1794,9 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
             snprintf(jres->error, sizeof(jres->error), "job if error: %s", err);
             jres->ms = br_now_ms() - jt0;
             br_expr_ctx_free(&ectx);
+#ifndef _WIN32
+            if (ws_lock_fd >= 0) close(ws_lock_fd);
+#endif
             return JS_FAILURE;
         }
     } else if (dep_failed || dep_skipped) {
@@ -1702,6 +1806,9 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
     if (!should_run) {
         jres->ms = br_now_ms() - jt0;
         br_expr_ctx_free(&ectx);
+#ifndef _WIN32
+        if (ws_lock_fd >= 0) close(ws_lock_fd);
+#endif
         return JS_SKIPPED;
     }
 
@@ -1743,6 +1850,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
 
 #define FLUSH_DEFERRED_MATERIALIZE() do { \
     if (isolated_ws[0] && !isolated_materialized) { \
+        br_rm_rf(isolated_ws); \
         br_copy_tree_workspace(s->repo_root, isolated_ws); \
         isolated_materialized = true; \
         free(ectx.workspace); \
@@ -2154,6 +2262,27 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                     /* Lazily materialize isolated workspace on first cache miss + flush deferred npm & artifact restores! */
                     FLUSH_DEFERRED_MATERIALIZE();
 
+                    /* Singleflight coalescing for concurrent cold `npm ci --ignore-scripts` across parallel jobs:
+                     * only 1 job runs `npm ci`; peers wait briefly and instant-restore via read-only hardlinks! */
+                    bool npm_sf_leader = false;
+                    if (is_npm_ci && s->opts->use_cache && npm_key[0]) {
+                        npm_sf_leader = br_npm_ci_begin(s->cache_dir, npm_key);
+                        if (!npm_sf_leader) {
+                            char dst_pkg[4096];
+                            if (strcmp(npm_pkg_rel, ".") == 0) snprintf(dst_pkg, sizeof(dst_pkg), "%s", workdir);
+                            else if (!br_resolve_confined_path(workdir, npm_pkg_rel, dst_pkg, sizeof(dst_pkg))) {
+                                snprintf(dst_pkg, sizeof(dst_pkg), "%s", workdir);
+                            }
+                            double npm_ms = 0.0;
+                            if (br_npm_ci_restore_slot(s->cache_dir, npm_key, dst_pkg, &npm_ms)) {
+                                sr->cached = true;
+                                sr->ms = npm_ms;
+                                step_ok = true;
+                                goto finish_run_step;
+                            }
+                        }
+                    }
+
                     /* Snapshot workdir before build steps in subdirectories (only when not racing in shared workdir!) */
                     dir_snap pre_snap;
                     memset(&pre_snap, 0, sizeof(pre_snap));
@@ -2187,12 +2316,314 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                     ereq.out_masks = &masks;
                     ereq.out_log = &step_log;
 
+                    /* Tier 5: Intra-job speculative overlap for disjoint standalone build + read-only `tsc --noEmit`!
+                     * E.g. `driver/` build overlaps cleanly with `packages/bloodwright/` `npm run typecheck`. */
+                    bool did_spec_pair = false;
+                    if (!is_npm_ci && !npm_sf_leader && !st->continue_on_error &&
+                        is_standalone_build_cmd(cmd_str) &&
+                        strstr(cmd_str, "..") == NULL &&
+                        strcmp(logical_wd_buf, ".") != 0 &&
+                        strstr(cmd_str, "GITHUB_ENV") == NULL && strstr(cmd_str, "GITHUB_PATH") == NULL &&
+                        strstr(cmd_str, "GITHUB_OUTPUT") == NULL &&
+                        si + 1 < job->step_count) {
+                        const br_step *nst = &job->steps[si + 1];
+                        if (nst->run && !nst->uses && !nst->if_cond && !nst->continue_on_error && !step_refs_steps_ctx(nst)) {
+                            const char *nwd_raw = nst->working_dir ? nst->working_dir :
+                                                  (job->defaults_workdir ? job->defaults_workdir : s->wf->defaults_workdir);
+                            char nwd_log[4096] = ".";
+                            char nwd_abs[4096];
+                            bool nwd_ok = true;
+                            char tmp_ierr[256] = {0};
+                            if (nwd_raw && *nwd_raw) {
+                                br_strbuf nwdsb; br_sb_init(&nwdsb);
+                                nwd_ok = br_expr_interpolate(nwd_raw, &ectx, &nwdsb, tmp_ierr, sizeof(tmp_ierr));
+                                if (nwd_ok && nwdsb.data && *nwdsb.data) {
+                                    snprintf(nwd_log, sizeof(nwd_log), "%s", nwdsb.data);
+                                    nwd_ok = br_resolve_confined_path(workspace, nwdsb.data, nwd_abs, sizeof(nwd_abs));
+                                } else if (nwd_ok) {
+                                    snprintf(nwd_abs, sizeof(nwd_abs), "%s", workspace);
+                                }
+                                br_sb_free(&nwdsb);
+                            } else {
+                                snprintf(nwd_abs, sizeof(nwd_abs), "%s", workspace);
+                            }
+                            if (nwd_ok && abs_paths_are_disjoint(workspace, workdir, nwd_abs)) {
+                                br_strbuf ncmd; br_sb_init(&ncmd);
+                                bool ncmd_ok = br_expr_interpolate(nst->run, &ectx, &ncmd, tmp_ierr, sizeof(tmp_ierr));
+                                const char *ncmd_str = ncmd.data ? ncmd.data : "";
+                                if (ncmd_ok && br_accel_is_tsc_cmd(ncmd_str, nwd_abs)) {
+                                    /* Pre-build step si+1 name & env before spawning thread (100% matching normal step loop) */
+                                    br_strbuf nsname; br_sb_init(&nsname);
+                                    bool n_prep_ok = true;
+                                    if (nst->name && *nst->name) {
+                                        n_prep_ok = br_expr_interpolate(nst->name, &ectx, &nsname, tmp_ierr, sizeof(tmp_ierr));
+                                    } else {
+                                        size_t fl = strcspn(nst->run, "\r\n");
+                                        if (fl > 48) fl = 48;
+                                        br_sb_append(&nsname, nst->run, fl);
+                                    }
+                                    br_kvmap n_step_env; br_kv_init(&n_step_env);
+                                    if (n_prep_ok) {
+                                        br_kv_copy(&n_step_env, &ectx.env);
+                                        br_kv_set(&n_step_env, "GITHUB_WORKSPACE", workspace);
+                                        br_kv_set(&n_step_env, "GITHUB_WORKFLOW", s->wf->name ? s->wf->name : "workflow");
+                                        br_kv_set(&n_step_env, "GITHUB_JOB", job->id);
+                                        br_kv_set(&n_step_env, "GITHUB_REF", "refs/heads/main");
+                                        br_kv_set(&n_step_env, "GITHUB_SHA", s->repo_hash);
+                                        br_kv_set(&n_step_env, "GITHUB_EVENT_NAME", s->opts->event ? s->opts->event : "push");
+                                        for (size_t ei = 0; ei < nst->env.len && n_prep_ok; ei++) {
+                                            br_strbuf ev; br_sb_init(&ev);
+                                            n_prep_ok = br_expr_interpolate(nst->env.items[ei].val, &ectx, &ev, tmp_ierr, sizeof(tmp_ierr));
+                                            if (n_prep_ok) br_kv_set(&n_step_env, nst->env.items[ei].key, ev.data ? ev.data : "");
+                                            br_sb_free(&ev);
+                                        }
+                                    }
+                                    if (n_prep_ok) {
+                                        async_exec_ctx acx;
+                                        memset(&acx, 0, sizeof(acx));
+                                        br_kvmap b_env, b_out, b_state;
+                                        br_kv_init(&b_env); br_kv_init(&b_out); br_kv_init(&b_state);
+                                        br_strlist b_path, b_masks;
+                                        br_sl_init(&b_path); br_sl_init(&b_masks);
+                                        br_strbuf b_sum, b_log;
+                                        br_sb_init(&b_sum); br_sb_init(&b_log);
+
+                                        acx.req = ereq;
+                                        acx.req.stream_live = false;
+                                        acx.req.out_env = &b_env;
+                                        acx.req.out_path = &b_path;
+                                        acx.req.out_outputs = &b_out;
+                                        acx.req.out_state = &b_state;
+                                        acx.req.out_summary = &b_sum;
+                                        acx.req.out_masks = &b_masks;
+                                        acx.req.out_log = &b_log;
+
+                                        bool th_ok = false;
+#ifdef _WIN32
+                                        HANDLE bth = CreateThread(NULL, 0, async_exec_thread, &acx, 0, NULL);
+                                        th_ok = (bth != NULL);
+#else
+                                        pthread_t bth;
+                                        th_ok = (pthread_create(&bth, NULL, async_exec_thread, &acx) == 0);
+#endif
+                                        if (th_ok) {
+                                            did_spec_pair = true;
+                                            step_report *nsr = &jres->steps[si + 1];
+                                            nsr->name = br_sb_take(&nsname);
+
+                                            const char *nshell = nst->shell ? nst->shell :
+                                                                 (job->defaults_shell ? job->defaults_shell : s->wf->defaults_shell);
+#ifdef _WIN32
+                                            if ((!nshell || !*nshell) && job->runs_on &&
+                                                (str_contains_ci(job->runs_on, "linux") || str_contains_ci(job->runs_on, "ubuntu") || str_contains_ci(job->runs_on, "macos")) &&
+                                                !str_contains_ci(job->runs_on, "windows")) {
+                                                nshell = "bash";
+                                            }
+#endif
+                                            br_kvmap n_out_env, n_out_outputs, n_out_state;
+                                            br_kv_init(&n_out_env); br_kv_init(&n_out_outputs); br_kv_init(&n_out_state);
+                                            br_strbuf n_log; br_sb_init(&n_log);
+                                            br_strlist n_path, n_masks;
+                                            br_sl_init(&n_path); br_sl_init(&n_masks);
+                                            br_strbuf n_sum; br_sb_init(&n_sum);
+                                            char n_err[512] = {0};
+
+                                            br_strlist n_scopes; br_sl_init(&n_scopes);
+                                            bool n_use_full = true;
+                                            char n_ckey[65] = {0};
+                                            br_cache_entry n_centry; br_cache_entry_init(&n_centry);
+                                            bool n_ok = false;
+                                            if (s->opts->use_cache) {
+                                                const char *n_tree = s->repo_hash;
+                                                char n_sh[65] = {0};
+                                                if (s->opts->smart_cache && s->repo_idx.valid) {
+                                                    infer_step_scope(&s->repo_idx, ncmd_str, nwd_log, &n_step_env, &job_scopes, &n_scopes, &n_use_full);
+                                                    if (!n_use_full) {
+                                                        repo_scope_hash(&s->repo_idx, &n_scopes, n_sh);
+                                                        n_tree = n_sh;
+                                                    }
+                                                }
+                                                br_cache_compute_key(job->instance_id, nsr->name, ncmd_str,
+                                                                     nshell ? nshell : "", nwd_log, &n_step_env,
+                                                                     &extra_path, !n_use_full, n_tree, n_ckey);
+                                            }
+                                            if (s->opts->use_cache && n_ckey[0] && br_cache_lookup(s->cache_dir, n_ckey, &n_centry)) {
+                                                nsr->cached = true;
+                                                nsr->ms = 0.0;
+                                                n_ok = (n_centry.exit_code == 0);
+                                                br_kv_copy(&n_out_env, &n_centry.env_delta);
+                                                for (size_t pi = 0; pi < n_centry.path_delta.len; pi++) br_sl_push(&n_path, n_centry.path_delta.items[pi]);
+                                                br_kv_copy(&n_out_outputs, &n_centry.outputs);
+                                                if (n_centry.log.len > 0) br_sb_append(&n_log, n_centry.log.data, n_centry.log.len);
+                                            } else {
+                                                int ntmin = nst->timeout_minutes > 0 ? nst->timeout_minutes : job->timeout_minutes;
+                                                if (ntmin > 35000) ntmin = 35000;
+                                                int64_t n_timeout_ms = ntmin > 0 ? ((int64_t)ntmin * 60LL * 1000LL) : 0;
+
+                                                br_accel_req nareq;
+                                                memset(&nareq, 0, sizeof(nareq));
+                                                nareq.job_id = job->instance_id;
+                                                nareq.cmd = ncmd_str;
+                                                nareq.shell = nshell;
+                                                nareq.workspace = workspace;
+                                                nareq.workdir = nwd_abs;
+                                                nareq.logical_wd = nwd_log;
+                                                nareq.cache_dir = s->cache_dir;
+                                                nareq.env = &n_step_env;
+                                                nareq.extra_path = &extra_path;
+                                                nareq.masks = &masks;
+                                                nareq.timeout_ms = n_timeout_ms;
+                                                nareq.use_cache = (s->opts->use_cache && s->opts->smart_cache);
+                                                nareq.shard_tests = s->opts->shard_tests;
+                                                nareq.no_subshard = s->opts->no_subshard;
+                                                nareq.sandbox = s->opts->sandbox;
+                                                nareq.stream_live = false; /* buffer and flush in exact step order after join! */
+                                                nareq.log_prefix = prefix;
+                                                nareq.out_env = &n_out_env;
+                                                nareq.out_path = &n_path;
+                                                nareq.out_outputs = &n_out_outputs;
+                                                nareq.out_state = &n_out_state;
+                                                nareq.out_summary = &n_sum;
+                                                nareq.out_masks = &n_masks;
+                                                nareq.out_log = &n_log;
+                                                double n_ms = 0.0;
+                                                if (nareq.use_cache && br_accel_tsc_try_run(&nareq, &n_ok, &n_ms, n_err, sizeof(n_err)) == 1) {
+                                                    nsr->ms = n_ms;
+                                                } else {
+                                                    br_exec_req nereq = ereq;
+                                                    nereq.command = ncmd_str;
+                                                    nereq.shell = nshell;
+                                                    nereq.workdir = nwd_abs;
+                                                    nereq.env = &n_step_env;
+                                                    nereq.timeout_ms = n_timeout_ms;
+                                                    nereq.stream_live = false;
+                                                    nereq.out_env = &n_out_env;
+                                                    nereq.out_path = &n_path;
+                                                    nereq.out_outputs = &n_out_outputs;
+                                                    nereq.out_state = &n_out_state;
+                                                    nereq.out_summary = &n_sum;
+                                                    nereq.out_masks = &n_masks;
+                                                    nereq.out_log = &n_log;
+                                                    br_exec_res neres;
+                                                    bool nran = br_exec_run(&nereq, &neres, n_err, sizeof(n_err));
+                                                    nsr->ms = neres.elapsed_ms;
+                                                    n_ok = nran && neres.exit_code == 0;
+                                                    if (!n_ok && !n_err[0]) {
+                                                        snprintf(n_err, sizeof(n_err), "step '%s' exited with code %d", nsr->name, neres.exit_code);
+                                                    }
+                                                }
+                                            }
+
+                                            /* Wait for background build step `si` to finish before committing either! */
+#ifdef _WIN32
+                                            WaitForSingleObject(bth, INFINITE);
+                                            CloseHandle(bth);
+#else
+                                            pthread_join(bth, NULL);
+#endif
+                                            if (ereq.stream_live && b_log.len > 0) {
+                                                fwrite(b_log.data, 1, b_log.len, stdout);
+                                                fflush(stdout);
+                                            }
+                                            sr->ms = acx.res.elapsed_ms;
+                                            step_ok = acx.ran && acx.res.exit_code == 0;
+                                            br_kv_copy(&out_env, &b_env);
+                                            br_kv_copy(&out_outputs, &b_out);
+                                            br_kv_copy(&out_state, &b_state);
+                                            for (size_t pi = 0; pi < b_path.len; pi++) br_sl_push(&extra_path, b_path.items[pi]);
+                                            for (size_t mi = 0; mi < b_masks.len; mi++) br_sl_push(&masks, b_masks.items[mi]);
+                                            if (b_sum.len > 0) br_sb_append(&summary, b_sum.data, b_sum.len);
+                                            if (b_log.len > 0) br_sb_append(&step_log, b_log.data, b_log.len);
+
+                                            if (!step_ok) {
+                                                if (acx.err[0]) snprintf(jres->error, sizeof(jres->error), "%s", acx.err);
+                                                else snprintf(jres->error, sizeof(jres->error), "step '%s' exited with code %d%s",
+                                                              sr->name, acx.res.exit_code, acx.res.timed_out ? " (timed out)" : "");
+                                                /* Preserve exact GitHub Actions semantics: step si+1 is skipped if si failed! */
+                                                nsr->outcome = br_strdup("skipped");
+                                                nsr->cached = false;
+                                                nsr->ms = 0.0;
+                                                if (nst->id && *nst->id) {
+                                                    char nk[512];
+                                                    snprintf(nk, sizeof(nk), "%s.outcome", nst->id); br_kv_set(&ectx.steps, nk, "skipped");
+                                                    snprintf(nk, sizeof(nk), "%s.conclusion", nst->id); br_kv_set(&ectx.steps, nk, "skipped");
+                                                }
+                                            } else {
+                                                if (ereq.stream_live && n_log.len > 0) {
+                                                    fwrite(n_log.data, 1, n_log.len, stdout);
+                                                    fflush(stdout);
+                                                }
+                                                if (s->opts->use_cache && ckey[0] && masks.len == masks_before) {
+                                                    br_artifact_list produced; br_art_init(&produced);
+                                                    bool art_ok = true;
+                                                    if (take_art_snap) art_ok = dir_snap_capture_diff(workdir, &pre_snap, s->cache_dir, &produced);
+                                                    if (art_ok && !deltas_contain_ephemeral_ws(isolated_ws, &out_env, &b_path, &out_outputs)) {
+                                                        br_cache_store(s->cache_dir, ckey, 0, &out_env, &b_path, &out_outputs, &produced, &step_log);
+                                                    }
+                                                    br_art_free(&produced);
+                                                }
+                                                if (!use_full) {
+                                                    for (size_t is = 0; is < inferred_scopes.len; is++) sl_push_unique(&job_scopes, inferred_scopes.items[is]);
+                                                }
+                                                /* Commit step si+1 state, env/path/masks/outputs, and cache! */
+                                                br_kv_copy(&out_env, &n_out_env);
+                                                for (size_t pi = 0; pi < n_path.len; pi++) br_sl_push(&extra_path, n_path.items[pi]);
+                                                for (size_t mi = 0; mi < n_masks.len; mi++) br_sl_push(&masks, n_masks.items[mi]);
+                                                if (n_sum.len > 0) br_sb_append(&summary, n_sum.data, n_sum.len);
+                                                if (n_ok) {
+                                                    if (s->opts->use_cache && !nsr->cached && n_ckey[0] && n_masks.len == 0) {
+                                                        if (!deltas_contain_ephemeral_ws(isolated_ws, &n_out_env, &n_path, &n_out_outputs)) {
+                                                            br_cache_store(s->cache_dir, n_ckey, 0, &n_out_env, &n_path, &n_out_outputs, NULL, &n_log);
+                                                        }
+                                                    }
+                                                    if (!n_use_full) {
+                                                        for (size_t is = 0; is < n_scopes.len; is++) sl_push_unique(&job_scopes, n_scopes.items[is]);
+                                                    }
+                                                    nsr->outcome = br_strdup(nsr->cached ? "cached" : "success");
+                                                } else {
+                                                    nsr->outcome = br_strdup("failure");
+                                                    job_ok = false;
+                                                    ectx.job_failed = true;
+                                                    br_kv_set(&ectx.job, "status", "failure");
+                                                    snprintf(jres->error, sizeof(jres->error), "%s", n_err[0] ? n_err : "typecheck step failed");
+                                                }
+                                                if (nst->id && *nst->id) {
+                                                    char nk[512];
+                                                    for (size_t o = 0; o < n_out_outputs.len; o++) {
+                                                        snprintf(nk, sizeof(nk), "%s.outputs.%s", nst->id, n_out_outputs.items[o].key);
+                                                        br_kv_set(&ectx.steps, nk, n_out_outputs.items[o].val);
+                                                    }
+                                                    snprintf(nk, sizeof(nk), "%s.outcome", nst->id); br_kv_set(&ectx.steps, nk, n_ok ? "success" : "failure");
+                                                    snprintf(nk, sizeof(nk), "%s.conclusion", nst->id); br_kv_set(&ectx.steps, nk, n_ok ? "success" : "failure");
+                                                }
+                                            }
+                                            /* Advance si so outer loop skips si+1 (we already populated jres->steps[si+1]!) */
+                                            si++;
+
+                                            br_cache_entry_free(&n_centry);
+                                            br_sl_free(&n_scopes);
+                                            br_kv_free(&n_out_env); br_kv_free(&n_out_outputs); br_kv_free(&n_out_state);
+                                            br_sl_free(&n_path); br_sl_free(&n_masks);
+                                            br_sb_free(&n_sum); br_sb_free(&n_log);
+                                        }
+                                        br_kv_free(&b_env); br_kv_free(&b_out); br_kv_free(&b_state);
+                                        br_sl_free(&b_path); br_sl_free(&b_masks);
+                                        br_sb_free(&b_sum); br_sb_free(&b_log);
+                                    }
+                                    br_kv_free(&n_step_env);
+                                    br_sb_free(&nsname);
+                                }
+                                br_sb_free(&ncmd);
+                            }
+                        }
+                    }
+
                     br_exec_res eres;
                     memset(&eres, 0, sizeof(eres));
                     bool accel_ran = false;
                     bool accel_ok = false;
                     double accel_ms = 0.0;
-                    if (((s->opts->smart_cache && s->opts->use_cache) || s->opts->shard_tests > 1) && !is_npm_ci) {
+                    if (!did_spec_pair && ((s->opts->smart_cache && s->opts->use_cache) || s->opts->shard_tests > 1) && !is_npm_ci) {
                         br_accel_req areq;
                         memset(&areq, 0, sizeof(areq));
                         areq.job_id = job->instance_id;
@@ -2208,6 +2639,7 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                         areq.timeout_ms = ereq.timeout_ms;
                         areq.use_cache = (s->opts->use_cache && s->opts->smart_cache);
                         areq.shard_tests = s->opts->shard_tests;
+                        areq.no_subshard = s->opts->no_subshard;
                         areq.sandbox = s->opts->sandbox;
                         areq.stream_live = ereq.stream_live;
                         areq.log_prefix = prefix;
@@ -2225,7 +2657,9 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                         }
                     }
 
-                    if (accel_ran) {
+                    if (did_spec_pair) {
+                        /* Already committed both build step and overlapped tsc step above! */
+                    } else if (accel_ran) {
                         sr->ms = accel_ms;
                         step_ok = accel_ok;
                         if (!step_ok) {
@@ -2274,8 +2708,10 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
                             }
                         }
                     }
+                    if (npm_sf_leader) br_npm_ci_end(npm_key);
                     if (take_art_snap) dir_snap_free(&pre_snap);
                 }
+            finish_run_step:
                 br_sl_free(&inferred_scopes);
                 br_cache_entry_free(&centry);
             }
@@ -2333,6 +2769,9 @@ static job_state execute_single_job(dag_sched *s, size_t idx) {
     br_sl_free(&masks);
     br_expr_ctx_free(&ectx);
     if (isolated_ws[0] && isolated_materialized) br_rm_rf(isolated_ws);
+#ifndef _WIN32
+    if (ws_lock_fd >= 0) close(ws_lock_fd);
+#endif
     return final_state;
 }
 
@@ -2500,7 +2939,15 @@ static void parse_opts_from_json(const uint8_t *args_json, size_t args_len, br_r
     double wn = br_json_num(doc, "workers", 0);
     opts->workers       = (isfinite(wn) && wn > 0.0) ? (wn > 1024.0 ? 1024 : (int)wn) : 0;
     double sn = br_json_num(doc, "shard_tests", 0);
-    opts->shard_tests   = (isfinite(sn) && sn > 0.0) ? (sn > 1024.0 ? 1024 : (int)sn) : 0;
+    if (isfinite(sn) && sn < 0.0) {
+        int auto_s = detect_cpus();
+        if (auto_s < 2) auto_s = 2;
+        if (auto_s > 8) auto_s = 8;
+        opts->shard_tests = auto_s;
+    } else {
+        opts->shard_tests = (isfinite(sn) && sn > 0.0) ? (sn > 1024.0 ? 1024 : (int)sn) : 0;
+    }
+    opts->no_subshard   = br_json_bool(doc, "no_subshard", false);
     opts->use_cache     = br_json_bool(doc, "cache", false);
     opts->smart_cache   = br_json_bool(doc, "smart_cache", true);
     opts->sandbox       = br_json_bool(doc, "sandbox", false);

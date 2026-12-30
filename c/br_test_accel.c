@@ -239,6 +239,19 @@ static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_arg
     return true;
 }
 
+bool br_accel_is_tsc_cmd(const char *cmd, const char *workdir) {
+    if (!cmd || !workdir) return false;
+    char tsc_args[2048];
+    if (!extract_tsc_args(cmd, workdir, tsc_args, sizeof(tsc_args))) return false;
+    char tsc_bin[4096];
+#ifdef _WIN32
+    br_path_join(tsc_bin, sizeof(tsc_bin), workdir, "node_modules\\.bin\\tsc.cmd");
+#else
+    br_path_join(tsc_bin, sizeof(tsc_bin), workdir, "node_modules/.bin/tsc");
+#endif
+    return br_file_exists(tsc_bin);
+}
+
 int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap) {
     if (!req || !req->cmd || !req->workdir || !req->cache_dir) return 0;
     if (err && err_cap > 0) err[0] = '\0';
@@ -342,10 +355,75 @@ int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, 
 
 static const char *BR_DEP_TRACER_MJS =
     "import fs from 'node:fs';\n"
-    "import module from 'node:module';\n"
+    "import module, { createRequire } from 'node:module';\n"
     "import path from 'node:path';\n"
     "import { fileURLToPath } from 'node:url';\n"
     "import cp from 'node:child_process';\n"
+    "const origAppendGlobal = fs.appendFileSync.bind(fs);\n"
+    "/* ---- Tier 5: Sub-file test-case sharding for large node:test files ---- */\n"
+    "const subRaw = process.env.BR_SUBSHARD;\n"
+    "const subTgt = process.env.BR_SUBSHARD_TARGET;\n"
+    "const subMeta = process.env.BR_SUBSHARD_META;\n"
+    "if (subRaw && subTgt && !process.argv.includes('--test')) {\n"
+    "  const isWinS = process.platform === 'win32';\n"
+    "  const normP = p => {\n"
+    "    let r = path.resolve(p);\n"
+    "    try { r = fs.realpathSync(r); } catch {}\n"
+    "    return isWinS ? r.toLowerCase() : r;\n"
+    "  };\n"
+    "  const match = !!process.argv[1] && (normP(process.argv[1]) === normP(subTgt));\n"
+    "  if (match) {\n"
+    "    delete process.env.BR_SUBSHARD;\n"
+    "    delete process.env.BR_SUBSHARD_TARGET;\n"
+    "    delete process.env.BR_SUBSHARD_META;\n"
+    "    const parts = subRaw.split('/');\n"
+    "    const sIdx = Number(parts[0]), sTot = Number(parts[1]);\n"
+    "    if (Number.isInteger(sIdx) && Number.isInteger(sTot) && sTot >= 2 && sIdx >= 0 && sIdx < sTot) {\n"
+    "      try {\n"
+    "        const req = createRequire(import.meta.url);\n"
+    "        const nt = req('node:test');\n"
+    "        const nameCounts = new Map();\n"
+    "        const fnvHash = s => {\n"
+    "          let h = 2166136261 >>> 0;\n"
+    "          for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }\n"
+    "          return h >>> 0;\n"
+    "        };\n"
+    "        let hookNoted = false;\n"
+    "        const noteHook = () => {\n"
+    "          if (hookNoted) return;\n"
+    "          hookNoted = true;\n"
+    "          if (subMeta) { try { origAppendGlobal(subMeta, 'HAS_HOOKS:1\\n'); } catch {} }\n"
+    "        };\n"
+    "        for (const h of ['before','after','beforeEach','afterEach']) {\n"
+    "          if (typeof nt[h] === 'function') {\n"
+    "            const origH = nt[h];\n"
+    "            nt[h] = function(...a) { noteHook(); return origH.apply(this, a); };\n"
+    "          }\n"
+    "        }\n"
+    "        const wrapLeaf = (origFn) => {\n"
+    "          const fn = function(...a) {\n"
+    "            const rawName = (typeof a[0] === 'string') ? a[0] : (typeof a[0] === 'function' && a[0].name ? a[0].name : '<anon>');\n"
+    "            const occ = nameCounts.get(rawName) || 0;\n"
+    "            nameCounts.set(rawName, occ + 1);\n"
+    "            const bucket = fnvHash(rawName + '#' + occ) % sTot;\n"
+    "            if (bucket !== sIdx) return Promise.resolve();\n"
+    "            return origFn.apply(this, a);\n"
+    "          };\n"
+    "          for (const k of Object.keys(origFn)) { try { fn[k] = origFn[k]; } catch {} }\n"
+    "          for (const k of ['skip','only','todo','mock','before','after','beforeEach','afterEach','describe']) {\n"
+    "            if (origFn[k] !== undefined) { try { fn[k] = origFn[k]; } catch {} }\n"
+    "          }\n"
+    "          return fn;\n"
+    "        };\n"
+    "        const wTest = (typeof nt.test === 'function') ? wrapLeaf(nt.test) : null;\n"
+    "        const wIt = (typeof nt.it === 'function') ? wrapLeaf(nt.it) : null;\n"
+    "        if (wTest) { nt.test = wTest; wTest.test = wTest; if (wIt) wTest.it = wIt; }\n"
+    "        if (wIt) { nt.it = wIt; wIt.it = wIt; if (wTest) wIt.test = wTest; }\n"
+    "        if (typeof module.syncBuiltinESMExports === 'function') module.syncBuiltinESMExports();\n"
+    "      } catch {}\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
     "const logFile = process.env.BR_DEP_LOG;\n"
     "const wsRaw = process.env.BR_WS_ROOT;\n"
     "if (logFile && wsRaw && typeof module.registerHooks === 'function') {\n"
@@ -732,11 +810,14 @@ typedef struct {
     char   *file;
     char    key[65];
     bool    cached;
+    bool    no_subshard;
+    size_t  file_bytes;
     double  hist_ms;
     double  run_ms;
     bool    ok;
     bool    need_retry;
     bool    emitted_side_effects;
+    int     sub_tot;
     char   *log;
     char    err[256];
 } test_file_item;
@@ -747,6 +828,32 @@ static int cmp_tfi_lpt(const void *a, const void *b) {
     if (tb->hist_ms > ta->hist_ms) return 1;
     if (tb->hist_ms < ta->hist_ms) return -1;
     return strcmp(ta->file, tb->file);
+}
+
+static size_t get_file_size_bytes(const char *path) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return 0;
+    return (size_t)(((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow);
+#else
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size < 0) return 0;
+    return (size_t)st.st_size;
+#endif
+}
+
+static int detect_auto_shards(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors;
+#else
+    long n_l = sysconf(_SC_NPROCESSORS_ONLN);
+    int n = (n_l > 0) ? (int)n_l : 4;
+#endif
+    if (n < 2) n = 2;
+    if (n > 8) n = 8;
+    return n;
 }
 
 static void test_cache_path(const char *cache_dir, const char key[65], char *out, size_t cap) {
@@ -808,7 +915,8 @@ static char *read_dep_log_safe(const char *path, size_t *out_len) {
 
 /* Check per-file test cache: verifies EVERY recorded file ('F'), dir ('D'), and negative ('M') dep! */
 static bool lookup_test_file_cache(const char *cache_dir, const char *workspace,
-                                   const char key[65], double *out_hist_ms) {
+                                   const char *test_file_rel, const char key[65],
+                                   double *out_hist_ms, bool *out_no_subshard) {
     char path[4096];
     test_cache_path(cache_dir, key, path, sizeof(path));
     if (!br_file_exists(path)) return false;
@@ -819,12 +927,16 @@ static bool lookup_test_file_cache(const char *cache_dir, const char *workspace,
     free(raw);
     if (!jv || jv->type != BR_J_OBJ) { br_json_free(jv); return false; }
 
-    *out_hist_ms = br_json_num(jv, "ms", 1000.0);
+    double rec_ms = br_json_num(jv, "ms", 0.0);
+    if (rec_ms > 0.0) *out_hist_ms = rec_ms;
+    bool cached_no_sub = br_json_bool(jv, "no_subshard", false);
     if (!br_json_bool(jv, "ok", false)) { br_json_free(jv); return false; }
     const br_jval *deps = br_json_get(jv, "deps");
     if (!deps || deps->type != BR_J_ARR || deps->len == 0) { br_json_free(jv); return false; }
 
     bool all_match = true;
+    bool self_file_changed = false;
+    size_t tflen = test_file_rel ? strlen(test_file_rel) : 0;
     for (size_t i = 0; i < deps->len; i++) {
         const br_jval *d = deps->items[i];
         if (!d || d->type != BR_J_OBJ) { all_match = false; break; }
@@ -836,7 +948,15 @@ static bool lookup_test_file_cache(const char *cache_dir, const char *workspace,
         if (!br_resolve_confined_path(workspace, dp, full, sizeof(full))) { all_match = false; break; }
         char cur_h[65];
         if (dt[0] == 'F') {
-            if (strlen(dh) != 64 || !br_sha256_file(full, cur_h) || strcmp(cur_h, dh) != 0) { all_match = false; break; }
+            if (strlen(dh) != 64 || !br_sha256_file(full, cur_h) || strcmp(cur_h, dh) != 0) {
+                all_match = false;
+                size_t dplen = strlen(dp);
+                if (tflen > 0 && dplen >= tflen && strcmp(dp + dplen - tflen, test_file_rel) == 0 &&
+                    (dplen == tflen || dp[dplen - tflen - 1] == '/')) {
+                    self_file_changed = true;
+                }
+                break;
+            }
         } else if (dt[0] == 'D') {
             if (strlen(dh) != 64 || !hash_dir_listing(full, cur_h) || strcmp(cur_h, dh) != 0) { all_match = false; break; }
         } else if (dt[0] == 'M') {
@@ -847,37 +967,44 @@ static bool lookup_test_file_cache(const char *cache_dir, const char *workspace,
             break;
         }
     }
+    /* Re-probe sub-sharding if the test file itself was edited (e.g. hooks removed)! */
+    if (out_no_subshard) *out_no_subshard = (cached_no_sub && !self_file_changed);
     br_json_free(jv);
     return all_match;
 }
 
-static void save_test_file_cache(const char *cache_dir, const char *workspace, const char *workdir,
-                                 const char *test_file_rel, const char key[65], double ms,
-                                 const char *dep_log_path) {
-    size_t llen = 0;
-    char *raw = read_dep_log_safe(dep_log_path, &llen);
-    if (!raw) return;
+static void save_test_file_cache_multi(const char *cache_dir, const char *workspace, const char *workdir,
+                                       const char *test_file_rel, const char key[65], double ms,
+                                       bool no_subshard, const char *const *dep_logs, size_t n_logs) {
+    if (!dep_logs || n_logs == 0) return;
 
-    bool saw_ok = false, saw_untraced = false;
+    bool all_ok = true, saw_untraced = false;
     br_strlist entries; br_sl_init(&entries);
 
-    const char *p = raw;
-    while (*p) {
-        const char *eol = strchr(p, '\n');
-        size_t n = eol ? (size_t)(eol - p) : strlen(p);
-        if (n > 0 && p[n - 1] == '\r') n--;
-        if (n == 4 && memcmp(p, "OK:1", 4) == 0) saw_ok = true;
-        else if (n == 10 && memcmp(p, "UNTRACED:1", 10) == 0) saw_untraced = true;
-        else if (n > 2 && (p[0] == 'F' || p[0] == 'D') && p[1] == ':') {
-            if (entries.len >= 16384) { saw_untraced = true; break; }
-            br_sl_push_n(&entries, p, n);
+    for (size_t li = 0; li < n_logs; li++) {
+        size_t llen = 0;
+        char *raw = read_dep_log_safe(dep_logs[li], &llen);
+        if (!raw) { all_ok = false; break; }
+        bool saw_ok = false;
+        const char *p = raw;
+        while (*p) {
+            const char *eol = strchr(p, '\n');
+            size_t n = eol ? (size_t)(eol - p) : strlen(p);
+            if (n > 0 && p[n - 1] == '\r') n--;
+            if (n == 4 && memcmp(p, "OK:1", 4) == 0) saw_ok = true;
+            else if (n == 10 && memcmp(p, "UNTRACED:1", 10) == 0) saw_untraced = true;
+            else if (n > 2 && (p[0] == 'F' || p[0] == 'D') && p[1] == ':') {
+                if (entries.len >= 16384) { saw_untraced = true; break; }
+                br_sl_push_n(&entries, p, n);
+            }
+            if (!eol) break;
+            p = eol + 1;
         }
-        if (!eol) break;
-        p = eol + 1;
+        free(raw);
+        if (!saw_ok || saw_untraced) { all_ok = false; break; }
     }
-    free(raw);
 
-    if (!saw_ok || saw_untraced) {
+    if (!all_ok || saw_untraced) {
         br_sl_free(&entries);
         return;
     }
@@ -908,7 +1035,8 @@ static void save_test_file_cache(const char *cache_dir, const char *workspace, c
     if (entries.len > 1) qsort(entries.items, entries.len, sizeof(char *), cmp_str_accel);
 
     br_strbuf js; br_sb_init(&js);
-    br_sb_append_fmt(&js, "{\"ok\":true,\"ms\":%.2f,\"deps\":[", ms);
+    br_sb_append_fmt(&js, "{\"ok\":true,\"ms\":%.2f,\"no_subshard\":%s,\"deps\":[",
+                     ms, no_subshard ? "true" : "false");
     size_t written = 0;
     bool abort_cache = false;
     for (size_t i = 0; i < entries.len; i++) {
@@ -974,50 +1102,102 @@ static void save_test_file_cache(const char *cache_dir, const char *workspace, c
     br_sb_free(&js);
 }
 
-static void run_one_test_file(const br_accel_req *req, const char *flags, const char *tracer_url,
-                              const char *tmp_base, bool is_parallel, double deadline_ms, test_file_item *it) {
-    char rnd[17], dep_log[4096] = {0};
+static void save_test_file_cache(const char *cache_dir, const char *workspace, const char *workdir,
+                                 const char *test_file_rel, const char key[65], double ms,
+                                 bool no_subshard, const char *dep_log_path) {
+    const char *arr[1] = { dep_log_path };
+    save_test_file_cache_multi(cache_dir, workspace, workdir, test_file_rel, key, ms, no_subshard, arr, 1);
+}
+
+typedef struct {
+    test_file_item *item;
+    int             sub_idx;   /* -1 = whole file; 0..sub_tot-1 = sub-shard */
+    int             sub_tot;   /* 1 = whole file; >= 2 = sub-sharded */
+    double          est_ms;
+    char            dep_log[4096];
+    bool            ok;
+    bool            has_hooks;
+    bool            emitted_side_effects;
+    double          run_ms;
+    char           *log;
+    char            err[256];
+} shard_task;
+
+static int cmp_task_lpt(const void *a, const void *b) {
+    const shard_task *ta = (const shard_task *)a;
+    const shard_task *tb = (const shard_task *)b;
+    if (tb->est_ms > ta->est_ms) return 1;
+    if (tb->est_ms < ta->est_ms) return -1;
+    int c = strcmp(ta->item->file, tb->item->file);
+    if (c != 0) return c;
+    return ta->sub_idx - tb->sub_idx;
+}
+
+static void run_shard_task(const br_accel_req *req, const char *flags, const char *tracer_url,
+                           const char *tmp_base, bool is_parallel, double deadline_ms, shard_task *tk) {
+    char rnd[17], meta_log[4096] = {0};
     br_random_hex(rnd, 8);
+    tk->dep_log[0] = '\0';
 
     br_kvmap tenv; br_kv_init(&tenv);
     br_kv_copy(&tenv, req->env);
 
-    if (req->use_cache && tracer_url && tracer_url[0]) {
-        snprintf(dep_log, sizeof(dep_log), "%s%sdeps-%s.log", tmp_base,
+    bool need_preload = (req->use_cache || tk->sub_tot >= 2) && tracer_url && tracer_url[0];
+    if (need_preload) {
+        if (req->use_cache) {
+            snprintf(tk->dep_log, sizeof(tk->dep_log), "%s%sdeps-%s.log", tmp_base,
 #ifdef _WIN32
-            "\\",
+                "\\",
 #else
-            "/",
+                "/",
 #endif
-            rnd);
-        if (br_write_file_private(dep_log, "", 0)) {
-            br_kv_set(&tenv, "BR_DEP_LOG", dep_log);
-            br_kv_set(&tenv, "BR_WS_ROOT", req->workspace);
-#ifdef _WIN32
-            const char *prev_no = br_kv_get_ci(&tenv, "NODE_OPTIONS");
-#else
-            const char *prev_no = br_kv_get(&tenv, "NODE_OPTIONS");
-#endif
-            if (!prev_no) prev_no = getenv("NODE_OPTIONS");
-            br_strbuf no_sb; br_sb_init(&no_sb);
-            if (prev_no && *prev_no) {
-                br_sb_append_str(&no_sb, prev_no);
-                br_sb_append_char(&no_sb, ' ');
+                rnd);
+            if (br_write_file_private(tk->dep_log, "", 0)) {
+                br_kv_set(&tenv, "BR_DEP_LOG", tk->dep_log);
+                br_kv_set(&tenv, "BR_WS_ROOT", req->workspace);
+            } else {
+                tk->dep_log[0] = '\0';
             }
-            br_sb_append_str(&no_sb, "--import=");
-            br_sb_append_str(&no_sb, tracer_url);
-            br_kv_set(&tenv, "NODE_OPTIONS", no_sb.data ? no_sb.data : "");
-            br_sb_free(&no_sb);
-        } else {
-            dep_log[0] = '\0';
         }
+        if (tk->sub_tot >= 2 && tk->sub_idx >= 0) {
+            char sub_val[32], target_abs[4096];
+            snprintf(sub_val, sizeof(sub_val), "%d/%d", tk->sub_idx, tk->sub_tot);
+            if (br_resolve_confined_path(req->workdir, tk->item->file, target_abs, sizeof(target_abs))) {
+                snprintf(meta_log, sizeof(meta_log), "%s%smeta-%s.log", tmp_base,
+#ifdef _WIN32
+                    "\\",
+#else
+                    "/",
+#endif
+                    rnd);
+                (void)br_write_file_private(meta_log, "", 0);
+                br_kv_set(&tenv, "BR_SUBSHARD", sub_val);
+                br_kv_set(&tenv, "BR_SUBSHARD_TARGET", target_abs);
+                br_kv_set(&tenv, "BR_SUBSHARD_META", meta_log);
+            }
+        }
+#ifdef _WIN32
+        const char *prev_no = br_kv_get_ci(&tenv, "NODE_OPTIONS");
+#else
+        const char *prev_no = br_kv_get(&tenv, "NODE_OPTIONS");
+#endif
+        if (!prev_no) prev_no = getenv("NODE_OPTIONS");
+        br_strbuf no_sb; br_sb_init(&no_sb);
+        if (prev_no && *prev_no) {
+            br_sb_append_str(&no_sb, prev_no);
+            br_sb_append_char(&no_sb, ' ');
+        }
+        br_sb_append_str(&no_sb, "--import=");
+        br_sb_append_str(&no_sb, tracer_url);
+        br_kv_set(&tenv, "NODE_OPTIONS", no_sb.data ? no_sb.data : "");
+        br_sb_free(&no_sb);
     }
 
     br_strbuf cmd; br_sb_init(&cmd);
     br_sb_append_str(&cmd, "node --test");
     if (flags && *flags) { br_sb_append_char(&cmd, ' '); br_sb_append_str(&cmd, flags); }
     br_sb_append_char(&cmd, ' ');
-    br_sb_append_str(&cmd, it->file);
+    br_sb_append_str(&cmd, tk->item->file);
 
     int64_t rem_to = 0;
     if (deadline_ms > 0.0) {
@@ -1053,24 +1233,28 @@ static void run_one_test_file(const br_accel_req *req, const char *flags, const 
     br_exec_res eres;
     char lerr[256] = {0};
     bool ran = br_exec_run(&ereq, &eres, lerr, sizeof(lerr));
-    it->run_ms = eres.elapsed_ms;
-    it->ok = ran && eres.exit_code == 0;
+    tk->run_ms = eres.elapsed_ms;
+    tk->ok = ran && eres.exit_code == 0;
     if (loc_env.len > 0 || loc_path.len > 0 || loc_out.len > 0 || loc_masks.len > 0) {
-        it->emitted_side_effects = true;
+        tk->emitted_side_effects = true;
     }
-    if (!it->ok) {
-        if (lerr[0]) snprintf(it->err, sizeof(it->err), "%s", lerr);
-        else snprintf(it->err, sizeof(it->err), "test file '%s' exited with code %d%s",
-                      it->file, eres.exit_code, eres.timed_out ? " (timed out)" : "");
-    } else if (req->use_cache && dep_log[0] && !it->emitted_side_effects) {
-        save_test_file_cache(req->cache_dir, req->workspace, req->workdir, it->file, it->key, eres.elapsed_ms, dep_log);
+    if (meta_log[0]) {
+        size_t mlen = 0;
+        char *mraw = read_dep_log_safe(meta_log, &mlen);
+        if (mraw && strstr(mraw, "HAS_HOOKS:1") != NULL) tk->has_hooks = true;
+        free(mraw);
+        br_rm_rf(meta_log);
     }
-    free(it->log);
-    it->log = br_sb_take(&tlog);
+    if (!tk->ok) {
+        if (lerr[0]) snprintf(tk->err, sizeof(tk->err), "%s", lerr);
+        else snprintf(tk->err, sizeof(tk->err), "test file '%s' exited with code %d%s",
+                      tk->item->file, eres.exit_code, eres.timed_out ? " (timed out)" : "");
+    }
+    free(tk->log);
+    tk->log = br_sb_take(&tlog);
 
     br_kv_free(&loc_env); br_kv_free(&loc_out); br_kv_free(&loc_state);
     br_sl_free(&loc_path); br_sl_free(&loc_masks);
-    if (dep_log[0]) br_rm_rf(dep_log);
     br_sb_free(&cmd);
     br_kv_free(&tenv);
 }
@@ -1081,8 +1265,8 @@ typedef struct {
     const char         *tracer_url;
     const char         *tmp_base;
     double              deadline_ms;
-    test_file_item    **queue;
-    size_t              queue_len;
+    shard_task         *tasks;
+    size_t              task_len;
     size_t              next_idx;
 #ifdef _WIN32
     CRITICAL_SECTION    mu;
@@ -1109,10 +1293,8 @@ static void *shard_worker(void *arg)
         idx = sp->next_idx++;
         pthread_mutex_unlock(&sp->mu);
 #endif
-        if (idx >= sp->queue_len) break;
-        test_file_item *it = sp->queue[idx];
-        run_one_test_file(sp->req, sp->flags, sp->tracer_url, sp->tmp_base, true, sp->deadline_ms, it);
-        if (!it->ok) it->need_retry = true;
+        if (idx >= sp->task_len) break;
+        run_shard_task(sp->req, sp->flags, sp->tracer_url, sp->tmp_base, true, sp->deadline_ms, &sp->tasks[idx]);
     }
 #ifdef _WIN32
     return 0;
@@ -1121,9 +1303,18 @@ static void *shard_worker(void *arg)
 #endif
 }
 
+static bool flags_disallow_subshard(const char *flags) {
+    if (!flags || !*flags) return false;
+    return strstr(flags, "--test-only") != NULL ||
+           strstr(flags, "--test-name-pattern") != NULL ||
+           strstr(flags, "--test-skip-pattern") != NULL;
+}
+
 int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap) {
     if (!req || !req->cmd || !req->workdir || !req->workspace) return 0;
-    if (!req->use_cache && req->shard_tests <= 1) return 0;
+    int req_shards = req->shard_tests;
+    if (req_shards < 0) req_shards = detect_auto_shards();
+    if (!req->use_cache && req_shards <= 1) return 0;
     if (err && err_cap > 0) err[0] = '\0';
 
     br_strbuf flags; br_sb_init(&flags);
@@ -1150,12 +1341,19 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
     size_t cached_cnt = 0, missed_cnt = 0;
     for (size_t i = 0; i < files.len; i++) {
         items[i].file = files.items[i];
-        items[i].hist_ms = 1000.0;
+        char full_tf[4096];
+        if (br_resolve_confined_path(req->workdir, items[i].file, full_tf, sizeof(full_tf))) {
+            items[i].file_bytes = get_file_size_bytes(full_tf);
+        }
+        /* Cold-run LPT heuristic: estimate runtime from file byte size before history exists! */
+        items[i].hist_ms = 200.0 + (double)items[i].file_bytes * 0.30;
+
         char ksrc[2048];
         snprintf(ksrc, sizeof(ksrc), "%s::%s", base_env_hash, items[i].file);
         br_sha256_hex(ksrc, strlen(ksrc), items[i].key);
 
-        if (req->use_cache && lookup_test_file_cache(req->cache_dir, req->workspace, items[i].key, &items[i].hist_ms)) {
+        if (req->use_cache && lookup_test_file_cache(req->cache_dir, req->workspace, items[i].file,
+                                                     items[i].key, &items[i].hist_ms, &items[i].no_subshard)) {
             items[i].cached = true;
             items[i].ok = true;
             cached_cnt++;
@@ -1164,6 +1362,7 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
         }
     }
 
+    size_t subsharded_files = 0;
     bool all_ok = true;
     if (missed_cnt > 0) {
         if (missed_cnt > 1) qsort(missed, missed_cnt, sizeof(test_file_item *), cmp_tfi_lpt);
@@ -1183,11 +1382,59 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
             return 0;
         }
 
+        const char *fstr = flags.data ? flags.data : "";
+        bool can_subshard = (req_shards >= 2) && !req->no_subshard && !flags_disallow_subshard(fstr);
+
+        /* Build unified dynamic work-stealing queue (whole files + sub-sharded large files!) */
+        size_t total_tasks = 0;
+        for (size_t i = 0; i < missed_cnt; i++) {
+            test_file_item *it = missed[i];
+            int stot = 1;
+            if (can_subshard && !it->no_subshard) {
+                if (it->hist_ms >= 20000.0 || it->file_bytes >= 65536) {
+                    stot = req_shards < 4 ? req_shards : 4;
+                } else if (it->hist_ms >= 8000.0 || it->file_bytes >= 16384) {
+                    stot = req_shards < 2 ? req_shards : 2;
+                }
+            }
+            it->sub_tot = stot;
+            if (stot >= 2) subsharded_files++;
+            total_tasks += (size_t)stot;
+        }
+
+        shard_task *tasks = (shard_task *)calloc(total_tasks, sizeof(shard_task));
+        if (!tasks) {
+            br_rm_rf(tmp_base);
+            free(items); free(missed); br_sb_free(&flags); br_sl_free(&files);
+            return 0;
+        }
+        size_t ti = 0;
+        for (size_t i = 0; i < missed_cnt; i++) {
+            test_file_item *it = missed[i];
+            if (it->sub_tot >= 2) {
+                for (int s = 0; s < it->sub_tot; s++) {
+                    tasks[ti].item = it;
+                    tasks[ti].sub_idx = s;
+                    tasks[ti].sub_tot = it->sub_tot;
+                    tasks[ti].est_ms = it->hist_ms / (double)it->sub_tot;
+                    ti++;
+                }
+            } else {
+                tasks[ti].item = it;
+                tasks[ti].sub_idx = -1;
+                tasks[ti].sub_tot = 1;
+                tasks[ti].est_ms = it->hist_ms;
+                ti++;
+            }
+        }
+        if (total_tasks > 1) qsort(tasks, total_tasks, sizeof(shard_task), cmp_task_lpt);
+
         br_strbuf tracer_url; br_sb_init(&tracer_url);
-        if (req->use_cache) {
+        if (req->use_cache || subsharded_files > 0) {
             char tracer_path[4096];
             br_path_join(tracer_path, sizeof(tracer_path), tmp_base, "br-dep-trace.mjs");
             if (!br_write_file_private(tracer_path, BR_DEP_TRACER_MJS, strlen(BR_DEP_TRACER_MJS))) {
+                free(tasks);
                 br_sb_free(&tracer_url);
                 br_rm_rf(tmp_base);
                 free(items); free(missed); br_sb_free(&flags); br_sl_free(&files);
@@ -1204,21 +1451,21 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
             append_percent_encoded_url_path(&tracer_url, norm_tr);
         }
 
-        int nshards = req->shard_tests;
-        if (nshards > (int)missed_cnt) nshards = (int)missed_cnt;
-        if (nshards > 8) nshards = 8;
+        int nshards = req_shards;
+        if (nshards > (int)total_tasks) nshards = (int)total_tasks;
+        if (nshards > 16) nshards = 16;
 
         const char *turl = tracer_url.data ? tracer_url.data : "";
         if (nshards > 1) {
             shard_pool sp;
             memset(&sp, 0, sizeof(sp));
             sp.req = req;
-            sp.flags = flags.data ? flags.data : "";
+            sp.flags = fstr;
             sp.tracer_url = turl;
             sp.tmp_base = tmp_base;
             sp.deadline_ms = deadline_ms;
-            sp.queue = missed;
-            sp.queue_len = missed_cnt;
+            sp.tasks = tasks;
+            sp.task_len = total_tasks;
 #ifdef _WIN32
             InitializeCriticalSection(&sp.mu);
             HANDLE *ths = (HANDLE *)calloc((size_t)nshards, sizeof(HANDLE));
@@ -1247,20 +1494,74 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
             free(ths);
             pthread_mutex_destroy(&sp.mu);
 #endif
-            /* Automatic single-worker serial retry for any file that flaked under parallel sharding! */
-            for (size_t i = 0; i < missed_cnt; i++) {
-                if (missed[i]->need_retry) {
-                    missed[i]->need_retry = false;
-                    missed[i]->err[0] = '\0';
-                    run_one_test_file(req, flags.data ? flags.data : "", turl, tmp_base, false, deadline_ms, missed[i]);
-                }
-            }
         } else {
-            for (size_t i = 0; i < missed_cnt; i++) {
-                run_one_test_file(req, flags.data ? flags.data : "", turl, tmp_base, false, deadline_ms, missed[i]);
+            for (size_t i = 0; i < total_tasks; i++) {
+                run_shard_task(req, fstr, turl, tmp_base, false, deadline_ms, &tasks[i]);
             }
         }
 
+        /* Aggregate tasks per file; retry serially if any shard failed or hit hooks! */
+        for (size_t i = 0; i < missed_cnt; i++) {
+            test_file_item *it = missed[i];
+            bool file_ok = true, any_hooks = false, any_side = false;
+            double sum_ms = 0.0;
+            const char *dlogs[16];
+            size_t n_dlogs = 0;
+            br_strbuf comb_log; br_sb_init(&comb_log);
+
+            for (size_t j = 0; j < total_tasks; j++) {
+                if (tasks[j].item != it) continue;
+                sum_ms += tasks[j].run_ms;
+                if (!tasks[j].ok) {
+                    file_ok = false;
+                    if (!it->err[0] && tasks[j].err[0]) snprintf(it->err, sizeof(it->err), "%s", tasks[j].err);
+                }
+                if (tasks[j].has_hooks) any_hooks = true;
+                if (tasks[j].emitted_side_effects) any_side = true;
+                if (tasks[j].dep_log[0] && n_dlogs < 16) dlogs[n_dlogs++] = tasks[j].dep_log;
+                if (tasks[j].log) br_sb_append_str(&comb_log, tasks[j].log);
+            }
+
+            bool need_serial = (!file_ok && (nshards > 1 || it->sub_tot >= 2)) || (it->sub_tot >= 2 && any_hooks);
+            if (need_serial) {
+                br_sb_free(&comb_log);
+                shard_task retry_tk;
+                memset(&retry_tk, 0, sizeof(retry_tk));
+                retry_tk.item = it;
+                retry_tk.sub_idx = -1;
+                retry_tk.sub_tot = 1;
+                run_shard_task(req, fstr, turl, tmp_base, false, deadline_ms, &retry_tk);
+                it->ok = retry_tk.ok;
+                it->run_ms = retry_tk.run_ms;
+                it->emitted_side_effects = retry_tk.emitted_side_effects;
+                snprintf(it->err, sizeof(it->err), "%s", retry_tk.err);
+                free(it->log);
+                it->log = retry_tk.log;
+                if (it->ok && req->use_cache && retry_tk.dep_log[0] && !it->emitted_side_effects) {
+                    /* Learn no_subshard=true if sub-sharding failed or saw top-level hooks! */
+                    bool learn_no_sub = (it->sub_tot >= 2);
+                    save_test_file_cache(req->cache_dir, req->workspace, req->workdir,
+                                         it->file, it->key, retry_tk.run_ms, learn_no_sub, retry_tk.dep_log);
+                }
+                if (retry_tk.dep_log[0]) br_rm_rf(retry_tk.dep_log);
+            } else {
+                it->ok = file_ok;
+                it->run_ms = sum_ms;
+                it->emitted_side_effects = any_side;
+                free(it->log);
+                it->log = br_sb_take(&comb_log);
+                if (it->ok && req->use_cache && n_dlogs == (size_t)it->sub_tot && !it->emitted_side_effects) {
+                    save_test_file_cache_multi(req->cache_dir, req->workspace, req->workdir,
+                                               it->file, it->key, sum_ms, it->no_subshard, dlogs, n_dlogs);
+                }
+            }
+        }
+
+        for (size_t j = 0; j < total_tasks; j++) {
+            if (tasks[j].dep_log[0]) br_rm_rf(tasks[j].dep_log);
+            free(tasks[j].log);
+        }
+        free(tasks);
         br_sb_free(&tracer_url);
         br_rm_rf(tmp_base);
     }
@@ -1270,6 +1571,10 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
         if (!items[i].ok) {
             all_ok = false;
             if (!err[0] && items[i].err[0]) snprintf(err, err_cap, "%s", items[i].err);
+            if (req->stream_live && items[i].log && items[i].log[0]) {
+                fwrite(items[i].log, 1, strlen(items[i].log), stdout);
+                fflush(stdout);
+            }
         }
         if (items[i].log && req->out_log) {
             br_sb_append_str(req->out_log, items[i].log);
@@ -1279,12 +1584,14 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
 
     if (req->out_log) {
         br_sb_append_fmt(req->out_log,
-                         "[bloodrun test-cache] %zu/%zu test files cached, ran %zu affected file(s) in %.1f ms\n",
-                         cached_cnt, files.len, missed_cnt, elapsed);
+                         "[bloodrun test-cache] %zu/%zu test files cached, ran %zu affected file(s)%s in %.1f ms\n",
+                         cached_cnt, files.len, missed_cnt,
+                         subsharded_files ? " (sub-sharded)" : "", elapsed);
     }
     if (req->stream_live) {
-        fprintf(stdout, "%s[bloodrun test-cache] %zu/%zu test files cached, ran %zu affected file(s) in %.1f ms\n",
-                req->log_prefix ? req->log_prefix : "", cached_cnt, files.len, missed_cnt, elapsed);
+        fprintf(stdout, "%s[bloodrun test-cache] %zu/%zu test files cached, ran %zu affected file(s)%s in %.1f ms\n",
+                req->log_prefix ? req->log_prefix : "", cached_cnt, files.len, missed_cnt,
+                subsharded_files ? " (sub-sharded)" : "", elapsed);
         fflush(stdout);
     }
 

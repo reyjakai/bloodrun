@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir, readFile, readdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,10 +35,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.5.0');
+  assert.equal(v.stdout.trim(), '0.6.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.5\.0/);
+  assert.match(h.stdout, /bloodrun 0\.6\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -1211,4 +1211,176 @@ jobs:
   const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir]);
   assert.equal(r2.code, 0, r2.stderr + r2.stdout);
   assert.match(r2.stdout, /REUSED_TSBUILDINFO/);
+});
+
+test('25. Tier 5 sub-file test sharding slices large node:test files & learns no_subshard on hooks', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const logDir = await mkWork(t);
+  await mkdir(join(dir, 'test'), { recursive: true });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'subshard-demo',
+    version: '1.0.0',
+    type: 'module',
+    scripts: { test: 'node --test test/*.test.js' },
+  }));
+  await writeFile(join(dir, 'lib.js'), 'export const VAL = 42;\n');
+
+  // Pad big.test.js past 18 KiB so cold file-size heuristic triggers sub-sharding!
+  const pad = '// ' + 'x'.repeat(200) + '\n';
+  const bigLines = [
+    "import { test } from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "import { appendFileSync } from 'node:fs';",
+    "import { VAL } from '../lib.js';",
+    `const log = ${JSON.stringify(join(logDir, 'big.log'))};`,
+    pad.repeat(95),
+  ];
+  for (let i = 0; i < 8; i++) {
+    bigLines.push(`test('big case ${i}', () => { appendFileSync(log, 'case:${i}:' + process.pid + '\\n'); assert.equal(VAL, 42); });`);
+  }
+  await writeFile(join(dir, 'test', 'big.test.js'), bigLines.join('\n') + '\n');
+
+  // Hooked large file (>18 KiB): uses before() hook -> bloodrun MUST auto-fallback serially & learn no_subshard=true!
+  const hookLines = [
+    "import { test, before } from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    pad.repeat(95),
+    "let ready = false;",
+    "before(() => { ready = true; });",
+    "test('hooked 1', () => { assert.equal(ready, true); });",
+    "test('hooked 2', () => { assert.equal(ready, true); });",
+  ];
+  await writeFile(join(dir, 'test', 'hooked.test.js'), hookLines.join('\n') + '\n');
+
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'sub.yml');
+  await writeFile(wf, `name: Subshard
+on: push
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: npm test
+`);
+
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--shard-tests', '4', '--cache-dir', cdir]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.match(r1.stdout, /\(sub-sharded\)/);
+  const runs = (await readFile(join(logDir, 'big.log'), 'utf8')).trim().split('\n');
+  assert.equal(runs.length, 8, 'Every test case in big.test.js must execute exactly once across sub-shards');
+  const pids = new Set(runs.map((l) => l.split(':')[2]));
+  assert.ok(pids.size >= 2, `Expected multiple worker PIDs across sub-shards, got ${pids.size}`);
+
+  // Verify cache learned no_subshard=true for hooked.test.js and no_subshard=false for big.test.js
+  const tfDir = join(cdir, 'test-files');
+  const tfNames = await readdir(tfDir);
+  assert.equal(tfNames.length, 2);
+  let sawHookNoSub = false, sawBigSub = false;
+  for (const fn of tfNames) {
+    const rec = JSON.parse(await readFile(join(tfDir, fn), 'utf8'));
+    const paths = rec.deps.map((d) => d.p);
+    if (paths.some((p) => p.endsWith('hooked.test.js'))) {
+      assert.equal(rec.no_subshard, true, 'hooked.test.js should persist no_subshard=true');
+      sawHookNoSub = true;
+    }
+    if (paths.some((p) => p.endsWith('big.test.js'))) {
+      assert.equal(rec.no_subshard, false, 'big.test.js should persist no_subshard=false');
+      sawBigSub = true;
+    }
+  }
+  assert.ok(sawHookNoSub && sawBigSub);
+
+  // Edit lib.js -> ONLY big.test.js re-runs (hooked.test.js cached!), and big.test.js stays sub-sharded!
+  await writeFile(join(dir, 'lib.js'), 'export const VAL = 42; // touch\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--shard-tests', '4', '--cache-dir', cdir]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.match(r2.stdout, /1\/2 test files cached, ran 1 affected file\(s\) \(sub-sharded\)/);
+});
+
+test('26. Tier 5 deterministic job workspace + intra-job disjoint build & tsc speculative overlap', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const logDir = await mkWork(t);
+  await mkdir(join(dir, 'driver'), { recursive: true });
+  await mkdir(join(dir, 'pkg', 'node_modules', '.bin'), { recursive: true });
+  await writeFile(join(dir, 'driver', 'src.c'), 'int main(){return 0;}\n');
+  await writeFile(join(dir, 'pkg', 'package.json'), JSON.stringify({
+    name: 'ov-demo',
+    version: '1.0.0',
+    scripts: { typecheck: 'tsc --strict --noEmit idx.ts' },
+  }));
+  await writeFile(join(dir, 'pkg', 'idx.ts'), 'export const a = 1;\n');
+  const overlapLog = join(logDir, 'overlap.log');
+  await writeFile(join(dir, 'pkg', 'node_modules', '.bin', 'tsc'), `#!/bin/sh
+echo "TSC_START $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
+sleep 0.25
+echo "TSC_END $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
+`, { mode: 0o755 });
+  await writeFile(join(dir, '.gitignore'), 'pkg/node_modules/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wsLog = join(logDir, 'ws.log');
+  await writeFile(join(dir, 'driver', 'fake-blood'), `#!/bin/sh
+echo "BUILD_START $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
+echo "PWD:$PWD" >> ${JSON.stringify(wsLog)}
+sleep 0.35
+echo "ok" > ./outbin
+echo "BUILD_END $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
+`, { mode: 0o755 });
+  await execFileAsync('git', ['add', 'driver/fake-blood'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'add fake-blood'], { cwd: dir });
+
+  const wf = join(dir, 'overlap.yml');
+  await writeFile(wf, `name: Overlap
+on: push
+jobs:
+  build_and_tc:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pkg
+    steps:
+      - shell: bash
+        working-directory: driver
+        run: ./fake-blood build -o ./outbin
+      - shell: bash
+        run: npm run typecheck
+  peer:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "peer"
+`);
+
+  // Run 1: build (350ms) & tsc (250ms) overlap -> TSC_START MUST precede BUILD_END!
+  const r1 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const evs = {};
+  for (const line of (await readFile(overlapLog, 'utf8')).trim().split('\n')) {
+    const [k, v] = line.split(' ');
+    evs[k] = Number(v);
+  }
+  assert.ok(evs.TSC_START && evs.BUILD_END && evs.TSC_START < evs.BUILD_END,
+    `Expected true build+tsc overlap (TSC_START < BUILD_END), got ${JSON.stringify(evs)}`);
+
+  // Edit driver/src.c so build_and_tc materializes again and verify deterministic workspace path matches!
+  await writeFile(join(dir, 'driver', 'src.c'), 'int main(){return 1;}\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const wsLines = (await readFile(wsLog, 'utf8')).trim().split('\n');
+  assert.equal(wsLines.length, 2);
+  assert.equal(wsLines[0], wsLines[1], `Deterministic workspace path must match across runs: ${wsLines.join(' vs ')}`);
 });

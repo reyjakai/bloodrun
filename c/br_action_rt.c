@@ -8,6 +8,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -904,29 +905,165 @@ bool br_npm_ci_compute_key(const char *cmd, const char *workdir, const br_kvmap 
     return true;
 }
 
+#ifndef _WIN32
+/* Mark regular files read-only (preserving +x, keeping dirs 0755) so POSIX hardlink
+ * restores cannot accidentally mutate the shared npm-ci-v2 cache slot.
+ * Depth cap 128 matches br_copy_tree_depth; fails closed on any chmod/truncation/depth error. */
+static bool chmod_tree_files_ro(const char *dir, int depth) {
+    if (depth > 128) return false;
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    char *full = (char *)malloc(4096);
+    if (!full) { closedir(d); return false; }
+    bool ok = true;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        size_t dl = strlen(dir), nl = strlen(de->d_name);
+        if (dl + 1 + nl + 1 > 4096) { ok = false; break; }
+        br_path_join(full, 4096, dir, de->d_name);
+        struct stat st;
+        if (lstat(full, &st) != 0) { ok = false; break; }
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (!chmod_tree_files_ro(full, depth + 1)) { ok = false; break; }
+        } else if (S_ISREG(st.st_mode)) {
+            mode_t ro = (st.st_mode & 0777) & ~(mode_t)0222;
+            if (chmod(full, ro) != 0) { ok = false; break; }
+        }
+    }
+    free(full);
+    closedir(d);
+    return ok;
+}
+#endif
+
+/* ---- Singleflight coalescing for concurrent cold `npm ci` across parallel jobs ---- */
+#define BR_NPM_SF_MAX 64
+static char   g_npm_sf_keys[BR_NPM_SF_MAX][65];
+static size_t g_npm_sf_len = 0;
+
+#ifdef _WIN32
+static INIT_ONCE g_npm_sf_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_npm_sf_mu;
+static CONDITION_VARIABLE g_npm_sf_cv;
+static BOOL CALLBACK init_npm_sf(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_npm_sf_mu);
+    InitializeConditionVariable(&g_npm_sf_cv);
+    return TRUE;
+}
+#else
+static pthread_mutex_t g_npm_sf_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_npm_sf_cv = PTHREAD_COND_INITIALIZER;
+#endif
+
+static bool npm_sf_contains(const char key[65]) {
+    for (size_t i = 0; i < g_npm_sf_len; i++) {
+        if (strcmp(g_npm_sf_keys[i], key) == 0) return true;
+    }
+    return false;
+}
+
 bool br_npm_ci_has_slot(const char *cache_dir, const char key[65]) {
     if (!cache_dir || !key || !key[0]) return false;
     char store[4096], slot[4096], ready[4096], nm_src[4096];
-    br_path_join(store, sizeof(store), cache_dir, "npm-ci");
+    br_path_join(store, sizeof(store), cache_dir, "npm-ci-v2");
     br_path_join(slot, sizeof(slot), store, key);
-    br_path_join(ready, sizeof(ready), slot, ".bloodrun-npm-ready");
+    br_path_join(ready, sizeof(ready), slot, ".bloodrun-npm-ro-ready");
     br_path_join(nm_src, sizeof(nm_src), slot, "node_modules");
     return br_file_exists(ready) && br_dir_exists(nm_src);
+}
+
+/* Returns true if caller is the singleflight leader and must run `npm ci` + call br_npm_ci_end().
+ * Returns false if another job populated the cache slot while waiting (caller should restore!). */
+bool br_npm_ci_begin(const char *cache_dir, const char key[65]) {
+    if (!cache_dir || !key || !key[0]) return true;
+#ifdef _WIN32
+    InitOnceExecuteOnce(&g_npm_sf_once, init_npm_sf, NULL, NULL);
+    EnterCriticalSection(&g_npm_sf_mu);
+    for (;;) {
+        if (br_npm_ci_has_slot(cache_dir, key)) {
+            LeaveCriticalSection(&g_npm_sf_mu);
+            return false;
+        }
+        if (npm_sf_contains(key)) {
+            SleepConditionVariableCS(&g_npm_sf_cv, &g_npm_sf_mu, INFINITE);
+            continue;
+        }
+        if (g_npm_sf_len < BR_NPM_SF_MAX) {
+            memcpy(g_npm_sf_keys[g_npm_sf_len++], key, 65);
+        }
+        LeaveCriticalSection(&g_npm_sf_mu);
+        return true;
+    }
+#else
+    pthread_mutex_lock(&g_npm_sf_mu);
+    for (;;) {
+        if (br_npm_ci_has_slot(cache_dir, key)) {
+            pthread_mutex_unlock(&g_npm_sf_mu);
+            return false;
+        }
+        if (npm_sf_contains(key)) {
+            pthread_cond_wait(&g_npm_sf_cv, &g_npm_sf_mu);
+            continue;
+        }
+        if (g_npm_sf_len < BR_NPM_SF_MAX) {
+            memcpy(g_npm_sf_keys[g_npm_sf_len++], key, 65);
+        }
+        pthread_mutex_unlock(&g_npm_sf_mu);
+        return true;
+    }
+#endif
+}
+
+void br_npm_ci_end(const char key[65]) {
+    if (!key || !key[0]) return;
+#ifdef _WIN32
+    InitOnceExecuteOnce(&g_npm_sf_once, init_npm_sf, NULL, NULL);
+    EnterCriticalSection(&g_npm_sf_mu);
+    for (size_t i = 0; i < g_npm_sf_len; i++) {
+        if (strcmp(g_npm_sf_keys[i], key) == 0) {
+            g_npm_sf_keys[i][0] = '\0';
+            if (i + 1 < g_npm_sf_len) memcpy(g_npm_sf_keys[i], g_npm_sf_keys[g_npm_sf_len - 1], 65);
+            g_npm_sf_len--;
+            break;
+        }
+    }
+    WakeAllConditionVariable(&g_npm_sf_cv);
+    LeaveCriticalSection(&g_npm_sf_mu);
+#else
+    pthread_mutex_lock(&g_npm_sf_mu);
+    for (size_t i = 0; i < g_npm_sf_len; i++) {
+        if (strcmp(g_npm_sf_keys[i], key) == 0) {
+            if (i + 1 < g_npm_sf_len) memcpy(g_npm_sf_keys[i], g_npm_sf_keys[g_npm_sf_len - 1], 65);
+            g_npm_sf_len--;
+            break;
+        }
+    }
+    pthread_cond_broadcast(&g_npm_sf_cv);
+    pthread_mutex_unlock(&g_npm_sf_mu);
+#endif
 }
 
 bool br_npm_ci_restore_slot(const char *cache_dir, const char key[65], const char *dst_pkg_dir, double *out_ms) {
     if (!br_npm_ci_has_slot(cache_dir, key)) return false;
     double t0 = br_now_ms();
     char store[4096], slot[4096], nm_src[4096], nm_dst[4096];
-    br_path_join(store, sizeof(store), cache_dir, "npm-ci");
+    br_path_join(store, sizeof(store), cache_dir, "npm-ci-v2");
     br_path_join(slot, sizeof(slot), store, key);
     br_path_join(nm_src, sizeof(nm_src), slot, "node_modules");
     br_path_join(nm_dst, sizeof(nm_dst), dst_pkg_dir, "node_modules");
 
     br_rm_rf(nm_dst);
-    /* Copy (never hardlink) so job mutations cannot corrupt the shared npm-ci cache;
-     * br_copy_tree_fast preserves safe relative POSIX symlinks (`node_modules/.bin/*`). */
-    if (!br_copy_tree_fast(nm_src, nm_dst, false, false)) return false;
+    /* On POSIX, cached npm-ci-v2 regular files are 0444/0555 read-only, so same-FS hardlink
+     * restore is both zero-copy (~15ms on ext4!) and mutation-proof against cache corruption. */
+#ifdef _WIN32
+    bool try_hl = false;
+#else
+    bool try_hl = true;
+#endif
+    if (!br_copy_tree_fast(nm_src, nm_dst, try_hl, false)) return false;
     if (out_ms) *out_ms = br_now_ms() - t0;
     return true;
 }
@@ -940,9 +1077,9 @@ void br_npm_ci_save(const char *cmd, const char *workdir, const char *cache_dir,
     if (!br_dir_exists(nm_src)) return;
 
     char store[4096], slot[4096], ready[4096];
-    br_path_join(store, sizeof(store), cache_dir, "npm-ci");
+    br_path_join(store, sizeof(store), cache_dir, "npm-ci-v2");
     br_path_join(slot, sizeof(slot), store, key);
-    br_path_join(ready, sizeof(ready), slot, ".bloodrun-npm-ready");
+    br_path_join(ready, sizeof(ready), slot, ".bloodrun-npm-ro-ready");
     if (br_file_exists(ready)) return;
 
     fetch_lock();
@@ -955,7 +1092,14 @@ void br_npm_ci_save(const char *cmd, const char *workdir, const char *cache_dir,
         br_mkdir_p(stage);
         br_path_join(stage_nm, sizeof(stage_nm), stage, "node_modules");
         if (br_copy_tree_fast(nm_src, stage_nm, false, false)) {
-            (void)publish_staged_dir(stage, slot, ".bloodrun-npm-ready", false);
+#ifndef _WIN32
+            if (!chmod_tree_files_ro(stage_nm, 0)) {
+                br_rm_rf(stage);
+                fetch_unlock();
+                return;
+            }
+#endif
+            (void)publish_staged_dir(stage, slot, ".bloodrun-npm-ro-ready", false);
         } else {
             br_rm_rf(stage);
         }

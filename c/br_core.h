@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BR_VERSION "0.5.0"
+#define BR_VERSION "0.6.0"
 
 /* ---- Dynamic string buffer ---- */
 typedef struct {
@@ -327,10 +327,12 @@ typedef struct {
 /* Returns 1 if executed (check *out_ok), 0 if unrecognized/unfetchable */
 int br_action_run_external(const br_ext_action_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
 
-/* Instant lockfile-keyed `npm ci --ignore-scripts` cache */
+/* Instant lockfile-keyed `npm ci --ignore-scripts` cache (singleflight + read-only hardlinks) */
 bool br_npm_ci_compute_key(const char *cmd, const char *workdir, const br_kvmap *env,
                            const br_strlist *extra_path, char out_pkg_rel[4096], char out_key[65]);
 bool br_npm_ci_has_slot(const char *cache_dir, const char key[65]);
+bool br_npm_ci_begin(const char *cache_dir, const char key[65]);
+void br_npm_ci_end(const char key[65]);
 bool br_npm_ci_restore_slot(const char *cache_dir, const char key[65], const char *dst_pkg_dir, double *out_ms);
 void br_npm_ci_save(const char *cmd, const char *workdir, const char *cache_dir, const char key[65]);
 
@@ -393,6 +395,7 @@ typedef struct {
     int64_t     timeout_ms;
     bool        use_cache;
     int         shard_tests;
+    bool        no_subshard;
     bool        sandbox;
     bool        stream_live;
     const char *log_prefix;
@@ -406,6 +409,7 @@ typedef struct {
 } br_accel_req;
 
 /* Returns 1 if handled (check *out_ok), 0 to fall back to standard step execution */
+bool br_accel_is_tsc_cmd(const char *cmd, const char *workdir);
 int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
 int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
 
@@ -417,7 +421,8 @@ typedef struct {
     const char *job_filter;    /* NULL -> all jobs */
     const char *cache_dir;     /* NULL -> default */
     int         workers;       /* <= 0 -> auto CPU count */
-    int         shard_tests;   /* > 1: parallel test-file sharding with auto serial retry */
+    int         shard_tests;   /* > 1: parallel shards; -1: auto CPU count */
+    bool        no_subshard;   /* disable sub-file test-case sharding */
     bool        use_cache;
     bool        smart_cache;   /* default true: subtree-scoped cache + build artifact capture */
     bool        sandbox;
