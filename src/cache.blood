@@ -131,7 +131,7 @@ pub fn cache_compute_key(
         let ki: u64 = 0u64
         while ki < keys.len() {
             let k = keys[ki]
-            if k == "GITHUB_WORKSPACE" { ki += 1u64; continue }
+            if k == "GITHUB_WORKSPACE" || k == "RUNNER_TOOL_CACHE" || k == "RUNNER_TEMP" { ki += 1u64; continue }
             if k == "BLOODRUN_ARTIFACTS_DIR" || k == "BLOODRUN_SELF" || k == "BLOODRUN_REAL_GH" { ki += 1u64; continue }
             if k == "GITHUB_EVENT_PATH" { ki += 1u64; continue }
             if k == "GITHUB_RUN_ID" && !run_or_uses.contains("GITHUB_RUN_ID") { ki += 1u64; continue }

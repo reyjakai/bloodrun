@@ -3633,8 +3633,9 @@ jobs:
     steps:
       - uses: ./.github/actions/n1
       - shell: bash
-        run: echo "step2" >> order.log && test "$(cat order.log)" = "main
-step2"
+        run: |
+          echo "step2" >> order.log
+          test "$(tr '\n' ',' < order.log)" = "main,step2,"
 `);
   const res = await runBr(['run', '.github/workflows/post.yml', '-C', work, '--no-cache', '--json']);
   assert.equal(res.code, 0, res.stderr + '\n' + res.stdout);

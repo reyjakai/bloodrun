@@ -141,6 +141,8 @@ static void compute_accel_env_hash(const char *tag, const char *workspace, const
             bool is_tsc = tag && strcmp(tag, "tsbuild-v2") == 0;
             for (size_t i = 0; i < env->len; i++) {
                 if (strcmp(sorted[i].key, "GITHUB_WORKSPACE") == 0) continue;
+                if (strcmp(sorted[i].key, "RUNNER_TOOL_CACHE") == 0) continue;
+                if (strcmp(sorted[i].key, "RUNNER_TEMP") == 0) continue;
                 if (strcmp(sorted[i].key, "GITHUB_SHA") == 0) continue;
                 if (strcmp(sorted[i].key, "GITHUB_RUN_ID") == 0) continue;
                 if (strcmp(sorted[i].key, "GITHUB_RUN_NUMBER") == 0) continue;
