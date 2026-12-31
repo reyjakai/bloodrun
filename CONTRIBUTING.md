@@ -8,19 +8,19 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (`Don't suck.`).
 
 ## Building & Testing Locally (Linux `x86_64`)
 
-Bloodrun's core engine and standalone CI server are written in Pure [Blood](https://github.com/blood-lang/blood) (`0.0.28`, `72.4%` of the codebase across 13 modules) with slim C23 OS/kernel/accelerator FFI shims (`libc` + `libm` only at runtime).
+Bloodrun's core engine and standalone CI server are written in Pure [Blood](https://github.com/blood-lang/blood) (`0.0.28`, `73.7%` of the codebase across 13 modules) with slim C23 OS/kernel/accelerator FFI shims (`libc` + `libm` only at runtime).
 
 ```bash
 # Typecheck Pure-Blood codebase
 blood check
 
-# Run Pure-Blood unit tests (16/16)
+# Run Pure-Blood unit tests (18/18)
 blood test
 
-# Build release binary (--opt=3 --lto=thin -> ~2.18 MiB)
+# Build release binary (--opt=3 --lto=thin -> ~2.28 MiB)
 blood build bloodrun.main --release --opt=3 --lto=thin -o bloodrun
 
-# Run full integration test suite (47/47, Node 22+)
+# Run full integration test suite (53/53, Node 22+)
 BLOODRUN_BIN=./bloodrun node --test tests/run_tests.mjs
 ```
 
