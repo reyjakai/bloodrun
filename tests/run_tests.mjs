@@ -5241,6 +5241,7 @@ test('74. Honest native actions: checkout rejects cross-repo/ref, setup-python &
   const binDir = join(dir, 'fakebin');
   await mkdir(binDir, { recursive: true });
   await writeFile(join(binDir, 'python3.12'), '#!/bin/sh\necho Python 3.12.9\n', { mode: 0o755 });
+  await writeFile(join(binDir, 'python3.11'), '#!/bin/sh\necho Python 3.11.7\n', { mode: 0o755 });
   await writeFile(join(binDir, 'python3'), '#!/bin/sh\necho Python 3.12.9\n', { mode: 0o755 });
   await writeFile(join(binDir, 'node'), '#!/bin/sh\necho v22.23.3\n', { mode: 0o755 });
   const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
@@ -5318,6 +5319,27 @@ jobs:
   assert.equal(outs.pyv, '3.12.9', 'setup-python must report actual probed version, not requested string');
   assert.equal(outs.nv, '22.23.3', 'setup-node must report actual probed version, not requested string');
 
+  // 3b) Coexisting python3 (3.12) & python3.11 (3.11.7): requesting 3.11 MUST shim python3 -> 3.11.7!
+  const wfPy311 = join(dir, 'py-311.yml');
+  await writeFile(wfPy311, `name: Py311Shim
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    outputs:
+      actual: \${{ steps.chk.outputs.v }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - id: chk
+        shell: bash
+        run: echo "v=$(python3 --version)" >> "$GITHUB_OUTPUT"
+`);
+  const rPy311 = await runBr(['run', wfPy311, '-C', dir, '--cache-dir', join(dir, 'c-py'), '--json'], { env });
+  assert.equal(rPy311.code, 0, rPy311.stderr + rPy311.stdout);
+  assert.equal(JSON.parse(rPy311.stdout).workflows[0].jobs[0].outputs.actual, 'Python 3.11.7');
+
   // 4) setup-node fails closed on impossible version (never falls back to host Node 22!)
   const wfNodeBad = join(dir, 'node-bad.yml');
   await writeFile(wfNodeBad, `name: NodeBad
@@ -5393,9 +5415,9 @@ jobs:
       - name: Ship package
         shell: bash
         run: |
-          # fake wrapper matching real deploy commands
+          # fake wrapper matching real deploy commands (including flags between tool & subcommand!)
           echo x >> "${counterFile}"
-          false || true # npm publish / terraform apply / kubectl apply / wrangler deploy
+          false || true # terraform -chdir=infra apply
 `);
   const d1 = await runBr(['run', wfDep, '-C', depDir, '--cache', '--cache-dir', cacheDir, '--json']);
   const d2 = await runBr(['run', wfDep, '-C', depDir, '--cache', '--cache-dir', cacheDir, '--json']);
@@ -5457,6 +5479,18 @@ jobs:
             echo "LEAKED_EXT_APP_KEY" >&2
             exit 93
           fi
+          if ls -A "${join(stateDir, 'mirrors')}" 2>/dev/null | grep -q .; then
+            echo "LEAKED_MIRRORS_DIR" >&2
+            exit 94
+          fi
+          if cat "/proc/\$PPID/environ" 2>/dev/null | tr '\0' '\n' | grep -q AWS_SECRET_ACCESS_KEY; then
+            echo "LEAKED_PROC_ENVIRON" >&2
+            exit 95
+          fi
+          if cat "/proc/\$PPID/root${appKeyPath}" 2>/dev/null | grep -q TOP_SECRET_APP_PEM; then
+            echo "LEAKED_PROC_ROOT" >&2
+            exit 96
+          fi
           echo "SANDBOX_ISOLATION_VERIFIED"
 `,
   });
@@ -5488,6 +5522,16 @@ jobs:
   assert.ok(runJson, 'sec76 run timed out');
   assert.equal(runJson.status, 'success', JSON.stringify(runJson));
   assert.match(runJson.workflows[0].jobs[0].steps[0].log, /SANDBOX_ISOLATION_VERIFIED/);
+
+  // 3) Malformed overlapping path POST /api/runs/cancel MUST NOT crash the server!
+  const badCancel = await fetch(`http://127.0.0.1:${port}/api/runs/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(badCancel.status, 404);
+  const stillAlive = await fetch(`http://127.0.0.1:${port}/health`);
+  assert.equal(stillAlive.status, 200);
 });
 
 test('77. Durability: >72h-old unpushed pushback commits NEVER expire & default state_dir lives outside ~/.cache', async (t) => {
@@ -5565,8 +5609,9 @@ jobs:
   await mkdir(join(stateDir, 'runs'), { recursive: true });
   await mkdir(join(stateDir, 'queue'), { recursive: true });
   await writeFile(join(stateDir, 'runs', 'r1-deadbeef.json'), JSON.stringify({
-    run_id: 'r1-deadbeef', run_number: 1, repo: 'acme/q78', event: 'push',
-    ref: 'main', sha, actor: 'dev', status: 'running', elapsed_ms: 12.3, workflows: [],
+    run_id: 'r1-deadbeef', run_number: 1, repo: 'acme/q78', event: 'pull_request',
+    ref: 'main', git_ref: 'refs/pull/9/head', sha, actor: 'outsider', is_fork_pr: true,
+    pr_action: 'opened', inputs: {}, status: 'running', elapsed_ms: 12.3, workflows: [],
   }));
   const qRid = `r2-${sha.slice(0, 8)}`;
   await writeFile(join(stateDir, 'queue', `${qRid}.json`), JSON.stringify({
@@ -5584,10 +5629,20 @@ jobs:
   ]);
   const srvUrl = `http://127.0.0.1:${port}`;
 
-  // 1) Interrupted r1-deadbeef MUST be marked cancelled on startup!
+  // 1) Interrupted r1-deadbeef MUST be marked cancelled on startup AND preserve is_fork_pr=true!
   const r1 = await (await fetch(`${srvUrl}/api/runs/r1-deadbeef`)).json();
   assert.equal(r1.status, 'cancelled', 'interrupted running run must transition to cancelled on restart');
+  assert.equal(r1.is_fork_pr, true, 'restart cancel rewrite MUST preserve is_fork_pr (prevent replay privilege escalation!)');
   assert.match(r1.error, /interrupted by server restart/i);
+
+  // 1b) Cancelling an already-completed run MUST return 409 Conflict and leave no orphan cancel file!
+  const cDone = await fetch(`${srvUrl}/api/runs/r1-deadbeef/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(cDone.status, 409);
+  assert.equal(existsSync(join(stateDir, 'cancel', 'r1-deadbeef')), false);
 
   // 2) Recovered durable queue trigger r2 MUST execute automatically to success & delete its queue file!
   let r2 = null;

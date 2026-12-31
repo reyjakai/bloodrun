@@ -29,6 +29,7 @@ pub struct RunOpts {
     pub use_cache: bool
     pub smart_cache: bool
     pub sandbox: bool
+    pub sandbox_strict: bool
     pub dry_run: bool
     pub json_out: bool
     pub quiet: bool
@@ -1113,7 +1114,7 @@ priv fn peek_downstream_all_cached(
                     kv_set(mut sim_ectx.steps, "${dst.id}.conclusion", "success")
                 }
             } else if opts.native_actions && is_ro_setup {
-                let nr = action_try_native(dst.uses, with_res, sim_ectx.github, repo_root, repo_root, cache_dir, artifact_dir, true, true, host_path, locks)
+                let nr = action_try_native(dst.uses, with_res, sim_ectx.github, repo_root, repo_root, cache_dir, artifact_dir, true, true, opts.sandbox, host_path, locks)
                 if !nr.handled || !nr.ok { return false }
                 kv_copy(mut sim_ectx.env, nr.out_env)
                 let npi: u64 = 0u64
@@ -1325,67 +1326,76 @@ priv fn flush_deferred_materialize(
     ok_all && dc_ok
 }
 
+priv fn cmd_has_tool_and_sub(low: str, tool: str, sub: str) -> bool {
+    let has_tool = low.starts_with("${tool} ") || low.contains(" ${tool} ") || low.contains("\n${tool} ") || low.contains("/${tool} ") || low.contains(";${tool} ") || low.contains("&&${tool} ")
+    if !has_tool { return false }
+    low.contains(" ${sub}") || low.ends_with(" ${sub}")
+}
+
 priv fn is_external_api_side_effect_cmd(cmd: str) -> bool {
     let low = std.text.ascii_lower_str(cmd)
     low.contains("actions/artifacts") ||
-    low.contains("gh api") ||
-    low.contains("gh run download") ||
-    low.contains("gh pr ") ||
-    low.contains("gh issue ") ||
-    low.contains("gh release ") ||
-    low.contains("gh workflow ") ||
-    low.contains("gh deploy") ||
     low.contains("curl ") ||
     low.contains("wget ") ||
-    low.contains("git push") ||
-    low.contains("git tag ") ||
-    low.contains("npm publish") ||
-    low.contains("pnpm publish") ||
-    low.contains("yarn publish") ||
-    low.contains("bun publish") ||
-    low.contains("cargo publish") ||
-    low.contains("twine upload") ||
-    low.contains("poetry publish") ||
-    low.contains("uv publish") ||
-    low.contains("gem push") ||
-    low.contains("docker push") ||
-    low.contains("podman push") ||
-    low.contains("helm upgrade") ||
-    low.contains("helm install") ||
-    low.contains("helm uninstall") ||
-    low.contains("terraform apply") ||
-    low.contains("terraform destroy") ||
-    low.contains("tofu apply") ||
-    low.contains("tofu destroy") ||
-    low.contains("pulumi up") ||
-    low.contains("pulumi destroy") ||
-    low.contains("kubectl apply") ||
-    low.contains("kubectl delete") ||
-    low.contains("kubectl rollout") ||
-    low.contains("kubectl patch") ||
-    low.contains("kubectl set ") ||
-    low.contains("wrangler deploy") ||
-    low.contains("wrangler publish") ||
-    low.contains("vercel deploy") ||
-    low.contains("vercel --prod") ||
-    low.contains("netlify deploy") ||
-    low.contains("fly deploy") ||
-    low.contains("flyctl deploy") ||
-    low.contains("aws s3 sync") ||
-    low.contains("aws s3 cp") ||
-    low.contains("aws s3 rm") ||
-    low.contains("aws lambda ") ||
-    low.contains("aws ecs ") ||
-    low.contains("aws cloudformation ") ||
-    low.contains("gcloud ") ||
-    low.contains("gsutil ") ||
-    low.contains("az ") ||
     low.contains("rsync ") ||
     low.contains("scp ") ||
     low.contains("ssh ") ||
     low.contains("sftp ") ||
+    low.contains("gcloud ") ||
+    low.contains("gsutil ") ||
     low.contains("semantic-release") ||
-    low.contains("goreleaser")
+    low.contains("goreleaser") ||
+    low.contains("--push") ||
+    cmd_has_tool_and_sub(low, "gh", "api") ||
+    cmd_has_tool_and_sub(low, "gh", "run download") ||
+    cmd_has_tool_and_sub(low, "gh", "pr ") ||
+    cmd_has_tool_and_sub(low, "gh", "issue ") ||
+    cmd_has_tool_and_sub(low, "gh", "release ") ||
+    cmd_has_tool_and_sub(low, "gh", "workflow ") ||
+    cmd_has_tool_and_sub(low, "gh", "deploy") ||
+    cmd_has_tool_and_sub(low, "git", "push") ||
+    cmd_has_tool_and_sub(low, "git", "tag ") ||
+    cmd_has_tool_and_sub(low, "npm", "publish") ||
+    cmd_has_tool_and_sub(low, "pnpm", "publish") ||
+    cmd_has_tool_and_sub(low, "yarn", "publish") ||
+    cmd_has_tool_and_sub(low, "bun", "publish") ||
+    cmd_has_tool_and_sub(low, "cargo", "publish") ||
+    cmd_has_tool_and_sub(low, "twine", "upload") ||
+    cmd_has_tool_and_sub(low, "poetry", "publish") ||
+    cmd_has_tool_and_sub(low, "uv", "publish") ||
+    cmd_has_tool_and_sub(low, "gem", "push") ||
+    cmd_has_tool_and_sub(low, "docker", "push") ||
+    cmd_has_tool_and_sub(low, "podman", "push") ||
+    cmd_has_tool_and_sub(low, "helm", "upgrade") ||
+    cmd_has_tool_and_sub(low, "helm", "install") ||
+    cmd_has_tool_and_sub(low, "helm", "uninstall") ||
+    cmd_has_tool_and_sub(low, "terraform", "apply") ||
+    cmd_has_tool_and_sub(low, "terraform", "destroy") ||
+    cmd_has_tool_and_sub(low, "tofu", "apply") ||
+    cmd_has_tool_and_sub(low, "tofu", "destroy") ||
+    cmd_has_tool_and_sub(low, "pulumi", "up") ||
+    cmd_has_tool_and_sub(low, "pulumi", "destroy") ||
+    cmd_has_tool_and_sub(low, "kubectl", "apply") ||
+    cmd_has_tool_and_sub(low, "kubectl", "delete") ||
+    cmd_has_tool_and_sub(low, "kubectl", "rollout") ||
+    cmd_has_tool_and_sub(low, "kubectl", "patch") ||
+    cmd_has_tool_and_sub(low, "kubectl", "set ") ||
+    cmd_has_tool_and_sub(low, "wrangler", "deploy") ||
+    cmd_has_tool_and_sub(low, "wrangler", "publish") ||
+    cmd_has_tool_and_sub(low, "vercel", "deploy") ||
+    cmd_has_tool_and_sub(low, "vercel", "--prod") ||
+    cmd_has_tool_and_sub(low, "netlify", "deploy") ||
+    cmd_has_tool_and_sub(low, "fly", "deploy") ||
+    cmd_has_tool_and_sub(low, "flyctl", "deploy") ||
+    cmd_has_tool_and_sub(low, "aws", "s3 sync") ||
+    cmd_has_tool_and_sub(low, "aws", "s3 cp") ||
+    cmd_has_tool_and_sub(low, "aws", "s3 rm") ||
+    cmd_has_tool_and_sub(low, "aws", "lambda ") ||
+    cmd_has_tool_and_sub(low, "aws", "ecs ") ||
+    cmd_has_tool_and_sub(low, "aws", "cloudformation ") ||
+    cmd_has_tool_and_sub(low, "az", "deployment") ||
+    cmd_has_tool_and_sub(low, "az", "storage ") ||
+    cmd_has_tool_and_sub(low, "az", "webapp ")
 }
 
 priv fn is_deploy_named(job_id: str, job_name: str, step_name: str) -> bool {
@@ -1398,7 +1408,8 @@ priv fn is_deploy_named(job_id: str, job_name: str, step_name: str) -> bool {
 
 priv fn check_runs_on_host_os(runs_on_raw: str) -> Result<(), str> {
     let r = std.text.ascii_lower_str(runs_on_raw.trim())
-    if r.is_empty() || r.contains("self-hosted") { return .Ok(()) }
+    if r.is_empty() { return .Ok(()) }
+    // Never bypass explicit OS labels even when combined with `self-hosted` (e.g. `[self-hosted, windows]`)!
     if is_windows_target() {
         if r.contains("ubuntu") || r.contains("linux") || r.contains("macos") || r.contains("osx") {
             return .Err("job runs-on '${runs_on_raw}' requires non-Windows OS (host is Windows)")
@@ -1752,11 +1763,12 @@ priv fn execute_single_job(
                 wi += 1u64
             }
             let co_path = kv_get_ci(with_res, "path") ?? ""
+            let co_sub = (kv_get_ci(with_res, "submodules") ?? "").trim()
             let mutating_native =
                 (st.uses.len() >= 13u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..13u64], "actions/cache")) ||
                 (st.uses.len() >= 25u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..25u64], "actions/download-artifact")) ||
                 (st.uses.len() >= 23u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..23u64], "actions/upload-artifact")) ||
-                (st.uses.len() >= 16u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..16u64], "actions/checkout") && !co_path.is_empty() && co_path != ".")
+                (st.uses.len() >= 16u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..16u64], "actions/checkout") && ((!co_path.is_empty() && co_path != ".") || !co_sub.is_empty()))
             let mutating_mat_ok: bool = true
             if !isolated_ws.is_empty() && !isolated_materialized && (!opts.use_cache || mutating_native) {
                 mutating_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, locks)
@@ -1776,7 +1788,7 @@ priv fn execute_single_job(
                     skip_node_dl = true
                 }
             }
-            let nr = action_try_native(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, host_path, locks)
+            let nr = action_try_native(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, host_path, locks)
             if nr.handled {
                 step_native = true
                 step_ok = nr.ok
@@ -1813,8 +1825,8 @@ priv fn execute_single_job(
                 let ckey: str = ""
                 let centry = cache_entry_empty()
                 let is_local_act = st.uses.len() >= 2u64 && (st.uses.byte(0u64) == 46u8 || st.uses.byte(0u64) == 36u8) && (st.uses.byte(1u64) == 47u8 || st.uses.byte(1u64) == 92u8)
-                // Only step-cache local actions (`./`, `$/`); remote Marketplace actions interact with external APIs!
-                if opts.use_cache && is_local_act {
+                // Only step-cache non-deploy local actions (`./`, `$/`); remote Marketplace & deploy actions never cache!
+                if opts.use_cache && is_local_act && !is_deploy_named(job.id, job.name, sname) && !is_deploy_named("", "", st.uses) && job.environment.is_empty() {
                     let uk = std.bytes.Bytes.new()
                     uk.push_str(st.uses)
                     let ki: u64 = 0u64
@@ -2181,7 +2193,7 @@ priv fn execute_single_job(
 
                                                     scope {
                                                         let build_task = fork {
-                                                            ffi_exec_run(b_cmd, b_sh, b_wd, b_env, b_ep.view_of(), b_mk.view_of(), tms, opts.sandbox, false, log_pfx)
+                                                            ffi_exec_run_ex(b_cmd, b_sh, b_wd, b_env, b_ep.view_of(), b_mk.view_of(), tms, opts.sandbox, opts.sandbox_strict, false, log_pfx, opts.cancel_file)
                                                         }
 
                                                         let n_ce = if opts.use_cache && !n_ckey.is_empty() { cache_lookup_with_remote(cache_dir, n_ckey, opts.remote_cache, opts.remote_token) } else { cache_entry_empty() }
@@ -2376,7 +2388,7 @@ priv fn execute_single_job(
 
                                     scope {
                                         let dc_task = fork {
-                                            ffi_exec_run(dc_cmd, dc_sh, dc_wd, dc_env, dc_ep.view_of(), dc_mk.view_of(), tms, opts.sandbox, false, log_pfx)
+                                            ffi_exec_run_ex(dc_cmd, dc_sh, dc_wd, dc_env, dc_ep.view_of(), dc_mk.view_of(), tms, opts.sandbox, opts.sandbox_strict, false, log_pfx, opts.cancel_file)
                                         }
                                         xr2 = action_run_external(
                                             nst.uses, n_with, n_step_env, ectx, extra_path.view_of(), masks.view_of(),
@@ -2660,7 +2672,7 @@ priv fn execute_single_job(
                                     if is_dc_up {
                                         record_started_compose(mut started_compose, workdir, cmd_str, step_env, extra_path.view_of())
                                     }
-                                    let er = ffi_exec_run_ex(cmd_str, shell, workdir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx, opts.cancel_file)
+                                    let er = ffi_exec_run_ex(cmd_str, shell, workdir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, opts.cancel_file)
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
                                     kv_copy(mut out_outputs, er.out_outputs)
@@ -2780,7 +2792,7 @@ priv fn execute_single_job(
             let sw = kv_new()
             kv_set(mut sw, "path", job_post_caches[pci].path)
             kv_set(mut sw, "key", job_post_caches[pci].key)
-            let _ = action_try_native("actions/cache/save@v4", sw, ectx.github, repo_root, save_ws, cache_dir, artifact_dir, true, false, host_path, locks)
+            let _ = action_try_native("actions/cache/save@v4", sw, ectx.github, repo_root, save_ws, cache_dir, artifact_dir, true, false, opts.sandbox, host_path, locks)
             pci += 1u64
         }
     }
@@ -2998,7 +3010,7 @@ priv fn clone_run_opts(o: RunOpts) -> RunOpts {
         job_filter: o.job_filter.clone(), cache_dir: o.cache_dir.clone(),
         remote_cache: o.remote_cache.clone(), remote_token: o.remote_token.clone(),
         workers: o.workers, shard_tests: o.shard_tests, no_subshard: o.no_subshard,
-        use_cache: o.use_cache, smart_cache: o.smart_cache, sandbox: o.sandbox,
+        use_cache: o.use_cache, smart_cache: o.smart_cache, sandbox: o.sandbox, sandbox_strict: o.sandbox_strict,
         dry_run: o.dry_run, json_out: o.json_out, quiet: o.quiet,
         native_actions: o.native_actions, allow_unsupported: o.allow_unsupported, isolate_jobs: o.isolate_jobs,
         secrets: kv_clone(o.secrets), vars: kv_clone(o.vars), inputs: kv_clone(o.inputs),

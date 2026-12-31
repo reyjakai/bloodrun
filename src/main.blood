@@ -120,6 +120,7 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
         use_cache: false,
         smart_cache: true,
         sandbox: false,
+        sandbox_strict: false,
         dry_run: false,
         json_out: false,
         quiet: false,

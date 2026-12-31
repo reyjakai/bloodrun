@@ -20,12 +20,14 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #endif
 extern char **environ;
 #endif
 
 static char g_sandbox_mask_dir[4096] = {0};
 static char g_sandbox_mask_file[4096] = {0};
+static char g_sandbox_cache_dir[4096] = {0};
 
 void br_exec_set_sandbox_mask_dir(const char *dir) {
     if (!dir || !*dir) { g_sandbox_mask_dir[0] = '\0'; return; }
@@ -35,6 +37,17 @@ void br_exec_set_sandbox_mask_dir(const char *dir) {
 void br_exec_set_sandbox_mask_file(const char *path) {
     if (!path || !*path) { g_sandbox_mask_file[0] = '\0'; return; }
     snprintf(g_sandbox_mask_file, sizeof(g_sandbox_mask_file), "%s", path);
+}
+
+void br_exec_set_sandbox_cache_dir(const char *dir) {
+    if (!dir || !*dir) { g_sandbox_cache_dir[0] = '\0'; return; }
+    snprintf(g_sandbox_cache_dir, sizeof(g_sandbox_cache_dir), "%s", dir);
+}
+
+void br_exec_set_non_dumpable(void) {
+#ifdef __linux__
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
 }
 
 /* ============================================================================
@@ -305,8 +318,8 @@ static bool is_allowed_host_env(const char *k, const char *v) {
         "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM",
         "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "TZ",
         "TMPDIR", "TMP", "TEMP",
-        "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
-        "DOCKER_HOST", "DISPLAY",
+        "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+        "DISPLAY",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
         "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NO_PROXY", "no_proxy",
         "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOMODCACHE", "GOCACHE",
@@ -715,6 +728,11 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
 #ifdef __linux__
             uid_t uid = getuid();
             gid_t gid = getgid();
+            if (uid == 0) {
+                const char *msg = "bloodrun: --sandbox refuses to run as root (uid 0 retains CAP_SYS_ADMIN in userns); run bloodrun as a non-root user\n";
+                ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;
+                _exit(126);
+            }
             if (unshare(CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNS) != 0) {
                 const char *msg = "bloodrun: --sandbox failed: unshare(CLONE_NEWUSER|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWNS) denied by kernel/AppArmor\n";
                 ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;
@@ -731,10 +749,10 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
             if (fd >= 0) { ssize_t r = write(fd, map, strlen(map)); (void)r; close(fd); }
             (void)sethostname("bloodrun-sandbox", 16);
 
-            /* Isolate mount propagation and hide server secret/state directories behind empty read-only tmpfs */
+            /* Isolate mount propagation and hide server secret/state/mirror directories behind empty read-only tmpfs */
             (void)mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
             if (g_sandbox_mask_dir[0] != '\0') {
-                static const char *mask_subs[] = { "app", "ssh", "runs", "outbox", "pushback", "conflicts", "queue", NULL };
+                static const char *mask_subs[] = { "app", "ssh", "runs", "outbox", "pushback", "conflicts", "queue", "cancel", "mirrors", NULL };
                 for (int mi = 0; mask_subs[mi]; mi++) {
                     char subp[4096];
                     snprintf(subp, sizeof(subp), "%s/%s", g_sandbox_mask_dir, mask_subs[mi]);
@@ -745,6 +763,31 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                             ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;
                             _exit(126);
                         }
+                    }
+                }
+                if (req->sandbox_strict) {
+                    static const char *strict_subs[] = { "bin", "artifacts", NULL };
+                    for (int si = 0; strict_subs[si]; si++) {
+                        char subp[4096];
+                        snprintf(subp, sizeof(subp), "%s/%s", g_sandbox_mask_dir, strict_subs[si]);
+                        struct stat st_m;
+                        if (stat(subp, &st_m) == 0 && S_ISDIR(st_m.st_mode)) {
+                            if (mount("tmpfs", subp, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV, "size=4k,mode=000") != 0) {
+                                const char *msg = "bloodrun: --sandbox strict failed: unable to mask server bin/artifacts\n";
+                                ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;
+                                _exit(126);
+                            }
+                        }
+                    }
+                }
+            }
+            if (req->sandbox_strict && g_sandbox_cache_dir[0] != '\0') {
+                struct stat st_c;
+                if (stat(g_sandbox_cache_dir, &st_c) == 0 && S_ISDIR(st_c.st_mode)) {
+                    if (mount("tmpfs", g_sandbox_cache_dir, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV, "size=4k,mode=000") != 0) {
+                        const char *msg = "bloodrun: --sandbox strict failed: unable to mask shared cache directory\n";
+                        ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;
+                        _exit(126);
                     }
                 }
             }
@@ -758,6 +801,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                     }
                 }
             }
+            (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 #else
             const char *msg = "bloodrun: --sandbox mount/user namespaces are supported on Linux only\n";
             ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;

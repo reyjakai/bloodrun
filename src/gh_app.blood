@@ -774,18 +774,20 @@ pub fn pushback_enqueue(
     repo: str,
     git_ref: str,
     sha: str,
+    peeled_sha: str,
     clone_url: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
     if pushback_dir.is_empty() || !is_safe_repo_slug(repo) || !is_safe_git_ref(git_ref) || !is_valid_git_sha40(sha) {
         return false
     }
+    let eff_peeled = if is_valid_git_sha40(peeled_sha) { peeled_sha.clone() } else { sha.clone() }
     let _ = try std.sys.Fs.make_dir_all(pushback_dir)
     let _ = ffi_chmod(pushback_dir, 0o700u32)
     let now_s = std.time.wall_ns() / 1000000000
     let now_ms = std.time.wall_ns() / 1000000
     let rnd = ffi_random_hex(4)
     let id = "${pad12_i64(now_ms)}-${rnd}"
-    let body = "{\"id\":${std.json.encode<str>(id)},\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"sha\":${std.json.encode<str>(sha)},\"clone_url\":${std.json.encode<str>(clone_url)},\"created_unix\":${now_s},\"attempts\":0,\"next_retry_unix\":${now_s}}"
+    let body = "{\"id\":${std.json.encode<str>(id)},\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"sha\":${std.json.encode<str>(sha)},\"peeled_sha\":${std.json.encode<str>(eff_peeled)},\"clone_url\":${std.json.encode<str>(clone_url)},\"created_unix\":${now_s},\"attempts\":0,\"next_retry_unix\":${now_s}}"
     let dst = std.path.join(pushback_dir, "${id}.json")
     let tmp = "${dst}.tmp"
     if !ffi_write_file_private(tmp, body) { return false }
@@ -821,7 +823,8 @@ pub fn pushback_has_pending_sha(pushback_dir: str, repo: str, sha: str) -> bool 
                 let c = std.json.Cursor.new(raw.view_of())
                 let r = c.str_or("repo", "") catch { _ => "" }
                 let s = c.str_or("sha", "") catch { _ => "" }
-                if std.text.eq_ignore_ascii_case(r, repo) && s == sha { return true }
+                let ps = c.str_or("peeled_sha", "") catch { _ => "" }
+                if std.text.eq_ignore_ascii_case(r, repo) && (s == sha || (!ps.is_empty() && ps == sha)) { return true }
             }
         }
         i += 1u64

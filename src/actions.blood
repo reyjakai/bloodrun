@@ -235,45 +235,79 @@ priv fn parse_semver_triplet(s: str) -> (i64, i64, i64, u64) {
     (a, b, c, nums.len())
 }
 
-pub fn version_matches_spec(actual: str, req: str) -> bool {
-    let r = req.trim()
+priv fn version_matches_clause(actual: str, clause: str) -> bool {
+    let r = clause.trim()
     if r.is_empty() || r == "*" || r == "x" || r == "X" { return !actual.is_empty() }
     let (amaj, amin, apat, acnt) = parse_semver_triplet(actual)
     if acnt == 0u64 || amaj < 0 { return false }
     let is_gte = r.starts_with(">=")
     let is_gt = !is_gte && r.starts_with(">")
+    let is_lte = r.starts_with("<=")
+    let is_lt = !is_lte && r.starts_with("<")
     let is_caret = r.starts_with("^")
     let is_tilde = r.starts_with("~")
     let (rmaj, rmin, rpat, rcnt) = parse_semver_triplet(r)
     if rcnt == 0u64 || rmaj < 0 { return false }
+    let bmin = if rcnt >= 2u64 { rmin } else { 0 }
+    let bpat = if rcnt >= 3u64 { rpat } else { 0 }
+    let amin_eff = if acnt >= 2u64 { amin } else { 0 }
+    let apat_eff = if acnt >= 3u64 { apat } else { 0 }
     if is_gte {
         if amaj != rmaj { return amaj > rmaj }
-        if rcnt >= 2u64 && amin != rmin { return amin > rmin }
-        if rcnt >= 3u64 && apat != rpat { return apat > rpat }
-        return true
+        if amin_eff != bmin { return amin_eff > bmin }
+        return apat_eff >= bpat
     }
     if is_gt {
         if amaj != rmaj { return amaj > rmaj }
-        if rcnt >= 2u64 && amin != rmin { return amin > rmin }
-        if rcnt >= 3u64 { return apat > rpat }
+        if rcnt >= 2u64 && amin_eff != bmin { return amin_eff > bmin }
+        if rcnt >= 3u64 { return apat_eff > bpat }
+        return false
+    }
+    if is_lte {
+        if amaj != rmaj { return amaj < rmaj }
+        if rcnt >= 2u64 && amin_eff != bmin { return amin_eff < bmin }
+        if rcnt >= 3u64 { return apat_eff <= bpat }
+        return true
+    }
+    if is_lt {
+        if amaj != rmaj { return amaj < rmaj }
+        if rcnt >= 2u64 && amin_eff != bmin { return amin_eff < bmin }
+        if rcnt >= 3u64 { return apat_eff < bpat }
         return false
     }
     if is_caret {
         if amaj != rmaj { return false }
-        if rcnt >= 2u64 && amin < rmin { return false }
-        if rcnt >= 3u64 && amin == rmin && apat < rpat { return false }
+        if rcnt >= 2u64 && amin_eff < bmin { return false }
+        if rcnt >= 3u64 && amin_eff == bmin && apat_eff < bpat { return false }
         return true
     }
     if is_tilde {
         if amaj != rmaj { return false }
-        if rcnt >= 2u64 && amin != rmin { return false }
-        if rcnt >= 3u64 && apat < rpat { return false }
+        if rcnt >= 2u64 && amin_eff != bmin { return false }
+        if rcnt >= 3u64 && apat_eff < bpat { return false }
         return true
     }
     if amaj != rmaj { return false }
-    if rcnt >= 2u64 && amin != rmin { return false }
-    if rcnt >= 3u64 && apat != rpat { return false }
+    if rcnt >= 2u64 && amin_eff != bmin { return false }
+    if rcnt >= 3u64 && apat_eff != bpat { return false }
     true
+}
+
+pub fn version_matches_spec(actual: str, req: str) -> bool {
+    let r = req.trim()
+    if r.is_empty() || r == "*" || r == "x" || r == "X" { return !actual.is_empty() }
+    let parts = r.split(" ")
+    let checked: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let tok = parts[i].trim()
+        if !tok.is_empty() {
+            if !version_matches_clause(actual, tok) { return false }
+            checked += 1u64
+        }
+        i += 1u64
+    }
+    checked > 0u64
 }
 
 priv fn probe_node_version(exe_path: str) -> str needs { std.sys.Process } {
@@ -539,6 +573,7 @@ pub fn action_try_native(
     artifact_dir: str,
     allow_native: bool,
     no_download: bool,
+    sandbox: bool,
     host_path: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
 ) -> ActionResult needs { std.sys.Fs, std.sys.Process, BrCore } {
@@ -603,15 +638,15 @@ pub fn action_try_native(
         }
         let submod = std.text.ascii_lower_str((kv_get_ci(with_map, "submodules") ?? "").trim())
         if submod == "true" || submod == "recursive" {
-            let sm_cmd = std.sys.command("git")
-            sm_cmd.args.push("-C"); sm_cmd.args.push(dst.clone())
-            sm_cmd.args.push("submodule"); sm_cmd.args.push("update"); sm_cmd.args.push("--init")
-            if submod == "recursive" { sm_cmd.args.push("--recursive") }
-            sm_cmd.timeout_ns = 120000000000u64
-            let sm_ok = if (try std.sys.Process.run_status(sm_cmd)) is .Ok(o) {
-                o.status == (std.sys.Exit.Code { code: 0u8 })
-            } else { false }
-            if !sm_ok {
+            // Execute through br_exec_run (respects strict host-env allowlist & --sandbox!)
+            let sm_str = if submod == "recursive" {
+                "git -c core.symlinks=false submodule update --init --recursive"
+            } else {
+                "git -c core.symlinks=false submodule update --init"
+            }
+            let sh_sm = if is_windows_target() { "cmd" } else { "sh" }
+            let sm_res = ffi_exec_run(sm_str, sh_sm, dst, kv_new(), [], [], 120000, sandbox, false, "")
+            if !sm_res.ran || sm_res.exit_code != 0 {
                 return ActionResult {
                     handled: true, ok: false, ms: now_ms_f64() - t0,
                     err: "actions/checkout: git submodule update --init (${submod}) failed",
@@ -835,7 +870,6 @@ pub fn action_try_native(
             i += 1u64
         }
         let req_major = parse_node_major_req(ver)
-        let predicted_only: bool = false
         if matched_dir.is_empty() && req_major >= 16 {
             let tc_dest = std.path.join(std.path.join(cache_dir, "toolchains"), "node-v${req_major}")
             let tc_ready = std.path.join(tc_dest, ".bloodrun-tc-ready")
@@ -855,11 +889,6 @@ pub fn action_try_native(
                         matched_ver = actual
                     }
                 }
-            } else if std.os.target() is .Linux {
-                // Dry peek-ahead only (never executes steps without materializing real toolchain!)
-                matched_dir = tc_bin
-                matched_ver = ver.clone()
-                predicted_only = true
             }
         }
         if matched_dir.is_empty() {
@@ -875,11 +904,9 @@ pub fn action_try_native(
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
-        if !predicted_only {
-            let enc_val = "${matched_ver}\n${matched_dir}"
-            std.sync.Shared.with_mutex(locks) { mut st =>
-                st.tool_memo.insert(mkey.clone(), enc_val)
-            }
+        let enc_val = "${matched_ver}\n${matched_dir}"
+        std.sync.Shared.with_mutex(locks) { mut st =>
+            st.tool_memo.insert(mkey.clone(), enc_val)
         }
         out_path.push(matched_dir.clone())
         kv_set(mut out_outputs, "node-version", matched_ver)
@@ -942,6 +969,8 @@ pub fn action_try_native(
         let sep = if is_windows_target() { ";" } else { ":" }
         let parts = path_env.split(sep)
         let matched_dir: str = ""
+        let matched_exe: str = ""
+        let matched_cname: str = ""
         let matched_ver: str = ""
         let found_vers: Vec<str> = []
         let ci: u64 = 0u64
@@ -958,11 +987,15 @@ pub fn action_try_native(
                         if ver.is_empty() {
                             if !actual.is_empty() {
                                 matched_dir = d.clone()
+                                matched_exe = full
+                                matched_cname = cname.clone()
                                 matched_ver = actual
                                 break
                             }
                         } else if !actual.is_empty() && version_matches_spec(actual, ver) {
                             matched_dir = d.clone()
+                            matched_exe = full
+                            matched_cname = cname.clone()
                             matched_ver = actual
                             break
                         }
@@ -985,13 +1018,36 @@ pub fn action_try_native(
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
-        let enc_val = "${matched_ver}\n${matched_dir}"
+        // If we matched a versioned binary (e.g. /usr/bin/python3.11) whose sibling python3 is a different
+        // version (e.g. 3.12), materialize a shim dir aliasing python & python3 -> matched_exe!
+        let effective_dir = matched_dir.clone()
+        if !is_windows_target() && matched_cname != "python3" {
+            let sib_py3 = std.path.join(matched_dir, "python3")
+            let sib_ver = if file_exists(sib_py3) { probe_python_version(sib_py3) } else { "" }
+            if sib_ver != matched_ver {
+                let shim_base = if !cache_dir.is_empty() { std.path.join(cache_dir, "py-shims") } else { std.path.join(ffi_temp_dir(), "bloodrun-py-shims") }
+                let shim_hx = sha256_hex_str("${matched_exe}:${matched_ver}")
+                let shim_tag = str_own(shim_hx[0u64..12u64])
+                let shim_dir = std.path.join(shim_base, shim_tag)
+                let _ = try std.sys.Fs.make_dir_all(shim_dir)
+                let ln3 = std.sys.command("ln")
+                ln3.args.push("-sfn"); ln3.args.push(matched_exe.clone()); ln3.args.push(std.path.join(shim_dir, "python3"))
+                let _ = try std.sys.Process.run_status(ln3)
+                let ln1 = std.sys.command("ln")
+                ln1.args.push("-sfn"); ln1.args.push(matched_exe.clone()); ln1.args.push(std.path.join(shim_dir, "python"))
+                let _ = try std.sys.Process.run_status(ln1)
+                if file_exists(std.path.join(shim_dir, "python3")) {
+                    effective_dir = shim_dir
+                }
+            }
+        }
+        let enc_val = "${matched_ver}\n${effective_dir}"
         std.sync.Shared.with_mutex(locks) { mut st =>
             st.tool_memo.insert(mkey.clone(), enc_val)
         }
-        out_path.push(matched_dir.clone())
+        out_path.push(effective_dir.clone())
         kv_set(mut out_outputs, "python-version", matched_ver)
-        log.push_str("[bloodrun/setup-python] resolved host python ${matched_ver} at ${matched_dir}\n")
+        log.push_str("[bloodrun/setup-python] resolved host python ${matched_ver} at ${effective_dir}\n")
         return ActionResult {
             handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
             out_env: out_env, out_path: out_path, out_outputs: out_outputs,
@@ -1733,7 +1789,7 @@ pub fn action_run_external(
                                 }
                             }
                         }
-                        let nr = action_try_native(suses, swith, act_ctx.github, repo_root, workspace, cache_dir, artifact_dir, true, false, host_path, locks)
+                        let nr = action_try_native(suses, swith, act_ctx.github, repo_root, workspace, cache_dir, artifact_dir, true, false, sandbox, host_path, locks)
                         if nr.handled {
                             step_ok = nr.ok
                             if !nr.ok && !nr.err.is_empty() { last_err = nr.err.clone() }
@@ -1865,7 +1921,7 @@ pub fn action_run_external(
                 let sw = kv_new()
                 kv_set(mut sw, "path", post_caches[pci].path)
                 kv_set(mut sw, "key", post_caches[pci].key)
-                let sr = action_try_native("actions/cache/save@v4", sw, act_ctx.github, repo_root, workspace, cache_dir, artifact_dir, true, false, host_path, locks)
+                let sr = action_try_native("actions/cache/save@v4", sw, act_ctx.github, repo_root, workspace, cache_dir, artifact_dir, true, false, sandbox, host_path, locks)
                 total_log.push_str(sr.out_log)
                 pci += 1u64
             }
@@ -2575,6 +2631,10 @@ test "version_matches_spec enforces major, minor, patch and range constraints" {
     assert !version_matches_spec("3.12.9", "3.1")
     assert version_matches_spec("22.23.3", "22")
     assert version_matches_spec("22.23.3", ">=20")
+    assert !version_matches_spec("20.0.0", "<20")
+    assert version_matches_spec("20.0.0", "<=20")
+    assert !version_matches_spec("24.0.0", ">=18 <22")
+    assert version_matches_spec("20.5.0", ">=18 <22")
     assert !version_matches_spec("22.23.3", "24")
     assert !version_matches_spec("22.23.3", "22.24")
     assert version_matches_spec("26.9.0-hermetic", "26")

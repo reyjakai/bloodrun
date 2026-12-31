@@ -370,7 +370,7 @@ pub fn default_cache_dir() -> str needs { std.sys.Env } {
         if !xdg.is_empty() { return std.path.join(xdg, "bloodrun") }
     }
     if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
-        if !la.is_empty() { return std.path.join(la, "bloodrun") }
+        if !la.is_empty() { return std.path.join(std.path.join(la, "bloodrun"), "cache") }
     }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.is_empty() { return std.path.join(std.path.join(home, ".cache"), "bloodrun") }

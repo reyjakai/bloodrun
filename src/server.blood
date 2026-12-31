@@ -844,7 +844,11 @@ priv fn load_existing_runs_and_cleanup(state_dir: str) -> (u64, Vec<RunSummary>)
                     let has_queued_file = file_exists(std.path.join(queue_root, "${rid}.json"))
                     if st == "running" || (st == "queued" && !has_queued_file) {
                         st = "cancelled"
-                        let cancel_json = "{\"run_id\":${std.json.encode<str>(rid)},\"run_number\":${rnum},\"repo\":${std.json.encode<str>(repo)},\"event\":${std.json.encode<str>(ev)},\"ref\":${std.json.encode<str>(ref_n)},\"sha\":${std.json.encode<str>(sha)},\"actor\":${std.json.encode<str>(act)},\"status\":\"cancelled\",\"elapsed_ms\":${fmt_f64_2(ems)},\"error\":\"interrupted by server restart\",\"workflows\":[]}"
+                        let git_ref_s = c.str_or("git_ref", "") catch { _ => "" }
+                        let pr_act_s = c.str_or("pr_action", "") catch { _ => "" }
+                        let is_fork_b = c.bool_or("is_fork_pr", false) catch { _ => false }
+                        let ins_kv = parse_json_kv_field(c, "inputs")
+                        let cancel_json = "{\"run_id\":${std.json.encode<str>(rid)},\"run_number\":${rnum},\"repo\":${std.json.encode<str>(repo)},\"event\":${std.json.encode<str>(ev)},\"ref\":${std.json.encode<str>(ref_n)},\"git_ref\":${std.json.encode<str>(git_ref_s)},\"sha\":${std.json.encode<str>(sha)},\"actor\":${std.json.encode<str>(act)},\"pr_action\":${std.json.encode<str>(pr_act_s)},\"is_fork_pr\":${if is_fork_b { "true" } else { "false" }},\"inputs\":${kv_to_json(ins_kv)},\"status\":\"cancelled\",\"elapsed_ms\":${fmt_f64_2(ems)},\"error\":\"interrupted by server restart\",\"workflows\":[]}"
                         write_run_json_atomic(runs_dir, rid, cancel_json)
                     }
                     let pj: u64 = 0u64
@@ -1599,10 +1603,12 @@ priv fn execute_server_trigger(
         smi += 1u64
     }
 
-    // Write atomic `"running"` stub immediately so clicking "Details" on a pending GitHub check works live!
+    // Write atomic `"running"` stub immediately & remove durable `queue/<run_id>.json` now that execution started
+    // (if the server crashes mid-run, restart marks `runs/<run_id>.json` cancelled without double-executing!)
     let empty_init: Vec<WorkflowExecReport> = []
     write_run_json_atomic(runs_dir, trig.run_id, encode_run_detail_json(trig, "running", 0.0, "", empty_init.view_of(), masks.view_of()))
     update_run_summary(st_shared, trig, "running", 0.0, 0u64, 0u64, 0u64, 0u64)
+    let _ = ffi_rm_rf(q_fp)
 
     // Check if this commit is an offline mirror push still pending upstream push-back:
     // if so, skip doomed upstream GitHub API token/status calls (prevents 30s+ outage stalls!) & queue straight to outbox!
@@ -1754,6 +1760,7 @@ priv fn execute_server_trigger(
                 use_cache: eff_use_cache,
                 smart_cache: true,
                 sandbox: opts.sandbox,
+                sandbox_strict: opts.sandbox && trig.is_fork_pr,
                 dry_run: false,
                 json_out: false,
                 quiet: true,
@@ -2799,9 +2806,11 @@ priv fn handle_git_smart_http(
                 let new_sha = after_refs.items[pi].val.clone()
                 let old_sha = kv_get(before_refs, rname) ?? ""
                 if new_sha != old_sha && is_safe_git_ref(rname) && is_valid_git_sha40(new_sha) {
-                    let _ = pushback_enqueue(pb_dir, repo, rname, new_sha, clone_url)
-                    // Peel annotated tags to commit SHA for CI / GITHUB_SHA / Checks API!
+                    // Peel annotated tags to commit SHA for CI / GITHUB_SHA / Checks API & pushback matching!
                     let ci_sha = if rname.starts_with("refs/tags/") { peel_mirror_commit_sha(mirror_dir, new_sha) } else { new_sha.clone() }
+                    if !pushback_enqueue(pb_dir, repo, rname, new_sha, ci_sha, clone_url) {
+                        write_stderr_str("[bloodrun server] ERROR: failed to persist pushback entry for ${repo} ${rname} (${new_sha})")
+                    }
                     changed_ci.push((rname, old_sha, ci_sha))
                 }
                 pi += 1u64
@@ -3600,7 +3609,7 @@ priv fn handle_server_http_conn(
         return
     }
 
-    if method == "POST" && path.starts_with("/api/runs/") && path.ends_with("/cancel") {
+    if method == "POST" && path.starts_with("/api/runs/") && path.ends_with("/cancel") && path.len() > 17u64 {
         if !dispatch_auth_ok(opts, got_auth) {
             let code = if !opts.ui_token.is_empty() { 401 } else { 403 }
             let reason = if !opts.ui_token.is_empty() { "Unauthorized" } else { "Forbidden" }
@@ -3619,18 +3628,26 @@ priv fn handle_server_http_conn(
             std.sys.Net.close_quiet(move client_fd)
             return
         }
-        let exists_run = std.sync.Shared.with_mutex(st_shared) { mut st =>
-            let found: bool = false
+        // State code: 0 = not found in mem, 1 = active/cancellable (queued/running), 2 = already terminal
+        let (mem_state, was_queued) = std.sync.Shared.with_mutex(st_shared) { mut st =>
+            let s_code: i64 = 0
+            let wq: bool = false
             let i: u64 = 0u64
             while i < st.runs.len() {
                 if st.runs[i].run_id == rid_c {
-                    found = true
-                    if st.runs[i].status == "queued" { st.runs[i].status = "cancelled" }
+                    let cur_s = st.runs[i].status
+                    if cur_s == "queued" || cur_s == "running" {
+                        s_code = 1
+                        wq = (cur_s == "queued")
+                        if wq { st.runs[i].status = "cancelled" }
+                    } else {
+                        s_code = 2
+                    }
                     break
                 }
                 i += 1u64
             }
-            if found && !st.cancelled_runs.contains(rid_c) {
+            if s_code == 1 && !st.cancelled_runs.contains(rid_c) {
                 if st.cancelled_runs.len() >= 256u64 {
                     let trimmed: Vec<str> = []
                     let ti: u64 = 1u64
@@ -3639,17 +3656,48 @@ priv fn handle_server_http_conn(
                 }
                 st.cancelled_runs.push(rid_c.clone())
             }
-            found
+            (s_code, wq)
         }
-        let on_disk = file_exists(std.path.join(std.path.join(opts.state_dir, "runs"), "${rid_c}.json")) || file_exists(queue_file_path(opts.state_dir, rid_c))
-        if !exists_run && !on_disk {
-            send_http_resp(client_fd, 404, "Not Found", "application/json", "{\"error\":\"run not found\"}")
+        if mem_state == 2 {
+            send_http_resp(client_fd, 409, "Conflict", "application/json", "{\"error\":\"run already completed\"}")
             std.sys.Net.close_quiet(move client_fd)
             return
         }
+        let qf_c = queue_file_path(opts.state_dir, rid_c)
+        let rf_c = std.path.join(std.path.join(opts.state_dir, "runs"), "${rid_c}.json")
+        if mem_state == 0 {
+            if file_exists(rf_c) && !file_exists(qf_c) {
+                send_http_resp(client_fd, 409, "Conflict", "application/json", "{\"error\":\"run already completed\"}")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            if !file_exists(qf_c) {
+                send_http_resp(client_fd, 404, "Not Found", "application/json", "{\"error\":\"run not found\"}")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+        }
+        if was_queued && file_exists(qf_c) {
+            // Persist cancelled run stub before deleting queue file so it survives server restart!
+            if (try std.sys.Fs.read(qf_c)) is .Ok(qraw) {
+                let qc = std.json.Cursor.new(qraw.view_of())
+                let qrnum = qc.u64_or("run_number", 0u64) catch { _ => 0u64 }
+                let qrepo = qc.str_or("repo", "") catch { _ => "" }
+                let qev = qc.str_or("event", "push") catch { _ => "push" }
+                let qref = qc.str_or("ref_name", "main") catch { _ => "main" }
+                let qgref = qc.str_or("git_ref", "") catch { _ => "" }
+                let qsha = qc.str_or("sha", "") catch { _ => "" }
+                let qact = qc.str_or("actor", "") catch { _ => "" }
+                let qpr = qc.str_or("pr_action", "") catch { _ => "" }
+                let qfk = qc.bool_or("is_fork_pr", false) catch { _ => false }
+                let qins = parse_json_kv_field(qc, "inputs")
+                let cjson = "{\"run_id\":${std.json.encode<str>(rid_c)},\"run_number\":${qrnum},\"repo\":${std.json.encode<str>(qrepo)},\"event\":${std.json.encode<str>(qev)},\"ref\":${std.json.encode<str>(qref)},\"git_ref\":${std.json.encode<str>(qgref)},\"sha\":${std.json.encode<str>(qsha)},\"actor\":${std.json.encode<str>(qact)},\"pr_action\":${std.json.encode<str>(qpr)},\"is_fork_pr\":${if qfk { "true" } else { "false" }},\"inputs\":${kv_to_json(qins)},\"status\":\"cancelled\",\"elapsed_ms\":0.00,\"error\":\"cancelled by operator\",\"workflows\":[]}"
+                write_run_json_atomic(std.path.join(opts.state_dir, "runs"), rid_c, cjson)
+            }
+        }
         let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.state_dir, "cancel"))
         let _ = ffi_write_file_private(cancel_file_path(opts.state_dir, rid_c), "1")
-        let _ = ffi_rm_rf(queue_file_path(opts.state_dir, rid_c))
+        let _ = ffi_rm_rf(qf_c)
         send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"run_id\":${std.json.encode<str>(rid_c)},\"status\":\"cancelled\"}")
         std.sys.Net.close_quiet(move client_fd)
         return
@@ -4717,7 +4765,7 @@ priv fn reconcile_once_locked(
                 } else {
                     let next_att = attempts + 1u64
                     let delay: i64 = if next_att <= 1u64 { 2 } else if next_att == 2u64 { 5 } else if next_att == 3u64 { 15 } else if next_att == 4u64 { 30 } else { 120 }
-                    let upd = "{\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"sha\":${std.json.encode<str>(sha)},\"created_unix\":${created},\"attempts\":${next_att},\"next_retry_unix\":${now_s + delay}}"
+                    let upd = "{\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"sha\":${std.json.encode<str>(sha)},\"peeled_sha\":${std.json.encode<str>(peeled_sha)},\"created_unix\":${created},\"attempts\":${next_att},\"next_retry_unix\":${now_s + delay}}"
                     let tmp = "${fp}.${ffi_random_hex(4)}.tmp"
                     if ffi_write_file_private(tmp, upd) {
                         if (try std.sys.Fs.rename(tmp, fp)).is_err() { let _ = ffi_rm_rf(tmp) }
@@ -4976,8 +5024,8 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     }
 
     let is_loop = is_loopback_bind(opts.bind_addr)
-    if opts.allow_fork_prs && !opts.sandbox {
-        write_stderr_str("bloodrun server: refusing --allow-fork-prs without --sandbox (fork PR execution requires OS namespace isolation)")
+    if opts.allow_fork_prs && (!(std.os.target() is .Linux) || !opts.sandbox) {
+        write_stderr_str("bloodrun server: refusing --allow-fork-prs without Linux --sandbox (fork PR execution requires Linux mount/user namespace isolation)")
         return 2u8
     }
     if opts.setup_app && opts.public_ui {
@@ -5038,9 +5086,13 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let _ = ffi_chmod(q_d, 0o700u32)
     let _ = ffi_chmod(can_d, 0o700u32)
 
-    // Register sensitive state directories & external private key for Linux --sandbox mount-namespace masking
+    // Harden server process & register sensitive state/cache/key paths for Linux --sandbox mount-namespace masking
+    let _ = ffi_set_non_dumpable()
     let real_state_dir = ffi_realpath(opts.state_dir)
     if !real_state_dir.is_empty() { let _ = ffi_set_sandbox_mask_dir(real_state_dir) }
+    let _ = try std.sys.Fs.make_dir_all(opts.cache_dir)
+    let real_cache_dir = ffi_realpath(opts.cache_dir)
+    if !real_cache_dir.is_empty() { let _ = ffi_set_sandbox_cache_dir(real_cache_dir) }
     if !opts.app_private_key_path.is_empty() {
         let real_key = ffi_realpath(opts.app_private_key_path)
         if !real_key.is_empty() { let _ = ffi_set_sandbox_mask_file(real_key) }
@@ -5052,10 +5104,14 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
 
     let (init_run_num, init_runs) = load_existing_runs_and_cleanup(opts.state_dir)
     let pending_queued = load_pending_queue_triggers(opts.state_dir, opts)
+    let init_latest: Map<str, str> = Map.new()
     let pqi: u64 = 0u64
     while pqi < pending_queued.len() {
         let pq = pending_queued[pqi]
         if pq.run_number >= init_run_num { init_run_num = pq.run_number + 1u64 }
+        if pq.event == "push" || pq.event == "pull_request" {
+            init_latest.insert("${std.text.ascii_lower_str(pq.repo)}::${pq.event}::${pq.git_ref}", pq.sha.clone())
+        }
         let already_listed: bool = false
         let rli: u64 = 0u64
         while rli < init_runs.len() {
@@ -5131,7 +5187,7 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
         state_dir: opts.state_dir.clone(),
         next_run_num: init_run_num,
         deliveries: [],
-        latest_sha: Map.new(),
+        latest_sha: init_latest,
         mirror_inflight: [],
         mirror_tested_shas: [],
         cancelled_runs: [],
@@ -5148,25 +5204,6 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let app_cache = std.sync.Shared.new_mutex(gh_app_token_cache_new())
     let ch_http: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(32u64)
     let ch_exec: std.sync.Channel<ServerTrigger> = std.sync.Channel.new(64u64)
-
-    // Re-enqueue any durable pending triggers recovered from `<state_dir>/queue/`
-    let rq_i: u64 = 0u64
-    while rq_i < pending_queued.len() {
-        let pqt = pending_queued[rq_i]
-        let cf_c: Vec<str> = []
-        let cfi2: u64 = 0u64
-        while cfi2 < pqt.changed_files.len() { cf_c.push(pqt.changed_files[cfi2].clone()); cfi2 += 1u64 }
-        let rec_trig = ServerTrigger {
-            run_id: pqt.run_id.clone(), run_number: pqt.run_number, repo: pqt.repo.clone(), clone_url: pqt.clone_url.clone(),
-            event: pqt.event.clone(), git_ref: pqt.git_ref.clone(), ref_name: pqt.ref_name.clone(), is_tag: pqt.is_tag,
-            sha: pqt.sha.clone(), before_sha: pqt.before_sha.clone(), actor: pqt.actor.clone(), pr_action: pqt.pr_action.clone(),
-            is_fork_pr: pqt.is_fork_pr, changed_files: cf_c, event_fields: kv_clone(pqt.event_fields),
-            event_payload: pqt.event_payload.clone(), inputs: kv_clone(pqt.inputs), workflow_filter: pqt.workflow_filter.clone(),
-            cron_min: pqt.cron_min, cron_hour: pqt.cron_hour, cron_dom: pqt.cron_dom, cron_mon: pqt.cron_mon, cron_dow: pqt.cron_dow,
-        }
-        let _ = std.sync.Channel.try_send(ch_exec, move rec_trig)
-        rq_i += 1u64
-    }
 
     scope {
         let workers = Vec.new_linear()
@@ -5205,6 +5242,30 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
                 0u64
             }
             workers.push_linear(move t)
+        }
+        // Durable queue recovery feeder (blocking send AFTER workers start so >64 queued triggers are NEVER dropped!)
+        if !pending_queued.is_empty() {
+            let qt = fork {
+                let rq_i: u64 = 0u64
+                while rq_i < pending_queued.len() {
+                    let pqt = pending_queued[rq_i]
+                    let cf_c: Vec<str> = []
+                    let cfi2: u64 = 0u64
+                    while cfi2 < pqt.changed_files.len() { cf_c.push(pqt.changed_files[cfi2].clone()); cfi2 += 1u64 }
+                    let rec_trig = ServerTrigger {
+                        run_id: pqt.run_id.clone(), run_number: pqt.run_number, repo: pqt.repo.clone(), clone_url: pqt.clone_url.clone(),
+                        event: pqt.event.clone(), git_ref: pqt.git_ref.clone(), ref_name: pqt.ref_name.clone(), is_tag: pqt.is_tag,
+                        sha: pqt.sha.clone(), before_sha: pqt.before_sha.clone(), actor: pqt.actor.clone(), pr_action: pqt.pr_action.clone(),
+                        is_fork_pr: pqt.is_fork_pr, changed_files: cf_c, event_fields: kv_clone(pqt.event_fields),
+                        event_payload: pqt.event_payload.clone(), inputs: kv_clone(pqt.inputs), workflow_filter: pqt.workflow_filter.clone(),
+                        cron_min: pqt.cron_min, cron_hour: pqt.cron_hour, cron_dom: pqt.cron_dom, cron_mon: pqt.cron_mon, cron_dow: pqt.cron_dow,
+                    }
+                    if std.sync.Channel.send(ch_exec, move rec_trig).is_err() { break }
+                    rq_i += 1u64
+                }
+                0u64
+            }
+            workers.push_linear(move qt)
         }
         // Background bidirectional push-back + durable Check-Run/Status outbox reconciler
         let rt = fork {

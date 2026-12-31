@@ -286,7 +286,7 @@ priv fn execute_acquired_job(
                         kv_set(mut with_m, raw_with.items[wk].key, wv)
                         wk += 1u64
                     }
-                    let nr = action_try_native(suses, with_m, ectx.github, job_ws, job_ws, cache_dir, art_dir, true, false, host_path, locks)
+                    let nr = action_try_native(suses, with_m, ectx.github, job_ws, job_ws, cache_dir, art_dir, true, false, sandbox, host_path, locks)
                     if nr.handled {
                         step_ok = nr.ok
                         kv_copy(mut out_env, nr.out_env)

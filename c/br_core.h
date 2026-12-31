@@ -148,6 +148,7 @@ typedef struct {
     const br_strlist *masks;
     int64_t timeout_ms;
     bool sandbox;
+    bool sandbox_strict;
     bool stream_live;
     const char *log_prefix;
     const char *cancel_file;
@@ -171,6 +172,8 @@ typedef struct {
 bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err_cap);
 void br_exec_set_sandbox_mask_dir(const char *dir);
 void br_exec_set_sandbox_mask_file(const char *path);
+void br_exec_set_sandbox_cache_dir(const char *dir);
+void br_exec_set_non_dumpable(void);
 void br_mask_string(const char *in, size_t in_len, const br_strlist *masks, br_strbuf *out);
 
 /* ---- Tier 4/5: Incremental TypeScript & Per-File/Sub-File Node Test Accelerator (br_test_accel.c) ---- */
@@ -246,6 +249,8 @@ uint64_t br_ffi_random_hex(int32_t nbytes);
 int32_t  br_ffi_sleep_ms(int32_t ms);
 int32_t  br_ffi_set_sandbox_mask_dir(const uint8_t *dir, size_t dlen);
 int32_t  br_ffi_set_sandbox_mask_file(const uint8_t *path, size_t plen);
+int32_t  br_ffi_set_sandbox_cache_dir(const uint8_t *dir, size_t dlen);
+int32_t  br_ffi_set_non_dumpable(void);
 
 #ifdef __cplusplus
 }

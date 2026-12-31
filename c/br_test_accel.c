@@ -1197,7 +1197,6 @@ static void run_shard_task(const br_accel_req *req, const char *flags, const cha
 #else
         const char *prev_no = br_kv_get(&tenv, "NODE_OPTIONS");
 #endif
-        if (!prev_no) prev_no = getenv("NODE_OPTIONS");
         br_strbuf no_sb; br_sb_init(&no_sb);
         if (prev_no && *prev_no) {
             br_sb_append_str(&no_sb, prev_no);

@@ -766,9 +766,11 @@ pub fn cmd_ssh_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             let new_sha = after_refs.items[ai].val.clone()
             let old_sha = kv_get(before_refs, rname) ?? ""
             if new_sha != old_sha && is_safe_git_ref(rname) && is_valid_git_sha40(new_sha) {
-                let _ = pushback_enqueue(pb_dir, repo, rname, new_sha, clone_url)
-                // Peel annotated tags to commit SHA for CI / GITHUB_SHA / Checks API!
+                // Peel annotated tags to commit SHA for CI / GITHUB_SHA / Checks API & pushback matching!
                 let ci_sha = if rname.starts_with("refs/tags/") { peel_mirror_commit_sha(mirror_dir, new_sha) } else { new_sha.clone() }
+                if !pushback_enqueue(pb_dir, repo, rname, new_sha, ci_sha, clone_url) {
+                    write_stderr_str("bloodrun ssh-serve: ERROR: failed to persist pushback queue entry for ${repo} ${rname} (${new_sha})")
+                }
                 changed_refs.push((rname, old_sha, ci_sha))
             }
             ai += 1u64
