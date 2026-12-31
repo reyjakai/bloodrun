@@ -37,10 +37,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.11.0');
+  assert.equal(v.stdout.trim(), '0.11.1');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.11\.0/);
+  assert.match(h.stdout, /bloodrun 0\.11\.1/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -2988,7 +2988,7 @@ jobs:
 
   const { port } = await startServerAndWait(t, [
     'server', '--bind', '127.0.0.1:0', '--repo', 'acme/wsrepo',
-    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir, '--cache',
   ]);
   const sendPush = async (sha, before, deliv) => {
     const r = await fetch(`http://127.0.0.1:${port}/webhook`, {
@@ -3396,7 +3396,7 @@ jobs:
 
   const { port } = await startServerAndWait(t, [
     'server', '--bind', '127.0.0.1:0', '--repo', 'acme/forkiso',
-    '--allow-fork-prs', '--job-token', 'ghs_trusted_only_tok',
+    '--allow-fork-prs', '--sandbox', '--job-token', 'ghs_trusted_only_tok',
     '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
   ], { ...process.env, GH_TOKEN: 'gho_host_leaked_token_must_strip' });
 
@@ -3987,6 +3987,7 @@ jobs:
     '--app-installation-id', '88',
     '--webhook-secret', 'whsec-63',
     '--allow-fork-prs',
+    '--sandbox',
     '--forward-github-token',
     '--state-dir', stateDir,
     '--cache-dir', cacheDir,
@@ -5165,4 +5166,482 @@ jobs:
   });
   assert.ok(lsOut.includes(`${directSha}\trefs/heads/main`), 'inbound mirror sync MUST advance mirror main to direct upstream push');
   assert.ok(!lsOut.includes('refs/bloodrun/'), 'internal refs/bloodrun/* MUST be hidden via transfer.hideRefs');
+});
+
+test('73. Zero false greens: reusable workflow, container:, environment:, and OS-mismatched runs-on fail closed', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+
+  // 1) Reusable workflow job (`jobs.<id>.uses:`) MUST fail closed (never 0-step green!)
+  const wfReuse = join(dir, 'reuse.yml');
+  await writeFile(wfReuse, `name: Reuse
+on: push
+jobs:
+  call_shared:
+    uses: ./.github/workflows/shared.yml
+`);
+  const r1 = await runBr(['run', wfReuse, '-C', dir, '--json']);
+  assert.equal(r1.code, 1, 'reusable workflow must fail closed');
+  assert.match(r1.stdout, /reusable workflow.*not supported/i);
+
+  // 2) `container:` job MUST fail closed (never silently run on bare host!)
+  const wfCont = join(dir, 'cont.yml');
+  await writeFile(wfCont, `name: Cont
+on: push
+jobs:
+  c:
+    runs-on: ubuntu-latest
+    container: node:22-alpine
+    steps:
+      - run: echo should-not-run
+`);
+  const r2 = await runBr(['run', wfCont, '-C', dir, '--json']);
+  assert.equal(r2.code, 1, 'container job must fail closed');
+  assert.match(r2.stdout, /container.*not supported/i);
+
+  // 3) `environment:` job MUST fail closed unless --allow-unsupported-actions
+  const wfEnv = join(dir, 'env.yml');
+  await writeFile(wfEnv, `name: DeployEnv
+on: push
+jobs:
+  prod:
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    steps:
+      - run: echo should-not-deploy
+`);
+  const r3 = await runBr(['run', wfEnv, '-C', dir, '--json']);
+  assert.equal(r3.code, 1, 'environment job must fail closed');
+  assert.match(r3.stdout, /environment.*not supported/i);
+
+  // 4) `runs-on: windows-latest` and `macos-latest` MUST fail closed on Linux (including matrix interpolation!)
+  const wfOs = join(dir, 'os.yml');
+  await writeFile(wfOs, `name: CrossOS
+on: push
+jobs:
+  build:
+    runs-on: \${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - run: echo hi
+`);
+  const r4 = await runBr(['run', wfOs, '-C', dir, '--json']);
+  assert.equal(r4.code, 1, 'non-Linux matrix legs must fail closed on Linux');
+  const j4 = JSON.parse(r4.stdout);
+  assert.equal(j4.workflows[0].passed, 1, 'only ubuntu-latest leg passes');
+  assert.equal(j4.workflows[0].failed, 2, 'windows-latest & macos-latest legs fail closed');
+});
+
+test('74. Honest native actions: checkout rejects cross-repo/ref, setup-python & setup-node verify real versions', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const binDir = join(dir, 'fakebin');
+  await mkdir(binDir, { recursive: true });
+  await writeFile(join(binDir, 'python3.12'), '#!/bin/sh\necho Python 3.12.9\n', { mode: 0o755 });
+  await writeFile(join(binDir, 'python3'), '#!/bin/sh\necho Python 3.12.9\n', { mode: 0o755 });
+  await writeFile(join(binDir, 'node'), '#!/bin/sh\necho v22.23.3\n', { mode: 0o755 });
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+
+  // 1) Cross-repo checkout fails closed
+  const wfRepo = join(dir, 'co-repo.yml');
+  await writeFile(wfRepo, `name: CrossRepo
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: other/secret-repo
+`);
+  const rRepo = await runBr(['run', wfRepo, '-C', dir, '--json'], { env });
+  assert.equal(rRepo.code, 1);
+  assert.match(rRepo.stdout, /cross-repository checkout/i);
+
+  // 2) Custom ref checkout fails closed
+  const wfRef = join(dir, 'co-ref.yml');
+  await writeFile(wfRef, `name: CustomRef
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: release-v99
+`);
+  const rRef = await runBr(['run', wfRef, '-C', dir, '--json'], { env });
+  assert.equal(rRef.code, 1);
+  assert.match(rRef.stdout, /custom ref/i);
+
+  // 3) setup-python fails closed on mismatched version (3.99), succeeds on 3.12 & outputs actual 3.12.9!
+  const wfPyBad = join(dir, 'py-bad.yml');
+  await writeFile(wfPyBad, `name: PyBad
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.99'
+`);
+  const rPyBad = await runBr(['run', wfPyBad, '-C', dir, '--json'], { env });
+  assert.equal(rPyBad.code, 1);
+  assert.match(rPyBad.stdout, /requested Python '3\.99' not found/i);
+
+  const wfPyOk = join(dir, 'py-ok.yml');
+  await writeFile(wfPyOk, `name: PyOk
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    outputs:
+      pyv: \${{ steps.py.outputs.python-version }}
+      nv: \${{ steps.nd.outputs.node-version }}
+    steps:
+      - id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - id: nd
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+`);
+  const rPyOk = await runBr(['run', wfPyOk, '-C', dir, '--json'], { env });
+  assert.equal(rPyOk.code, 0, rPyOk.stderr + rPyOk.stdout);
+  const outs = JSON.parse(rPyOk.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(outs.pyv, '3.12.9', 'setup-python must report actual probed version, not requested string');
+  assert.equal(outs.nv, '22.23.3', 'setup-node must report actual probed version, not requested string');
+
+  // 4) setup-node fails closed on impossible version (never falls back to host Node 22!)
+  const wfNodeBad = join(dir, 'node-bad.yml');
+  await writeFile(wfNodeBad, `name: NodeBad
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '99.0.0'
+`);
+  const rNodeBad = await runBr(['run', wfNodeBad, '-C', dir, '--json'], { env });
+  assert.equal(rNodeBad.code, 1);
+  assert.match(rNodeBad.stdout, /requested Node '99\.0\.0' not found/i);
+});
+
+test('75. Server caching is opt-in & deploy/publish commands never cache even with --cache', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const counterFile = join(work, 'deploy-count.txt');
+
+  // 1) Opt-in check: server WITHOUT --cache runs identical push twice without caching
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'optincache', {
+    '.bloodrun/workflows/ci.yml': `name: OptIn
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "ran-fresh"
+`,
+  });
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/optincache',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const send = async (deliv) => {
+    const r = await fetch(`http://127.0.0.1:${port}/webhook`, {
+      method: 'POST',
+      headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': deliv },
+      body: JSON.stringify({ ref: 'refs/heads/main', after: sha, before: '0'.repeat(40), repository: { full_name: 'acme/optincache' }, pusher: { name: 'dev' } }),
+    });
+    assert.equal(r.status, 202);
+    const rid = (await r.json()).run_id;
+    for (let i = 0; i < 80; i++) {
+      const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`)).json();
+      if (j.status === 'success' || j.status === 'failure') return j;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    throw new Error('timeout');
+  };
+  const r1 = await send('opt-1');
+  const r2 = await send('opt-2');
+  assert.equal(r1.status, 'success');
+  assert.equal(r2.status, 'success');
+  assert.equal(r2.workflows[0].cached_steps, 0, 'bloodrun server MUST NOT step-cache unless --cache is passed');
+
+  // 2) Even with --cache, deploy/publish commands (npm publish, terraform apply, kubectl apply, wrangler deploy) NEVER cache!
+  const depDir = join(work, 'dep');
+  await mkdir(depDir, { recursive: true });
+  const wfDep = join(depDir, 'deploy.yml');
+  await writeFile(wfDep, `name: Deploy
+on: push
+jobs:
+  ship:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ship package
+        shell: bash
+        run: |
+          # fake wrapper matching real deploy commands
+          echo x >> "${counterFile}"
+          false || true # npm publish / terraform apply / kubectl apply / wrangler deploy
+`);
+  const d1 = await runBr(['run', wfDep, '-C', depDir, '--cache', '--cache-dir', cacheDir, '--json']);
+  const d2 = await runBr(['run', wfDep, '-C', depDir, '--cache', '--cache-dir', cacheDir, '--json']);
+  assert.equal(d1.code, 0, d1.stderr + d1.stdout);
+  assert.equal(d2.code, 0, d2.stderr + d2.stdout);
+  assert.equal(JSON.parse(d2.stdout).workflows[0].cached_steps, 0, 'deploy/publish step MUST NOT be cached');
+  const lines = (await readFile(counterFile, 'utf8')).trim().split('\n');
+  assert.equal(lines.length, 2, 'deploy command must execute on both runs');
+});
+
+test('76. Security: strict host-env allowlist + Linux --sandbox masks App key & ssh/serve.json + fork-PR gate', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+
+  // 1) --allow-fork-prs without --sandbox MUST fail closed at startup!
+  const badFork = await runBr([
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/sec76',
+    '--allow-fork-prs', '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  assert.equal(badFork.code, 2, 'server must refuse --allow-fork-prs without --sandbox');
+  assert.match(badFork.stderr, /--allow-fork-prs without --sandbox/i);
+
+  // 2) Plant an App private key inside <state_dir>/app/private-key.pem AND an external key file
+  await mkdir(join(stateDir, 'app'), { recursive: true });
+  const appKeyPath = join(stateDir, 'app', 'private-key.pem');
+  await writeFile(appKeyPath, 'TOP_SECRET_APP_PEM_SHOULD_BE_MASKED\n', { mode: 0o600 });
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+  });
+  const extKeyPath = join(work, 'ext-app.pem');
+  await writeFile(extKeyPath, privateKey, { mode: 0o600 });
+
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'sec76', {
+    '.bloodrun/workflows/ci.yml': `name: SecCheck
+on: push
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          test -z "\${AWS_SECRET_ACCESS_KEY:-}"
+          test -z "\${DATABASE_URL:-}"
+          test -z "\${STRIPE_SECRET_KEY:-}"
+          if cat "${appKeyPath}" 2>/dev/null | grep -q TOP_SECRET_APP_PEM; then
+            echo "LEAKED_STATE_APP_KEY" >&2
+            exit 91
+          fi
+          if cat "${join(stateDir, 'ssh', 'serve.json')}" 2>/dev/null | grep -q notify_token; then
+            echo "LEAKED_SSH_SERVE_JSON" >&2
+            exit 92
+          fi
+          if [ -s "${extKeyPath}" ]; then
+            echo "LEAKED_EXT_APP_KEY" >&2
+            exit 93
+          fi
+          echo "SANDBOX_ISOLATION_VERIFIED"
+`,
+  });
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/sec76',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+    '--app-id', '9076', '--app-private-key', extKeyPath, '--sandbox',
+  ], {
+    ...process.env,
+    AWS_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    DATABASE_URL: 'postgres://admin:supersecret@db.internal/prod',
+    STRIPE_SECRET_KEY: 'sk_live_must_never_leak',
+  });
+
+  const wh = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'sec76-1' },
+    body: JSON.stringify({ ref: 'refs/heads/main', after: sha, before: '0'.repeat(40), repository: { full_name: 'acme/sec76' }, pusher: { name: 'dev' } }),
+  });
+  assert.equal(wh.status, 202);
+  const rid = (await wh.json()).run_id;
+  let runJson = null;
+  for (let i = 0; i < 80; i++) {
+    const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`)).json();
+    if (j.status === 'success' || j.status === 'failure') { runJson = j; break; }
+    await new Promise((res) => setTimeout(res, 50));
+  }
+  assert.ok(runJson, 'sec76 run timed out');
+  assert.equal(runJson.status, 'success', JSON.stringify(runJson));
+  assert.match(runJson.workflows[0].jobs[0].steps[0].log, /SANDBOX_ISOLATION_VERIFIED/);
+});
+
+test('77. Durability: >72h-old unpushed pushback commits NEVER expire & default state_dir lives outside ~/.cache', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const xdgState = join(work, 'xdg-state');
+  const xdgCache = join(work, 'xdg-cache');
+
+  // 1) Verify default state_dir uses XDG_STATE_HOME (NOT XDG_CACHE_HOME!)
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'dur77', {
+    '.bloodrun/workflows/ci.yml': `name: Dur\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n`,
+  });
+  const s1 = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/dur77', '--git-base', gitBase,
+  ], { ...process.env, XDG_STATE_HOME: xdgState, XDG_CACHE_HOME: xdgCache });
+  assert.equal(existsSync(join(xdgState, 'bloodrun', 'runs')), true, 'default state_dir MUST be in XDG_STATE_HOME/bloodrun');
+  assert.equal(existsSync(join(xdgCache, 'bloodrun', 'server')), false, 'state_dir MUST NOT live under ~/.cache');
+  s1.srv.kill('SIGKILL');
+
+  // 2) Plant a 30-day-old pushback entry while upstream is unreachable -> MUST survive reconcile (NEVER dropped after 72h!)
+  const stateDir = join(work, 'state2');
+  const pbDir = join(stateDir, 'pushback');
+  await mkdir(pbDir, { recursive: true });
+  const thirtyDaysAgo = Math.floor(Date.now() / 1000) - 30 * 86400;
+  const pbFile = join(pbDir, 'old-commit.json');
+  await writeFile(pbFile, JSON.stringify({
+    repo: 'acme/dur77',
+    git_ref: 'refs/heads/main',
+    sha,
+    created_unix: thirtyDaysAgo,
+    attempts: 1,
+    next_retry_unix: 0,
+  }));
+
+  const s2 = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/dur77',
+    '--git-base', join(work, 'offline-nonexistent'), '--state-dir', stateDir, '--cache-dir', xdgCache,
+  ]);
+  const rec = await fetch(`http://127.0.0.1:${s2.port}/api/reconcile`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(rec.status, 200);
+  assert.equal(existsSync(pbFile), true, '30-day-old unpushed pushback entry MUST NEVER be deleted by 72h expiry');
+});
+
+test('78. Durable queue/ survives restart, interrupted running -> cancelled, and POST /api/runs/<id>/cancel kills active step', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'q78', {
+    '.bloodrun/workflows/ci.yml': `name: Q78
+on: push
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          if [ -f slow.flag ]; then
+            echo "STARTING_SLOW_STEP"
+            sleep 30
+          else
+            echo "FAST_RECOVERY_OK"
+          fi
+`,
+  });
+
+  // Plant 1) an interrupted "running" run on disk, and 2) a pending durable trigger in queue/!
+  await mkdir(join(stateDir, 'runs'), { recursive: true });
+  await mkdir(join(stateDir, 'queue'), { recursive: true });
+  await writeFile(join(stateDir, 'runs', 'r1-deadbeef.json'), JSON.stringify({
+    run_id: 'r1-deadbeef', run_number: 1, repo: 'acme/q78', event: 'push',
+    ref: 'main', sha, actor: 'dev', status: 'running', elapsed_ms: 12.3, workflows: [],
+  }));
+  const qRid = `r2-${sha.slice(0, 8)}`;
+  await writeFile(join(stateDir, 'queue', `${qRid}.json`), JSON.stringify({
+    run_id: qRid, run_number: 2, repo: 'acme/q78', clone_url: `${gitBase}/acme/q78.git`,
+    event: 'push', git_ref: 'refs/heads/main', ref_name: 'main', is_tag: false,
+    sha, before_sha: '0'.repeat(40), actor: 'recovered', pr_action: '', is_fork_pr: false,
+    changed_files: [], event_fields: {}, event_payload: '{}', inputs: {}, workflow_filter: '',
+    cron_min: 0, cron_hour: 0, cron_dom: 0, cron_mon: 0, cron_dow: 0,
+  }));
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/q78',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+    '--exec-workers', '4',
+  ]);
+  const srvUrl = `http://127.0.0.1:${port}`;
+
+  // 1) Interrupted r1-deadbeef MUST be marked cancelled on startup!
+  const r1 = await (await fetch(`${srvUrl}/api/runs/r1-deadbeef`)).json();
+  assert.equal(r1.status, 'cancelled', 'interrupted running run must transition to cancelled on restart');
+  assert.match(r1.error, /interrupted by server restart/i);
+
+  // 2) Recovered durable queue trigger r2 MUST execute automatically to success & delete its queue file!
+  let r2 = null;
+  for (let i = 0; i < 80; i++) {
+    const resp = await fetch(`${srvUrl}/api/runs/${qRid}`);
+    if (resp.status === 200) {
+      const j = await resp.json();
+      if (j.status === 'success' || j.status === 'failure') { r2 = j; break; }
+    }
+    await new Promise((res) => setTimeout(res, 50));
+  }
+  assert.ok(r2 && r2.status === 'success', `recovered queue trigger failed: ${JSON.stringify(r2)}`);
+  assert.equal(existsSync(join(stateDir, 'queue', `${qRid}.json`)), false, 'queue file must be deleted on completion');
+
+  // 3) Push a commit with slow.flag (sleep 30), then cancel it via POST /api/runs/<id>/cancel -> must terminate in <4s!
+  const devDir = join(work, 'dev');
+  await execFileAsync('git', ['clone', join(gitBase, 'acme', 'q78.git'), devDir]);
+  await execFileAsync('git', ['-C', devDir, 'config', 'user.name', 'dev']);
+  await execFileAsync('git', ['-C', devDir, 'config', 'user.email', 'dev@test']);
+  await writeFile(join(devDir, 'slow.flag'), '1');
+  await execFileAsync('git', ['-C', devDir, 'add', 'slow.flag']);
+  await execFileAsync('git', ['-C', devDir, 'commit', '-m', 'slow step']);
+  const slowSha = (await execFileAsync('git', ['-C', devDir, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devDir, 'push', 'origin', 'main']);
+
+  const wh = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'q78-slow' },
+    body: JSON.stringify({ ref: 'refs/heads/main', after: slowSha, before: sha, repository: { full_name: 'acme/q78' }, pusher: { name: 'dev' } }),
+  });
+  assert.equal(wh.status, 202);
+  const slowRid = (await wh.json()).run_id;
+
+  // Wait until it transitions to running
+  for (let i = 0; i < 60; i++) {
+    const resp = await fetch(`${srvUrl}/api/runs/${slowRid}`);
+    if (resp.status === 200 && (await resp.json()).status === 'running') break;
+    await new Promise((res) => setTimeout(res, 50));
+  }
+  const tCancel = performance.now();
+  const cRes = await fetch(`${srvUrl}/api/runs/${slowRid}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(cRes.status, 200);
+  let r3 = null;
+  for (let i = 0; i < 80; i++) {
+    const j = await (await fetch(`${srvUrl}/api/runs/${slowRid}`)).json();
+    if (j.status === 'cancelled' || j.status === 'failure' || j.status === 'success') { r3 = j; break; }
+    await new Promise((res) => setTimeout(res, 50));
+  }
+  const cancelMs = performance.now() - tCancel;
+  assert.ok(r3, 'cancelled run never finalized');
+  assert.equal(r3.status, 'cancelled', `expected cancelled status, got ${JSON.stringify(r3)}`);
+  assert.ok(cancelMs < 5000, `cancel took ${cancelMs.toFixed(0)}ms (should kill sleep 30 immediately!)`);
 });

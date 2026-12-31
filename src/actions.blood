@@ -178,6 +178,21 @@ priv fn parse_node_major_req(want_ver: str) -> i64 {
     0
 }
 
+priv fn read_text_version_file(workspace: str, ver_file: str) -> str needs { std.sys.Fs, BrCore } {
+    if ver_file.is_empty() { return "" }
+    let .Some(full) = ffi_resolve_confined(workspace, ver_file) else { return "" }
+    if !file_exists(full) { return "" }
+    let txt = std.sys.Fs.read_text(full) catch { _ => return "" }
+    let lines = txt.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() && !ln.starts_with("#") { return str_own(ln) }
+        i += 1u64
+    }
+    ""
+}
+
 priv fn read_node_version_file(workspace: str, ver_file: str) -> str needs { std.sys.Fs, BrCore } {
     if ver_file.is_empty() { return "" }
     let .Some(full) = ffi_resolve_confined(workspace, ver_file) else { return "" }
@@ -193,27 +208,124 @@ priv fn read_node_version_file(workspace: str, ver_file: str) -> str needs { std
         }
         return ""
     }
-    let txt = std.sys.Fs.read_text(full) catch { _ => return "" }
-    let lines = txt.lines()
+    read_text_version_file(workspace, ver_file)
+}
+
+priv fn parse_semver_triplet(s: str) -> (i64, i64, i64, u64) {
+    let t = s.trim()
     let i: u64 = 0u64
-    while i < lines.len() {
-        let ln = lines[i].trim()
-        if !ln.is_empty() && !ln.starts_with("#") { return str_own(ln) }
+    while i < t.len() && !is_ascii_digit(t.byte(i)) { i += 1u64 }
+    let nums: Vec<i64> = []
+    while i < t.len() && nums.len() < 3u64 {
+        let st = i
+        while i < t.len() && is_ascii_digit(t.byte(i)) { i += 1u64 }
+        if i == st { break }
+        let p: Option<i64> = try std.num.parse_i64(t[st..i])
+        nums.push(p ?? -1)
+        if i < t.len() && t.byte(i) == 46u8 {
+            i += 1u64
+            if i < t.len() && (t.byte(i) == 120u8 || t.byte(i) == 88u8 || t.byte(i) == 42u8) { break }
+        } else {
+            break
+        }
+    }
+    let a: i64 = if nums.len() >= 1u64 { nums[0u64] } else { -1 }
+    let b: i64 = if nums.len() >= 2u64 { nums[1u64] } else { -1 }
+    let c: i64 = if nums.len() >= 3u64 { nums[2u64] } else { -1 }
+    (a, b, c, nums.len())
+}
+
+pub fn version_matches_spec(actual: str, req: str) -> bool {
+    let r = req.trim()
+    if r.is_empty() || r == "*" || r == "x" || r == "X" { return !actual.is_empty() }
+    let (amaj, amin, apat, acnt) = parse_semver_triplet(actual)
+    if acnt == 0u64 || amaj < 0 { return false }
+    let is_gte = r.starts_with(">=")
+    let is_gt = !is_gte && r.starts_with(">")
+    let is_caret = r.starts_with("^")
+    let is_tilde = r.starts_with("~")
+    let (rmaj, rmin, rpat, rcnt) = parse_semver_triplet(r)
+    if rcnt == 0u64 || rmaj < 0 { return false }
+    if is_gte {
+        if amaj != rmaj { return amaj > rmaj }
+        if rcnt >= 2u64 && amin != rmin { return amin > rmin }
+        if rcnt >= 3u64 && apat != rpat { return apat > rpat }
+        return true
+    }
+    if is_gt {
+        if amaj != rmaj { return amaj > rmaj }
+        if rcnt >= 2u64 && amin != rmin { return amin > rmin }
+        if rcnt >= 3u64 { return apat > rpat }
+        return false
+    }
+    if is_caret {
+        if amaj != rmaj { return false }
+        if rcnt >= 2u64 && amin < rmin { return false }
+        if rcnt >= 3u64 && amin == rmin && apat < rpat { return false }
+        return true
+    }
+    if is_tilde {
+        if amaj != rmaj { return false }
+        if rcnt >= 2u64 && amin != rmin { return false }
+        if rcnt >= 3u64 && apat < rpat { return false }
+        return true
+    }
+    if amaj != rmaj { return false }
+    if rcnt >= 2u64 && amin != rmin { return false }
+    if rcnt >= 3u64 && apat != rpat { return false }
+    true
+}
+
+priv fn probe_node_version(exe_path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(exe_path)
+    cmd.args.push("-v")
+    cmd.timeout_ns = 5000000000u64
+    let out_r = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = out_r else { return "" }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) { return "" }
+    let s = out.stdout.trim()
+    if s.starts_with("v") || s.starts_with("V") { return str_own(s[1u64..s.len()]) }
+    str_own(s)
+}
+
+priv fn probe_python_version(exe_path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(exe_path)
+    cmd.args.push("--version")
+    cmd.timeout_ns = 5000000000u64
+    let out_r = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = out_r else { return "" }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) { return "" }
+    let combined = if !out.stdout.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+    let parts = combined.split(" ")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let tok = parts[i].trim()
+        if !tok.is_empty() && is_ascii_digit(tok.byte(0u64)) {
+            return str_own(tok)
+        }
         i += 1u64
     }
     ""
 }
 
-priv fn check_node_major(exe_path: str, want_ver: str) -> bool needs { std.sys.Process } {
-    let want_major = parse_node_major_req(want_ver)
-    if want_major <= 0 { return true }
+priv fn checkout_ref_matches(req_ref: str, gh_ctx: KvMap) -> bool {
+    let r = req_ref.trim()
+    if r.is_empty() { return true }
+    let cur_ref = kv_get(gh_ctx, "ref") ?? ""
+    let cur_name = kv_get(gh_ctx, "ref_name") ?? ""
+    let cur_sha = kv_get(gh_ctx, "sha") ?? ""
+    if !cur_ref.is_empty() && r == cur_ref { return true }
+    if !cur_name.is_empty() && r == cur_name { return true }
+    if !cur_ref.is_empty() && ("refs/heads/${r}" == cur_ref || "refs/tags/${r}" == cur_ref) { return true }
+    if !cur_sha.is_empty() && r == cur_sha { return true }
+    false
+}
 
-    let cmd = std.sys.command(exe_path)
-    cmd.args.push("-v")
-    let out_r = try std.sys.Process.run_status(cmd)
-    let .Ok(out) = out_r else { return false }
-    let got_major = parse_node_major_req(out.stdout)
-    got_major > 0 && got_major == want_major
+priv fn memo_decode_pair(val: str) -> (str, str) {
+    if (try val.find("\n")) is .Ok(nl) {
+        return (str_own(val[0u64..nl]), str_own(val[nl + 1u64..val.len()]))
+    }
+    ("", val.clone())
 }
 
 priv fn is_safe_tarball_name(s: str) -> bool {
@@ -420,11 +532,13 @@ priv fn upload_artifact_glob_walk(
 pub fn action_try_native(
     uses: str,
     with_map: KvMap,
+    gh_ctx: KvMap,
     repo_root: str,
     workspace: str,
     cache_dir: str,
     artifact_dir: str,
     allow_native: bool,
+    no_download: bool,
     host_path: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
 ) -> ActionResult needs { std.sys.Fs, std.sys.Process, BrCore } {
@@ -436,6 +550,25 @@ pub fn action_try_native(
     let log = std.bytes.Bytes.new()
 
     if uses_matches(uses, "actions/checkout") {
+        let req_repo = (kv_get_ci(with_map, "repository") ?? "").trim()
+        let cur_repo = kv_get(gh_ctx, "repository") ?? ""
+        if !req_repo.is_empty() && (cur_repo.is_empty() || !std.text.eq_ignore_ascii_case(req_repo, cur_repo)) {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0,
+                err: "actions/checkout: cross-repository checkout ('${req_repo}' != '${cur_repo}') is not supported natively",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
+        let req_ref = (kv_get_ci(with_map, "ref") ?? "").trim()
+        if !req_ref.is_empty() && !checkout_ref_matches(req_ref, gh_ctx) {
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0,
+                err: "actions/checkout: custom ref '${req_ref}' does not match checked-out ref/sha and is not supported natively",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
         let sub = kv_get_ci(with_map, "path") ?? ""
         let .Some(dst) = ffi_resolve_confined(workspace, sub) else {
             return ActionResult {
@@ -445,15 +578,11 @@ pub fn action_try_native(
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
+        let copied_ok: bool = false
         if !repo_root.is_empty() && repo_root == dst {
             log.push_str("[bloodrun/checkout] workspace ready in-place (${dst})\n")
-            return ActionResult {
-                handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
-                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
-                out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
-            }
-        }
-        if !repo_root.is_empty() && dir_exists(repo_root) {
+            copied_ok = true
+        } else if !repo_root.is_empty() && dir_exists(repo_root) {
             if !ffi_copy_tree_fast(repo_root, dst, true, true) {
                 return ActionResult {
                     handled: true, ok: false, ms: now_ms_f64() - t0,
@@ -463,16 +592,39 @@ pub fn action_try_native(
                 }
             }
             log.push_str("[bloodrun/checkout] hardlink/copy-synced ${repo_root} -> ${dst}\n")
+            copied_ok = true
+        }
+        if !copied_ok {
             return ActionResult {
-                handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: "native checkout: repo root not found",
                 out_env: out_env, out_path: out_path, out_outputs: out_outputs,
-                out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
+        let submod = std.text.ascii_lower_str((kv_get_ci(with_map, "submodules") ?? "").trim())
+        if submod == "true" || submod == "recursive" {
+            let sm_cmd = std.sys.command("git")
+            sm_cmd.args.push("-C"); sm_cmd.args.push(dst.clone())
+            sm_cmd.args.push("submodule"); sm_cmd.args.push("update"); sm_cmd.args.push("--init")
+            if submod == "recursive" { sm_cmd.args.push("--recursive") }
+            sm_cmd.timeout_ns = 120000000000u64
+            let sm_ok = if (try std.sys.Process.run_status(sm_cmd)) is .Ok(o) {
+                o.status == (std.sys.Exit.Code { code: 0u8 })
+            } else { false }
+            if !sm_ok {
+                return ActionResult {
+                    handled: true, ok: false, ms: now_ms_f64() - t0,
+                    err: "actions/checkout: git submodule update --init (${submod}) failed",
+                    out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                    out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                }
+            }
+            log.push_str("[bloodrun/checkout] updated submodules (${submod})\n")
+        }
         return ActionResult {
-            handled: true, ok: false, ms: now_ms_f64() - t0, err: "native checkout: repo root not found",
+            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
             out_env: out_env, out_path: out_path, out_outputs: out_outputs,
-            out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
         }
     }
 
@@ -618,13 +770,21 @@ pub fn action_try_native(
     }
 
     if uses_matches(uses, "actions/setup-node") {
-        let ver = kv_get_ci(with_map, "node-version") ?? ""
+        let ver = (kv_get_ci(with_map, "node-version") ?? "").trim()
         if ver.is_empty() {
-            let vfile = kv_get_ci(with_map, "node-version-file") ?? ""
+            let vfile = (kv_get_ci(with_map, "node-version-file") ?? "").trim()
             if !vfile.is_empty() {
                 ver = read_node_version_file(workspace, vfile)
                 if ver.is_empty() && !repo_root.is_empty() && repo_root != workspace {
                     ver = read_node_version_file(repo_root, vfile)
+                }
+                if ver.is_empty() {
+                    return ActionResult {
+                        handled: true, ok: false, ms: now_ms_f64() - t0,
+                        err: "actions/setup-node: failed to read node version from '${vfile}'",
+                        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                        out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                    }
                 }
             }
         }
@@ -634,10 +794,11 @@ pub fn action_try_native(
         let memo_hit: Option<str> = std.sync.Shared.with_mutex(locks) { st =>
             if st.tool_memo.lookup(mkey) is .Some(v) { Option<str>.Some(v.clone()) } else { Option<str>.None }
         }
-        if memo_hit is .Some(dir) {
+        if memo_hit is .Some(enc) {
+            let (mver, dir) = memo_decode_pair(enc)
             out_path.push(dir.clone())
-            kv_set(mut out_outputs, "node-version", if ver.is_empty() { "host" } else { ver })
-            log.push_str("[bloodrun/setup-node] resolved node at ${dir} (requested=${ver}, memo)\n")
+            kv_set(mut out_outputs, "node-version", if mver.is_empty() { "host" } else { mver })
+            log.push_str("[bloodrun/setup-node] resolved node ${mver} at ${dir} (requested=${ver}, memo)\n")
             return ActionResult {
                 handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
                 out_env: out_env, out_path: out_path, out_outputs: out_outputs,
@@ -646,8 +807,9 @@ pub fn action_try_native(
         }
         let exe_name = if is_windows_target() { "node.exe" } else { "node" }
         let sep = if is_windows_target() { ";" } else { ":" }
-        let first_dir: str = ""
         let matched_dir: str = ""
+        let matched_ver: str = ""
+        let found_vers: Vec<str> = []
         let parts = path_env.split(sep)
         let i: u64 = 0u64
         while i < parts.len() {
@@ -655,51 +817,73 @@ pub fn action_try_native(
             if !d.is_empty() {
                 let full = std.path.join(d, exe_name)
                 if file_exists(full) {
-                    if first_dir.is_empty() { first_dir = d.clone() }
-                    if !ver.is_empty() && check_node_major(full, ver) {
+                    let actual = probe_node_version(full)
+                    if !actual.is_empty() && !found_vers.contains(actual) { found_vers.push(actual.clone()) }
+                    if ver.is_empty() {
+                        if !actual.is_empty() {
+                            matched_dir = d.clone()
+                            matched_ver = actual
+                            break
+                        }
+                    } else if !actual.is_empty() && version_matches_spec(actual, ver) {
                         matched_dir = d.clone()
+                        matched_ver = actual
                         break
                     }
-                    if ver.is_empty() { break }
                 }
             }
             i += 1u64
         }
         let req_major = parse_node_major_req(ver)
-        let allow_dl = (kv_get_ci(with_map, "__no_download") ?? "") != "true"
         let predicted_only: bool = false
         if matched_dir.is_empty() && req_major >= 16 {
             let tc_dest = std.path.join(std.path.join(cache_dir, "toolchains"), "node-v${req_major}")
             let tc_ready = std.path.join(tc_dest, ".bloodrun-tc-ready")
             let tc_bin = std.path.join(tc_dest, "bin")
-            if file_exists(tc_ready) && file_exists(std.path.join(tc_bin, "node")) {
-                matched_dir = tc_bin
-            } else if allow_dl {
+            let tc_exe = std.path.join(tc_bin, "node")
+            if file_exists(tc_ready) && file_exists(tc_exe) {
+                let actual = probe_node_version(tc_exe)
+                if !actual.is_empty() && version_matches_spec(actual, ver) {
+                    matched_dir = tc_bin
+                    matched_ver = actual
+                }
+            } else if !no_download {
                 if provision_node_toolchain(req_major, cache_dir, locks) is .Some(prov_dir) {
-                    matched_dir = prov_dir
+                    let actual = probe_node_version(std.path.join(prov_dir, "node"))
+                    if !actual.is_empty() && version_matches_spec(actual, ver) {
+                        matched_dir = prov_dir
+                        matched_ver = actual
+                    }
                 }
             } else if std.os.target() is .Linux {
-                // Dry peek-ahead: predict the exact portable toolchain path without network I/O
+                // Dry peek-ahead only (never executes steps without materializing real toolchain!)
                 matched_dir = tc_bin
+                matched_ver = ver.clone()
                 predicted_only = true
             }
         }
-        let chosen = if !matched_dir.is_empty() { matched_dir } else { first_dir }
-        if chosen.is_empty() {
+        if matched_dir.is_empty() {
+            let found_s = if found_vers.is_empty() { "none" } else { std.text.join(found_vers, ", ") }
+            let em = if ver.is_empty() {
+                "actions/setup-node: node executable not found on PATH"
+            } else {
+                "actions/setup-node: requested Node '${ver}' not found (PATH has: ${found_s}) and toolchain provisioning failed"
+            }
             return ActionResult {
-                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/setup-node: node executable not found on PATH",
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: em,
                 out_env: out_env, out_path: out_path, out_outputs: out_outputs,
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
-        if !predicted_only && (!matched_dir.is_empty() || ver.is_empty()) {
+        if !predicted_only {
+            let enc_val = "${matched_ver}\n${matched_dir}"
             std.sync.Shared.with_mutex(locks) { mut st =>
-                st.tool_memo.insert(mkey.clone(), chosen.clone())
+                st.tool_memo.insert(mkey.clone(), enc_val)
             }
         }
-        out_path.push(chosen.clone())
-        kv_set(mut out_outputs, "node-version", if ver.is_empty() { "host" } else { ver })
-        log.push_str("[bloodrun/setup-node] resolved node at ${chosen}\n")
+        out_path.push(matched_dir.clone())
+        kv_set(mut out_outputs, "node-version", matched_ver)
+        log.push_str("[bloodrun/setup-node] resolved node ${matched_ver} at ${matched_dir}\n")
         return ActionResult {
             handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
             out_env: out_env, out_path: out_path, out_outputs: out_outputs,
@@ -708,38 +892,106 @@ pub fn action_try_native(
     }
 
     if uses_matches(uses, "actions/setup-python") {
-        let ver = kv_get_ci(with_map, "python-version") ?? ""
+        let ver = (kv_get_ci(with_map, "python-version") ?? "").trim()
+        if ver.is_empty() {
+            let vfile = (kv_get_ci(with_map, "python-version-file") ?? "").trim()
+            if !vfile.is_empty() {
+                ver = read_text_version_file(workspace, vfile)
+                if ver.is_empty() && !repo_root.is_empty() && repo_root != workspace {
+                    ver = read_text_version_file(repo_root, vfile)
+                }
+                if ver.is_empty() {
+                    return ActionResult {
+                        handled: true, ok: false, ms: now_ms_f64() - t0,
+                        err: "actions/setup-python: failed to read python version from '${vfile}'",
+                        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                        out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                    }
+                }
+            }
+        }
         let path_env = host_path.clone()
         let ph = sha256_hex_str(path_env)[0u64..16u64]
         let mkey = "py:${ver}:${ph}"
         let memo_hit: Option<str> = std.sync.Shared.with_mutex(locks) { st =>
             if st.tool_memo.lookup(mkey) is .Some(v) { Option<str>.Some(v.clone()) } else { Option<str>.None }
         }
-        let chosen: str = if memo_hit is .Some(d) {
-            d
-        } else {
-            let found = if is_windows_target() {
-                find_exe_on_path("python.exe", host_path) ?? (find_exe_on_path("python3.exe", host_path) ?? "")
-            } else {
-                find_exe_on_path("python3", host_path) ?? (find_exe_on_path("python", host_path) ?? "")
-            }
-            if !found.is_empty() {
-                std.sync.Shared.with_mutex(locks) { mut st =>
-                    st.tool_memo.insert(mkey.clone(), found.clone())
-                }
-            }
-            found
-        }
-        if chosen.is_empty() {
+        if memo_hit is .Some(enc) {
+            let (mver, dir) = memo_decode_pair(enc)
+            out_path.push(dir.clone())
+            kv_set(mut out_outputs, "python-version", mver)
+            log.push_str("[bloodrun/setup-python] resolved python ${mver} at ${dir} (memo)\n")
             return ActionResult {
-                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/setup-python: python executable not found on PATH",
+                handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+            }
+        }
+        let cand_names: Vec<str> = []
+        let (rmaj, rmin, _, rcnt) = parse_semver_triplet(ver)
+        if !is_windows_target() && rcnt >= 2u64 && rmaj > 0 && rmin >= 0 {
+            cand_names.push("python${rmaj}.${rmin}")
+        }
+        if is_windows_target() {
+            cand_names.push("python.exe")
+            cand_names.push("python3.exe")
+        } else {
+            cand_names.push("python3")
+            cand_names.push("python")
+        }
+        let sep = if is_windows_target() { ";" } else { ":" }
+        let parts = path_env.split(sep)
+        let matched_dir: str = ""
+        let matched_ver: str = ""
+        let found_vers: Vec<str> = []
+        let ci: u64 = 0u64
+        while ci < cand_names.len() && matched_dir.is_empty() {
+            let cname = cand_names[ci]
+            let pi: u64 = 0u64
+            while pi < parts.len() {
+                let d = parts[pi]
+                if !d.is_empty() {
+                    let full = std.path.join(d, cname)
+                    if file_exists(full) {
+                        let actual = probe_python_version(full)
+                        if !actual.is_empty() && !found_vers.contains(actual) { found_vers.push(actual.clone()) }
+                        if ver.is_empty() {
+                            if !actual.is_empty() {
+                                matched_dir = d.clone()
+                                matched_ver = actual
+                                break
+                            }
+                        } else if !actual.is_empty() && version_matches_spec(actual, ver) {
+                            matched_dir = d.clone()
+                            matched_ver = actual
+                            break
+                        }
+                    }
+                }
+                pi += 1u64
+            }
+            ci += 1u64
+        }
+        if matched_dir.is_empty() {
+            let found_s = if found_vers.is_empty() { "none" } else { std.text.join(found_vers, ", ") }
+            let em = if ver.is_empty() {
+                "actions/setup-python: python executable not found on PATH"
+            } else {
+                "actions/setup-python: requested Python '${ver}' not found on PATH (found: ${found_s})"
+            }
+            return ActionResult {
+                handled: true, ok: false, ms: now_ms_f64() - t0, err: em,
                 out_env: out_env, out_path: out_path, out_outputs: out_outputs,
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
-        out_path.push(chosen.clone())
-        kv_set(mut out_outputs, "python-version", if ver.is_empty() { "host" } else { ver })
-        log.push_str("[bloodrun/setup-python] resolved host python at ${chosen}\n")
+        let enc_val = "${matched_ver}\n${matched_dir}"
+        std.sync.Shared.with_mutex(locks) { mut st =>
+            st.tool_memo.insert(mkey.clone(), enc_val)
+        }
+        out_path.push(matched_dir.clone())
+        kv_set(mut out_outputs, "python-version", matched_ver)
+        log.push_str("[bloodrun/setup-python] resolved host python ${matched_ver} at ${matched_dir}\n")
         return ActionResult {
             handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
             out_env: out_env, out_path: out_path, out_outputs: out_outputs,
@@ -1481,7 +1733,7 @@ pub fn action_run_external(
                                 }
                             }
                         }
-                        let nr = action_try_native(suses, swith, repo_root, workspace, cache_dir, artifact_dir, true, host_path, locks)
+                        let nr = action_try_native(suses, swith, act_ctx.github, repo_root, workspace, cache_dir, artifact_dir, true, false, host_path, locks)
                         if nr.handled {
                             step_ok = nr.ok
                             if !nr.ok && !nr.err.is_empty() { last_err = nr.err.clone() }
@@ -1613,7 +1865,7 @@ pub fn action_run_external(
                 let sw = kv_new()
                 kv_set(mut sw, "path", post_caches[pci].path)
                 kv_set(mut sw, "key", post_caches[pci].key)
-                let sr = action_try_native("actions/cache/save@v4", sw, repo_root, workspace, cache_dir, artifact_dir, true, host_path, locks)
+                let sr = action_try_native("actions/cache/save@v4", sw, act_ctx.github, repo_root, workspace, cache_dir, artifact_dir, true, false, host_path, locks)
                 total_log.push_str(sr.out_log)
                 pci += 1u64
             }
@@ -2312,4 +2564,18 @@ pub fn cmd_artifact(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
 
     write_stderr_str("bloodrun artifact: unknown action '${sub}' (expected api or download)")
     2u8
+}
+
+test "version_matches_spec enforces major, minor, patch and range constraints" {
+    assert version_matches_spec("3.12.9", "3.12")
+    assert version_matches_spec("3.12.9", "3.12.x")
+    assert version_matches_spec("3.12.9", "3.12.9")
+    assert !version_matches_spec("3.12.9", "3.11")
+    assert !version_matches_spec("3.12.9", "3.12.4")
+    assert !version_matches_spec("3.12.9", "3.1")
+    assert version_matches_spec("22.23.3", "22")
+    assert version_matches_spec("22.23.3", ">=20")
+    assert !version_matches_spec("22.23.3", "24")
+    assert !version_matches_spec("22.23.3", "22.24")
+    assert version_matches_spec("26.9.0-hermetic", "26")
 }

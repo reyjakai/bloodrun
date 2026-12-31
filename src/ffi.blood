@@ -34,6 +34,8 @@ pub shareable extern service BrCore {
     fn uuid_v4() -> u64 = "br_ffi_uuid_v4"
     fn random_hex(nbytes: i32) -> u64 = "br_ffi_random_hex"
     fn sleep_ms(ms: i32) -> i32 = "br_ffi_sleep_ms"
+    fn set_sandbox_mask_dir(dir: [u8]) -> i32 = "br_ffi_set_sandbox_mask_dir"
+    fn set_sandbox_mask_file(path: [u8]) -> i32 = "br_ffi_set_sandbox_mask_file"
 }
 
 pub fn ffi_take_str(h: u64) -> str needs { BrCore } {
@@ -220,6 +222,16 @@ priv fn parse_json_str_arr_field(c: std.json.Cursor, field_name: str) -> Vec<str
     out
 }
 
+pub fn ffi_set_sandbox_mask_dir(dir: str) -> bool needs { BrCore } {
+    let db = std.bytes.of_str(dir)
+    BrCore.set_sandbox_mask_dir(db.view_of()) != 0
+}
+
+pub fn ffi_set_sandbox_mask_file(path: str) -> bool needs { BrCore } {
+    let pb = std.bytes.of_str(path)
+    BrCore.set_sandbox_mask_file(pb.view_of()) != 0
+}
+
 pub fn ffi_exec_run(
     command: str,
     shell: str,
@@ -231,6 +243,22 @@ pub fn ffi_exec_run(
     sandbox: bool,
     stream_live: bool,
     log_prefix: str,
+) -> ExecOutput needs { BrCore } {
+    ffi_exec_run_ex(command, shell, workdir, env, extra_path, masks, timeout_ms, sandbox, stream_live, log_prefix, "")
+}
+
+pub fn ffi_exec_run_ex(
+    command: str,
+    shell: str,
+    workdir: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    stream_live: bool,
+    log_prefix: str,
+    cancel_file: str,
 ) -> ExecOutput needs { BrCore } {
     let sb = std.bytes.Bytes.new()
     sb.push_str("{\"command\":")
@@ -249,6 +277,10 @@ pub fn ffi_exec_run(
     let sl_b = if stream_live { "true" } else { "false" }
     sb.push_str(",\"timeout_ms\":${timeout_ms},\"sandbox\":${sb_b},\"stream_live\":${sl_b},\"log_prefix\":")
     sb.push_str(std.json.encode<str>(log_prefix))
+    if !cancel_file.is_empty() {
+        sb.push_str(",\"cancel_file\":")
+        sb.push_str(std.json.encode<str>(cancel_file))
+    }
     sb.push_byte(125u8)
 
     let resp = ffi_take_str(BrCore.exec_run(sb.view_of()))

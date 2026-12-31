@@ -38,6 +38,9 @@ pub struct Job {
     pub instance_id: str
     pub name: str
     pub runs_on: str
+    pub uses: str
+    pub container: str
+    pub environment: str
     pub if_cond: str
     pub defaults_shell: str
     pub defaults_workdir: str
@@ -837,6 +840,25 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                 jname_raw
             }
             let runs_on = ynode_scalar_str(doc, yaml_get(doc, jn, "runs-on"))
+            let job_uses = yaml_str(doc, jn, "uses", "")
+            let job_container: str = ""
+            if yaml_get(doc, jn, "container") is .Some(cn_id) {
+                if doc.nodes[cn_id].kind == .Scalar {
+                    job_container = doc.nodes[cn_id].scalar.clone()
+                } else if doc.nodes[cn_id].kind == .Map {
+                    let img = yaml_str(doc, cn_id, "image", "")
+                    job_container = if !img.is_empty() { img } else { "<container-map>" }
+                }
+            }
+            let job_environment: str = ""
+            if yaml_get(doc, jn, "environment") is .Some(en_id) {
+                if doc.nodes[en_id].kind == .Scalar {
+                    job_environment = doc.nodes[en_id].scalar.clone()
+                } else if doc.nodes[en_id].kind == .Map {
+                    let enm = yaml_str(doc, en_id, "name", "")
+                    job_environment = if !enm.is_empty() { enm } else { "<environment-map>" }
+                }
+            }
             let if_cond = yaml_str(doc, jn, "if", "")
             let timeout_m = yaml_int(doc, jn, "timeout-minutes", 0)
             let cont_err = yaml_bool(doc, jn, "continue-on-error", false)
@@ -879,6 +901,9 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                 instance_id: inst_id,
                 name: jname,
                 runs_on: runs_on,
+                uses: job_uses.clone(),
+                container: job_container.clone(),
+                environment: job_environment.clone(),
                 if_cond: if_cond,
                 defaults_shell: j_shell,
                 defaults_workdir: j_wd,

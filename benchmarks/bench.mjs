@@ -10,7 +10,18 @@ const execFileAsync = promisify(execFile);
 const isWin = process.platform === 'win32';
 const BIN = process.env.BLOODRUN_BIN || join(process.cwd(), isWin ? 'bloodrun.exe' : 'bloodrun');
 const SHELL = isWin ? 'cmd' : 'sh';
+const RUNS_ON = isWin ? 'windows-latest' : 'ubuntu-latest';
 const RUNS = Number(process.env.BENCH_RUNS || 5);
+
+async function detectMajorMinor(cmd, args) {
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, args, { timeout: 5_000 });
+    const m = `${stdout}\n${stderr}`.match(/(\d+)\.(\d+)/);
+    return m ? { major: m[1], minor: `${m[1]}.${m[2]}` } : null;
+  } catch {
+    return null;
+  }
+}
 
 const median = arr => {
   const s = [...arr].sort((a, b) => a - b);
@@ -38,46 +49,46 @@ try {
     coldRuns.push((await timeCmd(BIN, ['--version'])).ms);
   }
 
-  // 2. 6-Job Realistic Multi-Stage Workflow (mirrors bloodwright ci.yml structure: checkout + setup + 6 jobs!)
+  // 2. 6-Job Multi-Stage Workflow (checkout + setup-node/python + matrix + fan-in)
+  const nodeInfo = await detectMajorMinor('node', ['-v']);
+  const pyInfo = await detectMajorMinor(isWin ? 'python' : 'python3', ['--version']);
+  const nodeVerLine = nodeInfo ? `\n        with:\n          node-version: '${nodeInfo.major}'` : '';
+  const pyVerLine = pyInfo ? `\n        with:\n          python-version: '${pyInfo.minor}'` : '';
   await mkdir(join(work, 'src'), { recursive: true });
   await writeFile(join(work, 'src', 'app.txt'), 'hello-bloodrun');
   const wf6 = join(work, 'ci6.yml');
-  const fastCmd = isWin ? 'echo ok' : 'echo ok';
+  const fastCmd = 'echo ok';
   await writeFile(wf6, `name: 6-Job CI Pipeline
 on: [push, pull_request]
 jobs:
   secret-scan:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: actions/checkout@v4
       - shell: ${SHELL}
         run: ${fastCmd}
   hygiene:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: actions/checkout@v4
       - shell: ${SHELL}
         run: ${fastCmd}
   lint-ts:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
+      - uses: actions/setup-node@v4${nodeVerLine}
       - shell: ${SHELL}
         run: ${fastCmd}
   test-py:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      - uses: actions/setup-python@v5${pyVerLine}
       - shell: ${SHELL}
         run: ${fastCmd}
   build-matrix:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     strategy:
       matrix:
         target: [x64, arm64]
@@ -87,7 +98,7 @@ jobs:
         run: echo \${{ matrix.target }}
   release-check:
     needs: [secret-scan, hygiene, lint-ts, test-py, build-matrix]
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: ${fastCmd}
@@ -177,6 +188,7 @@ jobs:
     version: ver,
     platform: process.platform,
     arch: process.arch,
+    runs: RUNS,
     binaryBytes: sizeBytes,
     binaryKiB: Number((sizeBytes / 1024).toFixed(1)),
     coldCliMs: Number(median(coldRuns).toFixed(2)),
@@ -184,20 +196,20 @@ jobs:
     dag7JobsColdMs: Number(median(dagColdRuns).toFixed(2)),
     dag7JobsCachedMs: Number(median(dagCachedRuns).toFixed(2)),
     agent6ConcurrentJobsMs: Number(median(agentRuns).toFixed(2)),
-    // Real measured GitHub Actions official `actions/runner` overhead on Orthanc (run 52750524477, 6 jobs setup+checkout+setup-node+teardown ONLY, excluding user tests):
-    githubActions6JobOverheadMs: 52000,
     micro,
   };
 
-  console.log(`\n=== BLOODRUN v${ver} BENCHMARK ===`);
+  console.log(`\n=== BLOODRUN v${ver} SELF-BENCHMARK (median of ${RUNS} runs) ===`);
   console.log(`Platform: ${summary.platform}/${summary.arch} | Binary: ${summary.binaryKiB} KiB (${summary.binaryBytes} bytes)`);
-  console.log(`| Benchmark | bloodrun v${ver} (median) | GitHub Actions runner / act baseline | Speedup |`);
-  console.log('| :--- | ---: | ---: | ---: |');
-  console.log(`| Cold CLI startup (--version) | ${summary.coldCliMs} ms | ~1,200 ms (.NET actions/runner) | ${(1200 / summary.coldCliMs).toFixed(0)}x |`);
-  console.log(`| 7-job parse + matrix + DAG dry-run | ${summary.dryRun7JobsMs} ms | ~2,400 ms (act -n) | ${(2400 / summary.dryRun7JobsMs).toFixed(0)}x |`);
-  console.log(`| 7-job parallel DAG + native actions (cold) | ${summary.dag7JobsColdMs} ms | ~52,000 ms (6-job GHA setup overhead)* | ${(52000 / summary.dag7JobsColdMs).toFixed(0)}x |`);
-  console.log(`| 7-job parallel DAG (--cache warm re-run) | ${summary.dag7JobsCachedMs} ms | ~52,000 ms (no step-level cache)* | ${(52000 / summary.dag7JobsCachedMs).toFixed(0)}x |`);
-  console.log(`| Self-hosted agent: 6 concurrent jobs E2E | ${summary.agent6ConcurrentJobsMs} ms | ~52,000 ms (1-slot serial .NET runner)* | ${(52000 / summary.agent6ConcurrentJobsMs).toFixed(0)}x |`);
+  console.log(`Note: Synthetic no-op steps measuring orchestration overhead only (no competitor baselines hardcoded).`);
+  console.log(`      Run 'node benchmarks/compare_oss.mjs' to benchmark installed OSS runners side-by-side.\n`);
+  console.log(`| Benchmark | bloodrun v${ver} (median) |`);
+  console.log('| :--- | ---: |');
+  console.log(`| Cold CLI startup (--version) | ${summary.coldCliMs} ms |`);
+  console.log(`| 7-job parse + matrix + DAG dry-run | ${summary.dryRun7JobsMs} ms |`);
+  console.log(`| 7-job parallel DAG + native actions (cold) | ${summary.dag7JobsColdMs} ms |`);
+  console.log(`| 7-job parallel DAG (--cache warm re-run) | ${summary.dag7JobsCachedMs} ms |`);
+  console.log(`| Self-hosted agent: 6 concurrent jobs E2E | ${summary.agent6ConcurrentJobsMs} ms |`);
   console.log('\n' + micro);
   console.log('\nJSON:' + JSON.stringify(summary));
 } finally {

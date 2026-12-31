@@ -381,6 +381,22 @@ pub fn default_cache_dir() -> str needs { std.sys.Env } {
     ".bloodrun-cache"
 }
 
+pub fn default_state_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return std.path.join(xdg, "bloodrun") }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+        if !la.is_empty() { return std.path.join(std.path.join(la, "bloodrun"), "state") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() { return std.path.join(std.path.join(std.path.join(home, ".local"), "state"), "bloodrun") }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(up) {
+        if !up.is_empty() { return std.path.join(std.path.join(std.path.join(up, ".local"), "state"), "bloodrun") }
+    }
+    ".bloodrun-state"
+}
+
 test "cache_compute_key is deterministic and excludes GITHUB_WORKSPACE" {
     let env1 = kv_new()
     kv_set(mut env1, "GITHUB_WORKSPACE", "/tmp/ws1")

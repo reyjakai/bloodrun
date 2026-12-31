@@ -141,10 +141,12 @@ uint64_t br_ffi_exec_run(const uint8_t *req_json, size_t req_len) {
     req.env         = &env;
     req.extra_path  = &extra_path;
     req.masks       = &masks;
+    const char *cf = br_json_str(j, "cancel_file", "");
     req.timeout_ms  = (int64_t)br_json_num(j, "timeout_ms", 0);
     req.sandbox     = br_json_bool(j, "sandbox", false);
     req.stream_live = br_json_bool(j, "stream_live", false);
     req.log_prefix  = br_json_str(j, "log_prefix", "");
+    req.cancel_file = (cf && *cf) ? cf : NULL;
     req.out_env     = &out_env;
     req.out_path    = &out_path;
     req.out_outputs = &out_outputs;
@@ -600,6 +602,22 @@ int32_t br_ffi_sleep_ms(int32_t ms) {
     nanosleep(&ts, NULL);
 #endif
     return 0;
+}
+
+int32_t br_ffi_set_sandbox_mask_dir(const uint8_t *dir, size_t dlen) {
+    char *s = dup_slice(dir, dlen);
+    if (!s) return 0;
+    br_exec_set_sandbox_mask_dir(s);
+    free(s);
+    return 1;
+}
+
+int32_t br_ffi_set_sandbox_mask_file(const uint8_t *path, size_t plen) {
+    char *s = dup_slice(path, plen);
+    if (!s) return 0;
+    br_exec_set_sandbox_mask_file(s);
+    free(s);
+    return 1;
 }
 
 uint64_t br_ffi_rsa_sha256_sign(const uint8_t *pem, size_t pem_len, const uint8_t *msg, size_t msg_len) {

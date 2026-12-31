@@ -497,7 +497,7 @@ pub fn cmd_ssh_key(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         }
         i += 1u64
     }
-    if state_dir.is_empty() { state_dir = std.path.join(default_cache_dir(), "server") }
+    if state_dir.is_empty() { state_dir = default_state_dir() }
     let _ = try std.sys.Fs.make_dir_all(state_dir)
     let _ = ffi_chmod(state_dir, 0o700u32)
     let ssh_dir = std.path.join(state_dir, "ssh")
@@ -652,7 +652,7 @@ pub fn cmd_ssh_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         else if a == "--user" && i + 1u64 < args.len() { i += 1u64; user = args[i].clone() }
         i += 1u64
     }
-    if state_dir.is_empty() { state_dir = std.path.join(default_cache_dir(), "server") }
+    if state_dir.is_empty() { state_dir = default_state_dir() }
     if !is_safe_ssh_user(user) { user = "git-ssh" }
 
     let orig_cmd = std.sys.Env.var("SSH_ORIGINAL_COMMAND") ?? ""

@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BR_VERSION "0.11.0"
+#define BR_VERSION "0.11.1"
 
 /* ---- Dynamic string buffer (used by minimal C OS/accel/HTTP shims) ---- */
 typedef struct {
@@ -150,6 +150,7 @@ typedef struct {
     bool sandbox;
     bool stream_live;
     const char *log_prefix;
+    const char *cancel_file;
     br_kvmap   *out_env;
     br_strlist *out_path;
     br_kvmap   *out_outputs;
@@ -168,6 +169,8 @@ typedef struct {
 } br_exec_res;
 
 bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err_cap);
+void br_exec_set_sandbox_mask_dir(const char *dir);
+void br_exec_set_sandbox_mask_file(const char *path);
 void br_mask_string(const char *in, size_t in_len, const br_strlist *masks, br_strbuf *out);
 
 /* ---- Tier 4/5: Incremental TypeScript & Per-File/Sub-File Node Test Accelerator (br_test_accel.c) ---- */
@@ -241,6 +244,8 @@ int32_t  br_ffi_release_ws_slot(int32_t lock_fd);
 uint64_t br_ffi_uuid_v4(void);
 uint64_t br_ffi_random_hex(int32_t nbytes);
 int32_t  br_ffi_sleep_ms(int32_t ms);
+int32_t  br_ffi_set_sandbox_mask_dir(const uint8_t *dir, size_t dlen);
+int32_t  br_ffi_set_sandbox_mask_file(const uint8_t *path, size_t plen);
 
 #ifdef __cplusplus
 }

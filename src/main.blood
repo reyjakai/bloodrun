@@ -12,7 +12,7 @@ namespace bloodrun
 //   • Minimal C OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
 // ============================================================================
 
-const APP_VERSION: str = "0.11.0"
+const APP_VERSION: str = "0.11.1"
 
 priv fn is_nonneg_int_str(s: str) -> bool {
     if s.is_empty() { return false }
@@ -90,7 +90,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("                  [--token <gh_tok>] [--job-token <tok>] [--forward-github-token]\n")
     write_stdout_str("                  [--public-url <url>] [--workflows-dir .bloodrun/workflows]\n")
     write_stdout_str("                  [--ssh-bind 0.0.0.0:2222] [--ssh-authorized-keys <file>]\n")
-    write_stdout_str("                  [--max-git-pack-mb <MB>] [--cache] [--serve-cas] [--allow-fork-prs]\n")
+    write_stdout_str("                  [--max-git-pack-mb <MB>] [--exec-workers <1..32>] [--default-timeout-min <N>]\n")
+    write_stdout_str("                  [--cache] [--serve-cas] [--sandbox] [--allow-fork-prs]\n")
 }
 
 priv fn print_migrate_help() needs { std.sys.Stdio } {
@@ -148,6 +149,8 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
         gh_event_fields: kv_new(),
         capture_logs: false,
         extra_masks: [],
+        default_timeout_min: 0,
+        cancel_file: "",
     }
 
     let i = start_idx
@@ -193,6 +196,12 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
             opts.smart_cache = false
         } else if a == "--sandbox" {
             opts.sandbox = true
+        } else if a == "--default-timeout-min" && i + 1u64 < args.len() {
+            i += 1u64
+            if is_nonneg_int_str(args[i]) {
+                let p: Option<i64> = try std.num.parse_i64(args[i])
+                if p is .Some(v) { opts.default_timeout_min = v }
+            }
         } else if a == "--dry-run" {
             opts.dry_run = true
         } else if a == "--json" {
@@ -307,8 +316,10 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         ssh_authorized_keys: "",
         max_git_pack_mb: 0u64,
         workers: 0,
+        exec_workers: 4u64,
+        default_timeout_min: 30,
         shard_tests: -1,
-        use_cache: true,
+        use_cache: false,
         sandbox: false,
         allow_unsupported: false,
         secrets: kv_new(),
@@ -386,6 +397,31 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
                 let p: Option<i64> = try std.num.parse_i64(args[i])
                 if p is .Some(v) { opts.shard_tests = v }
             }
+        }
+        else if a == "--exec-workers" && i + 1u64 < args.len() {
+            i += 1u64
+            if !is_nonneg_int_str(args[i]) {
+                return .Err("invalid --exec-workers '${args[i]}' (expected integer 1..32)")
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(v) = p else {
+                return .Err("invalid --exec-workers '${args[i]}' (expected integer 1..32)")
+            }
+            if v < 1u64 || v > 32u64 {
+                return .Err("invalid --exec-workers '${args[i]}' (must be between 1 and 32)")
+            }
+            opts.exec_workers = v
+        }
+        else if a == "--default-timeout-min" && i + 1u64 < args.len() {
+            i += 1u64
+            if !is_nonneg_int_str(args[i]) {
+                return .Err("invalid --default-timeout-min '${args[i]}' (expected non-negative integer)")
+            }
+            let p: Option<i64> = try std.num.parse_i64(args[i])
+            let .Some(v) = p else {
+                return .Err("invalid --default-timeout-min '${args[i]}'")
+            }
+            opts.default_timeout_min = v
         }
         else if a == "--no-cache" { opts.use_cache = false }
         else if a == "--cache" { opts.use_cache = true }

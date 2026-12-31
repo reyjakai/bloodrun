@@ -48,6 +48,8 @@ pub struct ServerOpts {
     pub ssh_authorized_keys: str
     pub max_git_pack_mb: u64
     pub workers: i64
+    pub exec_workers: u64
+    pub default_timeout_min: i64
     pub shard_tests: i64
     pub use_cache: bool
     pub sandbox: bool
@@ -99,11 +101,13 @@ priv struct RunSummary {
 }
 
 priv struct ServerState {
+    pub state_dir: str
     pub next_run_num: u64
     pub deliveries: Vec<str>
     pub latest_sha: Map<str, str>
     pub mirror_inflight: Vec<str>
     pub mirror_tested_shas: Vec<str>
+    pub cancelled_runs: Vec<str>
     pub runs: Vec<RunSummary>
     pub setup_csrf_state: str
     pub setup_done: bool
@@ -798,6 +802,20 @@ priv fn load_existing_runs_and_cleanup(state_dir: str) -> (u64, Vec<RunSummary>)
         }
     }
 
+    let cancel_root = std.path.join(state_dir, "cancel")
+    if dir_exists(cancel_root) {
+        let centries = std.sys.Fs.list(cancel_root) catch { _ => [] }
+        let ci: u64 = 0u64
+        while ci < centries.len() {
+            let nm = centries[ci].name
+            if nm != "." && nm != ".." {
+                let _ = ffi_rm_rf(std.path.join(cancel_root, nm))
+            }
+            ci += 1u64
+        }
+    }
+    let queue_root = std.path.join(state_dir, "queue")
+
     let runs_dir = std.path.join(state_dir, "runs")
     let out: Vec<RunSummary> = []
     let max_num: u64 = 0u64
@@ -820,8 +838,15 @@ priv fn load_existing_runs_and_cleanup(state_dir: str) -> (u64, Vec<RunSummary>)
                     let ref_n = c.str_or("ref", "") catch { _ => "" }
                     let sha = c.str_or("sha", "") catch { _ => "" }
                     let act = c.str_or("actor", "") catch { _ => "" }
-                    let st = c.str_or("status", "") catch { _ => "" }
+                    let st_raw = c.str_or("status", "") catch { _ => "" }
                     let ems = c.f64_or("elapsed_ms", 0.0) catch { _ => 0.0 }
+                    let st = st_raw.clone()
+                    let has_queued_file = file_exists(std.path.join(queue_root, "${rid}.json"))
+                    if st == "running" || (st == "queued" && !has_queued_file) {
+                        st = "cancelled"
+                        let cancel_json = "{\"run_id\":${std.json.encode<str>(rid)},\"run_number\":${rnum},\"repo\":${std.json.encode<str>(repo)},\"event\":${std.json.encode<str>(ev)},\"ref\":${std.json.encode<str>(ref_n)},\"sha\":${std.json.encode<str>(sha)},\"actor\":${std.json.encode<str>(act)},\"status\":\"cancelled\",\"elapsed_ms\":${fmt_f64_2(ems)},\"error\":\"interrupted by server restart\",\"workflows\":[]}"
+                        write_run_json_atomic(runs_dir, rid, cancel_json)
+                    }
                     let pj: u64 = 0u64
                     let fj: u64 = 0u64
                     let cs: u64 = 0u64
@@ -1408,6 +1433,114 @@ priv fn report_server_error_status(
     }
 }
 
+priv fn queue_file_path(state_dir: str, run_id: str) -> str {
+    std.path.join(std.path.join(state_dir, "queue"), "${run_id}.json")
+}
+
+priv fn cancel_file_path(state_dir: str, run_id: str) -> str {
+    std.path.join(std.path.join(state_dir, "cancel"), run_id)
+}
+
+priv fn is_run_cancelled(
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    state_dir: str,
+    run_id: str,
+) -> bool needs { std.sys.Fs } {
+    let in_mem = std.sync.Shared.with_mutex(st_shared) { st => st.cancelled_runs.contains(run_id) }
+    in_mem || file_exists(cancel_file_path(state_dir, run_id))
+}
+
+priv fn persist_queued_trigger(state_dir: str, trig: ServerTrigger) needs { std.sys.Fs, BrCore } {
+    if state_dir.is_empty() || !is_safe_run_id(trig.run_id) { return }
+    let qdir = std.path.join(state_dir, "queue")
+    let _ = try std.sys.Fs.make_dir_all(qdir)
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("{\"run_id\":${std.json.encode<str>(trig.run_id)},\"run_number\":${trig.run_number}")
+    sb.push_str(",\"repo\":${std.json.encode<str>(trig.repo)},\"clone_url\":${std.json.encode<str>(trig.clone_url)}")
+    sb.push_str(",\"event\":${std.json.encode<str>(trig.event)},\"git_ref\":${std.json.encode<str>(trig.git_ref)}")
+    sb.push_str(",\"ref_name\":${std.json.encode<str>(trig.ref_name)},\"is_tag\":${if trig.is_tag { "true" } else { "false" }}")
+    sb.push_str(",\"sha\":${std.json.encode<str>(trig.sha)},\"before_sha\":${std.json.encode<str>(trig.before_sha)}")
+    sb.push_str(",\"actor\":${std.json.encode<str>(trig.actor)},\"pr_action\":${std.json.encode<str>(trig.pr_action)}")
+    sb.push_str(",\"is_fork_pr\":${if trig.is_fork_pr { "true" } else { "false" }}")
+    sb.push_str(",\"changed_files\":[")
+    let ci: u64 = 0u64
+    while ci < trig.changed_files.len() {
+        if ci > 0u64 { sb.push_byte(44u8) }
+        sb.push_str(std.json.encode<str>(trig.changed_files[ci]))
+        ci += 1u64
+    }
+    sb.push_str("],\"event_fields\":${kv_to_json(trig.event_fields)}")
+    sb.push_str(",\"event_payload\":${std.json.encode<str>(trig.event_payload)}")
+    sb.push_str(",\"inputs\":${kv_to_json(trig.inputs)}")
+    sb.push_str(",\"workflow_filter\":${std.json.encode<str>(trig.workflow_filter)}")
+    sb.push_str(",\"cron_min\":${trig.cron_min},\"cron_hour\":${trig.cron_hour},\"cron_dom\":${trig.cron_dom},\"cron_mon\":${trig.cron_mon},\"cron_dow\":${trig.cron_dow}}")
+    let dst = queue_file_path(state_dir, trig.run_id)
+    let tmp = "${dst}.${ffi_random_hex(4)}.tmp"
+    if ffi_write_file_private(tmp, sb.to_str() ?? "{}") {
+        if (try std.sys.Fs.rename(tmp, dst)).is_err() { let _ = ffi_rm_rf(tmp) }
+    }
+}
+
+priv fn load_pending_queue_triggers(state_dir: str, opts: ServerOpts) -> Vec<ServerTrigger> needs { std.sys.Fs, BrCore } {
+    let qdir = std.path.join(state_dir, "queue")
+    let out: Vec<ServerTrigger> = []
+    if !dir_exists(qdir) { return out }
+    let entries = std.sys.Fs.list(qdir) catch { _ => return out }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".json") && !nm.ends_with(".tmp") {
+            let fp = std.path.join(qdir, nm)
+            if (try std.sys.Fs.read(fp)) is .Ok(raw) {
+                let c = std.json.Cursor.new(raw.view_of())
+                let rid = c.str_or("run_id", "") catch { _ => "" }
+                let rnum = c.u64_or("run_number", 0u64) catch { _ => 0u64 }
+                let repo = c.str_or("repo", "") catch { _ => "" }
+                let git_ref = c.str_or("git_ref", "") catch { _ => "" }
+                let sha = c.str_or("sha", "") catch { _ => "" }
+                let is_fork = c.bool_or("is_fork_pr", false) catch { _ => false }
+                if is_safe_run_id(rid) && rnum > 0u64 && repo_is_allowed(opts.repos.view_of(), repo) && is_safe_git_ref(git_ref) && is_valid_git_sha40(sha) && (!is_fork || opts.allow_fork_prs) {
+                    let changed: Vec<str> = []
+                    collect_str_array(c, "changed_files", mut changed)
+                    let ef = parse_json_kv_field(c, "event_fields")
+                    let ins = parse_json_kv_field(c, "inputs")
+                    let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+                    out.push(ServerTrigger {
+                        run_id: rid, run_number: rnum, repo: repo, clone_url: clone_url,
+                        event: c.str_or("event", "push") catch { _ => "push" },
+                        git_ref: git_ref,
+                        ref_name: c.str_or("ref_name", "main") catch { _ => "main" },
+                        is_tag: c.bool_or("is_tag", false) catch { _ => false },
+                        sha: sha,
+                        before_sha: c.str_or("before_sha", "") catch { _ => "" },
+                        actor: c.str_or("actor", "queue-recovery") catch { _ => "queue-recovery" },
+                        pr_action: c.str_or("pr_action", "") catch { _ => "" },
+                        is_fork_pr: is_fork, changed_files: changed,
+                        event_fields: ef,
+                        event_payload: c.str_or("event_payload", "{}") catch { _ => "{}" },
+                        inputs: ins,
+                        workflow_filter: c.str_or("workflow_filter", "") catch { _ => "" },
+                        cron_min: c.u64_or("cron_min", 0u64) catch { _ => 0u64 },
+                        cron_hour: c.u64_or("cron_hour", 0u64) catch { _ => 0u64 },
+                        cron_dom: c.u64_or("cron_dom", 0u64) catch { _ => 0u64 },
+                        cron_mon: c.u64_or("cron_mon", 0u64) catch { _ => 0u64 },
+                        cron_dow: c.u64_or("cron_dow", 0u64) catch { _ => 0u64 },
+                    })
+                } else {
+                    let _ = ffi_rm_rf(fp)
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.sort_by { a, b =>
+        if a.run_number < b.run_number { Ordering.Less }
+        else if a.run_number > b.run_number { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    out
+}
+
 priv fn execute_server_trigger(
     move trig: ServerTrigger,
     opts: ServerOpts,
@@ -1423,6 +1556,19 @@ priv fn execute_server_trigger(
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, BrCore } {
     let t0 = now_ms_f64()
     let runs_dir = std.path.join(opts.state_dir, "runs")
+    let q_fp = queue_file_path(opts.state_dir, trig.run_id)
+    let c_fp = cancel_file_path(opts.state_dir, trig.run_id)
+
+    if is_run_cancelled(st_shared, opts.state_dir, trig.run_id) {
+        let empty_wfs: Vec<WorkflowExecReport> = []
+        write_run_json_atomic(runs_dir, trig.run_id, encode_run_detail_json(trig, "cancelled", 0.0, "cancelled by operator", empty_wfs.view_of(), []))
+        update_run_summary(st_shared, trig, "cancelled", 0.0, 0u64, 0u64, 0u64, 0u64)
+        let _ = ffi_rm_rf(q_fp)
+        let _ = ffi_rm_rf(c_fp)
+        write_stdout_str("[bloodrun server] run #${trig.run_number} (${trig.repo}@${trig.sha[0u64..8u64]}) cancelled before execution\n")
+        return
+    }
+
     let branch_key = "${std.text.ascii_lower_str(trig.repo)}::${trig.event}::${trig.git_ref}"
     let superseded = if trig.event == "push" || trig.event == "pull_request" {
         std.sync.Shared.with_mutex(st_shared) { st =>
@@ -1433,6 +1579,8 @@ priv fn execute_server_trigger(
         let empty_wfs: Vec<WorkflowExecReport> = []
         write_run_json_atomic(runs_dir, trig.run_id, encode_run_detail_json(trig, "skipped", 0.0, "superseded by newer commit", empty_wfs.view_of(), []))
         update_run_summary(st_shared, trig, "skipped", 0.0, 0u64, 0u64, 0u64, 0u64)
+        let _ = ffi_rm_rf(q_fp)
+        let _ = ffi_rm_rf(c_fp)
         write_stdout_str("[bloodrun server] run #${trig.run_number} (${trig.repo}@${trig.sha[0u64..8u64]}) skipped: superseded by newer commit\n")
         return
     }
@@ -1635,6 +1783,8 @@ priv fn execute_server_trigger(
                 gh_event_fields: kv_clone(trig.event_fields),
                 capture_logs: true,
                 extra_masks: step_masks,
+                default_timeout_min: opts.default_timeout_min,
+                cancel_file: c_fp.clone(),
             }
             let st_cfg = LiveStatusConfig {
                 enabled: has_gh_reporting,
@@ -1661,10 +1811,13 @@ priv fn execute_server_trigger(
 
     let _ = ffi_rm_rf(work_dir)
     let _ = ffi_rm_rf(run_priv_dir)
+    let was_cancelled = is_run_cancelled(st_shared, opts.state_dir, trig.run_id)
+    let _ = ffi_rm_rf(q_fp)
+    let _ = ffi_rm_rf(c_fp)
 
     let total_ms = now_ms_f64() - t0
-    let err_msg = if errs.is_empty() { "" } else { std.text.join(errs, "; ") }
-    let final_status = if !err_msg.is_empty() || failed_jobs > 0u64 { "failure" } else { "success" }
+    let err_msg = if was_cancelled { "cancelled by operator" } else if errs.is_empty() { "" } else { std.text.join(errs, "; ") }
+    let final_status = if was_cancelled { "cancelled" } else if !err_msg.is_empty() || failed_jobs > 0u64 { "failure" } else { "success" }
     let detail_json = encode_run_detail_json(trig, final_status, total_ms, err_msg, wf_reports.view_of(), masks.view_of())
     write_run_json_atomic(runs_dir, trig.run_id, detail_json)
     update_run_summary(st_shared, trig, final_status, total_ms, wf_reports.len(), passed_jobs, failed_jobs, cached_steps)
@@ -1707,13 +1860,14 @@ priv fn enqueue_trigger(
     move trig_in: ServerTrigger,
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) -> Option<(str, u64)> {
+) -> Option<(str, u64)> needs { std.sys.Fs, BrCore } {
     let bkey = "${std.text.ascii_lower_str(trig_in.repo)}::${trig_in.event}::${trig_in.git_ref}"
     let track_latest = trig_in.event == "push" || trig_in.event == "pull_request"
     let assigned = std.sync.Shared.with_mutex(st_shared) { mut st =>
         let num = st.next_run_num
         st.next_run_num += 1u64
         let rid = "r${num}-${trig_in.sha[0u64..8u64]}"
+        let sdir = st.state_dir.clone()
         let prev_sha: Option<str> = if track_latest {
             if st.latest_sha.lookup(bkey) is .Some(ps) { .Some(ps.clone()) } else { .None }
         } else { .None }
@@ -1732,9 +1886,9 @@ priv fn enqueue_trigger(
             actor: trig_in.actor.clone(), status: "queued", elapsed_ms: 0.0,
             workflows_ran: 0u64, passed_jobs: 0u64, failed_jobs: 0u64, cached_steps: 0u64,
         })
-        (rid, num, prev_sha)
+        (rid, num, prev_sha, sdir)
     }
-    let (rid, num, prev_sha) = assigned
+    let (rid, num, prev_sha, sdir) = assigned
     let trig = ServerTrigger {
         run_id: rid.clone(), run_number: num, repo: trig_in.repo, clone_url: trig_in.clone_url,
         event: trig_in.event, git_ref: trig_in.git_ref, ref_name: trig_in.ref_name, is_tag: trig_in.is_tag,
@@ -1745,9 +1899,11 @@ priv fn enqueue_trigger(
         cron_min: trig_in.cron_min, cron_hour: trig_in.cron_hour, cron_dom: trig_in.cron_dom,
         cron_mon: trig_in.cron_mon, cron_dow: trig_in.cron_dow,
     }
+    persist_queued_trigger(sdir, trig)
     match std.sync.Channel.try_send(ch_exec, move trig) {
         .Ok(_) => .Some((rid, num))
         .Err(_) => {
+            let _ = ffi_rm_rf(queue_file_path(sdir, rid))
             // Roll back st.latest_sha & queued run entry so earlier queued commits are NEVER poisoned!
             std.sync.Shared.with_mutex(st_shared) { mut st =>
                 if track_latest {
@@ -2287,7 +2443,7 @@ priv fn handle_dispatch_http(
     base_git_env: [str],
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
     if body_bytes.is_empty() {
         send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"empty dispatch body\"}")
         return
@@ -3444,6 +3600,61 @@ priv fn handle_server_http_conn(
         return
     }
 
+    if method == "POST" && path.starts_with("/api/runs/") && path.ends_with("/cancel") {
+        if !dispatch_auth_ok(opts, got_auth) {
+            let code = if !opts.ui_token.is_empty() { 401 } else { 403 }
+            let reason = if !opts.ui_token.is_empty() { "Unauthorized" } else { "Forbidden" }
+            send_http_resp(client_fd, code, reason, "application/json", "{\"error\":\"cancel requires --ui-token on non-loopback or proxied servers\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if !std.text.ascii_lower_str(got_ct).starts_with("application/json") {
+            send_http_resp(client_fd, 415, "Unsupported Media Type", "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let rid_c = str_own(path[10u64..path.len() - 7u64])
+        if !is_safe_run_id(rid_c) {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid run id\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let exists_run = std.sync.Shared.with_mutex(st_shared) { mut st =>
+            let found: bool = false
+            let i: u64 = 0u64
+            while i < st.runs.len() {
+                if st.runs[i].run_id == rid_c {
+                    found = true
+                    if st.runs[i].status == "queued" { st.runs[i].status = "cancelled" }
+                    break
+                }
+                i += 1u64
+            }
+            if found && !st.cancelled_runs.contains(rid_c) {
+                if st.cancelled_runs.len() >= 256u64 {
+                    let trimmed: Vec<str> = []
+                    let ti: u64 = 1u64
+                    while ti < st.cancelled_runs.len() { trimmed.push(st.cancelled_runs[ti].clone()); ti += 1u64 }
+                    st.cancelled_runs = trimmed
+                }
+                st.cancelled_runs.push(rid_c.clone())
+            }
+            found
+        }
+        let on_disk = file_exists(std.path.join(std.path.join(opts.state_dir, "runs"), "${rid_c}.json")) || file_exists(queue_file_path(opts.state_dir, rid_c))
+        if !exists_run && !on_disk {
+            send_http_resp(client_fd, 404, "Not Found", "application/json", "{\"error\":\"run not found\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.state_dir, "cancel"))
+        let _ = ffi_write_file_private(cancel_file_path(opts.state_dir, rid_c), "1")
+        let _ = ffi_rm_rf(queue_file_path(opts.state_dir, rid_c))
+        send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"run_id\":${std.json.encode<str>(rid_c)},\"status\":\"cancelled\"}")
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
     if method == "POST" && path.starts_with("/api/replay/") {
         if !dispatch_auth_ok(opts, got_auth) {
             let code = if !opts.ui_token.is_empty() { 401 } else { 403 }
@@ -4300,9 +4511,8 @@ priv fn reconcile_once_locked(
                     let created = c.i64_or("created_unix", now_s) catch { _ => now_s }
                     let attempts = c.u64_or("attempts", 0u64) catch { _ => 0u64 }
                     let next_r = c.i64_or("next_retry_unix", 0) catch { _ => 0 }
-                    if now_s - created > 259200 {
-                        let _ = ffi_rm_rf(fp)
-                    } else if repo_is_allowed(opts.repos.view_of(), repo) && is_safe_git_ref(git_ref) && is_valid_git_sha40(sha) {
+                    // NEVER expire unpushed commits! Local offline commits persist until reconciled or explicitly dismissed.
+                    if repo_is_allowed(opts.repos.view_of(), repo) && is_safe_git_ref(git_ref) && is_valid_git_sha40(sha) {
                         items.push(PushbackEntry {
                             fp: fp, repo: repo, git_ref: git_ref, sha: sha,
                             created: created, attempts: attempts, next_r: next_r, done: false,
@@ -4636,7 +4846,9 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
 {
     let opts = opts_in
     if opts.cache_dir.is_empty() { opts.cache_dir = default_cache_dir() }
-    if opts.state_dir.is_empty() { opts.state_dir = std.path.join(opts.cache_dir, "server") }
+    if opts.state_dir.is_empty() { opts.state_dir = default_state_dir() }
+    if opts.exec_workers == 0u64 { opts.exec_workers = 4u64 }
+    if opts.exec_workers > 32u64 { opts.exec_workers = 32u64 }
 
     // GitHub App configuration (CLI flags > env vars > auto-loaded <state_dir>/app/ from --setup-app)
     if opts.app_id.is_empty() { opts.app_id = std.sys.Env.var("BLOODRUN_APP_ID") ?? "" }
@@ -4764,6 +4976,10 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     }
 
     let is_loop = is_loopback_bind(opts.bind_addr)
+    if opts.allow_fork_prs && !opts.sandbox {
+        write_stderr_str("bloodrun server: refusing --allow-fork-prs without --sandbox (fork PR execution requires OS namespace isolation)")
+        return 2u8
+    }
     if opts.setup_app && opts.public_ui {
         write_stderr_str("bloodrun server: refusing --setup-app together with --public-ui (use loopback or --ui-token)")
         return 2u8
@@ -4795,6 +5011,10 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let ob_d = std.path.join(opts.state_dir, "outbox")
     let pb_d = std.path.join(opts.state_dir, "pushback")
     let cf_d = std.path.join(opts.state_dir, "conflicts")
+    let app_d = std.path.join(opts.state_dir, "app")
+    let ssh_d = std.path.join(opts.state_dir, "ssh")
+    let q_d = std.path.join(opts.state_dir, "queue")
+    let can_d = std.path.join(opts.state_dir, "cancel")
     let _ = try std.sys.Fs.make_dir_all(runs_d)
     let _ = try std.sys.Fs.make_dir_all(mirrors_d)
     let _ = try std.sys.Fs.make_dir_all(work_d)
@@ -4802,6 +5022,10 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let _ = try std.sys.Fs.make_dir_all(ob_d)
     let _ = try std.sys.Fs.make_dir_all(pb_d)
     let _ = try std.sys.Fs.make_dir_all(cf_d)
+    let _ = try std.sys.Fs.make_dir_all(app_d)
+    let _ = try std.sys.Fs.make_dir_all(ssh_d)
+    let _ = try std.sys.Fs.make_dir_all(q_d)
+    let _ = try std.sys.Fs.make_dir_all(can_d)
     let _ = ffi_chmod(runs_d, 0o700u32)
     let _ = ffi_chmod(mirrors_d, 0o700u32)
     let _ = ffi_chmod(work_d, 0o700u32)
@@ -4809,12 +5033,45 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let _ = ffi_chmod(ob_d, 0o700u32)
     let _ = ffi_chmod(pb_d, 0o700u32)
     let _ = ffi_chmod(cf_d, 0o700u32)
+    let _ = ffi_chmod(app_d, 0o700u32)
+    let _ = ffi_chmod(ssh_d, 0o700u32)
+    let _ = ffi_chmod(q_d, 0o700u32)
+    let _ = ffi_chmod(can_d, 0o700u32)
+
+    // Register sensitive state directories & external private key for Linux --sandbox mount-namespace masking
+    let real_state_dir = ffi_realpath(opts.state_dir)
+    if !real_state_dir.is_empty() { let _ = ffi_set_sandbox_mask_dir(real_state_dir) }
+    if !opts.app_private_key_path.is_empty() {
+        let real_key = ffi_realpath(opts.app_private_key_path)
+        if !real_key.is_empty() { let _ = ffi_set_sandbox_mask_file(real_key) }
+    }
     if opts.serve_cas {
         let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.cache_dir, "steps"))
         let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.cache_dir, "blobs"))
     }
 
     let (init_run_num, init_runs) = load_existing_runs_and_cleanup(opts.state_dir)
+    let pending_queued = load_pending_queue_triggers(opts.state_dir, opts)
+    let pqi: u64 = 0u64
+    while pqi < pending_queued.len() {
+        let pq = pending_queued[pqi]
+        if pq.run_number >= init_run_num { init_run_num = pq.run_number + 1u64 }
+        let already_listed: bool = false
+        let rli: u64 = 0u64
+        while rli < init_runs.len() {
+            if init_runs[rli].run_id == pq.run_id { already_listed = true; break }
+            rli += 1u64
+        }
+        if !already_listed {
+            init_runs.push(RunSummary {
+                run_id: pq.run_id.clone(), run_number: pq.run_number, repo: pq.repo.clone(),
+                event: pq.event.clone(), ref_name: pq.ref_name.clone(), sha: pq.sha.clone(),
+                actor: pq.actor.clone(), status: "queued", elapsed_ms: 0.0,
+                workflows_ran: 0u64, passed_jobs: 0u64, failed_jobs: 0u64, cached_steps: 0u64,
+            })
+        }
+        pqi += 1u64
+    }
 
     let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
     let listener = std.sys.Net.listen(addr, lopts) catch {
@@ -4871,11 +5128,13 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let already_has_app = gh_app_load_saved_creds(opts.state_dir).is_some()
     let setup_csrf = if opts.setup_app && !already_has_app { ffi_random_hex(16) } else { "" }
     let st_shared = std.sync.Shared.new_mutex(ServerState {
+        state_dir: opts.state_dir.clone(),
         next_run_num: init_run_num,
         deliveries: [],
         latest_sha: Map.new(),
         mirror_inflight: [],
         mirror_tested_shas: [],
+        cancelled_runs: [],
         runs: init_runs,
         setup_csrf_state: setup_csrf,
         setup_done: already_has_app,
@@ -4889,6 +5148,25 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let app_cache = std.sync.Shared.new_mutex(gh_app_token_cache_new())
     let ch_http: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(32u64)
     let ch_exec: std.sync.Channel<ServerTrigger> = std.sync.Channel.new(64u64)
+
+    // Re-enqueue any durable pending triggers recovered from `<state_dir>/queue/`
+    let rq_i: u64 = 0u64
+    while rq_i < pending_queued.len() {
+        let pqt = pending_queued[rq_i]
+        let cf_c: Vec<str> = []
+        let cfi2: u64 = 0u64
+        while cfi2 < pqt.changed_files.len() { cf_c.push(pqt.changed_files[cfi2].clone()); cfi2 += 1u64 }
+        let rec_trig = ServerTrigger {
+            run_id: pqt.run_id.clone(), run_number: pqt.run_number, repo: pqt.repo.clone(), clone_url: pqt.clone_url.clone(),
+            event: pqt.event.clone(), git_ref: pqt.git_ref.clone(), ref_name: pqt.ref_name.clone(), is_tag: pqt.is_tag,
+            sha: pqt.sha.clone(), before_sha: pqt.before_sha.clone(), actor: pqt.actor.clone(), pr_action: pqt.pr_action.clone(),
+            is_fork_pr: pqt.is_fork_pr, changed_files: cf_c, event_fields: kv_clone(pqt.event_fields),
+            event_payload: pqt.event_payload.clone(), inputs: kv_clone(pqt.inputs), workflow_filter: pqt.workflow_filter.clone(),
+            cron_min: pqt.cron_min, cron_hour: pqt.cron_hour, cron_dom: pqt.cron_dom, cron_mon: pqt.cron_mon, cron_dow: pqt.cron_dow,
+        }
+        let _ = std.sync.Channel.try_send(ch_exec, move rec_trig)
+        rq_i += 1u64
+    }
 
     scope {
         let workers = Vec.new_linear()
@@ -4912,8 +5190,8 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
             }
             workers.push_linear(move t)
         }
-        // 2 CI execution workers
-        for _ei in 0u64..2u64 {
+        // Configurable CI execution workers (default: 4, range 1..32)
+        for _ei in 0u64..opts.exec_workers {
             let t = fork {
                 let w_st = st_shared.share()
                 let w_ac = app_cache.share()

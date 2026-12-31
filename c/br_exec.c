@@ -18,8 +18,24 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mount.h>
+#endif
 extern char **environ;
 #endif
+
+static char g_sandbox_mask_dir[4096] = {0};
+static char g_sandbox_mask_file[4096] = {0};
+
+void br_exec_set_sandbox_mask_dir(const char *dir) {
+    if (!dir || !*dir) { g_sandbox_mask_dir[0] = '\0'; return; }
+    snprintf(g_sandbox_mask_dir, sizeof(g_sandbox_mask_dir), "%s", dir);
+}
+
+void br_exec_set_sandbox_mask_file(const char *path) {
+    if (!path || !*path) { g_sandbox_mask_file[0] = '\0'; return; }
+    snprintf(g_sandbox_mask_file, sizeof(g_sandbox_mask_file), "%s", path);
+}
 
 /* ============================================================================
  * Native Process Executor, Sandbox, Workflow Commands & Secret Masking
@@ -262,25 +278,61 @@ static void lp_flush(log_processor *lp) {
     }
 }
 
-static bool is_stripped_host_env_key(const char *k) {
-    return br_strcasecmp(k, "NODE_TEST_CONTEXT") == 0 ||
-           br_strcasecmp(k, "BLOODRUN_GITHUB_TOKEN") == 0 ||
-           br_strcasecmp(k, "BLOODRUN_JOB_TOKEN") == 0 ||
-           br_strcasecmp(k, "BLOODRUN_APP_PRIVATE_KEY") == 0 ||
-           br_strcasecmp(k, "BLOODRUN_APP_PRIVATE_KEY_PATH") == 0 ||
-           br_strcasecmp(k, "GITHUB_TOKEN") == 0 ||
-           br_strcasecmp(k, "GH_TOKEN") == 0 ||
-           br_strcasecmp(k, "BLOODRUN_WEBHOOK_SECRET") == 0 ||
-           br_strcasecmp(k, "BLOODRUN_REMOTE_TOKEN") == 0 ||
-           br_strcasecmp(k, "BLOODRUN_CAS_TOKEN") == 0 ||
-           br_strcasecmp(k, "BLOODRUN_UI_TOKEN") == 0;
+/* Strict host-environment allowlist: prevents AWS_SECRET_ACCESS_KEY, DATABASE_URL,
+ * SSH_AUTH_SOCK, KUBECONFIG, server tokens, or PEM keys from leaking into CI jobs. */
+static bool is_allowed_host_env(const char *k, const char *v) {
+    if (!k || !*k) return false;
+#ifdef _WIN32
+    static const char *allowed[] = {
+        "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP",
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+        "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA",
+        "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
+        "USERNAME", "COMPUTERNAME", "TERM", "LANG", "TZ",
+        "NO_COLOR", "FORCE_COLOR", "NODE_ENV",
+        "BLOODWRIGHT_TEST_CHROME", "PLAYWRIGHT_BROWSERS_PATH",
+        "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOCACHE", "GOMODCACHE",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+        NULL
+    };
+    for (int i = 0; allowed[i]; i++) {
+        if (br_strcasecmp(k, allowed[i]) == 0) return true;
+    }
+    return false;
+#else
+    static const char *allowed[] = {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM",
+        "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "TZ",
+        "TMPDIR", "TMP", "TEMP",
+        "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+        "DOCKER_HOST", "DISPLAY",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+        "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NO_PROXY", "no_proxy",
+        "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOMODCACHE", "GOCACHE",
+        "NVM_DIR", "VOLTA_HOME", "FNM_DIR", "PYENV_ROOT", "VIRTUAL_ENV", "UV_CACHE_DIR",
+        "NPM_CONFIG_CACHE", "NODE_ENV",
+        "BLOODWRIGHT_TEST_CHROME", "PLAYWRIGHT_BROWSERS_PATH", "CHROME_BIN", "CHROMIUM_BIN",
+        "BLOOD_HOME", "BLOOD_BIN",
+        "NO_COLOR", "FORCE_COLOR", "EDITOR", "PAGER",
+        NULL
+    };
+    for (int i = 0; allowed[i]; i++) {
+        if (strcmp(k, allowed[i]) == 0) return true;
+    }
+    /* Allow proxy URLs only when they do not embed user:pass@ credentials */
+    if (br_strcasecmp(k, "HTTP_PROXY") == 0 || br_strcasecmp(k, "HTTPS_PROXY") == 0) {
+        return v && !strchr(v, '@');
+    }
+    return false;
+#endif
 }
 
 static void build_merged_env(const br_kvmap *overlay, const br_strlist *extra_path,
                              const char *env_file, const char *path_file,
                              const char *out_file, const char *state_file, const char *sum_file,
                              br_kvmap *merged) {
-    /* Inherit host environment (stripping server-internal credentials & NODE_TEST_CONTEXT) */
+    /* Inherit ONLY explicitly allowlisted host OS/toolchain environment variables */
 #ifdef _WIN32
     LPCH block = GetEnvironmentStringsA();
     if (block) {
@@ -288,7 +340,7 @@ static void build_merged_env(const br_kvmap *overlay, const br_strlist *extra_pa
             const char *eq = strchr(p, '=');
             if (eq && eq > p) {
                 char *k = br_strndup(p, (size_t)(eq - p));
-                if (!is_stripped_host_env_key(k)) br_kv_set_ci(merged, k, eq + 1);
+                if (is_allowed_host_env(k, eq + 1)) br_kv_set_ci(merged, k, eq + 1);
                 free(k);
             }
         }
@@ -300,7 +352,7 @@ static void build_merged_env(const br_kvmap *overlay, const br_strlist *extra_pa
             const char *eq = strchr(*e, '=');
             if (eq && eq > *e) {
                 char *k = br_strndup(*e, (size_t)(eq - *e));
-                if (!is_stripped_host_env_key(k)) br_kv_set(merged, k, eq + 1);
+                if (is_allowed_host_env(k, eq + 1)) br_kv_set(merged, k, eq + 1);
                 free(k);
             }
         }
@@ -571,8 +623,10 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
 
-    /* Non-blocking drain loop with wall-clock timeout */
+    /* Non-blocking drain loop with wall-clock timeout & cancellation polling */
     double deadline = (req->timeout_ms > 0) ? (t0 + (double)req->timeout_ms) : 0.0;
+    double next_cancel_chk = t0 + 50.0;
+    bool cancelled = false;
     char buf[8192];
     for (;;) {
         DWORD avail = 0;
@@ -594,7 +648,18 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
             }
             break;
         }
-        if (deadline > 0.0 && br_now_ms() >= deadline) {
+        double now_w = br_now_ms();
+        if (req->cancel_file && *req->cancel_file && now_w >= next_cancel_chk) {
+            next_cancel_chk = now_w + 50.0;
+            if (br_file_exists(req->cancel_file)) {
+                cancelled = true;
+                if (job) TerminateJobObject(job, 130);
+                else TerminateProcess(pi.hProcess, 130);
+                WaitForSingleObject(pi.hProcess, 2000);
+                break;
+            }
+        }
+        if (deadline > 0.0 && now_w >= deadline) {
             res->timed_out = true;
             if (job) TerminateJobObject(job, 124);
             else TerminateProcess(pi.hProcess, 124);
@@ -605,7 +670,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
 
     DWORD exit_code = 0;
     GetExitCodeProcess(pi.hProcess, &exit_code);
-    res->exit_code = res->timed_out ? 124 : (int)exit_code;
+    res->exit_code = cancelled ? 130 : (res->timed_out ? 124 : (int)exit_code);
     CloseHandle(pi.hProcess);
     CloseHandle(rd_pipe);
     if (job) CloseHandle(job); /* guarantees full process-tree cleanup! */
@@ -647,10 +712,11 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
             if (chdir(req->workdir) != 0) _exit(126);
         }
         if (req->sandbox) {
+#ifdef __linux__
             uid_t uid = getuid();
             gid_t gid = getgid();
-            if (unshare(CLONE_NEWUSER | CLONE_NEWUTS) != 0) {
-                const char *msg = "bloodrun: --sandbox failed: unshare(CLONE_NEWUSER|CLONE_NEWUTS) denied by kernel/AppArmor\n";
+            if (unshare(CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNS) != 0) {
+                const char *msg = "bloodrun: --sandbox failed: unshare(CLONE_NEWUSER|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWNS) denied by kernel/AppArmor\n";
                 ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;
                 _exit(126);
             }
@@ -664,6 +730,39 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
             fd = open("/proc/self/gid_map", O_WRONLY);
             if (fd >= 0) { ssize_t r = write(fd, map, strlen(map)); (void)r; close(fd); }
             (void)sethostname("bloodrun-sandbox", 16);
+
+            /* Isolate mount propagation and hide server secret/state directories behind empty read-only tmpfs */
+            (void)mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
+            if (g_sandbox_mask_dir[0] != '\0') {
+                static const char *mask_subs[] = { "app", "ssh", "runs", "outbox", "pushback", "conflicts", "queue", NULL };
+                for (int mi = 0; mask_subs[mi]; mi++) {
+                    char subp[4096];
+                    snprintf(subp, sizeof(subp), "%s/%s", g_sandbox_mask_dir, mask_subs[mi]);
+                    struct stat st_m;
+                    if (stat(subp, &st_m) == 0 && S_ISDIR(st_m.st_mode)) {
+                        if (mount("tmpfs", subp, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV, "size=4k,mode=000") != 0) {
+                            const char *msg = "bloodrun: --sandbox failed: unable to mask sensitive server state directory\n";
+                            ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;
+                            _exit(126);
+                        }
+                    }
+                }
+            }
+            if (g_sandbox_mask_file[0] != '\0') {
+                struct stat st_f;
+                if (stat(g_sandbox_mask_file, &st_f) == 0 && S_ISREG(st_f.st_mode)) {
+                    if (mount("/dev/null", g_sandbox_mask_file, NULL, MS_BIND, NULL) != 0) {
+                        const char *msg = "bloodrun: --sandbox failed: unable to mask external private key file\n";
+                        ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;
+                        _exit(126);
+                    }
+                }
+            }
+#else
+            const char *msg = "bloodrun: --sandbox mount/user namespaces are supported on Linux only\n";
+            ssize_t r = write(STDERR_FILENO, msg, strlen(msg)); (void)r;
+            _exit(126);
+#endif
         }
         /* Apply envp via environ for execvp */
         environ = envp;
@@ -692,6 +791,8 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     close(pipefd[1]);
     fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
     double deadline = (req->timeout_ms > 0) ? (t0 + (double)req->timeout_ms) : 0.0;
+    double next_cancel_chk = t0 + 50.0;
+    bool cancelled = false;
     bool pipe_open = true;
     int status = 0;
     bool reaped = false;
@@ -717,13 +818,26 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                     if (n > 0) lp_feed(&lp, buf, (size_t)n);
                     else pipe_open = false;
                 }
-            } else if (deadline > 0.0 && br_now_ms() >= deadline) {
-                res->timed_out = true;
-                kill(-pid, SIGKILL);
-                kill(pid, SIGKILL);
-                waitpid(pid, &status, 0);
-                reaped = true;
-                pipe_open = false;
+            } else {
+                double now_p = br_now_ms();
+                if (req->cancel_file && *req->cancel_file && now_p >= next_cancel_chk) {
+                    next_cancel_chk = now_p + 50.0;
+                    if (br_file_exists(req->cancel_file)) {
+                        cancelled = true;
+                        kill(-pid, SIGKILL);
+                        kill(pid, SIGKILL);
+                        waitpid(pid, &status, 0);
+                        reaped = true;
+                        pipe_open = false;
+                    }
+                } else if (deadline > 0.0 && now_p >= deadline) {
+                    res->timed_out = true;
+                    kill(-pid, SIGKILL);
+                    kill(pid, SIGKILL);
+                    waitpid(pid, &status, 0);
+                    reaped = true;
+                    pipe_open = false;
+                }
             }
         }
     }
@@ -731,7 +845,8 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
     free(envp);
 
-    if (res->timed_out) res->exit_code = 124;
+    if (cancelled) res->exit_code = 130;
+    else if (res->timed_out) res->exit_code = 124;
     else if (WIFEXITED(status)) res->exit_code = WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) res->exit_code = 128 + WTERMSIG(status);
     else res->exit_code = 1;
