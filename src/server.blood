@@ -1574,17 +1574,16 @@ priv fn handle_dispatch_http(
         send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"empty dispatch body\"}")
         return
     }
-    let c = std.json.Cursor.new(body_bytes)
-    let rk = try c.kind()
-    if rk is .Ok(k) {
-        if k != .Object {
-            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"dispatch body must be a JSON object\"}")
-            return
-        }
-    } else {
+    let parsed_v = try std.json.Value.parse_bytes(body_bytes)
+    let .Ok(pv) = parsed_v else {
         send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"malformed JSON dispatch body\"}")
         return
     }
+    if !pv.is_object() {
+        send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"dispatch body must be a JSON object\"}")
+        return
+    }
+    let c = std.json.Cursor.new(body_bytes)
     let repo = c.str_or("repo", "") catch { _ => "" }
     if repo.is_empty() && opts.repos.len() == 1u64 {
         repo = opts.repos[0u64].clone()
@@ -2152,8 +2151,8 @@ priv fn mirror_has_matching_cron(
     lcmd.args.push(mirror_dir.clone())
     lcmd.args.push("ls-tree")
     lcmd.args.push("--name-only")
-    lcmd.args.push("--")
     lcmd.args.push("${sha}:${workflows_dir}")
+    lcmd.args.push("--")
     lcmd.timeout_ns = 10000000000u64
     let .Ok(lo) = (try std.sys.Process.run_status(lcmd)) else { return false }
     if lo.status != (std.sys.Exit.Code { code: 0u8 }) { return false }
@@ -2166,7 +2165,6 @@ priv fn mirror_has_matching_cron(
             scmd.args.push("--git-dir")
             scmd.args.push(mirror_dir.clone())
             scmd.args.push("show")
-            scmd.args.push("--")
             scmd.args.push("${sha}:${workflows_dir}/${fname}")
             scmd.timeout_ns = 10000000000u64
             if (try std.sys.Process.run_status(scmd)) is .Ok(so) {
