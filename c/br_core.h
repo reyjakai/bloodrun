@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BR_VERSION "0.10.0"
+#define BR_VERSION "0.10.1"
 
 /* ---- Dynamic string buffer (used by minimal C OS/accel/HTTP shims) ---- */
 typedef struct {

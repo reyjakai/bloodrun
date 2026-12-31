@@ -353,7 +353,8 @@ pub fn send_http_resp_bytes_extra(
     }
     sb.push_str("Connection: close\r\n\r\n")
     sb.push_bytes(body)
-    let deadline_ns = std.perf.now_ns() + 30000000000u64
+    let send_budget_ns: u64 = if body.len() > 8388608u64 { 180000000000u64 } else { 30000000000u64 }
+    let deadline_ns = std.perf.now_ns() + send_budget_ns
     let off: u64 = 0u64
     let total = sb.len()
     while off < total {

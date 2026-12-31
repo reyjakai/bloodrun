@@ -929,7 +929,7 @@ pub fn git_smart_info_refs(mirror_dir: str, service: str) -> Option<std.bytes.By
     .Some(out)
 }
 
-pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8], max_out: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
     let sub = if service == "git-upload-pack" { "upload-pack" }
         else if service == "git-receive-pack" { "receive-pack" }
         else { return .None }
@@ -937,7 +937,7 @@ pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8]) -> Option<st
     cmd.args.push(sub)
     cmd.args.push("--stateless-rpc")
     cmd.args.push(mirror_dir.clone())
-    cmd.timeout_ns = 120000000000u64
+    cmd.timeout_ns = 180000000000u64
     let sopts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
         stdout: std.sys.Stream.Capture,
@@ -956,13 +956,13 @@ pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8]) -> Option<st
         return .None
     }
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    let max_out: u64 = 33554432u64
+    let cap_out: u64 = if max_out == 0u64 { 268435456u64 } else { max_out }
     let overflowed: bool = false
     while true {
         let rr = try child.read_stdout_some(mut out)
         let .Ok(n) = rr else { break }
         if n == 0u64 { break }
-        if out.len() > max_out {
+        if out.len() > cap_out {
             overflowed = true
             break
         }

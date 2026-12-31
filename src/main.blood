@@ -12,7 +12,7 @@ namespace bloodrun
 //   • Minimal C OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
 // ============================================================================
 
-const APP_VERSION: str = "0.10.0"
+const APP_VERSION: str = "0.10.1"
 
 priv fn is_nonneg_int_str(s: str) -> bool {
     if s.is_empty() { return false }
@@ -87,7 +87,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("                  [--webhook-secret <sec>] [--poll <sec>] [--run-initial] [--cron]\n")
     write_stdout_str("                  [--token <gh_tok>] [--job-token <tok>] [--forward-github-token]\n")
     write_stdout_str("                  [--public-url <url>] [--workflows-dir .bloodrun/workflows]\n")
-    write_stdout_str("                  [--cache] [--serve-cas] [--allow-fork-prs]\n")
+    write_stdout_str("                  [--max-git-pack-mb <MB>] [--cache] [--serve-cas] [--allow-fork-prs]\n")
 }
 
 priv fn print_migrate_help() needs { std.sys.Stdio } {
@@ -300,6 +300,7 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         public_url: "",
         api_base: "https://api.github.com",
         git_base: "https://github.com",
+        max_git_pack_mb: 0u64,
         workers: 0,
         shard_tests: -1,
         use_cache: true,
@@ -350,6 +351,20 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         else if a == "--public-url" && i + 1u64 < args.len() { i += 1u64; opts.public_url = args[i].clone() }
         else if a == "--api-base" && i + 1u64 < args.len() { i += 1u64; opts.api_base = args[i].clone() }
         else if a == "--git-base" && i + 1u64 < args.len() { i += 1u64; opts.git_base = args[i].clone() }
+        else if a == "--max-git-pack-mb" && i + 1u64 < args.len() {
+            i += 1u64
+            if !is_nonneg_int_str(args[i]) {
+                return .Err("invalid --max-git-pack-mb '${args[i]}' (expected integer 1..2048)")
+            }
+            let p: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(v) = p else {
+                return .Err("invalid --max-git-pack-mb '${args[i]}' (expected integer 1..2048)")
+            }
+            if v < 1u64 || v > 2048u64 {
+                return .Err("invalid --max-git-pack-mb '${args[i]}' (must be between 1 and 2048 MiB)")
+            }
+            opts.max_git_pack_mb = v
+        }
         else if (a == "-W" || a == "--workers") && i + 1u64 < args.len() {
             i += 1u64
             if is_nonneg_int_str(args[i]) {

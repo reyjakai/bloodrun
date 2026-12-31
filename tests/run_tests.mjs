@@ -36,10 +36,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.10.0');
+  assert.equal(v.stdout.trim(), '0.10.1');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.10\.0/);
+  assert.match(h.stdout, /bloodrun 0\.10\.1/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -4580,4 +4580,69 @@ jobs:
   assert.equal(replayedChecks.length, 2, 'Reconciler MUST replay BOTH Check Runs after commits land upstream!');
   const replayedShas = new Set(replayedChecks.map((c) => c.head_sha));
   assert.ok(replayedShas.has(sha1) && replayedShas.has(sha2));
+});
+
+test('69. Smart HTTP --max-git-pack-mb enforces custom cap (413) & default 256 MiB accepts multi-MiB push/clone', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'gitbase');
+  const stateSmall = join(work, 'state-small');
+  const stateBig = join(work, 'state-big');
+  const cacheDir = join(work, 'cache');
+  const devRepo = join(work, 'dev');
+  const cloneDir = join(work, 'cloned');
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  await mkdir(devRepo, { recursive: true });
+
+  // Validate invalid --max-git-pack-mb fails closed with exit 2
+  const bad0 = await runBr(['server', '--repo', 'acme/bigrepo', '--max-git-pack-mb', '0']);
+  assert.equal(bad0.code, 2);
+  const badHi = await runBr(['server', '--repo', 'acme/bigrepo', '--max-git-pack-mb', '4096']);
+  assert.equal(badHi.code, 2);
+
+  // Build repo with ~2.2 MiB incompressible blob (exceeds 1 MiB cap, well within 256 MiB default)
+  await execFileAsync('git', ['init', '-b', 'main', devRepo]);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.email', 'dev@bloodrun.local']);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.name', 'Dev']);
+  const bigBuf = Buffer.alloc(2_300_000);
+  let x = 0x12345678;
+  for (let i = 0; i < bigBuf.length; i++) {
+    x ^= (x << 13); x ^= (x >>> 17); x ^= (x << 5);
+    bigBuf[i] = x & 0xff;
+  }
+  await writeFile(join(devRepo, 'blob.bin'), bigBuf);
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'big incompressible blob']);
+  const sha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+
+  // 1) Server with --max-git-pack-mb 1 MUST reject ~2.2 MiB push (HTTP 413)
+  const { port: smallPort } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/bigrepo',
+    '--git-base', gitBase, '--ui-token', 'tok-69',
+    '--max-git-pack-mb', '1',
+    '--state-dir', stateSmall, '--cache-dir', cacheDir, '--no-cache',
+  ]);
+  const smallUrl = `http://bloodrun:tok-69@127.0.0.1:${smallPort}/git/acme/bigrepo.git`;
+  await assert.rejects(
+    execFileAsync('git', ['-C', devRepo, '-c', 'http.postBuffer=65536', 'push', smallUrl, 'main:refs/heads/main'], {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    }),
+    'push exceeding --max-git-pack-mb 1 must be rejected',
+  );
+
+  // 2) Server with default 256 MiB cap accepts the ~2.2 MiB chunked push AND serves full git clone!
+  const { port: bigPort } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/bigrepo',
+    '--git-base', gitBase, '--ui-token', 'tok-69',
+    '--state-dir', stateBig, '--cache-dir', cacheDir, '--no-cache',
+  ]);
+  const bigUrl = `http://bloodrun:tok-69@127.0.0.1:${bigPort}/git/acme/bigrepo.git`;
+  await execFileAsync('git', ['-C', devRepo, '-c', 'http.postBuffer=65536', 'push', bigUrl, 'main:refs/heads/main'], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  await execFileAsync('git', ['clone', bigUrl, cloneDir], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  const clonedSha = (await execFileAsync('git', ['-C', cloneDir, 'rev-parse', 'HEAD'])).stdout.trim();
+  assert.equal(clonedSha, sha);
 });

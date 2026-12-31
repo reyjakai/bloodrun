@@ -44,6 +44,7 @@ pub struct ServerOpts {
     pub public_url: str
     pub api_base: str
     pub git_base: str
+    pub max_git_pack_mb: u64
     pub workers: i64
     pub shard_tests: i64
     pub use_cache: bool
@@ -2412,6 +2413,11 @@ priv fn ensure_bare_mirror_head(mirror_dir: str, refs: KvMap) needs { std.sys.Pr
     }
 }
 
+priv fn effective_git_pack_cap_bytes(opts: ServerOpts) -> u64 {
+    let mb = if opts.max_git_pack_mb == 0u64 { 256u64 } else { opts.max_git_pack_mb }
+    mb * 1048576u64
+}
+
 priv fn handle_git_smart_http(
     client_fd: std.os.Fd,
     method: str,
@@ -2459,8 +2465,9 @@ priv fn handle_git_smart_http(
         return
     }
 
+    let max_git_bytes = effective_git_pack_cap_bytes(opts)
     if method == "POST" && action == "git-upload-pack" {
-        let res = git_smart_rpc(mirror_dir, "git-upload-pack", body_bytes)
+        let res = git_smart_rpc(mirror_dir, "git-upload-pack", body_bytes, max_git_bytes)
         release_mirror_lock(st_shared, slug)
         if res is .Some(pkt) {
             send_http_resp_bytes_extra(client_fd, 200, "OK", "application/x-git-upload-pack-result", git_hdrs, pkt.view_of())
@@ -2472,7 +2479,7 @@ priv fn handle_git_smart_http(
 
     if method == "POST" && action == "git-receive-pack" {
         let before_refs = list_mirror_refs(mirror_dir)
-        let res = git_smart_rpc(mirror_dir, "git-receive-pack", body_bytes)
+        let res = git_smart_rpc(mirror_dir, "git-receive-pack", body_bytes, max_git_bytes)
         let after_refs = if res.is_some() { list_mirror_refs(mirror_dir) } else { kv_new() }
         if res.is_some() { ensure_bare_mirror_head(mirror_dir, after_refs) }
         release_mirror_lock(st_shared, slug)
@@ -2708,15 +2715,13 @@ priv fn read_chunked_body_bounded(
         let want = pos + clen + 2u64
         while req_buf.len() < want {
             let need = want - req_buf.len()
-            let chunk = if need > 65536u64 { 65536u64 } else { need }
+            let chunk = if need > 262144u64 { 262144u64 } else { need }
             let .Some(got) = recv_with_deadline(client_fd, mut req_buf, chunk, deadline_ns) else { return .Err(400) }
             if got == 0u64 { return .Err(400) }
         }
         let rv_d = req_buf.view_of()
         if rv_d[pos + clen] != 13u8 || rv_d[pos + clen + 1u64] != 10u8 { return .Err(400) }
-        let di = pos
-        let dend = pos + clen
-        while di < dend { out.push_byte(rv_d[di]); di += 1u64 }
+        out.push_bytes(rv_d[pos..pos + clen])
         pos = want
     }
     .Ok(out)
@@ -2997,32 +3002,39 @@ priv fn handle_server_http_conn(
             std.sys.Net.close_quiet(move client_fd)
             return
         }
+        let max_git_bytes = effective_git_pack_cap_bytes(opts)
+        let max_git_mb = max_git_bytes / 1048576u64
         let gbody = std.bytes.Bytes.new()
         if method == "POST" {
             if expect_100 {
                 let _ = send_raw_http_chunk(client_fd, "HTTP/1.1 100 Continue\r\n\r\n")
             }
-            let body_deadline = std.perf.now_ns() + 60000000000u64
+            let body_deadline = std.perf.now_ns() + 180000000000u64
             if is_chunked {
-                match read_chunked_body_bounded(client_fd, mut req_buf, hdr_end, 33554432u64, body_deadline) {
+                match read_chunked_body_bounded(client_fd, mut req_buf, hdr_end, max_git_bytes, body_deadline) {
                     .Ok(cb) => { gbody = cb }
                     .Err(code) => {
                         let rsn = if code == 413 { "Payload Too Large" } else { "Bad Request" }
-                        send_http_resp(client_fd, code, rsn, "text/plain", "invalid or oversized chunked git RPC body")
+                        let msg = if code == 413 {
+                            "git pack exceeds ${max_git_mb} MiB cap (increase via --max-git-pack-mb)"
+                        } else {
+                            "invalid chunked git RPC body"
+                        }
+                        send_http_resp(client_fd, code, rsn, "text/plain", msg)
                         std.sys.Net.close_quiet(move client_fd)
                         return
                     }
                 }
             } else {
-                if content_len > 33554432u64 {
-                    send_http_resp(client_fd, 413, "Payload Too Large", "text/plain", "git pack exceeds 32 MiB cap")
+                if content_len > max_git_bytes {
+                    send_http_resp(client_fd, 413, "Payload Too Large", "text/plain", "git pack exceeds ${max_git_mb} MiB cap (increase via --max-git-pack-mb)")
                     std.sys.Net.close_quiet(move client_fd)
                     return
                 }
                 let want_total = hdr_end + content_len
                 while req_buf.len() < want_total {
                     let need = want_total - req_buf.len()
-                    let chunk = if need > 65536u64 { 65536u64 } else { need }
+                    let chunk = if need > 262144u64 { 262144u64 } else { need }
                     let .Some(got) = recv_with_deadline(client_fd, mut req_buf, chunk, body_deadline) else { break }
                     if got == 0u64 { break }
                 }
@@ -3033,12 +3045,11 @@ priv fn handle_server_http_conn(
                 }
                 gbody = std.bytes.Bytes.with_capacity(content_len)
                 let rvg = req_buf.view_of()
-                let big = hdr_end
-                while big < want_total { gbody.push_byte(rvg[big]); big += 1u64 }
+                gbody.push_bytes(rvg[hdr_end..want_total])
             }
             if !content_enc.is_empty() && content_enc != "identity" {
                 if content_enc == "gzip" {
-                    let .Some(dec) = gzip_decompress_bounded(gbody.view_of(), 33554432u64) else {
+                    let .Some(dec) = gzip_decompress_bounded(gbody.view_of(), max_git_bytes) else {
                         send_http_resp(client_fd, 400, "Bad Request", "text/plain", "failed to decompress gzip git RPC body")
                         std.sys.Net.close_quiet(move client_fd)
                         return
@@ -3815,6 +3826,27 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     }
     if opts.api_base.is_empty() { opts.api_base = "https://api.github.com" }
     if opts.git_base.is_empty() { opts.git_base = "https://github.com" }
+    if opts.max_git_pack_mb == 0u64 {
+        let env_mb = std.sys.Env.var("BLOODRUN_MAX_GIT_PACK_MB") ?? ""
+        if !env_mb.is_empty() {
+            if !is_nonneg_int_str(env_mb) {
+                write_stderr_str("bloodrun server: invalid BLOODRUN_MAX_GIT_PACK_MB '${env_mb}' (expected integer 1..2048)")
+                return 2u8
+            }
+            let p_mb: Option<u64> = try std.num.parse_u64(env_mb)
+            let .Some(v_mb) = p_mb else {
+                write_stderr_str("bloodrun server: invalid BLOODRUN_MAX_GIT_PACK_MB '${env_mb}'")
+                return 2u8
+            }
+            if v_mb < 1u64 || v_mb > 2048u64 {
+                write_stderr_str("bloodrun server: BLOODRUN_MAX_GIT_PACK_MB must be between 1 and 2048 MiB")
+                return 2u8
+            }
+            opts.max_git_pack_mb = v_mb
+        } else {
+            opts.max_git_pack_mb = 256u64
+        }
+    }
 
     let app_cfg = gh_app_config_disabled()
     if !opts.app_id.is_empty() || !opts.app_private_key_pem.is_empty() {
