@@ -5483,7 +5483,7 @@ jobs:
             echo "LEAKED_MIRRORS_DIR" >&2
             exit 94
           fi
-          if cat "/proc/\$PPID/environ" 2>/dev/null | tr '\0' '\n' | grep -q AWS_SECRET_ACCESS_KEY; then
+          if cat "/proc/\$PPID/environ" 2>/dev/null | tr '\\0' '\\n' | grep -q AWS_SECRET_ACCESS_KEY; then
             echo "LEAKED_PROC_ENVIRON" >&2
             exit 95
           fi
