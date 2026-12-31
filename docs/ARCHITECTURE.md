@@ -1,36 +1,35 @@
-# Bloodrun Architecture (`v0.9.2` — Pure Blood `0.0.28`)
+# Bloodrun Architecture (`v0.10.0` — Pure Blood `0.0.28`)
 
 <p align="center">
-  <img src="assets/architecture.png" alt="Bloodrun v0.9.2 Pure-Blood Architecture" width="100%">
+  <img src="assets/architecture.png" alt="Bloodrun v0.10.0 Pure-Blood Architecture" width="100%">
 </p>
 
-Bloodrun compiles into a single **2.38 MiB** Linux `x86_64` executable (`blood 0.0.28 --release --opt=3 --lto=thin`, linking only `libc.so.6` and `libm.so.6`) where **74.9% of the codebase (`15,920` lines across 13 modules)** is Pure Blood `0.0.28`, backed by 5 slim C23 OS/kernel/accelerator FFI shims (`5,342` lines).
+Bloodrun compiles into a single **2.71 MiB** Linux `x86_64` executable (`blood 0.0.28 --release --opt=3 --lto=thin`, linking only `libc.so.6` and `libm.so.6`) where **76.8% of the codebase (`18,488` lines across 14 modules)** is Pure Blood `0.0.28`, backed by 5 slim C23 OS/kernel/accelerator FFI shims (`5,570` lines).
 
 ---
 
-## Execution Pipeline (`bloodrun server` & `bloodrun run`)
+## Execution Pipeline (`bloodrun server` & Zero-SPOF Mirror)
 
 ```mermaid
 flowchart LR
-    GH["GitHub Push / PR<br/>(HMAC Webhook or --poll)"] --> SRV["server.blood<br/>(Non-blocking HTTP + Git Mirror)"]
-    SRV --> A["yaml.blood + dag.blood<br/>(6.1 us AST + on: Trigger Filter)"]
-    A --> B["expr.blood + runner.blood<br/>(1.6 us Eval, Matrix, PoolTasks LPT)"]
-    B --> C["Deterministic flock WS<br/>(Isolated -W 1 & Parallel Jobs)"]
-    C --> D["scope.blood<br/>(ls-tree -z + status -z)"]
-    D --> E{"cache.blood + remote_cache.blood<br/>Local or Remote CAS Hit?"}
-    E -- "Hit" --> F["Replay env/path/outputs,<br/>Skip Setup/Docker (0.53 ms)"]
-    E -- "Miss" --> G["Speculative fork Overlap,<br/>accel.blood, SHA-256 Node & Shards"]
-    F --> ST["Live GitHub Commit Status<br/>+ Built-in UI + Persisted Run JSON"]
-    G --> ST
+    GH["GitHub App Events<br/>(Webhook, --poll, --cron, Re-run)"] --> SRV["server.blood + gh_app.blood<br/>(RS256 App Auth + Smart HTTP Mirror)"]
+    DEV["Offline git push<br/>(/git/owner/repo.git)"] --> SRV
+    SRV --> A["yaml.blood + dag.blood<br/>(on: Triggers + permissions:)"]
+    A --> B["expr.blood + runner.blood<br/>(Matrix, PoolTasks LPT, Scoped Tokens)"]
+    B --> C["scope.blood + cache.blood<br/>(Local + Remote CAS + Accelerators)"]
+    C --> ST["GitHub Checks API<br/>(Step Table, Logs, ::error:: Annotations)"]
+    SRV --> REC["Reconciler Loop<br/>(pushback/ FF Push + outbox/ Replay)"]
+    REC --> ST
 ```
 
 ---
 
-## Pure-Blood `0.0.28` Core Modules (`src/`, 15,920 lines)
+## Pure-Blood `0.0.28` Core Modules (`src/`, 18,488 lines)
 
 | Module | Responsibilities |
 | :--- | :--- |
-| [`src/server.blood`](../src/server.blood) | Standalone zero-GitHub-Actions CI server (`bloodrun server`): non-blocking Slowloris-proof HTTP/1.1 server (`std.sys.Net.accept_nonblocking` + deadline-bounded `recv`/`send`), constant-time HMAC-SHA256 `POST /webhook` receiver (`push`, `pull_request`, `deployment_status`) with replay dedup, CSRF-hardened `POST /api/dispatch` (`workflow_dispatch` with `inputs.*` & annotated-tag `^{}` peeling), `--poll` branch poller, `--cron` 5-field UTC scheduler (`git ls-remote --symref` + mirror sync), deterministic `--git-base` bare mirror retaining `refs/heads/*` + zero-token `GIT_CONFIG_*` scoped extraHeader auth + detached checkout, symlink-confined `.bloodrun/workflows/*.yml` discovery, fail-closed fork PR blocking & cache isolation, stable `"repo:<owner/name>"` workspace/cache scope, live per-job GitHub Commit Statuses API reporting, atomic `runs/<id>.json` persistence & startup recovery, `--ui-token` protected HTML/JSON UI with security headers, and integrated `--serve-cas` Remote CAS endpoint. |
+| [`src/gh_app.blood`](../src/gh_app.blood) | Native GitHub App & Zero-SPOF engine: RS256 App JWT minting (`b64url_nopad_str`), single-repo-scoped 1-hour installation token cache with `401` & reinstall invalidation, least-privilege YAML→REST `permissions:` mapper (fail-closed on `none`/empty), native GitHub Checks API (`POST`/`PATCH /check-runs` with Markdown step tables, masked head+tail logs, path-confined `::error`/`::warning` annotations), one-click Manifest setup (`--setup-app` + `0600` credential store), durable `outbox/` & `pushback/` queues, and `std.sys.spawn_io` Git Smart HTTP `upload-pack` / `receive-pack` RPC helpers. |
+| [`src/server.blood`](../src/server.blood) | Standalone zero-GitHub-Actions CI server (`bloodrun server`): non-blocking Slowloris-proof HTTP/1.1 server, constant-time HMAC-SHA256 webhooks (`push`, `pull_request`, `deployment_status`, `check_run` `rerequested`), Bidirectional Smart HTTP Git Mirror (`/git/<owner>/<repo>.git/*` with chunked >1 MiB, `Expect: 100-continue`, gzip & Bearer/Basic auth), one-click `/setup` & `/setup/callback`, `POST /api/catchup`, `POST /api/replay/<id>`, `POST /api/dispatch`, paginated `--poll`, 5-field UTC `--cron`, fail-closed fork PR isolation, background Reconciler Loop (`pushback/` chronological FF push + ancestor check + `outbox/` Check Run replay), `--ui-token` protected HTML/JSON UI, and integrated `--serve-cas`. |
 | [`src/yaml.blood`](../src/yaml.blood) | Arena-backed YAML 1.2 parser (`6.10 µs/workflow`), block scalars preserving `#`-prefixed comments & shebangs, inline flow maps/lists, `yaml_to_json`. |
 | [`src/expr.blood`](../src/expr.blood) | Full `${{ ... }}` expression engine (`1.63 µs/eval`), `eval_if`, `interpolate`, `hashFiles()` (with `./` normalization), `fromJSON`/`toJSON`, case-insensitive property lookup, glob matching, `expr_ctx_clone`. |
 | [`src/dag.blood`](../src/dag.blood) | Workflow/Job/Step loader, full `on:` trigger parser (`push`/`pull_request`/`deployment_status`/`workflow_dispatch`/`schedule`, POSIX DOM+DOW OR cron matcher, `branches`/`tags`/`paths`, zero-directory `**/` globbing), two-pass atomic `bloodrun migrate [--copy|--dry-run]` (symlink-confined `.github/workflows/` → `.bloodrun/workflows/`), `.bloodrun/workflows/` auto-discovery, `jobs.<id>.services:` parser, `strategy.matrix` Cartesian product + `exclude`/`include` + `job.name` interpolation, 3-color DFS cycle detection, `validate`, `list`, `graph`, `cache`, and `bench`. |
@@ -42,11 +41,11 @@ flowchart LR
 | [`src/runner.blood`](../src/runner.blood) | LPT parallel DAG scheduler on `std.tasks.PoolTasks`, automatic `docker compose down --remove-orphans -v` teardown on job exit (preserving `-f`/`-p`/`--env-file`, `env`, `PATH`, and v1/v2 binary), live per-job GitHub Commit Status hooks (`pending`/`success`/`failure` — deferring conditional `if:` jobs & never posting green on dependency failure), real `GITHUB_*` + `github.event.*` injection, `extra_masks` server-secret redaction, native `jobs.<id>.services:` lifecycle, remote + local peek-ahead, speculative Blood `fork` overlap, secret-in-delta cache guard, and job-level `post_caches`. |
 | [`src/agent.blood`](../src/agent.blood) | Multi-slot self-hosted GitHub Actions runner agent (`config`, `status`, `remove`, `run --slots N`) on `PoolTasks`, speaking broker/session/`acquirejob`/timeline/logs/`completejob` with fail-closed external action fallback and poll-error backoff. |
 | [`src/ffi.blood`](../src/ffi.blood) | Typed `extern "C"` bridge with handle + `copy_free` UTF-8-safe JSON marshaling. |
-| [`src/main.blood`](../src/main.blood) | Pure-Blood fail-closed CLI argument parser (`server`, `migrate`, `run`, `agent`, `cache serve`, `validate`, `list`, `graph`, `bench`), secret masking, and 18 native Blood unit tests (`blood test`). |
+| [`src/main.blood`](../src/main.blood) | Pure-Blood fail-closed CLI argument parser (`server`, `migrate`, `run`, `agent`, `cache serve`, `validate`, `list`, `graph`, `bench`), secret masking, and 19 native Blood unit tests (`blood test`). |
 
 ---
 
-## Slim C23 OS / Accelerator FFI Shims (`c/`, 5,342 lines)
+## Slim C23 OS / Accelerator FFI Shims (`c/`, 5,570 lines)
 
 Seven obsolete C engine files (`br_yaml.c`, `br_expr.c`, `br_cache.c`, `br_actions.c`, `br_action_rt.c`, `br_engine.c`, `br_agent.c`) were deleted in `v0.7.0`. Only thin platform primitives remain:
 
