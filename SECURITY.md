@@ -1,24 +1,28 @@
 # Security Policy
 
-## Security Model
+## Security Model (`v0.9.0` — Fail-Closed Pure Blood `0.0.28`)
 
-Bloodrun is designed to execute untrusted or semi-trusted CI workflows safely on developer machines and self-hosted Linux runners:
+Bloodrun is designed to execute CI workflows safely on developer machines, self-hosted Linux runners, and standalone `bloodrun server` deployments:
 
-- **Symlink & Path Confinement (`c/br_util.c`, `c/br_test_accel.c`):**
-  - All workspace, working-directory, cache, and artifact paths are resolved through `br_resolve_confined_path()` (rejecting `..` escapes and symlink escapes).
+- **Zero-GHA Server & Webhook Hardening (`src/server.blood`, `src/remote_cache.blood`, `src/dag.blood`):**
+  - **Fail-Closed Auth on Non-Loopback Binds:** `bloodrun server` refuses unauthenticated `POST /webhook` on non-loopback addresses when `--webhook-secret` / `BLOODRUN_WEBHOOK_SECRET` is unset (even when `--poll` is enabled), refuses `--serve-cas` and `bloodrun cache serve` on non-loopback without a Bearer token, and guards the HTML dashboard & `/api/runs*` behind `--ui-token` / `BLOODRUN_UI_TOKEN` unless `--public-ui` is explicitly passed. Unauthenticated `/health` omits private repository lists.
+  - **Constant-Time HMAC-SHA256 & Replay Dedup:** Every webhook verifies `X-Hub-Signature-256` in constant time (`std.crypto.Sha256`) before trusting the payload, rejects duplicate security headers (`400`), rejects `Transfer-Encoding` smuggling, and deduplicates `X-GitHub-Delivery` IDs.
+  - **Deterministic Clone URLs & Fork PR Isolation:** `bloodrun server` never reads `clone_url` from webhook payloads — it always constructs repository URLs deterministically from `--git-base` + allowlisted `owner/repo`. Fork pull requests (including deleted forks where `head.repo == null`) are refused fail-closed by default; even with `--allow-fork-prs`, server secrets are withheld from fork runs.
+  - **Zero-Token Git Auth & Host Credential Stripping (`c/br_exec.c`, `src/server.blood`):** Git fetches pass credentials via scoped `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0=http.<git_base>/.extraHeader` environment variables (never in `argv` or `.git/config`) with a 120 s timeout. Subprocess execution strips `BLOODRUN_GITHUB_TOKEN`, `GITHUB_TOKEN`, `BLOODRUN_WEBHOOK_SECRET`, `BLOODRUN_REMOTE_TOKEN`, `BLOODRUN_CAS_TOKEN`, and `BLOODRUN_UI_TOKEN` from inherited host environments, and masks all server secrets across step logs.
+  - **Slowloris-Proof Non-Blocking HTTP I/O:** Both `bloodrun server` and `bloodrun cache serve` use `std.sys.Net.accept_nonblocking` with deadline-bounded `recv_upto` / `send_from` loops and a fixed bounded worker pool (`503` on overflow), plus security response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Content-Security-Policy`).
+- **Symlink & Path Confinement (`c/br_util.c`, `c/br_test_accel.c`, `src/dag.blood`, `src/server.blood`):**
+  - All workspace, working-directory, cache, artifact, workflow discovery, and `bloodrun migrate` paths are confined via `lstat` / `br_resolve_confined_path()` (rejecting `..` escapes and symlinks).
   - Cache reads, SHA-256 hashing (`br_sha256_file`), and dep-log reads use `O_NOFOLLOW` + regular-file (`S_ISREG`) verification with strict size/entry bounds (`4 MiB` / `16,384` entries).
-  - Remote GitHub Marketplace actions (`owner/repo@ref`) are cloned with `-c core.symlinks=false` and strict ref validation.
-- **Private Cache & Lock Permissions (`0600` / `0700`):**
-  - Step caches, artifact blobs, dep-logs, and agent registration configs are written atomically with `0600` permissions inside `0700` directories.
-  - Deterministic isolated job workspaces live under `/tmp/br-u<uid>` (`0700`, fd-verified via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `fstat` + `fchmod`) guarded by `O_CLOEXEC` `flock` lockfiles so child processes can never inherit or unlock workspace locks.
-- **Mutation-Proof Hardlinked `npm-ci-v2` Cache (`c/br_action_rt.c`):**
-  - Before publishing a lockfile-keyed `node_modules` slot, Bloodrun recursively strips write bits (`mode & ~0222`, preserving `+x`) on every regular file up to depth 128 (failing closed on any error), ensuring same-filesystem hardlink restores cannot corrupt the shared cache.
-- **Secret Masking & Isolation (`c/br_exec.c`):**
-  - Secrets passed via `-s` / `::add-mask::` are masked across stdout/stderr (including multiline secret lines), and steps that emit new runtime masks are excluded from persistent step caching.
-  - `--sandbox` enables fail-closed Linux namespace isolation (`unshare`), and `NODE_TEST_CONTEXT` is stripped from inherited host env for clean nested Node test execution.
-  - Unknown third-party `uses:` actions fail closed by default unless `--allow-unsupported-actions` is explicitly passed.
-- **Verified TLS (`c/br_agent.c`):**
-  - The multi-slot self-hosted agent enforces full TLS certificate and hostname verification (`libssl` on Linux, `WinHTTP` on Windows).
+  - Remote GitHub Marketplace actions (`owner/repo@ref`) are cloned with `-c core.symlinks=false` and strict ref validation (`is_safe_git_ref`).
+- **Private Cache, Verified Toolchains & Remote CAS (`src/cache.blood`, `src/remote_cache.blood`, `src/actions.blood`):**
+  - Step caches, artifact blobs, dep-logs, run history (`runs/<id>.json`), and agent configs are written atomically with `0600` permissions inside `0700` directories.
+  - Deterministic isolated job workspaces live under `/tmp/br-u<uid>` (`0700`, fd-verified via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `fstat` + `fchmod`) guarded by `O_CLOEXEC` `flock` lockfiles.
+  - Lockfile `npm-ci-v2` and `actions/cache` `node_modules` slots strip write bits (`0444`, preserving `+x`) before publishing and only hardlink into isolated workspaces, preventing mutation of shared caches.
+  - Auto-provisioned `nodejs.org` toolchains verify official `SHASUMS256.txt` via Pure-Blood SHA-256 before extraction (`--no-same-owner`, atomic rename). Remote CAS enforces pre-body constant-time Bearer auth, first-writer-wins immutability, SHA-256 blob verification, and secret-in-delta/blob scanning.
+- **Container, Sandbox & Verified TLS (`src/runner.blood`, `c/br_exec.c`, `c/br_http.c`):**
+  - `jobs.<id>.services.*.options` enforces a strict flag allowlist (`--health-*`, `--cpus`, `--memory`, `--shm-size`) and rejects `--privileged`, `-v`, `--mount`, and arbitrary Docker flags fail-closed.
+  - `--sandbox` enables fail-closed Linux namespace isolation (`unshare`). Unknown third-party `uses:` actions fail closed by default unless `--allow-unsupported-actions` is explicitly passed.
+  - All outbound HTTPS calls (`bloodrun server`, `bloodrun agent`, `--remote-cache`, toolchain fetch) enforce full TLS certificate and hostname verification (`libssl` on Linux, `WinHTTP` on Windows) and RFC 9110 method hygiene.
 
 ## Reporting a Vulnerability
 
