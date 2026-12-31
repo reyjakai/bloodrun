@@ -3635,11 +3635,13 @@ jobs:
       - shell: bash
         run: |
           echo "step2" >> order.log
-          test "$(tr '\n' ',' < order.log)" = "main,step2,"
+          test "$(tr '\\n' ',' < order.log)" = "main,step2,"
 `);
   const res = await runBr(['run', '.github/workflows/post.yml', '-C', work, '--no-cache', '--json']);
   assert.equal(res.code, 0, res.stderr + '\n' + res.stdout);
   const out = JSON.parse(res.stdout);
   assert.equal(out.workflows[0].passed, 1);
   assert.ok(!res.stdout.includes('post-secret-val-99'), 'post::add-mask must mask secret');
+  const finalOrder = await readFile(join(work, 'order.log'), 'utf8');
+  assert.equal(finalOrder.trim(), 'main\nstep2\npost:post-secret-val-99');
 });
