@@ -1,6 +1,6 @@
 # Contributing to Bloodrun
 
-Thanks for wanting to make CI ridiculously fast.
+Thanks for wanting to make CI faster and more resilient.
 
 ## Ground Rules
 
@@ -8,25 +8,31 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (`Don't suck.`).
 
 ## Building & Testing Locally (Linux `x86_64`)
 
-Bloodrun's core engine, standalone CI server, OpenSSH Git mirror, and 4-case reconciler are written in Pure [Blood](https://github.com/blood-lang/blood) (`0.0.28`, `78.1%` of the codebase across 15 modules) with slim C23 OS/kernel/accelerator FFI shims (`libc` + `libm` only at runtime).
+Bloodrun's core engine, standalone CI server, OpenSSH Git mirror, and 4-case reconciler are written in Pure [Blood](https://github.com/blood-lang/blood) (`0.0.28`, `78.5%` of the codebase across 15 modules) with slim C23 OS/kernel/accelerator FFI shims (linking only `libc` + `libm`).
 
 ```bash
 # Typecheck Pure-Blood codebase
 blood check
 
-# Run Pure-Blood unit tests (20/20)
+# Run Pure-Blood unit tests (21/21)
 blood test
 
-# Build release binary (--opt=3 --lto=thin -> ~2.94 MiB)
+# Build release binary (--opt=3 --lto=thin -> ~3.06 MiB)
 blood build bloodrun.main --release --opt=3 --lto=thin -o bloodrun
 
-# Run full integration test suite (72/72, Node 22+)
+# Run full integration test suite (78/78, Node 22+)
 BLOODRUN_BIN=./bloodrun node --test tests/run_tests.mjs
+
+# Run self-CI workflow (typecheck + unit tests + release build + full 78/78 E2E suite)
+./bloodrun run .bloodrun/workflows/ci.yml
+
+# Run reproducible side-by-side OSS runner comparison (uses installed tools on PATH)
+node benchmarks/compare_oss.mjs
 ```
 
 ## Pull Request Expectations
 
-1. **Zero new runtime dependencies.** Keep `ldd ./bloodrun` strictly `libc.so.6` + `libm.so.6` on Linux.
-2. **Keep core logic in Pure Blood `0.0.28`.** Only add C FFI shims for direct OS/kernel syscalls (`unshare`, `flock`, `prctl`, `copy_file_range`, TLS) or runtime preload instrumentation.
-3. **Fail closed on security & correctness.** Every server, SSH mirror, reconciler, webhook, migration, caching, peek-ahead, service container, remote CAS, or sharding feature must uphold fail-closed guarantees (forced-command OpenSSH with zero shell access, lock-free network reconciliation that never force-pushes, HMAC-SHA256 webhook verification, fork PR refusal & secret withholding, host credential stripping, zero-token Git auth, Slowloris-proof non-blocking I/O, symlink confinement, `0600` secret-guarded cache files, allowlisted `services.*.options`, SHA-256 blob/toolchain verification, constant-time Bearer auth, isolated-only RO hardlinks).
-4. **Include tests and benchmarks.** Add regression coverage in `tests/run_tests.mjs` (and `blood test` unit tests in `src/`) plus before/after measurements on real workflows when changing performance-critical paths.
+1. **Zero new linked dependencies.** Keep `ldd ./bloodrun` strictly `libc.so.6` + `libm.so.6` on Linux.
+2. **Keep core logic in Pure Blood `0.0.28`.** Only add C FFI shims for direct OS/kernel syscalls (`unshare`, `mount`, `flock`, `prctl`, `copy_file_range`, TLS) or runtime preload instrumentation.
+3. **Zero false greens & fail-closed security.** Never silently ignore unsupported workflow features (`uses:`, `container:`, `environment:`, mismatched `runs-on:`, mismatched tool versions, cross-repo checkout). Uphold strict host-env allowlisting, Linux `--sandbox` namespace/tmpfs isolation, forced-command OpenSSH, lock-free non-force reconciliation, HMAC-SHA256 webhooks, durable `queue/`/`pushback/` persistence, and opt-in `--cache` with deploy/publish guards.
+4. **Include tests and honest benchmarks.** Add regression coverage in `tests/run_tests.mjs` (and `blood test` unit tests in `src/`) plus reproducible before/after numbers (clearly separating cold vs. cached runs).

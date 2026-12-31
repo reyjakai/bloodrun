@@ -5441,7 +5441,7 @@ test('76. Security: strict host-env allowlist + Linux --sandbox masks App key & 
     '--allow-fork-prs', '--state-dir', stateDir, '--cache-dir', cacheDir,
   ]);
   assert.equal(badFork.code, 2, 'server must refuse --allow-fork-prs without --sandbox');
-  assert.match(badFork.stderr, /--allow-fork-prs without --sandbox/i);
+  assert.match(badFork.stderr, /--allow-fork-prs without (Linux )?--sandbox/i);
 
   // 2) Plant an App private key inside <state_dir>/app/private-key.pem AND an external key file
   await mkdir(join(stateDir, 'app'), { recursive: true });
