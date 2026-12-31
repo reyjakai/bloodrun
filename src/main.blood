@@ -12,7 +12,7 @@ namespace bloodrun
 //   • Minimal C OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
 // ============================================================================
 
-const APP_VERSION: str = "0.10.1"
+const APP_VERSION: str = "0.11.0"
 
 priv fn is_nonneg_int_str(s: str) -> bool {
     if s.is_empty() { return false }
@@ -46,7 +46,9 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("bloodrun ${APP_VERSION} — Pure-Blood GitHub Actions Runner & Local CI Engine\n\n")
     write_stdout_str("USAGE:\n")
     write_stdout_str("  bloodrun run [workflow.yml] [options]       Run workflow(s) with parallel DAG scheduler\n")
-    write_stdout_str("  bloodrun server [options]                   Zero-GHA CI server (webhooks/poll/cron/dispatch + UI)\n")
+    write_stdout_str("  bloodrun server [options]                   Zero-GHA CI server (GitHub App + SSH/HTTP Git mirror + reconciler)\n")
+    write_stdout_str("  bloodrun ssh-key <add|list|remove>          Manage SSH public keys for git@<host>:owner/repo.git mirror\n")
+    write_stdout_str("  bloodrun ssh-serve --state-dir <d>          Forced-command streaming SSH Git gateway (used by sshd)\n")
     write_stdout_str("  bloodrun migrate [--dry-run|--copy] [-C d]  Move or copy .github/workflows/*.yml -> .bloodrun/workflows/\n")
     write_stdout_str("  bloodrun list [workflow.yml] [--json]       List workflows, jobs, matrix & DAG deps\n")
     write_stdout_str("  bloodrun validate [workflow.yml]            Validate YAML syntax & job dependency DAG\n")
@@ -87,6 +89,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("                  [--webhook-secret <sec>] [--poll <sec>] [--run-initial] [--cron]\n")
     write_stdout_str("                  [--token <gh_tok>] [--job-token <tok>] [--forward-github-token]\n")
     write_stdout_str("                  [--public-url <url>] [--workflows-dir .bloodrun/workflows]\n")
+    write_stdout_str("                  [--ssh-bind 0.0.0.0:2222] [--ssh-authorized-keys <file>]\n")
     write_stdout_str("                  [--max-git-pack-mb <MB>] [--cache] [--serve-cas] [--allow-fork-prs]\n")
 }
 
@@ -300,6 +303,8 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         public_url: "",
         api_base: "https://api.github.com",
         git_base: "https://github.com",
+        ssh_bind: "",
+        ssh_authorized_keys: "",
         max_git_pack_mb: 0u64,
         workers: 0,
         shard_tests: -1,
@@ -351,6 +356,8 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         else if a == "--public-url" && i + 1u64 < args.len() { i += 1u64; opts.public_url = args[i].clone() }
         else if a == "--api-base" && i + 1u64 < args.len() { i += 1u64; opts.api_base = args[i].clone() }
         else if a == "--git-base" && i + 1u64 < args.len() { i += 1u64; opts.git_base = args[i].clone() }
+        else if a == "--ssh-bind" && i + 1u64 < args.len() { i += 1u64; opts.ssh_bind = args[i].clone() }
+        else if a == "--ssh-authorized-keys" && i + 1u64 < args.len() { i += 1u64; opts.ssh_authorized_keys = args[i].clone() }
         else if a == "--max-git-pack-mb" && i + 1u64 < args.len() {
             i += 1u64
             if !is_nonneg_int_str(args[i]) {
@@ -446,6 +453,18 @@ pub fn main() -> u8
                     return 2u8
                 }
             }
+        }
+        if cmd == "ssh-key" {
+            let sub_args: Vec<str> = []
+            let ki: u64 = 1u64
+            while ki < raw_args.len() { sub_args.push(raw_args[ki].clone()); ki += 1u64 }
+            return cmd_ssh_key(sub_args.view_of())
+        }
+        if cmd == "ssh-serve" {
+            let sub_args: Vec<str> = []
+            let ki: u64 = 1u64
+            while ki < raw_args.len() { sub_args.push(raw_args[ki].clone()); ki += 1u64 }
+            return cmd_ssh_serve(sub_args.view_of())
         }
         if cmd == "migrate" {
             let dry_run: bool = false

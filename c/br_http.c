@@ -81,13 +81,26 @@ static bool parse_url(const char *url, parsed_url *out) {
     const char *slash = strchr(p, '/');
     const char *host_end = slash ? slash : (p + strlen(p));
     const char *colon = NULL;
-    for (const char *c = p; c < host_end; c++) {
-        if (*c == ':') { colon = c; break; }
+    if (*p == '[') {
+        const char *rb = memchr(p + 1, ']', (size_t)(host_end - (p + 1)));
+        if (!rb) return false;
+        size_t hlen = (size_t)(rb - (p + 1));
+        if (hlen == 0 || hlen >= sizeof(out->host)) return false;
+        memcpy(out->host, p + 1, hlen);
+        out->host[hlen] = '\0';
+        if (rb + 1 < host_end) {
+            if (rb[1] != ':') return false;
+            colon = rb + 1;
+        }
+    } else {
+        for (const char *c = p; c < host_end; c++) {
+            if (*c == ':') { colon = c; break; }
+        }
+        size_t hlen = colon ? (size_t)(colon - p) : (size_t)(host_end - p);
+        if (hlen == 0 || hlen >= sizeof(out->host)) return false;
+        memcpy(out->host, p, hlen);
+        out->host[hlen] = '\0';
     }
-    size_t hlen = colon ? (size_t)(colon - p) : (size_t)(host_end - p);
-    if (hlen == 0 || hlen >= sizeof(out->host)) return false;
-    memcpy(out->host, p, hlen);
-    out->host[hlen] = '\0';
     if (colon) {
         char *ep = NULL;
         long prt = strtol(colon + 1, &ep, 10);
@@ -119,6 +132,8 @@ static bool parse_http_response(const br_strbuf *raw, br_http_resp *resp, char *
     const char *bstart = hdr_end + 4;
     size_t blen = raw->len - (size_t)(bstart - raw->data);
     bool chunked = false;
+    bool has_cl = false;
+    size_t expected_cl = 0;
     for (const char *h = raw->data; h < hdr_end; h++) {
         if ((h == raw->data || h[-1] == '\n') && br_strncasecmp(h, "transfer-encoding:", 18) == 0) {
             const char *eol = strstr(h, "\r\n");
@@ -126,6 +141,12 @@ static bool parse_http_response(const br_strbuf *raw, br_http_resp *resp, char *
             for (const char *q = h + 18; q + 7 <= eol; q++) {
                 if (br_strncasecmp(q, "chunked", 7) == 0) { chunked = true; break; }
             }
+        } else if ((h == raw->data || h[-1] == '\n') && br_strncasecmp(h, "content-length:", 15) == 0) {
+            const char *p = h + 15;
+            while (p < hdr_end && (*p == ' ' || *p == '\t')) p++;
+            char *ep = NULL;
+            unsigned long clv = strtoul(p, &ep, 10);
+            if (ep && ep > p) { has_cl = true; expected_cl = (size_t)clv; }
         }
     }
     if (chunked) {
@@ -153,7 +174,12 @@ static bool parse_http_response(const br_strbuf *raw, br_http_resp *resp, char *
             return false;
         }
     } else {
-        if (!br_sb_append(&resp->body, bstart, blen)) return false;
+        if (has_cl && blen < expected_cl) {
+            snprintf(err, err_cap, "truncated HTTP response body (%zu < %zu)", blen, expected_cl);
+            return false;
+        }
+        size_t take = (has_cl && blen > expected_cl) ? expected_cl : blen;
+        if (!br_sb_append(&resp->body, bstart, take)) return false;
     }
     return true;
 }
@@ -213,8 +239,13 @@ static bool http_plain_request(const parsed_url *u, const char *method,
     freeaddrinfo(res);
 
     br_strbuf req; br_sb_init(&req);
-    br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: bloodrun/%s\r\nAccept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n",
-                     method, u->path, u->host, u->port, BR_VERSION);
+    if (strchr(u->host, ':')) {
+        br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: [%s]:%d\r\nUser-Agent: bloodrun/%s\r\nAccept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n",
+                         method, u->path, u->host, u->port, BR_VERSION);
+    } else {
+        br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: bloodrun/%s\r\nAccept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n",
+                         method, u->path, u->host, u->port, BR_VERSION);
+    }
     if (auth_header && *auth_header) br_sb_append_fmt(&req, "Authorization: %s\r\n", auth_header);
     if (body && body_len > 0) {
         br_sb_append_fmt(&req, "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n", body_len);
@@ -231,6 +262,7 @@ static bool http_plain_request(const parsed_url *u, const char *method,
         int n = send(fd, req.data + sent, (int)(req.len - sent), 0);
 #else
         ssize_t n = send(fd, req.data + sent, req.len - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
 #endif
         if (n <= 0) {
             br_sb_free(&req);
@@ -255,6 +287,7 @@ static bool http_plain_request(const parsed_url *u, const char *method,
         int n = recv(fd, buf, sizeof(buf), 0);
 #else
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
 #endif
         if (n < 0) { recv_err = true; break; }
         if (n == 0) break;
@@ -298,15 +331,30 @@ typedef struct {
     int   (*SSL_connect)(void *);
     int   (*SSL_write)(void *, const void *, int);
     int   (*SSL_read)(void *, void *, int);
+    int   (*SSL_get_error)(const void *, int);
     int   (*SSL_shutdown)(void *);
 } br_openssl;
 
 static br_openssl g_ssl;
 static pthread_once_t g_ssl_once = PTHREAD_ONCE_INIT;
 
+static bool is_ip_literal_host(const char *host) {
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, host, &a4) == 1) return true;
+    if (inet_pton(AF_INET6, host, &a6) == 1) return true;
+    return false;
+}
+
 static void init_openssl_linux(void) {
     signal(SIGPIPE, SIG_IGN);
-    static const char *names[] = { "libssl.so.3", "libssl.so.1.1", "libssl.so", NULL };
+    static const char *names[] = {
+        "libssl.so.3", "libssl.so.1.1", "libssl.so",
+        "libssl.3.dylib", "libssl.dylib",
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        NULL
+    };
     void *h = NULL;
     for (int i = 0; names[i]; i++) {
         h = dlopen(names[i], RTLD_LAZY);
@@ -327,6 +375,7 @@ static void init_openssl_linux(void) {
     g_ssl.SSL_connect = dlsym(h, "SSL_connect");
     g_ssl.SSL_write = dlsym(h, "SSL_write");
     g_ssl.SSL_read = dlsym(h, "SSL_read");
+    g_ssl.SSL_get_error = dlsym(h, "SSL_get_error");
     g_ssl.SSL_shutdown = dlsym(h, "SSL_shutdown");
     if (!g_ssl.TLS_client_method || !g_ssl.SSL_CTX_new || !g_ssl.SSL_CTX_free ||
         !g_ssl.SSL_CTX_set_default_verify_paths || !g_ssl.SSL_CTX_set_verify ||
@@ -471,7 +520,7 @@ bool br_http_request(const char *url, const char *method,
     void *ssl = g_ssl.SSL_new(sctx);
     if (!ssl) { g_ssl.SSL_CTX_free(sctx); close(fd); snprintf(err, err_cap, "SSL_new failed"); return false; }
     g_ssl.SSL_set_fd(ssl, fd);
-    if (g_ssl.SSL_ctrl) g_ssl.SSL_ctrl(ssl, 55, 0, (void *)u.host);
+    if (g_ssl.SSL_ctrl && !is_ip_literal_host(u.host)) g_ssl.SSL_ctrl(ssl, 55, 0, (void *)u.host);
     if (g_ssl.SSL_set1_host(ssl, u.host) != 1) {
         g_ssl.SSL_free(ssl); g_ssl.SSL_CTX_free(sctx); close(fd);
         snprintf(err, err_cap, "SSL_set1_host failed for %s", u.host);
@@ -484,8 +533,14 @@ bool br_http_request(const char *url, const char *method,
     }
 
     br_strbuf req; br_sb_init(&req);
-    br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: bloodrun/%s\r\nAccept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n",
-                     method, u.path, u.host, BR_VERSION);
+    bool is_v6 = strchr(u.host, ':') != NULL;
+    if (u.port != 443) {
+        br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: %s%s%s:%d\r\nUser-Agent: bloodrun/%s\r\nAccept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n",
+                         method, u.path, is_v6 ? "[" : "", u.host, is_v6 ? "]" : "", u.port, BR_VERSION);
+    } else {
+        br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: %s%s%s\r\nUser-Agent: bloodrun/%s\r\nAccept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n",
+                         method, u.path, is_v6 ? "[" : "", u.host, is_v6 ? "]" : "", BR_VERSION);
+    }
     if (auth_header && *auth_header) br_sb_append_fmt(&req, "Authorization: %s\r\n", auth_header);
     if (body && body_len > 0) {
         br_sb_append_fmt(&req, "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n", body_len);
@@ -516,7 +571,12 @@ bool br_http_request(const char *url, const char *method,
     bool tls_err = false;
     for (;;) {
         int n = g_ssl.SSL_read(ssl, buf, sizeof(buf));
-        if (n < 0) { tls_err = true; break; }
+        if (n < 0) {
+            int se = g_ssl.SSL_get_error ? g_ssl.SSL_get_error(ssl, n) : -1;
+            if (se == 6) break; /* SSL_ERROR_ZERO_RETURN: clean TLS EOF */
+            tls_err = true;
+            break;
+        }
         if (n == 0) break;
         if (raw.len + (size_t)n > BR_MAX_HTTP_RESP_BYTES) { too_large = true; break; }
         br_sb_append(&raw, buf, (size_t)n);
@@ -526,7 +586,7 @@ bool br_http_request(const char *url, const char *method,
     g_ssl.SSL_CTX_free(sctx);
     close(fd);
 
-    if (tls_err && raw.len == 0) {
+    if (tls_err) {
         br_sb_free(&raw);
         snprintf(err, err_cap, "TLS read failed for %s", u.host);
         return false;
@@ -575,7 +635,12 @@ static br_crypto_api g_crypto = {0};
 static pthread_once_t g_crypto_once = PTHREAD_ONCE_INIT;
 
 static void init_crypto_linux(void) {
-    const char *names[] = { "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", "libcrypto.dylib" };
+    const char *names[] = {
+        "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so",
+        "libcrypto.3.dylib", "libcrypto.dylib",
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib"
+    };
     void *h = NULL;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         h = dlopen(names[i], RTLD_LAZY);

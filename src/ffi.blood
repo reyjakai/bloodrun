@@ -28,6 +28,9 @@ pub shareable extern service BrCore {
     fn cpu_count() -> i32 = "br_ffi_cpu_count"
     fn acquire_ws_slot(repo: [u8], job_id: [u8]) -> u64 = "br_ffi_acquire_ws_slot"
     fn release_ws_slot(lock_fd: i32) -> i32 = "br_ffi_release_ws_slot"
+    fn flock_open(path: [u8], timeout_ms: i32) -> i32 = "br_ffi_flock_open"
+    fn current_username() -> u64 = "br_ffi_current_username"
+    fn run_sshd_pdeath(bin: [u8], cfg: [u8]) -> i32 = "br_ffi_run_sshd_pdeath"
     fn uuid_v4() -> u64 = "br_ffi_uuid_v4"
     fn random_hex(nbytes: i32) -> u64 = "br_ffi_random_hex"
     fn sleep_ms(ms: i32) -> i32 = "br_ffi_sleep_ms"
@@ -374,6 +377,27 @@ pub fn ffi_http_req(url: str, method: str, auth: str, body: str, timeout_ms: i64
         body: c.str_or("body", "") catch { _ => "" },
         err: c.str_or("err", "") catch { _ => "" },
     }
+}
+
+pub fn ffi_flock_acquire(path: str, timeout_ms: i32) -> i32 needs { BrCore } {
+    let pb = std.bytes.of_str(path)
+    BrCore.flock_open(pb.view_of(), timeout_ms)
+}
+
+pub fn ffi_flock_release(fd: i32) needs { BrCore } {
+    if fd >= 0 {
+        let _ = BrCore.release_ws_slot(fd)
+    }
+}
+
+pub fn ffi_current_username() -> str needs { BrCore } {
+    ffi_take_str(BrCore.current_username())
+}
+
+pub fn ffi_run_sshd_pdeath(bin: str, cfg: str) -> i32 needs { BrCore } {
+    let bb = std.bytes.of_str(bin)
+    let cb = std.bytes.of_str(cfg)
+    BrCore.run_sshd_pdeath(bb.view_of(), cb.view_of())
 }
 
 pub fn ffi_acquire_ws_slot(repo: str, job_id: str) -> WsSlot needs { BrCore } {

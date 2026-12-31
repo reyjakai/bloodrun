@@ -63,6 +63,7 @@ pub struct RunOpts {
 pub struct LiveStatusConfig {
     pub enabled: bool
     pub use_check_runs: bool
+    pub defer_live_reports: bool
     pub run_id: str
     pub outbox_dir: str
     pub api_base: str
@@ -75,7 +76,7 @@ pub struct LiveStatusConfig {
 }
 
 pub fn live_status_disabled() -> LiveStatusConfig {
-    LiveStatusConfig { enabled: false, use_check_runs: false, run_id: "", outbox_dir: "", api_base: "", token: "", repo: "", sha: "", wf_name: "", target_url: "", masks: [] }
+    LiveStatusConfig { enabled: false, use_check_runs: false, defer_live_reports: false, run_id: "", outbox_dir: "", api_base: "", token: "", repo: "", sha: "", wf_name: "", target_url: "", masks: [] }
 }
 
 pub struct WorkflowExecReport {
@@ -3006,7 +3007,7 @@ pub fn run_workflow_loaded(
     // Immediately post `in_progress` Check Run (GitHub App) or `pending` Commit Status (PAT) for unconditional jobs!
     // Jobs with a job-level `if:` defer creation until they actually run so non-matching events never flip required checks green.
     let check_run_ids: Vec<u64> = Vec.filled(wf.jobs.len(), 0u64)
-    if status_cfg.enabled {
+    if status_cfg.enabled && !status_cfg.defer_live_reports {
         let psi: u64 = 0u64
         while psi < wf.jobs.len() {
             if selected[psi] && wf.jobs[psi].if_cond.is_empty() {
@@ -3097,18 +3098,21 @@ pub fn run_workflow_loaded(
                                 if status_cfg.use_check_runs {
                                     let cid = check_run_ids[jidx]
                                     let ext_id = if !status_cfg.run_id.is_empty() { "${status_cfg.run_id}:${job_ids[jidx]}" } else { job_ids[jidx].clone() }
-                                    if cid == 0u64 {
-                                        cid = gh_check_run_create(
-                                            status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
-                                            ctx_name, ext_id, status_cfg.target_url, status_cfg.masks.view_of(),
-                                        ) ?? 0u64
+                                    let cr_ok: bool = false
+                                    if !status_cfg.defer_live_reports {
+                                        if cid == 0u64 {
+                                            cid = gh_check_run_create(
+                                                status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                                                ctx_name, ext_id, status_cfg.target_url, status_cfg.masks.view_of(),
+                                            ) ?? 0u64
+                                        }
+                                        cr_ok = if cid > 0u64 {
+                                            gh_check_run_complete(
+                                                status_cfg.api_base, status_cfg.token, status_cfg.repo,
+                                                cid, gh_concl, desc, jres, status_cfg.masks.view_of(),
+                                            )
+                                        } else { false }
                                     }
-                                    let cr_ok = if cid > 0u64 {
-                                        gh_check_run_complete(
-                                            status_cfg.api_base, status_cfg.token, status_cfg.repo,
-                                            cid, gh_concl, desc, jres, status_cfg.masks.view_of(),
-                                        )
-                                    } else { false }
                                     if !cr_ok && !status_cfg.outbox_dir.is_empty() {
                                         let (sum_md, txt_md) = format_check_run_output(jres, status_cfg.masks.view_of())
                                         let anns_j = encode_check_annotations_json(collect_check_annotations(jres.steps.view_of(), status_cfg.masks.view_of()).view_of())
@@ -3124,10 +3128,14 @@ pub fn run_workflow_loaded(
                                         )
                                     }
                                 } else {
-                                    let st_ok = github_post_status(
-                                        status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
-                                        gh_state, ctx_name, desc, status_cfg.target_url, status_cfg.masks.view_of(),
-                                    )
+                                    let st_ok = if status_cfg.defer_live_reports {
+                                        false
+                                    } else {
+                                        github_post_status(
+                                            status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                                            gh_state, ctx_name, desc, status_cfg.target_url, status_cfg.masks.view_of(),
+                                        )
+                                    }
                                     if !st_ok && !status_cfg.outbox_dir.is_empty() {
                                         let _ = outbox_enqueue(
                                             status_cfg.outbox_dir, "status", status_cfg.repo, status_cfg.sha,

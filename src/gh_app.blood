@@ -271,6 +271,19 @@ pub fn gh_app_get_repo_token(
     let base = normalize_remote_url(cfg.api_base)
     let url = "${base}/app/installations/${iid}/access_tokens"
     let resp = ffi_http_req(url, "POST", "Bearer ${jwt}", body, 10000)
+    // If App was reinstalled on this repo while running in --poll mode, evict stale install_id on 404 & rediscover once!
+    if resp.ok && resp.status == 404 && cfg.installation_id == 0u64 {
+        let rkey = std.text.ascii_lower_str(repo)
+        std.sync.Shared.with_mutex(cache) { mut st =>
+            let _ = st.install_ids.remove(rkey)
+        }
+        if gh_app_resolve_installation_id(cfg, cache, repo, jwt) is .Some(new_iid) {
+            if new_iid != iid {
+                url = "${base}/app/installations/${new_iid}/access_tokens"
+                resp = ffi_http_req(url, "POST", "Bearer ${jwt}", body, 10000)
+            }
+        }
+    }
     if !resp.ok || (resp.status != 200 && resp.status != 201) || resp.body.is_empty() {
         write_stderr_str("[bloodrun app] warning: POST /app/installations/${iid}/access_tokens failed for ${repo} (status=${resp.status})")
         return .None
@@ -679,7 +692,7 @@ pub fn render_setup_app_html(git_base: str, base_url: str, csrf_state: str, app_
     sb.push_str("button{background:#e11d48;color:#fff;border:0;border-radius:10px;padding:13px 22px;font-size:15px;font-weight:700;cursor:pointer;}")
     sb.push_str("button:hover{background:#be123c;}</style></head><body>")
     sb.push_str("<h1><span>Bloodrun</span> v${APP_VERSION} — One-Click GitHub App Setup</h1>")
-    sb.push_str("<div class=\"card\"><p>Creates a private GitHub App with least-privilege permissions (<code>checks:write</code>, <code>statuses:write</code>, <code>contents:read</code>, <code>pull_requests:write</code>, <code>issues:write</code>) and saves the <code>0600</code> RSA private key + webhook secret directly into your server state dir.</p>")
+    sb.push_str("<div class=\"card\"><p>Creates a private GitHub App with least-privilege permissions (<code>checks:write</code>, <code>statuses:write</code>, <code>contents:write</code>, <code>pull_requests:write</code>, <code>issues:write</code>) and saves the <code>0600</code> RSA private key + webhook secret directly into your server state dir.</p>")
     sb.push_str("<form method=\"post\" action=\"${html_escape(action_url)}\">")
     sb.push_str("<input type=\"hidden\" name=\"manifest\" value=\"${html_escape(manifest)}\" />")
     sb.push_str("<button type=\"submit\">Create Bloodrun GitHub App</button></form></div></body></html>")
@@ -816,6 +829,26 @@ pub fn pushback_has_pending_sha(pushback_dir: str, repo: str, sha: str) -> bool 
     false
 }
 
+pub fn pushback_has_pending_ref(pushback_dir: str, repo: str, git_ref: str) -> bool needs { std.sys.Fs } {
+    if !dir_exists(pushback_dir) { return false }
+    let entries = std.sys.Fs.list(pushback_dir) catch { _ => return false }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".json") && !nm.ends_with(".tmp") {
+            let fp = std.path.join(pushback_dir, nm)
+            if (try std.sys.Fs.read(fp)) is .Ok(raw) {
+                let c = std.json.Cursor.new(raw.view_of())
+                let r = c.str_or("repo", "") catch { _ => "" }
+                let gr = c.str_or("git_ref", "") catch { _ => "" }
+                if std.text.eq_ignore_ascii_case(r, repo) && gr == git_ref { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn gh_check_run_replay_raw(
     api_base: str,
     token: str,
@@ -909,7 +942,20 @@ pub fn list_mirror_refs(mirror_dir: str) -> KvMap needs { std.sys.Process } {
     out
 }
 
-pub fn git_smart_info_refs(mirror_dir: str, service: str) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+priv fn is_safe_git_protocol_hdr(v: str) -> bool {
+    if v.is_empty() || v.len() > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < v.len() {
+        let c = v.byte(i)
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 61u8 || c == 58u8 || c == 45u8 || c == 95u8 || c == 46u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn git_smart_info_refs(mirror_dir: str, service: str, git_protocol: str) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
     let sub = if service == "git-upload-pack" { "upload-pack" }
         else if service == "git-receive-pack" { "receive-pack" }
         else { return .None }
@@ -918,6 +964,10 @@ pub fn git_smart_info_refs(mirror_dir: str, service: str) -> Option<std.bytes.By
     cmd.args.push("--stateless-rpc")
     cmd.args.push("--advertise-refs")
     cmd.args.push(mirror_dir.clone())
+    if is_safe_git_protocol_hdr(git_protocol) {
+        let ev: Vec<str> = ["GIT_PROTOCOL=${git_protocol}"]
+        cmd.env = .Some(ev)
+    }
     cmd.timeout_ns = 30000000000u64
     let res = try std.sys.run_bytes(cmd, 8388608u64)
     let .Ok(bo) = res else { return .None }
@@ -929,7 +979,7 @@ pub fn git_smart_info_refs(mirror_dir: str, service: str) -> Option<std.bytes.By
     .Some(out)
 }
 
-pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8], max_out: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8], max_out: u64, git_protocol: str) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
     let sub = if service == "git-upload-pack" { "upload-pack" }
         else if service == "git-receive-pack" { "receive-pack" }
         else { return .None }
@@ -937,6 +987,10 @@ pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8], max_out: u64
     cmd.args.push(sub)
     cmd.args.push("--stateless-rpc")
     cmd.args.push(mirror_dir.clone())
+    if is_safe_git_protocol_hdr(git_protocol) {
+        let ev: Vec<str> = ["GIT_PROTOCOL=${git_protocol}"]
+        cmd.env = .Some(ev)
+    }
     cmd.timeout_ns = 180000000000u64
     let sopts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,

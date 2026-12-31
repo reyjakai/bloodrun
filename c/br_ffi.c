@@ -8,11 +8,18 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <pwd.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #endif
 
 /* ============================================================================
@@ -482,6 +489,81 @@ uint64_t br_ffi_acquire_ws_slot(const uint8_t *repo, size_t rlen, const uint8_t 
     br_sb_append_json_str(&out, ws, strlen(ws));
     br_sb_append_fmt(&out, ",\"lock_fd\":%d}", lock_fd);
     return make_ffi_buf(&out);
+}
+
+int32_t br_ffi_flock_open(const uint8_t *path, size_t plen, int32_t timeout_ms) {
+#ifndef _WIN32
+    char *p = dup_slice(path, plen);
+    if (!p) return -1;
+    int fd = open(p, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    free(p);
+    if (fd < 0) return -1;
+    int waited = 0;
+    if (timeout_ms < 0) timeout_ms = 0;
+    while (waited <= timeout_ms) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno == EINTR) continue;
+        if (errno != EWOULDBLOCK && errno != EAGAIN) break;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+        waited += 20;
+    }
+    close(fd);
+    return -1;
+#else
+    (void)path; (void)plen; (void)timeout_ms;
+    return 0;
+#endif
+}
+
+uint64_t br_ffi_current_username(void) {
+#ifndef _WIN32
+    struct passwd *pw = getpwuid(getuid());
+    if (pw && pw->pw_name && pw->pw_name[0]) return make_ffi_str(pw->pw_name);
+    const char *u = getenv("USER");
+    return make_ffi_str(u ? u : "");
+#else
+    return make_ffi_str("");
+#endif
+}
+
+int32_t br_ffi_run_sshd_pdeath(const uint8_t *bin, size_t blen, const uint8_t *cfg, size_t clen) {
+#ifndef _WIN32
+    char *b = dup_slice(bin, blen);
+    char *c = dup_slice(cfg, clen);
+    if (!b || !c) { free(b); free(c); return -1; }
+    pid_t ppid = getpid();
+    pid_t pid = fork();
+    if (pid < 0) { free(b); free(c); return -1; }
+    if (pid == 0) {
+#ifdef __linux__
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != ppid) _exit(0);
+#endif
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd < 64 || maxfd > 4096) maxfd = 1024;
+        for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
+        char *argv[] = { b, "-D", "-e", "-f", c, NULL };
+        execv(b, argv);
+        _exit(127);
+    }
+    free(b); free(c);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    return 128;
+#else
+    (void)bin; (void)blen; (void)cfg; (void)clen;
+    return -1;
+#endif
 }
 
 int32_t br_ffi_release_ws_slot(int32_t lock_fd) {

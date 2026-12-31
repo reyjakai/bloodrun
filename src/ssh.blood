@@ -1,0 +1,827 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 `git@` SSH Git Mirror Server, Key Manager & Forced-Command
+// Streaming Gateway (`bloodrun ssh-serve`, `bloodrun ssh-key`, `--ssh-bind`)
+//   - Real OpenSSH Ed25519 / RSA / ECDSA / FIDO2-SK public-key authentication
+//   - Zero-copy streaming `git-upload-pack` / `git-receive-pack` (unlimited size)
+//   - Strict `SSH_ORIGINAL_COMMAND` allowlist (shell access & injection impossible)
+//   - Live key add/revocation via `AuthorizedKeysFile <managed> [<extra>]`
+//   - Cross-process `flock` mirror locking + ephemeral internal notify token
+// ============================================================================
+
+pub struct SshKeyEntry {
+    pub user: str
+    pub key_type: str
+    pub key_b64: str
+    pub comment: str
+}
+
+pub fn is_safe_ssh_user(u: str) -> bool {
+    if u.is_empty() || u.len() > 64u64 || u.starts_with("-") || u.contains("..") { return false }
+    let i: u64 = 0u64
+    while i < u.len() {
+        let c = u.byte(i)
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8 || c == 46u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Strict allowlist for paths embedded in authorized_keys ForceCommand and sshd_config:
+// blocks #, %, quotes, whitespace, globs (* ? [ ]), and all shell metacharacters!
+priv fn is_safe_ssh_shell_path(p: str) -> bool {
+    if p.is_empty() || p.len() > 1024u64 || p.contains("..") { return false }
+    let i: u64 = 0u64
+    while i < p.len() {
+        let c = p.byte(i)
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == 47u8 || c == 46u8 ||
+                 c == 95u8 || c == 45u8 || c == 43u8 || c == 64u8 || c == 58u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_ssh_host(h: str) -> bool {
+    if h.is_empty() || h.len() > 253u64 { return false }
+    let i: u64 = 0u64
+    while i < h.len() {
+        let c = h.byte(i)
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == 46u8 || c == 45u8 || c == 58u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_ssh_key_type(kt: str) -> bool {
+    kt == "ssh-ed25519" ||
+    kt == "ssh-rsa" ||
+    kt == "ecdsa-sha2-nistp256" ||
+    kt == "ecdsa-sha2-nistp384" ||
+    kt == "ecdsa-sha2-nistp521" ||
+    kt == "sk-ssh-ed25519@openssh.com" ||
+    kt == "sk-ecdsa-sha2-nistp256@openssh.com"
+}
+
+priv fn is_valid_b64_blob(s: str) -> bool {
+    if s.len() < 32u64 || s.len() > 16384u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == 43u8 || c == 47u8 || c == 61u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sanitize_ssh_comment(s: str) -> str {
+    let sb = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < s.len() && sb.len() < 64u64 {
+        let c = s.byte(i)
+        if is_ascii_alpha(c) || is_ascii_digit(c) || c == 64u8 || c == 46u8 || c == 45u8 || c == 95u8 {
+            sb.push_byte(c)
+        }
+        i += 1u64
+    }
+    sb.to_str() ?? ""
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 { i += 1u64 }
+        if i > start { out.push(str_own(s[start..i])) }
+    }
+    out
+}
+
+pub fn validate_ssh_pubkey(raw_line: str) -> Option<(str, str, str)> {
+    let ln = raw_line.trim()
+    if ln.is_empty() || ln.starts_with("#") || ln.contains("\n") || ln.contains("\r") { return .None }
+    let toks = split_ascii_ws(ln)
+    if toks.len() < 2u64 { return .None }
+    // Strictly require token 0 to be a recognized key type (blocks embedded authorized_keys options!)
+    let kt = toks[0u64].clone()
+    let kb = toks[1u64].clone()
+    if !is_valid_ssh_key_type(kt) || !is_valid_b64_blob(kb) { return .None }
+    let cmt = if toks.len() >= 3u64 { sanitize_ssh_comment(toks[2u64]) } else { "" }
+    .Some((kt, kb, cmt))
+}
+
+priv fn user_from_ssh_comment(cmt: str) -> str {
+    let base = if (try cmt.find("@")) is .Ok(at) { str_own(cmt[0u64..at]) } else { cmt.clone() }
+    if !base.is_empty() && is_safe_ssh_user(base) { base } else { "ssh-user" }
+}
+
+pub fn parse_ssh_git_command(orig: str) -> Option<(str, str)> {
+    let s = orig.trim()
+    if s.is_empty() || s.len() > 512u64 { return .None }
+    let ci: u64 = 0u64
+    while ci < s.len() {
+        let c = s.byte(ci)
+        if c < 32u8 || c >= 127u8 || c == 59u8 || c == 124u8 || c == 38u8 || c == 36u8 ||
+           c == 96u8 || c == 40u8 || c == 41u8 || c == 60u8 || c == 62u8 || c == 92u8 ||
+           c == 42u8 || c == 63u8 {
+            return .None
+        }
+        ci += 1u64
+    }
+    let svc: str = ""
+    let rest: str = ""
+    if s.starts_with("git-upload-pack ") {
+        svc = "git-upload-pack"
+        rest = str_own(s[16u64..s.len()].trim())
+    } else if s.starts_with("git-receive-pack ") {
+        svc = "git-receive-pack"
+        rest = str_own(s[17u64..s.len()].trim())
+    } else if s.starts_with("git upload-pack ") {
+        svc = "git-upload-pack"
+        rest = str_own(s[16u64..s.len()].trim())
+    } else if s.starts_with("git receive-pack ") {
+        svc = "git-receive-pack"
+        rest = str_own(s[17u64..s.len()].trim())
+    } else {
+        return .None
+    }
+    if rest.len() >= 2u64 && ((rest.starts_with("'") && rest.ends_with("'")) || (rest.starts_with("\"") && rest.ends_with("\""))) {
+        rest = str_own(rest[1u64..rest.len() - 1u64])
+    }
+    if rest.contains("'") || rest.contains("\"") || rest.contains(" ") || rest.contains("\t") { return .None }
+    if rest.starts_with("/") { rest = str_own(rest[1u64..rest.len()]) }
+    if rest.ends_with(".git") && rest.len() > 4u64 {
+        rest = str_own(rest[0u64..rest.len() - 4u64])
+    }
+    if !is_safe_repo_slug(rest) { return .None }
+    .Some((svc, rest))
+}
+
+priv fn resolve_self_exe_path(host_path: str) -> str needs { std.sys.Fs, std.sys.Env, BrCore } {
+    if !is_windows_target() {
+        let rp = ffi_realpath("/proc/self/exe")
+        if !rp.is_empty() && file_exists(rp) { return rp }
+    }
+    if std.sys.Env.arg(0u64) is .Some(a0) {
+        if a0.contains("/") || a0.contains("\\") {
+            let rp = ffi_realpath(a0)
+            if !rp.is_empty() && file_exists(rp) { return rp }
+            return a0
+        }
+        if find_exe_on_path(a0, host_path) is .Some(sd) {
+            let rp = ffi_realpath(std.path.join(sd, a0))
+            if !rp.is_empty() && file_exists(rp) { return rp }
+        }
+    }
+    "bloodrun"
+}
+
+pub fn ssh_load_keys(state_dir: str) -> Vec<SshKeyEntry> needs { std.sys.Fs } {
+    let out: Vec<SshKeyEntry> = []
+    let kp = std.path.join(std.path.join(state_dir, "ssh"), "keys.json")
+    if !file_exists(kp) { return out }
+    let .Ok(raw) = (try std.sys.Fs.read(kp)) else { return out }
+    let c = std.json.Cursor.new(raw.view_of())
+    let cm = c
+    while true {
+        let re = try cm.next_elem()
+        let .Ok(opt_e) = re else { break }
+        let .Some(el) = opt_e else { break }
+        let u = el.str_or("user", "") catch { _ => "" }
+        let kt = el.str_or("key_type", "") catch { _ => "" }
+        let kb = el.str_or("key_b64", "") catch { _ => "" }
+        let cm_s = el.str_or("comment", "") catch { _ => "" }
+        if is_safe_ssh_user(u) && is_valid_ssh_key_type(kt) && is_valid_b64_blob(kb) {
+            out.push(SshKeyEntry { user: u, key_type: kt, key_b64: kb, comment: sanitize_ssh_comment(cm_s) })
+        }
+    }
+    out
+}
+
+priv fn ssh_save_keys(state_dir: str, keys: [SshKeyEntry]) -> bool needs { std.sys.Fs, BrCore } {
+    let ssh_dir = std.path.join(state_dir, "ssh")
+    let _ = try std.sys.Fs.make_dir_all(ssh_dir)
+    let _ = ffi_chmod(ssh_dir, 0o700u32)
+    let sb = std.bytes.Bytes.with_capacity(512u64)
+    sb.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if i > 0u64 { sb.push_byte(44u8) }
+        let k = keys[i]
+        sb.push_str("{\"user\":${std.json.encode<str>(k.user)},\"key_type\":${std.json.encode<str>(k.key_type)},\"key_b64\":${std.json.encode<str>(k.key_b64)},\"comment\":${std.json.encode<str>(k.comment)}}")
+        i += 1u64
+    }
+    sb.push_str("]\n")
+    let kp = std.path.join(ssh_dir, "keys.json")
+    let tmp = "${kp}.${ffi_random_hex(4)}.tmp"
+    if !ffi_write_file_private(tmp, sb.to_str() ?? "[]\n") { return false }
+    if (try std.sys.Fs.rename(tmp, kp)).is_err() {
+        let _ = ffi_rm_rf(tmp)
+        return false
+    }
+    true
+}
+
+pub fn ssh_write_authorized_keys_file(
+    state_dir: str,
+    self_exe: str,
+    keys: [SshKeyEntry],
+    extra_pub_file: str,
+    dest_name: str,
+) -> Result<str, str> needs { std.sys.Fs, BrCore } {
+    let abs_state = ffi_realpath(state_dir)
+    let eff_state = if !abs_state.is_empty() { abs_state } else { state_dir.clone() }
+    if !is_safe_ssh_shell_path(self_exe) || !is_safe_ssh_shell_path(eff_state) {
+        return .Err("self executable or state_dir path contains unsafe characters for SSH ForceCommand")
+    }
+    let ssh_dir = std.path.join(eff_state, "ssh")
+    let _ = try std.sys.Fs.make_dir_all(ssh_dir)
+    let _ = ffi_chmod(ssh_dir, 0o700u32)
+
+    let sb = std.bytes.Bytes.with_capacity(1024u64)
+    sb.push_str("# Managed by bloodrun v${APP_VERSION} — forced-command Git-only SSH access (no shell)\n")
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if is_safe_ssh_user(k.user) && is_valid_ssh_key_type(k.key_type) && is_valid_b64_blob(k.key_b64) {
+            sb.push_str("restrict,command=\"${self_exe} ssh-serve --state-dir ${eff_state} --user ${k.user}\" ${k.key_type} ${k.key_b64}")
+            if !k.comment.is_empty() { sb.push_str(" ${k.comment}") }
+            sb.push_byte(10u8)
+        }
+        i += 1u64
+    }
+    if !extra_pub_file.is_empty() && file_exists(extra_pub_file) {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(extra_pub_file)
+        if txt_opt is .Some(txt) {
+            let lines = txt.lines()
+            let li: u64 = 0u64
+            while li < lines.len() {
+                if validate_ssh_pubkey(lines[li]) is .Some((kt, kb, cmt)) {
+                    let usr = user_from_ssh_comment(cmt)
+                    sb.push_str("restrict,command=\"${self_exe} ssh-serve --state-dir ${eff_state} --user ${usr}\" ${kt} ${kb}")
+                    if !cmt.is_empty() { sb.push_str(" ${cmt}") }
+                    sb.push_byte(10u8)
+                }
+                li += 1u64
+            }
+        }
+    }
+    let dst = std.path.join(ssh_dir, dest_name)
+    let tmp = "${dst}.${ffi_random_hex(4)}.tmp"
+    if !ffi_write_file_private(tmp, sb.to_str() ?? "") {
+        return .Err("failed to write ${dst}")
+    }
+    if (try std.sys.Fs.rename(tmp, dst)).is_err() {
+        let _ = ffi_rm_rf(tmp)
+        return .Err("failed to rename ${dst}")
+    }
+    .Ok(dst)
+}
+
+pub fn ssh_write_serve_config(
+    state_dir: str,
+    server_url: str,
+    notify_token: str,
+    git_base: str,
+    repos: [str],
+) -> bool needs { std.sys.Fs, BrCore } {
+    let ssh_dir = std.path.join(state_dir, "ssh")
+    let _ = try std.sys.Fs.make_dir_all(ssh_dir)
+    let _ = ffi_chmod(ssh_dir, 0o700u32)
+    let sb = std.bytes.Bytes.with_capacity(512u64)
+    sb.push_str("{\"server_url\":${std.json.encode<str>(server_url)},\"notify_token\":${std.json.encode<str>(notify_token)},\"git_base\":${std.json.encode<str>(git_base)},\"repos\":[")
+    let i: u64 = 0u64
+    while i < repos.len() {
+        if i > 0u64 { sb.push_byte(44u8) }
+        sb.push_str(std.json.encode<str>(repos[i]))
+        i += 1u64
+    }
+    sb.push_str("]}\n")
+    let dst = std.path.join(ssh_dir, "serve.json")
+    let tmp = "${dst}.${ffi_random_hex(4)}.tmp"
+    if !ffi_write_file_private(tmp, sb.to_str() ?? "{}\n") { return false }
+    if (try std.sys.Fs.rename(tmp, dst)).is_err() {
+        let _ = ffi_rm_rf(tmp)
+        return false
+    }
+    true
+}
+
+priv fn find_sshd_binary(host_path: str) -> Option<str> needs { std.sys.Fs } {
+    let cands: Vec<str> = ["/usr/sbin/sshd", "/sbin/sshd", "/usr/local/sbin/sshd", "/usr/bin/sshd"]
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if file_exists(cands[i]) { return .Some(cands[i].clone()) }
+        i += 1u64
+    }
+    if find_exe_on_path("sshd", host_path) is .Some(d) {
+        return .Some(std.path.join(d, "sshd"))
+    }
+    .None
+}
+
+priv fn split_host_port_bind(bind_addr: str) -> Option<(str, u16)> {
+    let host: str = ""
+    let port_s: str = ""
+    if bind_addr.starts_with("[") {
+        let .Ok(bi) = (try bind_addr.find("]:")) else { return .None }
+        host = str_own(bind_addr[1u64..bi])
+        port_s = str_own(bind_addr[bi + 2u64..bind_addr.len()])
+    } else {
+        let .Ok(ci) = (try bind_addr.find(":")) else { return .None }
+        host = str_own(bind_addr[0u64..ci])
+        port_s = str_own(bind_addr[ci + 1u64..bind_addr.len()])
+    }
+    if host.is_empty() || !is_nonneg_int_str(port_s) { return .None }
+    let p_opt: Option<u64> = try std.num.parse_u64(port_s)
+    let .Some(p64) = p_opt else { return .None }
+    if p64 == 0u64 || p64 > 65535u64 { return .None }
+    .Some((host, p64.to_u16()))
+}
+
+pub fn prepare_managed_sshd(
+    state_dir: str,
+    ssh_bind: str,
+    extra_pub_file: str,
+    self_exe: str,
+    host_path: str,
+) -> Result<(str, str, str), str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if is_windows_target() {
+        return .Err("--ssh-bind managed OpenSSH daemon is supported on Linux/macOS")
+    }
+    let .Some((host, port)) = split_host_port_bind(ssh_bind) else {
+        return .Err("invalid --ssh-bind '${ssh_bind}' (expected host:port, e.g. 0.0.0.0:2222)")
+    }
+    if !is_safe_ssh_host(host) {
+        return .Err("invalid --ssh-bind host '${host}'")
+    }
+    let .Some(sshd_bin) = find_sshd_binary(host_path) else {
+        return .Err("OpenSSH daemon 'sshd' not found (install openssh-server or use system sshd with 'bloodrun ssh-serve')")
+    }
+    let abs_state = ffi_realpath(state_dir)
+    let eff_state = if !abs_state.is_empty() { abs_state } else { state_dir.clone() }
+    if !is_safe_ssh_shell_path(self_exe) || !is_safe_ssh_shell_path(eff_state) {
+        return .Err("self executable or state_dir path contains unsafe characters for sshd_config")
+    }
+    let ssh_dir = std.path.join(eff_state, "ssh")
+    let _ = try std.sys.Fs.make_dir_all(ssh_dir)
+    let _ = ffi_chmod(ssh_dir, 0o700u32)
+
+    let host_key = std.path.join(ssh_dir, "ssh_host_ed25519_key")
+    if !file_exists(host_key) {
+        let kc = std.sys.command("ssh-keygen")
+        kc.args.push("-q"); kc.args.push("-t"); kc.args.push("ed25519")
+        kc.args.push("-N"); kc.args.push("")
+        kc.args.push("-f"); kc.args.push(host_key.clone())
+        kc.timeout_ns = 30000000000u64
+        let kr = try std.sys.Process.run_status(kc)
+        let ok_k = if kr is .Ok(o) { o.status == (std.sys.Exit.Code { code: 0u8 }) } else { false }
+        if !ok_k || !file_exists(host_key) {
+            return .Err("failed to generate Ed25519 SSH host key via ssh-keygen")
+        }
+        let _ = ffi_chmod(host_key, 0o600u32)
+    }
+
+    // Acquire keys.lock around reading keys.json & writing authorized_keys so concurrent ssh-key add/remove never races!
+    let klfd = ffi_flock_acquire(std.path.join(ssh_dir, "keys.lock"), 10000)
+    if klfd < 0 { return .Err("timed out acquiring ssh/keys.lock") }
+    let keys = ssh_load_keys(eff_state)
+    let ak_main_r = ssh_write_authorized_keys_file(eff_state, self_exe, keys.view_of(), "", "authorized_keys")
+    ffi_flock_release(klfd)
+    let .Ok(ak_main) = ak_main_r else {
+        return .Err(if ak_main_r is .Err(e) { e } else { "failed to write authorized_keys" })
+    }
+    let ak_spec = ak_main.clone()
+    if !extra_pub_file.is_empty() && file_exists(extra_pub_file) {
+        let empty_ks: Vec<SshKeyEntry> = []
+        let ak_ex_r = ssh_write_authorized_keys_file(eff_state, self_exe, empty_ks.view_of(), extra_pub_file, "authorized_keys.extra")
+        if ak_ex_r is .Ok(ak_ex) {
+            ak_spec = "${ak_main} ${ak_ex}"
+        }
+    }
+
+    let cur_user = ffi_current_username()
+    if cur_user == "root" {
+        return .Err("refusing --ssh-bind as root (0700 state_dir would be unreadable by unprivileged git user); run 'bloodrun server' as a dedicated non-root 'git' user or use system port-22 sshd with 'bloodrun ssh-serve'")
+    }
+    let allow_user = if !cur_user.is_empty() && is_safe_ssh_user(cur_user) { cur_user } else { "git" }
+    let pid_path = std.path.join(ssh_dir, "sshd.pid")
+    let cfg_path = std.path.join(ssh_dir, "sshd_config")
+    let cfg = std.bytes.Bytes.with_capacity(1024u64)
+    cfg.push_str("# Managed by bloodrun v${APP_VERSION} — Git-only hardened sshd\n")
+    cfg.push_str("Port ${port}\n")
+    cfg.push_str("ListenAddress ${host}\n")
+    cfg.push_str("HostKey ${host_key}\n")
+    cfg.push_str("PidFile ${pid_path}\n")
+    cfg.push_str("AllowUsers ${allow_user}\n")
+    cfg.push_str("AuthorizedKeysFile ${ak_spec}\n")
+    cfg.push_str("AuthorizedKeysCommand none\n")
+    cfg.push_str("AcceptEnv GIT_PROTOCOL\n")
+    cfg.push_str("StrictModes no\n")
+    cfg.push_str("AuthenticationMethods publickey\n")
+    cfg.push_str("PubkeyAuthentication yes\n")
+    cfg.push_str("PasswordAuthentication no\n")
+    cfg.push_str("ChallengeResponseAuthentication no\n")
+    cfg.push_str("HostbasedAuthentication no\n")
+    cfg.push_str("GSSAPIAuthentication no\n")
+    cfg.push_str("UsePAM no\n")
+    cfg.push_str("PermitRootLogin no\n")
+    cfg.push_str("DisableForwarding yes\n")
+    cfg.push_str("AllowTcpForwarding no\n")
+    cfg.push_str("AllowAgentForwarding no\n")
+    cfg.push_str("X11Forwarding no\n")
+    cfg.push_str("PermitTunnel no\n")
+    cfg.push_str("PermitTTY no\n")
+    cfg.push_str("PermitUserEnvironment no\n")
+    cfg.push_str("LogLevel ERROR\n")
+    cfg.push_str("Subsystem sftp /bin/false\n")
+    let cfg_tmp = "${cfg_path}.${ffi_random_hex(4)}.tmp"
+    if !ffi_write_file_private(cfg_tmp, cfg.to_str() ?? "") {
+        return .Err("failed to write sshd_config")
+    }
+    if (try std.sys.Fs.rename(cfg_tmp, cfg_path)).is_err() {
+        let _ = ffi_rm_rf(cfg_tmp)
+        return .Err("failed to rename sshd_config")
+    }
+
+    // Fail-closed config syntax verification before starting!
+    let tc = std.sys.command(sshd_bin.clone())
+    tc.args.push("-t"); tc.args.push("-f"); tc.args.push(cfg_path.clone())
+    tc.timeout_ns = 15000000000u64
+    let tr = try std.sys.Process.run_status(tc)
+    if tr is .Ok(o) {
+        if o.status != (std.sys.Exit.Code { code: 0u8 }) {
+            return .Err("sshd -t config check failed: ${o.stderr.trim()}")
+        }
+    } else {
+        return .Err("failed to invoke sshd -t")
+    }
+    .Ok((sshd_bin, cfg_path, allow_user))
+}
+
+// ============================================================================
+// CLI: `bloodrun ssh-key <add|list|remove>`
+// ============================================================================
+
+pub fn cmd_ssh_key(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, BrCore } {
+    if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
+        write_stdout_str("bloodrun ssh-key — Manage SSH public keys for `git@` Git mirror access\n\n")
+        write_stdout_str("USAGE:\n")
+        write_stdout_str("  bloodrun ssh-key add <pubkey_file|pubkey_str> --user <name> [--state-dir <dir>]\n")
+        write_stdout_str("  bloodrun ssh-key list [--state-dir <dir>]\n")
+        write_stdout_str("  bloodrun ssh-key remove <user> [--state-dir <dir>]\n")
+        return 0u8
+    }
+    let sub = args[0u64]
+    let state_dir: str = ""
+    let user: str = "dev"
+    let saw_user: bool = false
+    let target: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--state-dir" && i + 1u64 < args.len() { i += 1u64; state_dir = args[i].clone() }
+        else if a == "--user" && i + 1u64 < args.len() { i += 1u64; user = args[i].clone(); saw_user = true }
+        else if target.is_empty() { target = a.clone() }
+        else {
+            write_stderr_str("bloodrun ssh-key: unknown argument '${a}'")
+            return 2u8
+        }
+        i += 1u64
+    }
+    if state_dir.is_empty() { state_dir = std.path.join(default_cache_dir(), "server") }
+    let _ = try std.sys.Fs.make_dir_all(state_dir)
+    let _ = ffi_chmod(state_dir, 0o700u32)
+    let ssh_dir = std.path.join(state_dir, "ssh")
+    let _ = try std.sys.Fs.make_dir_all(ssh_dir)
+    let _ = ffi_chmod(ssh_dir, 0o700u32)
+    let host_path = std.sys.Env.var("PATH") ?? ""
+    let self_exe = resolve_self_exe_path(host_path)
+
+    if sub == "list" {
+        let keys = ssh_load_keys(state_dir)
+        if keys.is_empty() {
+            write_stdout_str("No SSH keys registered in ${state_dir}/ssh/keys.json\n")
+            return 0u8
+        }
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let k = keys[ki]
+            let tail = if k.key_b64.len() > 16u64 { str_own(k.key_b64[0u64..16u64]) } else { k.key_b64.clone() }
+            write_stdout_str("${ki + 1u64}. user=${k.user}  ${k.key_type}  ${tail}...  ${k.comment}\n")
+            ki += 1u64
+        }
+        return 0u8
+    }
+
+    let klfd = ffi_flock_acquire(std.path.join(ssh_dir, "keys.lock"), 10000)
+    if klfd < 0 {
+        write_stderr_str("bloodrun ssh-key: timed out acquiring keys.lock")
+        return 1u8
+    }
+
+    if sub == "add" {
+        if target.is_empty() {
+            ffi_flock_release(klfd)
+            write_stderr_str("bloodrun ssh-key add: provide a .pub file path or raw public key string")
+            return 2u8
+        }
+        let raw_key: str = if file_exists(target) {
+            let t_opt: Option<str> = try std.sys.Fs.read_text(target)
+            t_opt ?? ""
+        } else {
+            target.clone()
+        }
+        let .Some((kt, kb, cmt)) = validate_ssh_pubkey(raw_key) else {
+            ffi_flock_release(klfd)
+            write_stderr_str("bloodrun ssh-key add: invalid OpenSSH public key (expected ssh-ed25519 / ssh-rsa / ecdsa / sk-*)")
+            return 2u8
+        }
+        let eff_user = if saw_user {
+            user.clone()
+        } else {
+            let derived = user_from_ssh_comment(cmt)
+            if derived != "ssh-user" { derived } else { "dev" }
+        }
+        if !is_safe_ssh_user(eff_user) {
+            ffi_flock_release(klfd)
+            write_stderr_str("bloodrun ssh-key add: invalid --user '${eff_user}'")
+            return 2u8
+        }
+        let keys = ssh_load_keys(state_dir)
+        let updated: bool = false
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            if keys[ki].key_b64 == kb {
+                keys[ki].user = eff_user.clone()
+                keys[ki].comment = cmt.clone()
+                updated = true
+                break
+            }
+            ki += 1u64
+        }
+        if !updated {
+            keys.push(SshKeyEntry { user: eff_user.clone(), key_type: kt.clone(), key_b64: kb.clone(), comment: cmt })
+        }
+        if !ssh_save_keys(state_dir, keys.view_of()) {
+            ffi_flock_release(klfd)
+            write_stderr_str("bloodrun ssh-key add: failed to persist keys.json")
+            return 1u8
+        }
+        let ak_res = ssh_write_authorized_keys_file(state_dir, self_exe, keys.view_of(), "", "authorized_keys")
+        ffi_flock_release(klfd)
+        match ak_res {
+            .Ok(akp) => {
+                write_stdout_str("Added ${kt} key for user '${eff_user}' -> ${akp}\n")
+                write_stdout_str("Use with --ssh-bind 0.0.0.0:2222, or point system sshd AuthorizedKeysFile at ${akp}\n")
+                return 0u8
+            }
+            .Err(e) => {
+                write_stderr_str("bloodrun ssh-key add: ${e}")
+                return 1u8
+            }
+        }
+    }
+
+    if sub == "remove" {
+        let rm_user = if !target.is_empty() { target.clone() } else if saw_user { user.clone() } else { "" }
+        if rm_user.is_empty() {
+            ffi_flock_release(klfd)
+            write_stderr_str("bloodrun ssh-key remove: provide <user> or --user <name> to remove")
+            return 2u8
+        }
+        let keys = ssh_load_keys(state_dir)
+        let kept: Vec<SshKeyEntry> = []
+        let removed: u64 = 0u64
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            if keys[ki].user == rm_user { removed += 1u64 }
+            else {
+                kept.push(SshKeyEntry {
+                    user: keys[ki].user.clone(),
+                    key_type: keys[ki].key_type.clone(),
+                    key_b64: keys[ki].key_b64.clone(),
+                    comment: keys[ki].comment.clone(),
+                })
+            }
+            ki += 1u64
+        }
+        if !ssh_save_keys(state_dir, kept.view_of()) {
+            ffi_flock_release(klfd)
+            write_stderr_str("bloodrun ssh-key remove: failed to save keys.json")
+            return 1u8
+        }
+        let ak_rm = ssh_write_authorized_keys_file(state_dir, self_exe, kept.view_of(), "", "authorized_keys")
+        ffi_flock_release(klfd)
+        match ak_rm {
+            .Ok(_) => {
+                write_stdout_str("Removed ${removed} key(s) for '${rm_user}' (takes effect immediately)\n")
+                return 0u8
+            }
+            .Err(e) => {
+                write_stderr_str("bloodrun ssh-key remove: failed to update authorized_keys: ${e}")
+                return 1u8
+            }
+        }
+    }
+
+    ffi_flock_release(klfd)
+    write_stderr_str("bloodrun ssh-key: unknown subcommand '${sub}' (expected add|list|remove)")
+    2u8
+}
+
+// ============================================================================
+// CLI: `bloodrun ssh-serve` — Forced-Command Zero-Copy Streaming SSH Git Gateway
+// ============================================================================
+
+pub fn cmd_ssh_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
+    let state_dir: str = ""
+    let user: str = "git-ssh"
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--state-dir" && i + 1u64 < args.len() { i += 1u64; state_dir = args[i].clone() }
+        else if a == "--user" && i + 1u64 < args.len() { i += 1u64; user = args[i].clone() }
+        i += 1u64
+    }
+    if state_dir.is_empty() { state_dir = std.path.join(default_cache_dir(), "server") }
+    if !is_safe_ssh_user(user) { user = "git-ssh" }
+
+    let orig_cmd = std.sys.Env.var("SSH_ORIGINAL_COMMAND") ?? ""
+    if orig_cmd.trim().is_empty() {
+        write_stderr_str("Hi ${user}! You've successfully authenticated, but Bloodrun does not provide shell access.\nUse: git remote add bloodrun git@<host>:<owner>/<repo>.git")
+        return 1u8
+    }
+    let .Some((svc, repo)) = parse_ssh_git_command(orig_cmd) else {
+        write_stderr_str("bloodrun ssh-serve: command rejected (only git-upload-pack / git-receive-pack on owner/repo.git are allowed)")
+        return 1u8
+    }
+
+    let cfg_path = std.path.join(std.path.join(state_dir, "ssh"), "serve.json")
+    let .Ok(cfg_raw) = (try std.sys.Fs.read(cfg_path)) else {
+        write_stderr_str("bloodrun ssh-serve: server runtime config not found (is 'bloodrun server' running with --state-dir ${state_dir}?)")
+        return 1u8
+    }
+    let c = std.json.Cursor.new(cfg_raw.view_of())
+    let server_url = c.str_or("server_url", "") catch { _ => "" }
+    let notify_token = c.str_or("notify_token", "") catch { _ => "" }
+    let git_base = c.str_or("git_base", "https://github.com") catch { _ => "https://github.com" }
+    let allowed: Vec<str> = []
+    if (try c.get_field("repos")) is .Ok(opt_r) {
+        if opt_r is .Some(rc) {
+            let rm = rc
+            while true {
+                let re = try rm.next_elem()
+                let .Ok(opt_e) = re else { break }
+                let .Some(el) = opt_e else { break }
+                if (try el.as_str()) is .Ok(rs) {
+                    if is_safe_repo_slug(rs) { allowed.push(rs) }
+                }
+            }
+        }
+    }
+    if !repo_is_allowed(allowed.view_of(), repo) {
+        write_stderr_str("bloodrun ssh-serve: repository '${repo}' is not allowlisted")
+        return 1u8
+    }
+
+    let slug = safe_repo_dir_slug(repo)
+    let mirrors_dir = std.path.join(state_dir, "mirrors")
+    let _ = try std.sys.Fs.make_dir_all(mirrors_dir)
+    let _ = ffi_chmod(mirrors_dir, 0o700u32)
+    let lock_path = std.path.join(mirrors_dir, "${slug}.git.lock")
+    let is_receive = svc == "git-receive-pack"
+
+    // Only hold LOCK_EX across writes (`git-receive-pack`); read-only `git-upload-pack` (`clone`/`fetch`)
+    // takes LOCK_EX only briefly for initial bare mirror creation so slow clones NEVER block pushes or peers!
+    let lfd: i32 = -1
+    let mirror_dir: str = std.path.join(mirrors_dir, "${slug}.git")
+    if is_receive || !dir_exists(std.path.join(mirror_dir, "objects")) {
+        lfd = ffi_flock_acquire(lock_path, 30000)
+        if lfd < 0 {
+            write_stderr_str("bloodrun ssh-serve: repository mirror busy (lock timeout)")
+            return 1u8
+        }
+        let mdir_opt = ensure_local_bare_mirror(state_dir, repo)
+        let .Some(md) = mdir_opt else {
+            ffi_flock_release(lfd)
+            write_stderr_str("bloodrun ssh-serve: failed to initialize bare mirror")
+            return 1u8
+        }
+        mirror_dir = md
+        if !is_receive {
+            ffi_flock_release(lfd)
+            lfd = -1
+        }
+    }
+
+    let before_refs = if is_receive { list_mirror_refs(mirror_dir) } else { kv_new() }
+
+    // True zero-copy streaming: inherit stdin/stdout/stderr directly from sshd!
+    let gcmd = std.sys.command("git")
+    gcmd.args.push(if is_receive { "receive-pack" } else { "upload-pack" })
+    gcmd.args.push(mirror_dir.clone())
+    gcmd.stdout = std.sys.Stream.Inherit
+    gcmd.stderr = std.sys.Stream.Inherit
+    gcmd.timeout_ns = 0u64
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let ch_r = try std.sys.spawn_io(gcmd, sopts)
+    let .Ok(child) = ch_r else {
+        if lfd >= 0 { ffi_flock_release(lfd) }
+        write_stderr_str("bloodrun ssh-serve: failed to spawn git ${svc}")
+        return 1u8
+    }
+    let ex_r = try child.close_exit()
+    let exit_ok = if ex_r is .Ok(ex) { ex == (std.sys.Exit.Code { code: 0u8 }) } else { false }
+    if !exit_ok {
+        if lfd >= 0 { ffi_flock_release(lfd) }
+        return 1u8
+    }
+
+    if is_receive {
+        let after_refs = list_mirror_refs(mirror_dir)
+        ensure_bare_mirror_head(mirror_dir, after_refs)
+        // Enqueue pushback entries WHILE STILL HOLDING mirror flock so multi-push order is strictly preserved!
+        let clone_url = "${normalize_remote_url(git_base)}/${repo}.git"
+        let pb_dir = std.path.join(state_dir, "pushback")
+        let changed_refs: Vec<(str, str, str)> = []
+        let ai: u64 = 0u64
+        while ai < after_refs.items.len() {
+            let rname = after_refs.items[ai].key.clone()
+            let new_sha = after_refs.items[ai].val.clone()
+            let old_sha = kv_get(before_refs, rname) ?? ""
+            if new_sha != old_sha && is_safe_git_ref(rname) && is_valid_git_sha40(new_sha) {
+                let _ = pushback_enqueue(pb_dir, repo, rname, new_sha, clone_url)
+                // Peel annotated tags to commit SHA for CI / GITHUB_SHA / Checks API!
+                let ci_sha = if rname.starts_with("refs/tags/") { peel_mirror_commit_sha(mirror_dir, new_sha) } else { new_sha.clone() }
+                changed_refs.push((rname, old_sha, ci_sha))
+            }
+            ai += 1u64
+        }
+        if lfd >= 0 { ffi_flock_release(lfd) }
+
+        let ci: u64 = 0u64
+        while ci < changed_refs.len() {
+            let (rname, old_sha, ci_sha) = changed_refs[ci]
+            if !server_url.is_empty() {
+                let nurl = "${normalize_remote_url(server_url)}/api/mirror-notify"
+                let auth = make_bearer_auth(notify_token)
+                let payload = "{\"repo\":${std.json.encode<str>(repo)},\"ref\":${std.json.encode<str>(rname)},\"before\":${std.json.encode<str>(old_sha)},\"after\":${std.json.encode<str>(ci_sha)},\"actor\":${std.json.encode<str>(user)}}"
+                let nresp = ffi_http_req(nurl, "POST", auth, payload, 5000)
+                let short_s = str_own(ci_sha[0u64..8u64])
+                if nresp.ok && (nresp.status == 200 || nresp.status == 202) {
+                    write_stderr_str("bloodrun: queued offline CI + upstream push-back for ${repo}@${short_s} (${rname})")
+                } else {
+                    write_stderr_str("bloodrun: warning: mirror-notify failed (status=${nresp.status}) for ${repo}@${short_s}; commit saved in pushback queue")
+                }
+            }
+            ci += 1u64
+        }
+        return 0u8
+    }
+
+    if lfd >= 0 { ffi_flock_release(lfd) }
+    0u8
+}
+
+// ============================================================================
+// Pure-Blood Unit Tests (SSH Command & Public Key Security Validators)
+// ============================================================================
+
+test "parse_ssh_git_command & validate_ssh_pubkey reject injection attacks" {
+    assert parse_ssh_git_command("git-receive-pack 'acme/demo.git'") is .Some(("git-receive-pack", "acme/demo"))
+    assert parse_ssh_git_command("git-upload-pack '/acme/demo.git'") is .Some(("git-upload-pack", "acme/demo"))
+    assert parse_ssh_git_command("git receive-pack 'acme/demo'") is .Some(("git-receive-pack", "acme/demo"))
+    assert parse_ssh_git_command("git-receive-pack 'acme/demo.git; id'").is_none()
+    assert parse_ssh_git_command("git-receive-pack 'acme/demo.git' && whoami").is_none()
+    assert parse_ssh_git_command("git-receive-pack '../etc/passwd'").is_none()
+    assert parse_ssh_git_command("sh -c 'id'").is_none()
+
+    let good_ed = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl chase@mac"
+    assert validate_ssh_pubkey(good_ed).is_some()
+    let good_tab = "ssh-ed25519\tAAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\tchase@mac"
+    assert validate_ssh_pubkey(good_tab).is_some()
+    assert user_from_ssh_comment("chase@mac") == "chase"
+    let bad_opt = "command=\"/bin/sh\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+    assert validate_ssh_pubkey(bad_opt).is_none()
+    assert validate_ssh_pubkey("ssh-ed25519 short").is_none()
+    assert !is_safe_ssh_shell_path("/tmp/bad#dir")
+    assert !is_safe_ssh_shell_path("/tmp/bad%udir")
+    assert !is_safe_ssh_shell_path("/tmp/bad*dir")
+    assert is_safe_ssh_shell_path("/var/lib/bloodrun/server")
+}

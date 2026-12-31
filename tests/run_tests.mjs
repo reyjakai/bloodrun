@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile, mkdir, readFile, readdir, stat, symlink } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir, readFile, readdir, rename, stat, symlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { createConnection, createServer as createTcpServer } from 'node:net';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
@@ -36,10 +37,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.10.1');
+  assert.equal(v.stdout.trim(), '0.11.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.10\.1/);
+  assert.match(h.stdout, /bloodrun 0\.11\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -4645,4 +4646,523 @@ test('69. Smart HTTP --max-git-pack-mb enforces custom cap (413) & default 256 M
   });
   const clonedSha = (await execFileAsync('git', ['-C', cloneDir, 'rev-parse', 'HEAD'])).stdout.trim();
   assert.equal(clonedSha, sha);
+});
+
+async function pickFreePort() {
+  const s = createTcpServer();
+  await new Promise((res) => s.listen(0, '127.0.0.1', res));
+  const { port } = s.address();
+  await new Promise((res) => s.close(res));
+  return port;
+}
+
+async function waitTcpPort(port, timeoutMs = 8000) {
+  const dl = Date.now() + timeoutMs;
+  while (Date.now() < dl) {
+    const ok = await new Promise((res) => {
+      const sock = createConnection({ host: '127.0.0.1', port }, () => { sock.destroy(); res(true); });
+      sock.on('error', () => { sock.destroy(); res(false); });
+    });
+    if (ok) return;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`TCP port ${port} did not become ready`);
+}
+
+test('70. Native git@ SSH Git mirror (ssh-key + --ssh-bind + ssh-serve): Ed25519 push/clone, shell refusal & offline CI + push-back', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'gitbase');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const devRepo = join(work, 'dev');
+  const cloneDir = join(work, 'cloned');
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  await mkdir(devRepo, { recursive: true });
+
+  // Generate real Ed25519 SSH keypair & RSA-2048 GitHub App keypair
+  const devKey = join(work, 'dev_ed25519');
+  await execFileAsync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', devKey]);
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const appKeyPath = join(work, 'app70.pem');
+  await writeFile(appKeyPath, privateKey, { mode: 0o600 });
+
+  // Register SSH key via `bloodrun ssh-key add` and verify 0600 authorized_keys + list
+  const addRes = await runBr(['ssh-key', 'add', `${devKey}.pub`, '--user', 'chase', '--state-dir', stateDir]);
+  assert.equal(addRes.code, 0, addRes.stderr + addRes.stdout);
+  const listRes = await runBr(['ssh-key', 'list', '--state-dir', stateDir]);
+  assert.equal(listRes.code, 0);
+  assert.match(listRes.stdout, /user=chase\s+ssh-ed25519/);
+  const akPath = join(stateDir, 'ssh', 'authorized_keys');
+  const keysJsonPath = join(stateDir, 'ssh', 'keys.json');
+  assert.equal((await stat(akPath)).mode & 0o777, 0o600);
+  assert.equal((await stat(keysJsonPath)).mode & 0o777, 0o600);
+  assert.match(await readFile(akPath, 'utf8'), /^restrict,command="/m);
+
+  // Prepare local repo (upstream does not exist yet = GitHub outage!)
+  await execFileAsync('git', ['init', '-b', 'main', devRepo]);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.email', 'chase@bloodrun.local']);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.name', 'Chase']);
+  await mkdir(join(devRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(devRepo, '.bloodrun', 'workflows', 'ci.yml'), `name: SshMirrorCI
+on: push
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "SSH_MIRROR_CI_GREEN actor=\${{ github.actor }}"
+`);
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'push via git@ SSH during outage']);
+  const sha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+
+  let githubDown = true;
+  const replayedChecks = [];
+  const mockGh = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (githubDown) { res.writeHead(503); res.end('{"message":"outage"}'); return; }
+      if (req.method === 'POST' && req.url.endsWith('/access_tokens')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: 'ghs_ssh_70' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/check-runs')) {
+        replayedChecks.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 700 }));
+        return;
+      }
+      res.writeHead(200); res.end('{}');
+    });
+  });
+  t.after(() => mockGh.srv.close());
+
+  const sshPort = await pickFreePort();
+  const { srv: srvProc, port: srvPort } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--ssh-bind', `127.0.0.1:${sshPort}`,
+    '--repo', 'acme/sshrepo',
+    '--git-base', gitBase,
+    '--api-base', mockGh.url,
+    '--app-id', '9070',
+    '--app-private-key', appKeyPath,
+    '--app-installation-id', '70',
+    '--ui-token', 'ssh-tok-70',
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+    '--no-cache',
+  ]);
+  await waitTcpPort(sshPort);
+
+  // Verify 0600 permissions on serve.json & ssh_host_ed25519_key
+  assert.equal((await stat(join(stateDir, 'ssh', 'serve.json'))).mode & 0o777, 0o600);
+  assert.equal((await stat(join(stateDir, 'ssh', 'ssh_host_ed25519_key'))).mode & 0o777, 0o600);
+
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+  const authHdr = { Authorization: 'Bearer ssh-tok-70' };
+  const curUser = userInfo().username;
+  const sshBaseArgs = [
+    '-i', devKey, '-p', String(sshPort),
+    '-o', 'StrictHostKeyChecking=no',
+    '-o', 'UserKnownHostsFile=/dev/null',
+    '-o', 'IdentitiesOnly=yes',
+    '-o', 'BatchMode=yes',
+    '-o', 'LogLevel=ERROR',
+  ];
+
+  // 1) Interactive shell access MUST be refused cleanly
+  let shellErr = '';
+  try {
+    await execFileAsync('ssh', [...sshBaseArgs, `${curUser}@127.0.0.1`]);
+    assert.fail('plain ssh shell must be refused');
+  } catch (e) { shellErr = String(e.stderr || '') + String(e.stdout || ''); }
+  assert.match(shellErr, /does not provide shell access/);
+
+  // 2) Command injection & non-allowlisted repo MUST be refused cleanly
+  let injErr = '';
+  try {
+    await execFileAsync('ssh', [...sshBaseArgs, `${curUser}@127.0.0.1`, "git-receive-pack 'acme/sshrepo.git; id'"]);
+    assert.fail('command injection must be refused');
+  } catch (e) { injErr = String(e.stderr || '') + String(e.stdout || ''); }
+  assert.match(injErr, /command rejected/);
+
+  let denyErr = '';
+  try {
+    await execFileAsync('ssh', [...sshBaseArgs, `${curUser}@127.0.0.1`, "git-receive-pack 'evil/other.git'"]);
+    assert.fail('non-allowlisted repo must be refused');
+  } catch (e) { denyErr = String(e.stderr || '') + String(e.stdout || ''); }
+  assert.match(denyErr, /not allowlisted/);
+
+  // 3) Real `git push` over SSH while GitHub is completely down!
+  const gitSshCmd = `ssh -i '${devKey.replace(/'/g, "'\\''")}' -p ${sshPort} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR`;
+  const sshRemote = `ssh://${curUser}@127.0.0.1:${sshPort}/acme/sshrepo.git`;
+  await execFileAsync('git', ['-C', devRepo, 'push', sshRemote, 'main:refs/heads/main'], {
+    env: { ...process.env, GIT_SSH_COMMAND: gitSshCmd },
+  });
+
+  // 4) Offline CI runs immediately with actor=chase!
+  const d1 = await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success', authHdr);
+  const det = await (await fetch(`${srvUrl}/api/runs/${d1.runs[0].run_id}`, { headers: authHdr })).text();
+  assert.match(det, /SSH_MIRROR_CI_GREEN actor=chase/);
+
+  // 5) Real `git clone` over SSH straight from Bloodrun's bare mirror!
+  await execFileAsync('git', ['clone', sshRemote, cloneDir], {
+    env: { ...process.env, GIT_SSH_COMMAND: gitSshCmd },
+  });
+  assert.equal((await execFileAsync('git', ['-C', cloneDir, 'rev-parse', 'HEAD'])).stdout.trim(), sha);
+
+  // 6) GitHub recovers -> Reconciler fast-forward pushes commit upstream & replays RS256 Check Run!
+  const upstreamBare = join(gitBase, 'acme', 'sshrepo.git');
+  await execFileAsync('git', ['init', '--bare', upstreamBare]);
+  githubDown = false;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const h = await (await fetch(`${srvUrl}/health`, { headers: authHdr })).json();
+    if (h.pushback_pending === 0 && h.outbox_pending === 0 && replayedChecks.length >= 1) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.equal((await execFileAsync('git', ['--git-dir', upstreamBare, 'rev-parse', 'refs/heads/main'])).stdout.trim(), sha);
+  assert.equal(replayedChecks.length, 1);
+  assert.equal(replayedChecks[0].head_sha, sha);
+  assert.equal(replayedChecks[0].conclusion, 'success');
+
+  // 7) Live key revocation via `bloodrun ssh-key remove chase` takes effect IMMEDIATELY without restarting sshd!
+  const rmRes = await runBr(['ssh-key', 'remove', 'chase', '--state-dir', stateDir]);
+  assert.equal(rmRes.code, 0, rmRes.stderr + rmRes.stdout);
+  await assert.rejects(
+    execFileAsync('git', ['-C', devRepo, 'ls-remote', sshRemote], {
+      env: { ...process.env, GIT_SSH_COMMAND: gitSshCmd },
+    }),
+    'revoked SSH key MUST be rejected live without restarting sshd',
+  );
+
+  // 8) Killing bloodrun server MUST auto-terminate managed sshd via PR_SET_PDEATHSIG (zero orphan sshd!)
+  const sshdPid = Number((await readFile(join(stateDir, 'ssh', 'sshd.pid'), 'utf8')).trim());
+  assert.ok(sshdPid > 1);
+  srvProc.kill('SIGKILL');
+  const dieDl = Date.now() + 5000;
+  let sshdDead = false;
+  while (Date.now() < dieDl) {
+    try { process.kill(sshdPid, 0); } catch { sshdDead = true; break; }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(sshdDead, true, 'managed sshd MUST terminate automatically when parent bloodrun server dies');
+});
+
+test('71. Bidirectional split-brain reconciliation: --amend tree match, rebased git-cherry patch-id match & true divergence rescue branch', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'gitbase');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const appKeyPath = join(work, 'app71.pem');
+  await writeFile(appKeyPath, privateKey, { mode: 0o600 });
+
+  // Seed shared base commit on upstream & devA & devB
+  const { bareDir: upstreamBare, srcDir: devA } = await initDemoBareRepo(gitBase, 'acme', 'recrepo', {
+    '.bloodrun/workflows/ci.yml': `name: RecCI
+on: push
+jobs:
+  ok:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "RECONCILE_CI_OK"
+`,
+    'app.txt': 'v0\n',
+  });
+  const devB = join(work, 'devB');
+  await execFileAsync('git', ['clone', upstreamBare, devB]);
+  await execFileAsync('git', ['-C', devB, 'config', 'user.email', 'bob@bloodrun.local']);
+  await execFileAsync('git', ['-C', devB, 'config', 'user.name', 'Bob']);
+
+  let githubDown = true;
+  const checkPosts = [];
+  const mockGh = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (githubDown) { res.writeHead(503); res.end('{"message":"outage"}'); return; }
+      if (req.method === 'POST' && req.url.endsWith('/access_tokens')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: 'ghs_rec_71' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/check-runs')) {
+        checkPosts.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 710 + checkPosts.length }));
+        return;
+      }
+      res.writeHead(200); res.end('{}');
+    });
+  });
+  t.after(() => mockGh.srv.close());
+
+  const { port: srvPort } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/recrepo',
+    '--git-base', gitBase, '--api-base', mockGh.url,
+    '--app-id', '9071', '--app-private-key', appKeyPath, '--app-installation-id', '71',
+    '--ui-token', 'rec-tok-71', '--state-dir', stateDir, '--cache-dir', cacheDir, '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+  const authHdr = { Authorization: 'Bearer rec-tok-71', 'Content-Type': 'application/json' };
+  const mirrorUrl = `http://bloodrun:rec-tok-71@127.0.0.1:${srvPort}/git/acme/recrepo.git`;
+
+  // ---- PART A: Chase's EXACT `--amend` + `git push origin main` scenario ----
+  const offlineBare = `${upstreamBare}.offline`;
+  await rename(upstreamBare, offlineBare); // GitHub Git is DOWN!
+  await writeFile(join(devA, 'app.txt'), 'v1-wip\n');
+  await execFileAsync('git', ['-C', devA, 'add', 'app.txt']);
+  await execFileAsync('git', ['-C', devA, 'commit', '-m', 'WIP: original message']);
+  const shaWip = (await execFileAsync('git', ['-C', devA, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devA, 'push', mirrorUrl, 'main:refs/heads/main'], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success', authHdr);
+
+  // Dev amends commit message & pushes to origin BEFORE bringing upstream back (zero race with 2s loop!)
+  await execFileAsync('git', ['-C', devA, 'commit', '--amend', '-m', 'Clean message']);
+  const shaClean = (await execFileAsync('git', ['-C', devA, 'rev-parse', 'HEAD'])).stdout.trim();
+  assert.notEqual(shaClean, shaWip);
+  await execFileAsync('git', ['-C', devA, 'push', offlineBare, 'main:refs/heads/main']);
+  await rename(offlineBare, upstreamBare); // GitHub recovers atomically with shaClean already on main!
+  githubDown = false;
+
+  const recAResp = await fetch(`${srvUrl}/api/reconcile`, { method: 'POST', headers: authHdr, body: '{}' });
+  assert.equal(recAResp.status, 200);
+  const recA = await recAResp.json();
+  assert.equal(recA.pushback_pending, 0, 'amended commit must reconcile cleanly out of pushback');
+  assert.equal(recA.outbox_pending, 0, 'stale WIP outbox entry must be dropped cleanly');
+  assert.equal(recA.conflicts.length, 0, '--amend with identical tree MUST NOT create a false conflict');
+  assert.equal((await execFileAsync('git', ['--git-dir', upstreamBare, 'rev-parse', 'refs/heads/main'])).stdout.trim(), shaClean);
+  assert.ok(!checkPosts.some((c) => c.head_sha === shaWip), 'stale WIP Check Run MUST NOT be replayed to upstream');
+
+  // Subsequent push from devA (based on shaClean) to Bloodrun mirror succeeds cleanly (mirror realigned to shaClean!)
+  await writeFile(join(devA, 'next.txt'), 'clean-followup\n');
+  await execFileAsync('git', ['-C', devA, 'add', 'next.txt']);
+  await execFileAsync('git', ['-C', devA, 'commit', '-m', 'follow-up after amend']);
+  await execFileAsync('git', ['-C', devA, 'push', mirrorUrl, 'main:refs/heads/main'], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  await waitRuns(srvUrl, (d) => d.runs.length === 2 && d.runs[0].status === 'success', authHdr);
+  const recA2 = await fetch(`${srvUrl}/api/reconcile`, { method: 'POST', headers: authHdr, body: '{}' });
+  assert.equal(recA2.status, 200);
+  assert.equal((await recA2.json()).pushback_pending, 0);
+
+  // ---- PART B: Rebased / cherry-picked commit (different tree, `git cherry` patch-id match!) ----
+  githubDown = true;
+  await rename(upstreamBare, offlineBare);
+  await writeFile(join(devA, 'patch-equiv.txt'), 'alice-rebased-feature\n');
+  await execFileAsync('git', ['-C', devA, 'add', 'patch-equiv.txt']);
+  await execFileAsync('git', ['-C', devA, 'commit', '-m', 'Alice feature (pre-rebase)']);
+  const shaPreRebase = (await execFileAsync('git', ['-C', devA, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devA, 'push', mirrorUrl, 'main:refs/heads/main'], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  await waitRuns(srvUrl, (d) => d.runs.length === 3 && d.runs[0].status === 'success', authHdr);
+
+  // Meanwhile Bob lands an unrelated commit on origin, AND Alice rebases her commit onto Bob's commit!
+  await execFileAsync('git', ['-C', devB, 'pull', '--ff-only', offlineBare, 'main']);
+  await writeFile(join(devB, 'bob-other.txt'), 'bob-unrelated\n');
+  await execFileAsync('git', ['-C', devB, 'add', 'bob-other.txt']);
+  await execFileAsync('git', ['-C', devB, 'commit', '-m', 'Bob unrelated change']);
+  await execFileAsync('git', ['-C', devB, 'push', offlineBare, 'main:refs/heads/main']);
+  await execFileAsync('git', ['-C', devA, 'fetch', offlineBare, 'main']);
+  await execFileAsync('git', ['-C', devA, 'rebase', 'FETCH_HEAD']);
+  const shaRebased = (await execFileAsync('git', ['-C', devA, 'rev-parse', 'HEAD'])).stdout.trim();
+  assert.notEqual(shaRebased, shaPreRebase);
+  await execFileAsync('git', ['-C', devA, 'push', offlineBare, 'main:refs/heads/main']);
+  await rename(offlineBare, upstreamBare);
+  githubDown = false;
+
+  const recP = await (await fetch(`${srvUrl}/api/reconcile`, { method: 'POST', headers: authHdr, body: '{}' })).json();
+  assert.equal(recP.pushback_pending, 0, 'rebased commit must reconcile via git-cherry patch-id');
+  assert.equal(recP.outbox_pending, 0);
+  assert.equal(recP.conflicts.length, 0, 'rebased patch-equivalent commit MUST NOT create a false conflict');
+  assert.equal((await execFileAsync('git', ['--git-dir', upstreamBare, 'rev-parse', 'refs/heads/main'])).stdout.trim(), shaRebased);
+  assert.ok(!checkPosts.some((c) => c.head_sha === shaPreRebase));
+
+  // ---- PART C: True split-brain divergence (different code on both sides) ----
+  githubDown = true;
+  await rename(upstreamBare, offlineBare);
+  await writeFile(join(devA, 'feature-a.txt'), 'offline work from Alice\n');
+  await execFileAsync('git', ['-C', devA, 'add', 'feature-a.txt']);
+  await execFileAsync('git', ['-C', devA, 'commit', '-m', 'Alice offline feature']);
+  const shaA = (await execFileAsync('git', ['-C', devA, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devA, 'push', mirrorUrl, 'main:refs/heads/main'], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  await waitRuns(srvUrl, (d) => d.runs.length === 4 && d.runs[0].status === 'success', authHdr);
+
+  // Upstream receives Bob's conflicting commit BEFORE coming back online (zero race!)
+  await execFileAsync('git', ['-C', devB, 'pull', '--ff-only', offlineBare, 'main']);
+  await writeFile(join(devB, 'feature-b.txt'), 'conflicting work from Bob\n');
+  await execFileAsync('git', ['-C', devB, 'add', 'feature-b.txt']);
+  await execFileAsync('git', ['-C', devB, 'commit', '-m', 'Bob upstream feature']);
+  const shaB = (await execFileAsync('git', ['-C', devB, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devB, 'push', offlineBare, 'main:refs/heads/main']);
+  await rename(offlineBare, upstreamBare);
+  githubDown = false;
+
+  const recB = await (await fetch(`${srvUrl}/api/reconcile`, { method: 'POST', headers: authHdr, body: '{}' })).json();
+  assert.equal(recB.pushback_pending, 0);
+  assert.equal(recB.outbox_pending, 0);
+  assert.equal(recB.conflicts.length, 1, 'true split-brain divergence must record structured conflict');
+  const cf = recB.conflicts[0];
+  const expectRescue = `refs/heads/bloodrun-reconcile/main-${shaA.slice(0, 8)}`;
+  assert.equal(cf.local_sha, shaA);
+  assert.equal(cf.upstream_sha, shaB);
+  assert.equal(cf.rescue_ref, expectRescue);
+  // Upstream main MUST still be Bob's shaB (NEVER force-pushed!) AND rescue branch MUST hold Alice's shaA!
+  assert.equal((await execFileAsync('git', ['--git-dir', upstreamBare, 'rev-parse', 'refs/heads/main'])).stdout.trim(), shaB);
+  assert.equal((await execFileAsync('git', ['--git-dir', upstreamBare, 'rev-parse', expectRescue])).stdout.trim(), shaA);
+  assert.ok(checkPosts.some((c) => c.name === 'bloodrun / reconcile' && c.conclusion === 'action_required' && c.head_sha === shaA));
+  assert.ok(checkPosts.some((c) => c.head_sha === shaA && c.conclusion === 'success'));
+
+  // Verify GET /api/reconcile, GET /health conflict visibility & DELETE /api/reconcile/conflicts/<id>
+  const getRec = await (await fetch(`${srvUrl}/api/reconcile`, { headers: authHdr })).json();
+  assert.equal(getRec.conflicts.length, 1);
+  assert.equal(getRec.conflicts[0].rescue_ref, expectRescue);
+  const hEnd = await (await fetch(`${srvUrl}/health`, { headers: authHdr })).json();
+  assert.equal(hEnd.conflicts_pending, 1);
+  const delC = await fetch(`${srvUrl}/api/reconcile/conflicts/${getRec.conflicts[0].id}`, { method: 'DELETE', headers: authHdr });
+  assert.equal(delC.status, 200);
+  const hCleared = await (await fetch(`${srvUrl}/health`, { headers: authHdr })).json();
+  assert.equal(hCleared.conflicts_pending, 0);
+});
+
+test('72. Annotated tags peel for Checks API, webhook echo & rescue-branch dedupe, inbound mirror sync & hidden internal refs', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'gitbase');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const appKeyPath = join(work, 'app72.pem');
+  await writeFile(appKeyPath, privateKey, { mode: 0o600 });
+
+  const { bareDir: upstreamBare, srcDir: devA, sha: initSha } = await initDemoBareRepo(gitBase, 'acme', 'chase72', {
+    '.bloodrun/workflows/ci.yml': `name: TagAndEchoCI
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+jobs:
+  ok:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "TAG_ECHO_OK sha=$GITHUB_SHA ref=$GITHUB_REF"
+`,
+  });
+
+  const checkPosts = [];
+  const mockGh = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url.endsWith('/access_tokens')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: 'ghs_chase_72' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/check-runs')) {
+        checkPosts.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 720 + checkPosts.length }));
+        return;
+      }
+      res.writeHead(200); res.end('{}');
+    });
+  });
+  t.after(() => mockGh.srv.close());
+
+  const { port: srvPort } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/chase72',
+    '--git-base', gitBase, '--api-base', mockGh.url,
+    '--app-id', '9072', '--app-private-key', appKeyPath, '--app-installation-id', '72',
+    '--webhook-secret', 'whsec-72', '--ui-token', 'tok-72',
+    '--state-dir', stateDir, '--cache-dir', cacheDir, '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+  const authHdr = { Authorization: 'Bearer tok-72', 'Content-Type': 'application/json' };
+  // Also verifies optional `.git` suffix on Smart HTTP URL (`/git/acme/chase72`)!
+  const mirrorUrl = `http://bloodrun:tok-72@127.0.0.1:${srvPort}/git/acme/chase72`;
+
+  // 1) Push annotated tag `v1.0.0` (tag object SHA != commit SHA) -> CI & Check Run MUST use peeled commit SHA!
+  await execFileAsync('git', ['-C', devA, 'tag', '-a', 'v1.0.0', '-m', 'Release v1.0.0']);
+  const tagObjSha = (await execFileAsync('git', ['-C', devA, 'rev-parse', 'refs/tags/v1.0.0'])).stdout.trim();
+  assert.notEqual(tagObjSha, initSha, 'annotated tag object SHA must differ from commit SHA');
+  await execFileAsync('git', ['-C', devA, 'push', mirrorUrl, 'main:refs/heads/main', 'refs/tags/v1.0.0:refs/tags/v1.0.0'], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  await waitRuns(srvUrl, (d) => d.runs.length === 2 && d.runs.every((r) => r.status === 'success'), authHdr);
+  const rec1 = await (await fetch(`${srvUrl}/api/reconcile`, { method: 'POST', headers: authHdr, body: '{}' })).json();
+  assert.equal(rec1.pushback_pending, 0);
+  assert.equal(rec1.outbox_pending, 0);
+  // Upstream tag MUST preserve the annotated tag object, while Check Runs MUST target the peeled commit SHA!
+  assert.equal((await execFileAsync('git', ['--git-dir', upstreamBare, 'rev-parse', 'refs/tags/v1.0.0'])).stdout.trim(), tagObjSha);
+  assert.ok(checkPosts.length >= 2);
+  assert.ok(checkPosts.every((c) => c.head_sha === initSha), 'Check Runs MUST use peeled commit SHA, never tag object SHA');
+
+  // 2) Webhook echo of the commit already tested via local mirror -> ignored (zero duplicate CI run!)
+  const echoBody = JSON.stringify({
+    ref: 'refs/heads/main', after: initSha, before: '0000000000000000000000000000000000000000',
+    repository: { full_name: 'acme/chase72' }, pusher: { name: 'bloodrun' },
+  });
+  const echoSig = 'sha256=' + createHmac('sha256', 'whsec-72').update(echoBody).digest('hex');
+  const echoRes = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-Hub-Signature-256': echoSig, 'X-GitHub-Delivery': 'd72-echo' },
+    body: echoBody,
+  });
+  assert.equal(echoRes.status, 200);
+  assert.match(await echoRes.text(), /already tested via local mirror/);
+
+  // 3) Webhook for `refs/heads/bloodrun-reconcile/*` rescue branch -> ignored!
+  const rescueBody = JSON.stringify({
+    ref: `refs/heads/bloodrun-reconcile/main-${initSha.slice(0, 8)}`, after: initSha, before: '0000000000000000000000000000000000000000',
+    repository: { full_name: 'acme/chase72' }, pusher: { name: 'bloodrun' },
+  });
+  const rescueSig = 'sha256=' + createHmac('sha256', 'whsec-72').update(rescueBody).digest('hex');
+  const rescueRes = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-Hub-Signature-256': rescueSig, 'X-GitHub-Delivery': 'd72-rescue' },
+    body: rescueBody,
+  });
+  assert.equal(rescueRes.status, 200);
+  assert.match(await rescueRes.text(), /bloodrun rescue ref/);
+
+  // 4) Inbound mirror refresh: someone pushes directly to upstream GitHub -> POST /api/reconcile updates mirror!
+  await writeFile(join(devA, 'direct-gh.txt'), 'pushed straight to github\n');
+  await execFileAsync('git', ['-C', devA, 'add', 'direct-gh.txt']);
+  await execFileAsync('git', ['-C', devA, 'commit', '-m', 'direct push to origin']);
+  const directSha = (await execFileAsync('git', ['-C', devA, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devA, 'push', upstreamBare, 'main:refs/heads/main']);
+  await fetch(`${srvUrl}/api/reconcile`, { method: 'POST', headers: authHdr, body: '{}' });
+
+  // Mirror ls-remote MUST show fresh directSha AND hide all internal `refs/bloodrun/*` refs!
+  const { stdout: lsOut } = await execFileAsync('git', ['ls-remote', mirrorUrl], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  assert.ok(lsOut.includes(`${directSha}\trefs/heads/main`), 'inbound mirror sync MUST advance mirror main to direct upstream push');
+  assert.ok(!lsOut.includes('refs/bloodrun/'), 'internal refs/bloodrun/* MUST be hidden via transfer.hideRefs');
 });

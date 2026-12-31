@@ -44,6 +44,8 @@ pub struct ServerOpts {
     pub public_url: str
     pub api_base: str
     pub git_base: str
+    pub ssh_bind: str
+    pub ssh_authorized_keys: str
     pub max_git_pack_mb: u64
     pub workers: i64
     pub shard_tests: i64
@@ -101,10 +103,14 @@ priv struct ServerState {
     pub deliveries: Vec<str>
     pub latest_sha: Map<str, str>
     pub mirror_inflight: Vec<str>
+    pub mirror_tested_shas: Vec<str>
     pub runs: Vec<RunSummary>
     pub setup_csrf_state: str
     pub setup_done: bool
     pub setup_inflight: bool
+    pub reconciled_total: u64
+    pub last_reconcile_unix: i64
+    pub last_inbound_sync_unix: i64
 }
 
 // ============================================================================
@@ -164,7 +170,12 @@ pub fn is_safe_repo_slug(s: str) -> bool {
         }
         i += 1u64
     }
-    slashes == 1u64 && slash_pos > 0u64 && slash_pos + 1u64 < s.len()
+    if slashes != 1u64 || slash_pos == 0u64 || slash_pos + 1u64 >= s.len() { return false }
+    let c0 = s.byte(0u64)
+    let c1 = s.byte(slash_pos + 1u64)
+    if c0 == 45u8 || c0 == 46u8 || c1 == 45u8 || c1 == 46u8 { return false }
+    if s.byte(slash_pos - 1u64) == 46u8 || s.byte(s.len() - 1u64) == 46u8 { return false }
+    true
 }
 
 pub fn is_valid_git_sha40(s: str) -> bool {
@@ -183,8 +194,8 @@ pub fn is_valid_git_sha40(s: str) -> bool {
 
 pub fn is_safe_git_ref(s: str) -> bool {
     if s.is_empty() || s.len() > 256u64 { return false }
-    if s.starts_with("-") || s.starts_with("/") || s.ends_with("/") || s.ends_with(".") || s.ends_with(".lock") { return false }
-    if s.contains("..") || s.contains("@{") || s.contains("//") { return false }
+    if s.starts_with("-") || s.starts_with("/") || s.starts_with(".") || s.ends_with("/") || s.ends_with(".") || s.ends_with(".lock") { return false }
+    if s.contains("..") || s.contains("@{") || s.contains("//") || s.contains("/.") || s.contains(".lock/") { return false }
     let i: u64 = 0u64
     while i < s.len() {
         let c = s.byte(i)
@@ -245,7 +256,7 @@ pub fn html_escape(s: str) -> str {
     sb.to_str() ?? ""
 }
 
-priv fn repo_is_allowed(repos: [str], repo: str) -> bool {
+pub fn repo_is_allowed(repos: [str], repo: str) -> bool {
     if !is_safe_repo_slug(repo) { return false }
     let i: u64 = 0u64
     while i < repos.len() {
@@ -429,9 +440,61 @@ priv fn resolve_remote_head_ref_and_sha(
 }
 
 priv fn safe_repo_dir_slug(repo: str) -> str {
-    let hx = sha256_hex_str(repo)
+    let low = std.text.ascii_lower_str(repo)
+    let hx = sha256_hex_str(low)
     let tag = if hx.len() >= 8u64 { str_own(hx[0u64..8u64]) } else { hx }
-    "${repo.replace("/", "__")}-${tag}"
+    "${low.replace("/", "__")}-${tag}"
+}
+
+pub fn peel_mirror_commit_sha(mdir: str, obj_sha: str) -> str needs { std.sys.Process } {
+    if !is_valid_git_sha40(obj_sha) { return obj_sha.clone() }
+    let peeled = git_rev_parse_quiet(mdir, "${obj_sha}^{commit}")
+    if is_valid_git_sha40(peeled) { peeled } else { obj_sha.clone() }
+}
+
+priv fn configure_bare_mirror_protections(mirror_dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let cfg_path = std.path.join(mirror_dir, "config")
+    let cfg_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+    let has_dnff: bool = false
+    let has_ddel: bool = false
+    let has_hide: bool = false
+    if cfg_opt is .Some(txt) {
+        if txt.contains("denyNonFastForwards = true") { has_dnff = true }
+        if txt.contains("denyDeletes = true") { has_ddel = true }
+        if txt.contains("hideRefs = refs/bloodrun/") { has_hide = true }
+    }
+    if !has_dnff {
+        let cc = std.sys.command("git")
+        cc.args.push("--git-dir"); cc.args.push(mirror_dir.clone())
+        cc.args.push("config"); cc.args.push("receive.denyNonFastForwards"); cc.args.push("true")
+        cc.timeout_ns = 10000000000u64
+        let _ = try std.sys.Process.run_status(cc)
+    }
+    if !has_ddel {
+        let cd = std.sys.command("git")
+        cd.args.push("--git-dir"); cd.args.push(mirror_dir.clone())
+        cd.args.push("config"); cd.args.push("receive.denyDeletes"); cd.args.push("true")
+        cd.timeout_ns = 10000000000u64
+        let _ = try std.sys.Process.run_status(cd)
+    }
+    if !has_hide {
+        let ch = std.sys.command("git")
+        ch.args.push("--git-dir"); ch.args.push(mirror_dir.clone())
+        ch.args.push("config"); ch.args.push("transfer.hideRefs"); ch.args.push("refs/bloodrun/")
+        ch.timeout_ns = 10000000000u64
+        let _ = try std.sys.Process.run_status(ch)
+    }
+}
+
+priv fn git_is_ancestor(mdir: str, anc_sha: str, desc_rev: str) -> bool needs { std.sys.Process } {
+    if anc_sha.is_empty() || desc_rev.is_empty() { return false }
+    let mb = std.sys.command("git")
+    mb.timeout_ns = 10000000000u64
+    mb.args.push("--git-dir"); mb.args.push(mdir.clone())
+    mb.args.push("merge-base"); mb.args.push("--is-ancestor"); mb.args.push(anc_sha.clone()); mb.args.push(desc_rev.clone())
+    if (try std.sys.Process.run_status(mb)) is .Ok(o) {
+        o.status == (std.sys.Exit.Code { code: 0u8 })
+    } else { false }
 }
 
 priv fn ensure_mirror_has_sha(
@@ -444,24 +507,18 @@ priv fn ensure_mirror_has_sha(
     token: str,
     base_git_env: [str],
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Process, BrCore } {
     let slug = safe_repo_dir_slug(repo)
     let mirrors_dir = std.path.join(state_dir, "mirrors")
     let _ = try std.sys.Fs.make_dir_all(mirrors_dir)
     let mirror_dir = std.path.join(mirrors_dir, "${slug}.git")
 
-    while true {
-        let acquired = std.sync.Shared.with_mutex(st_shared) { mut st =>
-            if st.mirror_inflight.contains(slug) { false } else {
-                st.mirror_inflight.push(slug.clone())
-                true
-            }
-        }
-        if acquired { break }
-        let _ = BrCore.sleep_ms(20)
+    // Only hold exclusive mirror lock briefly for bare init + cat-file check (NEVER across network fetch!)
+    let .Some(mlock_fd) = acquire_mirror_lock_fd(state_dir, st_shared, slug, 30000) else {
+        return .Err("mirror lock timeout for ${repo}")
     }
-
     let err_msg: str = ""
+    let have_obj: bool = false
     if !dir_exists(std.path.join(mirror_dir, "objects")) {
         let _ = ffi_rm_rf(mirror_dir)
         let ic = std.sys.command("git")
@@ -472,28 +529,44 @@ priv fn ensure_mirror_has_sha(
         } else { err_msg = "failed to invoke git init" }
     }
     if err_msg.is_empty() {
+        configure_bare_mirror_protections(mirror_dir)
         let cat = std.sys.command("git")
         cat.args.push("--git-dir"); cat.args.push(mirror_dir.clone()); cat.args.push("cat-file"); cat.args.push("-e"); cat.args.push("${sha}^{commit}")
         cat.timeout_ns = 15000000000u64
-        let have_obj = if (try std.sys.Process.run_status(cat)) is .Ok(o) { o.status == (std.sys.Exit.Code { code: 0u8 }) } else { false }
-        if !have_obj {
-            let fc = std.sys.command("git")
-            fc.env = .Some(make_git_fetch_env(base_git_env, git_base, token))
-            fc.timeout_ns = 120000000000u64
-            fc.args.push("--git-dir"); fc.args.push(mirror_dir.clone())
-            fc.args.push("fetch"); fc.args.push("--no-tags"); fc.args.push("--quiet"); fc.args.push("--")
-            fc.args.push(clone_url.clone())
-            let dst_ref = if git_ref.starts_with("refs/heads/") && is_safe_git_ref(git_ref) { "+${git_ref}:${git_ref}" } else { "${sha}:refs/bloodrun/cron-${sha}" }
-            fc.args.push(dst_ref)
-            let ok_f = if (try std.sys.Process.run_status(fc)) is .Ok(o) { o.status == (std.sys.Exit.Code { code: 0u8 }) } else { false }
-            if !ok_f { err_msg = "git fetch failed for ${repo}@${sha}" }
+        have_obj = if (try std.sys.Process.run_status(cat)) is .Ok(o) { o.status == (std.sys.Exit.Code { code: 0u8 }) } else { false }
+    }
+    release_mirror_lock_fd(st_shared, slug, mlock_fd)
+    if !err_msg.is_empty() { return .Err(err_msg) }
+
+    let tmp_ref: str = ""
+    if !have_obj {
+        // Upstream network fetch runs OUTSIDE exclusive mirror lock into a unique temp ref!
+        let tref = "refs/bloodrun/cron-${ffi_random_hex(4)}"
+        let fc = std.sys.command("git")
+        fc.env = .Some(make_git_fetch_env(base_git_env, git_base, token))
+        fc.timeout_ns = 120000000000u64
+        fc.args.push("--git-dir"); fc.args.push(mirror_dir.clone())
+        fc.args.push("fetch"); fc.args.push("--no-tags"); fc.args.push("--quiet"); fc.args.push("--")
+        fc.args.push(clone_url.clone())
+        fc.args.push("${sha}:${tref}")
+        let ok_f = if (try std.sys.Process.run_status(fc)) is .Ok(o) { o.status == (std.sys.Exit.Code { code: 0u8 }) } else { false }
+        if ok_f {
+            tmp_ref = tref
+        } else if !git_ref.is_empty() && is_safe_git_ref(git_ref) {
+            let fc2 = std.sys.command("git")
+            fc2.env = .Some(make_git_fetch_env(base_git_env, git_base, token))
+            fc2.timeout_ns = 120000000000u64
+            fc2.args.push("--git-dir"); fc2.args.push(mirror_dir.clone())
+            fc2.args.push("fetch"); fc2.args.push("--no-tags"); fc2.args.push("--quiet"); fc2.args.push("--")
+            fc2.args.push(clone_url.clone())
+            fc2.args.push("+${git_ref}:${tref}")
+            let ok_f2 = if (try std.sys.Process.run_status(fc2)) is .Ok(o2) { o2.status == (std.sys.Exit.Code { code: 0u8 }) } else { false }
+            if ok_f2 { tmp_ref = tref } else { return .Err("git fetch failed for ${repo}@${sha}") }
+        } else {
+            return .Err("git fetch failed for ${repo}@${sha}")
         }
     }
-    std.sync.Shared.with_mutex(st_shared) { mut st =>
-        st.mirror_inflight = vec_remove_str(st.mirror_inflight.view_of(), slug)
-    }
-    if !err_msg.is_empty() { return .Err(err_msg) }
-    .Ok(mirror_dir)
+    .Ok((mirror_dir, tmp_ref))
 }
 
 priv fn sync_mirror_and_checkout(
@@ -513,98 +586,71 @@ priv fn sync_mirror_and_checkout(
     let _ = try std.sys.Fs.make_dir_all(mirrors_dir)
     let mirror_dir = std.path.join(mirrors_dir, "${slug}.git")
 
-    // Serialize mirror fetches per repo so parallel runs never race on git objects
-    while true {
-        let acquired = std.sync.Shared.with_mutex(st_shared) { mut st =>
-            if st.mirror_inflight.contains(slug) {
-                false
-            } else {
-                st.mirror_inflight.push(slug.clone())
-                true
-            }
-        }
-        if acquired { break }
-        let _ = BrCore.sleep_ms(20)
+    // 1) Brief exclusive lock ONLY for bare init + cat-file check (NEVER hold across upstream network fetch!)
+    let .Some(mlock_fd) = acquire_mirror_lock_fd(state_dir, st_shared, slug, 30000) else {
+        return .Err("mirror lock timeout for ${repo}")
     }
-
     let err_msg: str = ""
-    let has_mirror = dir_exists(std.path.join(mirror_dir, "objects"))
-    if !has_mirror {
+    let have_obj: bool = false
+    if !dir_exists(std.path.join(mirror_dir, "objects")) {
         let _ = ffi_rm_rf(mirror_dir)
         let ic = std.sys.command("git")
-        ic.args.push("init")
-        ic.args.push("--bare")
-        ic.args.push("--quiet")
-        ic.args.push("--")
-        ic.args.push(mirror_dir.clone())
+        ic.args.push("init"); ic.args.push("--bare"); ic.args.push("--quiet"); ic.args.push("--"); ic.args.push(mirror_dir.clone())
         ic.timeout_ns = 30000000000u64
-        let ir = try std.sys.Process.run_status(ic)
-        if ir is .Ok(o) {
-            if o.status != (std.sys.Exit.Code { code: 0u8 }) {
-                err_msg = "git init --bare failed"
-            }
-        } else {
-            err_msg = "failed to invoke git init"
-        }
+        if (try std.sys.Process.run_status(ic)) is .Ok(o) {
+            if o.status != (std.sys.Exit.Code { code: 0u8 }) { err_msg = "git init --bare failed" }
+        } else { err_msg = "failed to invoke git init" }
     }
-
-    let tmp_ref_created: str = ""
     if err_msg.is_empty() {
+        configure_bare_mirror_protections(mirror_dir)
         let cat = std.sys.command("git")
-        cat.args.push("--git-dir")
-        cat.args.push(mirror_dir.clone())
-        cat.args.push("cat-file")
-        cat.args.push("-e")
-        cat.args.push("${sha}^{commit}")
+        cat.args.push("--git-dir"); cat.args.push(mirror_dir.clone())
+        cat.args.push("cat-file"); cat.args.push("-e"); cat.args.push("${sha}^{commit}")
         cat.timeout_ns = 15000000000u64
-        let have_obj = if (try std.sys.Process.run_status(cat)) is .Ok(o) {
+        have_obj = if (try std.sys.Process.run_status(cat)) is .Ok(o) {
             o.status == (std.sys.Exit.Code { code: 0u8 })
         } else { false }
+    }
+    release_mirror_lock_fd(st_shared, slug, mlock_fd)
+    if !err_msg.is_empty() { return .Err(err_msg) }
 
-        if !have_obj {
-            let fetch_env = make_git_fetch_env(base_git_env, git_base, token)
-            let fc = std.sys.command("git")
-            fc.env = .Some(fetch_env)
-            fc.timeout_ns = 120000000000u64
-            fc.args.push("--git-dir")
-            fc.args.push(mirror_dir.clone())
-            fc.args.push("fetch")
-            fc.args.push("--no-tags")
-            fc.args.push("--quiet")
-            fc.args.push("--")
-            fc.args.push(clone_url.clone())
-            fc.args.push("${sha}:refs/bloodrun/${sha}")
-            let fetched: bool = if (try std.sys.Process.run_status(fc)) is .Ok(o) {
-                o.status == (std.sys.Exit.Code { code: 0u8 })
+    // 2) Upstream fetch runs LOCK-FREE into a unique hidden ref so offline pushes/clones NEVER block!
+    let tmp_ref_created: str = ""
+    if !have_obj {
+        let tref = "refs/bloodrun/fetch-${ffi_random_hex(4)}"
+        let fetch_env = make_git_fetch_env(base_git_env, git_base, token)
+        let fc = std.sys.command("git")
+        fc.env = .Some(fetch_env)
+        fc.timeout_ns = 120000000000u64
+        fc.args.push("--git-dir"); fc.args.push(mirror_dir.clone())
+        fc.args.push("fetch"); fc.args.push("--no-tags"); fc.args.push("--quiet"); fc.args.push("--")
+        fc.args.push(clone_url.clone())
+        fc.args.push("${sha}:${tref}")
+        let fetched: bool = if (try std.sys.Process.run_status(fc)) is .Ok(o) {
+            o.status == (std.sys.Exit.Code { code: 0u8 })
+        } else { false }
+        if fetched {
+            tmp_ref_created = tref
+        } else if !git_ref.is_empty() && is_safe_git_ref(git_ref) {
+            let fetch_env2 = make_git_fetch_env(base_git_env, git_base, token)
+            let fc2 = std.sys.command("git")
+            fc2.env = .Some(fetch_env2)
+            fc2.timeout_ns = 120000000000u64
+            fc2.args.push("--git-dir"); fc2.args.push(mirror_dir.clone())
+            fc2.args.push("fetch"); fc2.args.push("--no-tags"); fc2.args.push("--quiet"); fc2.args.push("--")
+            fc2.args.push(clone_url.clone())
+            fc2.args.push("+${git_ref}:${tref}")
+            let f2_ok = if (try std.sys.Process.run_status(fc2)) is .Ok(o2) {
+                o2.status == (std.sys.Exit.Code { code: 0u8 })
             } else { false }
-            if fetched {
-                tmp_ref_created = "refs/bloodrun/${sha}"
-            } else if !git_ref.is_empty() && is_safe_git_ref(git_ref) {
-                let fetch_env2 = make_git_fetch_env(base_git_env, git_base, token)
-                let fc2 = std.sys.command("git")
-                fc2.env = .Some(fetch_env2)
-                fc2.timeout_ns = 120000000000u64
-                fc2.args.push("--git-dir")
-                fc2.args.push(mirror_dir.clone())
-                fc2.args.push("fetch")
-                fc2.args.push("--no-tags")
-                fc2.args.push("--quiet")
-                fc2.args.push("--")
-                fc2.args.push(clone_url.clone())
-                fc2.args.push("+${git_ref}:refs/bloodrun/tmp-${sha}")
-                let f2_ok = if (try std.sys.Process.run_status(fc2)) is .Ok(o2) {
-                    o2.status == (std.sys.Exit.Code { code: 0u8 })
-                } else { false }
-                if f2_ok { tmp_ref_created = "refs/bloodrun/tmp-${sha}" }
-                else { err_msg = "git fetch failed for ${repo}@${sha}" }
-            } else {
-                err_msg = "git fetch failed for ${repo}@${sha}"
-            }
+            if f2_ok { tmp_ref_created = tref } else { err_msg = "git fetch failed for ${repo}@${sha}" }
+        } else {
+            err_msg = "git fetch failed for ${repo}@${sha}"
         }
     }
 
+    // 3) Fast local isolated checkout (~20 ms) lock-free (objects are immutable & pinned by tmp_ref_created!)
     if err_msg.is_empty() {
-        // Fast isolated local checkout (~20 ms) while holding mirror lock so tmp ref stays pinned until copied
         let _ = ffi_rm_rf(work_dir)
         if (try std.sys.Fs.make_dir_all(work_dir)).is_err() {
             err_msg = "failed to create work_dir"
@@ -638,25 +684,34 @@ priv fn sync_mirror_and_checkout(
             if o.status != (std.sys.Exit.Code { code: 0u8 }) { err_msg = "git checkout ${sha} failed" }
         } else { err_msg = "git checkout ${sha} failed" }
     }
-    // Retain branch refs in the bare mirror so subsequent fetches are fast incremental deltas & objects never dangle!
-    if err_msg.is_empty() && git_ref.starts_with("refs/heads/") && is_safe_git_ref(git_ref) {
-        let uc = std.sys.command("git")
-        uc.args.push("--git-dir"); uc.args.push(mirror_dir.clone())
-        uc.args.push("update-ref"); uc.args.push("--"); uc.args.push(git_ref.clone()); uc.args.push(sha.clone())
-        uc.timeout_ns = 10000000000u64
-        let _ = try std.sys.Process.run_status(uc)
-    }
-    if !tmp_ref_created.is_empty() {
-        let dc = std.sys.command("git")
-        dc.args.push("--git-dir"); dc.args.push(mirror_dir.clone())
-        dc.args.push("update-ref"); dc.args.push("-d"); dc.args.push(tmp_ref_created)
-        dc.timeout_ns = 10000000000u64
-        let _ = try std.sys.Process.run_status(dc)
+
+    // 4) Brief lock ONLY to advance branch ref if safe (missing / FF / no pending pushback) & clean up temp ref!
+    if (err_msg.is_empty() && git_ref.starts_with("refs/heads/") && is_safe_git_ref(git_ref)) || !tmp_ref_created.is_empty() {
+        if acquire_mirror_lock_fd(state_dir, st_shared, slug, 15000) is .Some(lfd2) {
+            if err_msg.is_empty() && git_ref.starts_with("refs/heads/") && is_safe_git_ref(git_ref) {
+                let pb_dir = std.path.join(state_dir, "pushback")
+                let cur_sha = git_rev_parse_quiet(mirror_dir, git_ref.clone())
+                let has_pb = pushback_has_pending_ref(pb_dir, repo, git_ref)
+                let can_upd = cur_sha.is_empty() || (cur_sha != sha && (git_is_ancestor(mirror_dir, cur_sha, sha) || !has_pb))
+                if can_upd {
+                    let uc = std.sys.command("git")
+                    uc.args.push("--git-dir"); uc.args.push(mirror_dir.clone())
+                    uc.args.push("update-ref"); uc.args.push("--"); uc.args.push(git_ref.clone()); uc.args.push(sha.clone())
+                    uc.timeout_ns = 10000000000u64
+                    let _ = try std.sys.Process.run_status(uc)
+                }
+            }
+            if !tmp_ref_created.is_empty() {
+                let dc = std.sys.command("git")
+                dc.args.push("--git-dir"); dc.args.push(mirror_dir.clone())
+                dc.args.push("update-ref"); dc.args.push("-d"); dc.args.push(tmp_ref_created)
+                dc.timeout_ns = 10000000000u64
+                let _ = try std.sys.Process.run_status(dc)
+            }
+            release_mirror_lock_fd(st_shared, slug, lfd2)
+        }
     }
 
-    std.sync.Shared.with_mutex(st_shared) { mut st =>
-        st.mirror_inflight = vec_remove_str(st.mirror_inflight.view_of(), slug)
-    }
     if !err_msg.is_empty() { return .Err(err_msg) }
     .Ok(())
 }
@@ -1368,7 +1423,7 @@ priv fn execute_server_trigger(
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, BrCore } {
     let t0 = now_ms_f64()
     let runs_dir = std.path.join(opts.state_dir, "runs")
-    let branch_key = "${trig.repo}::${trig.event}::${trig.git_ref}"
+    let branch_key = "${std.text.ascii_lower_str(trig.repo)}::${trig.event}::${trig.git_ref}"
     let superseded = if trig.event == "push" || trig.event == "pull_request" {
         std.sync.Shared.with_mutex(st_shared) { st =>
             if st.latest_sha.lookup(branch_key) is .Some(cur) { cur != trig.sha } else { false }
@@ -1401,7 +1456,16 @@ priv fn execute_server_trigger(
     write_run_json_atomic(runs_dir, trig.run_id, encode_run_detail_json(trig, "running", 0.0, "", empty_init.view_of(), masks.view_of()))
     update_run_summary(st_shared, trig, "running", 0.0, 0u64, 0u64, 0u64, 0u64)
 
-    let (repo_tok, use_checks) = resolve_server_gh_token(opts, app_cfg, app_cache, trig.repo)
+    // Check if this commit is an offline mirror push still pending upstream push-back:
+    // if so, skip doomed upstream GitHub API token/status calls (prevents 30s+ outage stalls!) & queue straight to outbox!
+    let pb_dir = std.path.join(opts.state_dir, "pushback")
+    let commit_pending_pb = pushback_has_pending_sha(pb_dir, trig.repo, trig.sha) ||
+        (trig.is_tag && pushback_has_pending_ref(pb_dir, trig.repo, trig.git_ref))
+    let (repo_tok, use_checks) = if commit_pending_pb {
+        ("", app_cfg.enabled)
+    } else {
+        resolve_server_gh_token(opts, app_cfg, app_cache, trig.repo)
+    }
     if repo_tok.len() >= 3u64 && !masks.contains(repo_tok) { masks.push(repo_tok.clone()) }
     let outbox_dir = std.path.join(opts.state_dir, "outbox")
     let has_gh_reporting = !repo_tok.is_empty() || app_cfg.enabled || !opts.token.is_empty()
@@ -1511,7 +1575,7 @@ priv fn execute_server_trigger(
             // In GitHub App mode (non-fork), automatically mint least-privilege per-job tokens matching workflow/job `permissions:`!
             // Also enforce explicit `permissions: {}` / all-`none` stripping even when PAT/job_token is configured.
             let job_toks = if !trig.is_fork_pr {
-                let app_for_jobs = if app_cfg.enabled && opts.job_token.is_empty() && kv_get_ci(opts.secrets, "GITHUB_TOKEN").is_none() {
+                let app_for_jobs = if !commit_pending_pb && app_cfg.enabled && opts.job_token.is_empty() && kv_get_ci(opts.secrets, "GITHUB_TOKEN").is_none() {
                     app_cfg
                 } else { gh_app_config_disabled() }
                 let jt = mint_job_tokens_for_workflow(wf, app_for_jobs, app_cache, trig.repo, mut step_masks)
@@ -1575,6 +1639,7 @@ priv fn execute_server_trigger(
             let st_cfg = LiveStatusConfig {
                 enabled: has_gh_reporting,
                 use_check_runs: use_checks,
+                defer_live_reports: commit_pending_pb,
                 run_id: trig.run_id.clone(),
                 outbox_dir: outbox_dir.clone(),
                 api_base: opts.api_base.clone(),
@@ -1608,12 +1673,42 @@ priv fn execute_server_trigger(
     write_stdout_str("[bloodrun server] run #${trig.run_number} ${trig.repo}@${short_sha} (${trig.ref_name}) -> ${final_status} (${passed_jobs} pass, ${failed_jobs} fail, ${cached_steps} cached, ${fmt_f64_1(total_ms)} ms)\n")
 }
 
+priv fn record_mirror_tested_sha(
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    repo: str,
+    git_ref: str,
+    sha: str,
+) {
+    let key = "${std.text.ascii_lower_str(repo)}::${git_ref}::${sha}"
+    std.sync.Shared.with_mutex(st_shared) { mut st =>
+        if !st.mirror_tested_shas.contains(key) {
+            if st.mirror_tested_shas.len() >= 256u64 {
+                let trimmed: Vec<str> = []
+                let i: u64 = 1u64
+                while i < st.mirror_tested_shas.len() { trimmed.push(st.mirror_tested_shas[i].clone()); i += 1u64 }
+                st.mirror_tested_shas = trimmed
+            }
+            st.mirror_tested_shas.push(key)
+        }
+    }
+}
+
+priv fn was_mirror_tested_sha(
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    repo: str,
+    git_ref: str,
+    sha: str,
+) -> bool {
+    let key = "${std.text.ascii_lower_str(repo)}::${git_ref}::${sha}"
+    std.sync.Shared.with_mutex(st_shared) { st => st.mirror_tested_shas.contains(key) }
+}
+
 priv fn enqueue_trigger(
     move trig_in: ServerTrigger,
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
 ) -> Option<(str, u64)> {
-    let bkey = "${trig_in.repo}::${trig_in.event}::${trig_in.git_ref}"
+    let bkey = "${std.text.ascii_lower_str(trig_in.repo)}::${trig_in.event}::${trig_in.git_ref}"
     let track_latest = trig_in.event == "push" || trig_in.event == "pull_request"
     let assigned = std.sync.Shared.with_mutex(st_shared) { mut st =>
         let num = st.next_run_num
@@ -1955,6 +2050,18 @@ priv fn handle_webhook_http(
         }
         if !is_safe_git_ref(git_ref) {
             send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid git ref\"}")
+            return
+        }
+        // Ignore Bloodrun split-brain rescue branches & webhook echoes of commits already tested via local mirror!
+        if git_ref.starts_with("refs/heads/bloodrun-reconcile/") || git_ref.starts_with("refs/tags/bloodrun-reconcile/") {
+            record_delivery_id(st_shared, gh_delivery)
+            send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"ignored\":\"bloodrun rescue ref\"}")
+            return
+        }
+        if was_mirror_tested_sha(st_shared, repo, git_ref, after_sha) {
+            record_delivery_id(st_shared, gh_delivery)
+            record_seen_sha_disk(seen_lock, opts.state_dir, std.text.ascii_lower_str(repo), git_ref, after_sha)
+            send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"ignored\":\"already tested via local mirror\"}")
             return
         }
         let is_tag = git_ref.starts_with("refs/tags/")
@@ -2313,13 +2420,22 @@ priv fn git_auth_ok(opts: ServerOpts, got_auth: str) -> bool {
 }
 
 priv fn parse_git_http_route(path: str) -> Option<(str, str)> {
-    // Expect `/git/<owner>/<repo>.git/<action>`
+    // Accept both `/git/<owner>/<repo>.git/<action>` AND `/git/<owner>/<repo>/<action>`!
     if !path.starts_with("/git/") { return .None }
     let rest = str_own(path[5u64..path.len()])
-    let dot_r = try rest.find(".git/")
-    let .Ok(di) = dot_r else { return .None }
-    let repo = str_own(rest[0u64..di])
-    let action = str_own(rest[di + 5u64..rest.len()])
+    if (try rest.find(".git/")) is .Ok(di) {
+        let repo = str_own(rest[0u64..di])
+        let action = str_own(rest[di + 5u64..rest.len()])
+        if !is_safe_repo_slug(repo) { return .None }
+        return .Some((repo, action))
+    }
+    // Without `.git`: expect `<owner>/<repo>/<action>`
+    let .Ok(s1) = (try rest.find("/")) else { return .None }
+    if s1 + 1u64 >= rest.len() { return .None }
+    let after1 = str_own(rest[s1 + 1u64..rest.len()])
+    let .Ok(s2) = (try after1.find("/")) else { return .None }
+    let repo = str_own(rest[0u64..s1 + 1u64 + s2])
+    let action = str_own(after1[s2 + 1u64..after1.len()])
     if !is_safe_repo_slug(repo) { return .None }
     .Some((repo, action))
 }
@@ -2347,7 +2463,35 @@ priv fn release_mirror_lock(st_shared: std.sync.Shared<std.sync.Mutex<ServerStat
     }
 }
 
-priv fn ensure_local_bare_mirror(state_dir: str, repo: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+priv fn acquire_mirror_lock_fd(
+    state_dir: str,
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    slug: str,
+    timeout_ms: i64,
+) -> Option<i32> needs { std.sys.Fs, BrCore } {
+    if !acquire_mirror_lock(st_shared, slug, timeout_ms) { return .None }
+    let mirrors_dir = std.path.join(state_dir, "mirrors")
+    let _ = try std.sys.Fs.make_dir_all(mirrors_dir)
+    let _ = ffi_chmod(mirrors_dir, 0o700u32)
+    let lock_path = std.path.join(mirrors_dir, "${slug}.git.lock")
+    let lfd = ffi_flock_acquire(lock_path, timeout_ms.to_i32())
+    if lfd < 0 {
+        release_mirror_lock(st_shared, slug)
+        return .None
+    }
+    .Some(lfd)
+}
+
+priv fn release_mirror_lock_fd(
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    slug: str,
+    lfd: i32,
+) needs { BrCore } {
+    ffi_flock_release(lfd)
+    release_mirror_lock(st_shared, slug)
+}
+
+pub fn ensure_local_bare_mirror(state_dir: str, repo: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
     let slug = safe_repo_dir_slug(repo)
     let mirrors_dir = std.path.join(state_dir, "mirrors")
     let _ = try std.sys.Fs.make_dir_all(mirrors_dir)
@@ -2371,17 +2515,13 @@ priv fn ensure_local_bare_mirror(state_dir: str, repo: str) -> Option<str> needs
             } else { false }
             if !ok2 { return .None }
         }
-        // Reject non-fast-forward pushes to the offline mirror so upstream push-back always stays clean!
-        let cc = std.sys.command("git")
-        cc.args.push("--git-dir"); cc.args.push(mirror_dir.clone())
-        cc.args.push("config"); cc.args.push("receive.denyNonFastForwards"); cc.args.push("true")
-        cc.timeout_ns = 10000000000u64
-        let _ = try std.sys.Process.run_status(cc)
     }
+    // Always enforce non-FF and delete refusal even on mirrors previously created by earlier versions!
+    configure_bare_mirror_protections(mirror_dir)
     .Some(mirror_dir)
 }
 
-priv fn ensure_bare_mirror_head(mirror_dir: str, refs: KvMap) needs { std.sys.Process } {
+pub fn ensure_bare_mirror_head(mirror_dir: str, refs: KvMap) needs { std.sys.Process } {
     let chk = std.sys.command("git")
     chk.args.push("--git-dir"); chk.args.push(mirror_dir.clone())
     chk.args.push("rev-parse"); chk.args.push("--verify"); chk.args.push("--quiet"); chk.args.push("HEAD")
@@ -2424,6 +2564,7 @@ priv fn handle_git_smart_http(
     raw_path: str,
     repo: str,
     action: str,
+    git_protocol: str,
     body_bytes: [u8],
     opts: ServerOpts,
     ch_exec: std.sync.Channel<ServerTrigger>,
@@ -2436,27 +2577,37 @@ priv fn handle_git_smart_http(
         return
     }
     let slug = safe_repo_dir_slug(repo)
-    if !acquire_mirror_lock(st_shared, slug, 30000) {
-        send_http_resp_bytes_extra(client_fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", std.bytes.of_str("mirror busy").view_of())
-        return
-    }
+    let is_write = method == "POST" && action == "git-receive-pack"
+    let mirror_dir = std.path.join(std.path.join(opts.state_dir, "mirrors"), "${slug}.git")
 
-    let mdir_opt = ensure_local_bare_mirror(opts.state_dir, repo)
-    let .Some(mirror_dir) = mdir_opt else {
-        release_mirror_lock(st_shared, slug)
-        send_http_resp(client_fd, 500, "Internal Server Error", "text/plain", "failed to initialize bare mirror")
-        return
+    // Read-only `info/refs` & `git-upload-pack` NEVER hold LOCK_EX during network transfer (only brief init lock)!
+    let mlock_fd: i32 = -1
+    if is_write || !dir_exists(std.path.join(mirror_dir, "objects")) {
+        let .Some(fd_acq) = acquire_mirror_lock_fd(opts.state_dir, st_shared, slug, 30000) else {
+            send_http_resp_bytes_extra(client_fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", std.bytes.of_str("mirror busy").view_of())
+            return
+        }
+        mlock_fd = fd_acq
+        let mdir_opt = ensure_local_bare_mirror(opts.state_dir, repo)
+        let .Some(md) = mdir_opt else {
+            release_mirror_lock_fd(st_shared, slug, mlock_fd)
+            send_http_resp(client_fd, 500, "Internal Server Error", "text/plain", "failed to initialize bare mirror")
+            return
+        }
+        mirror_dir = md
+        if !is_write {
+            release_mirror_lock_fd(st_shared, slug, mlock_fd)
+            mlock_fd = -1
+        }
     }
 
     if method == "GET" && action == "info/refs" {
         let svc = parse_query_param(raw_path, "service")
         if svc != "git-upload-pack" && svc != "git-receive-pack" {
-            release_mirror_lock(st_shared, slug)
             send_http_resp(client_fd, 403, "Forbidden", "text/plain", "unsupported git service")
             return
         }
-        let adv = git_smart_info_refs(mirror_dir, svc)
-        release_mirror_lock(st_shared, slug)
+        let adv = git_smart_info_refs(mirror_dir, svc, git_protocol)
         if adv is .Some(pkt) {
             send_http_resp_bytes_extra(client_fd, 200, "OK", "application/x-${svc}-advertisement", git_hdrs, pkt.view_of())
         } else {
@@ -2467,8 +2618,7 @@ priv fn handle_git_smart_http(
 
     let max_git_bytes = effective_git_pack_cap_bytes(opts)
     if method == "POST" && action == "git-upload-pack" {
-        let res = git_smart_rpc(mirror_dir, "git-upload-pack", body_bytes, max_git_bytes)
-        release_mirror_lock(st_shared, slug)
+        let res = git_smart_rpc(mirror_dir, "git-upload-pack", body_bytes, max_git_bytes, git_protocol)
         if res is .Some(pkt) {
             send_http_resp_bytes_extra(client_fd, 200, "OK", "application/x-git-upload-pack-result", git_hdrs, pkt.view_of())
         } else {
@@ -2477,44 +2627,57 @@ priv fn handle_git_smart_http(
         return
     }
 
-    if method == "POST" && action == "git-receive-pack" {
+    if is_write {
         let before_refs = list_mirror_refs(mirror_dir)
-        let res = git_smart_rpc(mirror_dir, "git-receive-pack", body_bytes, max_git_bytes)
+        let res = git_smart_rpc(mirror_dir, "git-receive-pack", body_bytes, max_git_bytes, git_protocol)
         let after_refs = if res.is_some() { list_mirror_refs(mirror_dir) } else { kv_new() }
-        if res.is_some() { ensure_bare_mirror_head(mirror_dir, after_refs) }
-        release_mirror_lock(st_shared, slug)
+        let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+        let pb_dir = std.path.join(opts.state_dir, "pushback")
+        let changed_ci: Vec<(str, str, str)> = []
+        if res.is_some() {
+            ensure_bare_mirror_head(mirror_dir, after_refs)
+            // Enqueue pushback WHILE STILL HOLDING mirror lock so reconciler cannot race!
+            let pi: u64 = 0u64
+            while pi < after_refs.items.len() {
+                let rname = after_refs.items[pi].key.clone()
+                let new_sha = after_refs.items[pi].val.clone()
+                let old_sha = kv_get(before_refs, rname) ?? ""
+                if new_sha != old_sha && is_safe_git_ref(rname) && is_valid_git_sha40(new_sha) {
+                    let _ = pushback_enqueue(pb_dir, repo, rname, new_sha, clone_url)
+                    // Peel annotated tags to commit SHA for CI / GITHUB_SHA / Checks API!
+                    let ci_sha = if rname.starts_with("refs/tags/") { peel_mirror_commit_sha(mirror_dir, new_sha) } else { new_sha.clone() }
+                    changed_ci.push((rname, old_sha, ci_sha))
+                }
+                pi += 1u64
+            }
+        }
+        if mlock_fd >= 0 { release_mirror_lock_fd(st_shared, slug, mlock_fd) }
 
         let .Some(pkt) = res else {
             send_http_resp(client_fd, 500, "Internal Server Error", "text/plain", "git-receive-pack failed")
             return
         }
-        let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
-        let pb_dir = std.path.join(opts.state_dir, "pushback")
         let ai: u64 = 0u64
-        while ai < after_refs.items.len() {
-            let rname = after_refs.items[ai].key.clone()
-            let new_sha = after_refs.items[ai].val.clone()
-            let old_sha = kv_get(before_refs, rname) ?? ""
-            if new_sha != old_sha && is_safe_git_ref(rname) && is_valid_git_sha40(new_sha) {
-                let is_tag = rname.starts_with("refs/tags/")
-                let short_ref = if rname.starts_with("refs/heads/") { str_own(rname[11u64..rname.len()]) }
-                    else if rname.starts_with("refs/tags/") { str_own(rname[10u64..rname.len()]) }
-                    else { rname.clone() }
-                let ev_json = "{\"ref\":${std.json.encode<str>(rname)},\"before\":${std.json.encode<str>(old_sha)},\"after\":${std.json.encode<str>(new_sha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}},\"bloodrun_mirror_push\":true}"
-                let _ = pushback_enqueue(pb_dir, repo, rname, new_sha, clone_url)
-                let rn_c = rname.clone()
-                let ns_c = new_sha.clone()
-                let trig = ServerTrigger {
-                    run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
-                    event: "push", git_ref: rname, ref_name: short_ref, is_tag: is_tag,
-                    sha: new_sha, before_sha: old_sha, actor: "git-mirror", pr_action: "",
-                    is_fork_pr: false, changed_files: [],
-                    event_fields: kv_new(), event_payload: ev_json, inputs: kv_new(), workflow_filter: "",
-                    cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
-                }
-                if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
-                    record_seen_sha_disk(seen_lock, opts.state_dir, repo, rn_c, ns_c)
-                }
+        while ai < changed_ci.len() {
+            let (rname, old_sha, ci_sha) = changed_ci[ai]
+            let is_tag = rname.starts_with("refs/tags/")
+            let short_ref = if rname.starts_with("refs/heads/") { str_own(rname[11u64..rname.len()]) }
+                else if rname.starts_with("refs/tags/") { str_own(rname[10u64..rname.len()]) }
+                else { rname.clone() }
+            let ev_json = "{\"ref\":${std.json.encode<str>(rname)},\"before\":${std.json.encode<str>(old_sha)},\"after\":${std.json.encode<str>(ci_sha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}},\"bloodrun_mirror_push\":true}"
+            let rn_c = rname.clone()
+            let ns_c = ci_sha.clone()
+            let trig = ServerTrigger {
+                run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
+                event: "push", git_ref: rname.clone(), ref_name: short_ref, is_tag: is_tag,
+                sha: ci_sha.clone(), before_sha: old_sha.clone(), actor: "git-mirror", pr_action: "",
+                is_fork_pr: false, changed_files: [],
+                event_fields: kv_new(), event_payload: ev_json, inputs: kv_new(), workflow_filter: "",
+                cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+            }
+            if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
+                record_mirror_tested_sha(st_shared, repo, rn_c, ns_c)
+                record_seen_sha_disk(seen_lock, opts.state_dir, std.text.ascii_lower_str(repo), rn_c, ns_c)
             }
             ai += 1u64
         }
@@ -2522,7 +2685,7 @@ priv fn handle_git_smart_http(
         return
     }
 
-    release_mirror_lock(st_shared, slug)
+    if mlock_fd >= 0 { release_mirror_lock_fd(st_shared, slug, mlock_fd) }
     send_http_resp(client_fd, 404, "Not Found", "text/plain", "unknown git endpoint")
 }
 
@@ -2593,8 +2756,9 @@ priv fn handle_catchup_http(
                 while bi < branches.items.len() {
                     let bname = branches.items[bi].key.clone()
                     let bsha = branches.items[bi].val.clone()
-                    let skey = "${repo}::refs/heads/${bname}"
-                    let prev = kv_get(seen, skey) ?? ""
+                    if bname.starts_with("bloodrun-reconcile/") { bi += 1u64; continue }
+                    let skey = "${std.text.ascii_lower_str(repo)}::refs/heads/${bname}"
+                    let prev = kv_get(seen, skey) ?? (kv_get(seen, "${repo}::refs/heads/${bname}") ?? "")
                     if prev != bsha {
                         let ev = "{\"ref\":${std.json.encode<str>("refs/heads/${bname}")},\"before\":${std.json.encode<str>(prev)},\"after\":${std.json.encode<str>(bsha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
                         let trig = ServerTrigger {
@@ -2772,9 +2936,11 @@ priv fn handle_server_http_conn(
     app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
     base_git_env: [str],
     listen_url: str,
+    internal_notify_token: str,
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
     seen_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    reconcile_lock: std.sync.Shared<std.sync.Mutex<bool>>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
     let req_buf = std.bytes.Bytes.with_capacity(4096u64)
     let hdr_deadline = std.perf.now_ns() + 10000000000u64
@@ -2829,6 +2995,7 @@ priv fn handle_server_http_conn(
     let saw_del: bool = false
     let got_auth: str = ""
     let got_ct: str = ""
+    let got_git_proto: str = ""
     let gh_event: str = ""
     let gh_sig: str = ""
     let gh_delivery: str = ""
@@ -2873,6 +3040,8 @@ priv fn handle_server_http_conn(
                 saw_cl = true
             } else if std.text.eq_ignore_ascii_case(hk, "content-type") {
                 got_ct = str_own(hv)
+            } else if std.text.eq_ignore_ascii_case(hk, "git-protocol") {
+                got_git_proto = str_own(hv)
             } else if std.text.eq_ignore_ascii_case(hk, "authorization") {
                 if saw_auth { send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"duplicate authorization header\"}"); std.sys.Net.close_quiet(move client_fd); return }
                 saw_auth = true; got_auth = str_own(hv)
@@ -2902,13 +3071,14 @@ priv fn handle_server_http_conn(
     }
 
     if method == "GET" && path == "/health" {
-        let run_cnt = std.sync.Shared.with_mutex(st_shared) { st => st.runs.len() }
+        let (run_cnt, rec_tot, last_rec) = std.sync.Shared.with_mutex(st_shared) { st => (st.runs.len(), st.reconciled_total, st.last_reconcile_unix) }
         let auth_mode = if app_cfg.enabled { "github-app" } else if !opts.token.is_empty() { "pat" } else { "none" }
         let ob_cnt = count_json_queue_dir(std.path.join(opts.state_dir, "outbox"))
         let pb_cnt = count_json_queue_dir(std.path.join(opts.state_dir, "pushback"))
+        let cf_cnt = count_json_queue_dir(std.path.join(opts.state_dir, "conflicts"))
         if ui_auth_ok(opts, got_auth) {
             let sb = std.bytes.Bytes.new()
-            sb.push_str("{\"ok\":true,\"version\":\"${APP_VERSION}\",\"auth\":\"${auth_mode}\",\"runs\":${run_cnt},\"outbox_pending\":${ob_cnt},\"pushback_pending\":${pb_cnt},\"repos\":[")
+            sb.push_str("{\"ok\":true,\"version\":\"${APP_VERSION}\",\"auth\":\"${auth_mode}\",\"runs\":${run_cnt},\"outbox_pending\":${ob_cnt},\"pushback_pending\":${pb_cnt},\"conflicts_pending\":${cf_cnt},\"reconciled_total\":${rec_tot},\"last_reconcile_unix\":${last_rec},\"ssh_bind\":${std.json.encode<str>(opts.ssh_bind)},\"repos\":[")
             let ri: u64 = 0u64
             while ri < opts.repos.len() {
                 if ri > 0u64 { sb.push_byte(44u8) }
@@ -3002,10 +3172,20 @@ priv fn handle_server_http_conn(
             std.sys.Net.close_quiet(move client_fd)
             return
         }
+        if !repo_is_allowed(opts.repos.view_of(), g_repo) {
+            send_http_resp(client_fd, 403, "Forbidden", "text/plain", "repository not allowlisted")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
         let max_git_bytes = effective_git_pack_cap_bytes(opts)
         let max_git_mb = max_git_bytes / 1048576u64
         let gbody = std.bytes.Bytes.new()
         if method == "POST" {
+            if !is_chunked && content_len > max_git_bytes {
+                send_http_resp(client_fd, 413, "Payload Too Large", "text/plain", "git pack exceeds ${max_git_mb} MiB cap (increase via --max-git-pack-mb)")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
             if expect_100 {
                 let _ = send_raw_http_chunk(client_fd, "HTTP/1.1 100 Continue\r\n\r\n")
             }
@@ -3026,11 +3206,6 @@ priv fn handle_server_http_conn(
                     }
                 }
             } else {
-                if content_len > max_git_bytes {
-                    send_http_resp(client_fd, 413, "Payload Too Large", "text/plain", "git pack exceeds ${max_git_mb} MiB cap (increase via --max-git-pack-mb)")
-                    std.sys.Net.close_quiet(move client_fd)
-                    return
-                }
                 let want_total = hdr_end + content_len
                 while req_buf.len() < want_total {
                     let need = want_total - req_buf.len()
@@ -3062,7 +3237,7 @@ priv fn handle_server_http_conn(
                 }
             }
         }
-        handle_git_smart_http(client_fd, method, raw_path, g_repo, g_act, gbody.view_of(), opts, ch_exec, st_shared, seen_lock)
+        handle_git_smart_http(client_fd, method, raw_path, g_repo, g_act, got_git_proto, gbody.view_of(), opts, ch_exec, st_shared, seen_lock)
         std.sys.Net.close_quiet(move client_fd)
         return
     }
@@ -3117,6 +3292,136 @@ priv fn handle_server_http_conn(
         let bi = hdr_end
         while bi < want_total { body.push_byte(rv1[bi]); bi += 1u64 }
         handle_webhook_http(client_fd, gh_event, gh_sig, gh_delivery, body.view_of(), opts, app_cfg, app_cache, base_git_env, ch_exec, st_shared, seen_lock)
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if method == "GET" && path == "/api/reconcile" {
+        if !ui_auth_ok(opts, got_auth) {
+            let code = if !opts.ui_token.is_empty() { 401 } else { 403 }
+            let reason = if !opts.ui_token.is_empty() { "Unauthorized" } else { "Forbidden" }
+            send_http_resp(client_fd, code, reason, "application/json", "{\"error\":\"reconcile status requires --ui-token or --public-ui\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        send_http_resp(client_fd, 200, "OK", "application/json", build_reconcile_status_json(opts.state_dir, st_shared))
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if method == "POST" && path == "/api/reconcile" {
+        if !dispatch_auth_ok(opts, got_auth) {
+            let code = if !opts.ui_token.is_empty() { 401 } else { 403 }
+            let reason = if !opts.ui_token.is_empty() { "Unauthorized" } else { "Forbidden" }
+            send_http_resp(client_fd, code, reason, "application/json", "{\"error\":\"reconcile requires --ui-token on non-loopback or proxied servers\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if !std.text.ascii_lower_str(got_ct).starts_with("application/json") {
+            send_http_resp(client_fd, 415, "Unsupported Media Type", "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        reconcile_once(opts, app_cfg, app_cache, base_git_env, st_shared, reconcile_lock, true)
+        send_http_resp(client_fd, 200, "OK", "application/json", build_reconcile_status_json(opts.state_dir, st_shared))
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if method == "DELETE" && path.starts_with("/api/reconcile/conflicts/") {
+        if !dispatch_auth_ok(opts, got_auth) {
+            let code = if !opts.ui_token.is_empty() { 401 } else { 403 }
+            let reason = if !opts.ui_token.is_empty() { "Unauthorized" } else { "Forbidden" }
+            send_http_resp(client_fd, code, reason, "application/json", "{\"error\":\"conflict dismissal requires --ui-token on non-loopback or proxied servers\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let cid_del = str_own(path[25u64..path.len()])
+        if !is_safe_run_id(cid_del) {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid conflict id\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let cfp = std.path.join(std.path.join(opts.state_dir, "conflicts"), "${cid_del}.json")
+        if !file_exists(cfp) {
+            send_http_resp(client_fd, 404, "Not Found", "application/json", "{\"error\":\"conflict not found\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let _ = ffi_rm_rf(cfp)
+        send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"resolved\":${std.json.encode<str>(cid_del)}}")
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if method == "POST" && path == "/api/mirror-notify" {
+        let notify_ok = (!internal_notify_token.is_empty() && ct_eq_str(got_auth, "Bearer ${internal_notify_token}")) || dispatch_auth_ok(opts, got_auth)
+        if !notify_ok {
+            let code = if !opts.ui_token.is_empty() || !internal_notify_token.is_empty() { 401 } else { 403 }
+            let reason = if code == 401 { "Unauthorized" } else { "Forbidden" }
+            send_http_resp(client_fd, code, reason, "application/json", "{\"error\":\"mirror-notify requires internal SSH token or --ui-token\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if !std.text.ascii_lower_str(got_ct).starts_with("application/json") {
+            send_http_resp(client_fd, 415, "Unsupported Media Type", "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if !saw_cl || content_len == 0u64 || content_len > 16384u64 {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid mirror-notify body\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let want_m = hdr_end + content_len
+        let dl_m = std.perf.now_ns() + 10000000000u64
+        while req_buf.len() < want_m {
+            let .Some(got) = recv_with_deadline(client_fd, mut req_buf, want_m - req_buf.len(), dl_m) else { break }
+            if got == 0u64 { break }
+        }
+        if req_buf.len() < want_m {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"truncated mirror-notify body\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let mb = std.bytes.Bytes.with_capacity(content_len)
+        let rvm = req_buf.view_of()
+        mb.push_bytes(rvm[hdr_end..want_m])
+        let mc = std.json.Cursor.new(mb.view_of())
+        let m_repo = mc.str_or("repo", "") catch { _ => "" }
+        let m_ref = mc.str_or("ref", "") catch { _ => "" }
+        let m_before = mc.str_or("before", "") catch { _ => "" }
+        let m_after = mc.str_or("after", "") catch { _ => "" }
+        let m_actor = mc.str_or("actor", "git-ssh") catch { _ => "git-ssh" }
+        if !repo_is_allowed(opts.repos.view_of(), m_repo) || !is_safe_git_ref(m_ref) || !is_valid_git_sha40(m_after) {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid repo/ref/sha\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let is_tag = m_ref.starts_with("refs/tags/")
+        let short_ref = if m_ref.starts_with("refs/heads/") { str_own(m_ref[11u64..m_ref.len()]) }
+            else if m_ref.starts_with("refs/tags/") { str_own(m_ref[10u64..m_ref.len()]) }
+            else { m_ref.clone() }
+        let clone_url = "${normalize_remote_url(opts.git_base)}/${m_repo}.git"
+        let ev_json = "{\"ref\":${std.json.encode<str>(m_ref)},\"before\":${std.json.encode<str>(m_before)},\"after\":${std.json.encode<str>(m_after)},\"repository\":{\"full_name\":${std.json.encode<str>(m_repo)}},\"bloodrun_ssh_push\":true}"
+        let r_c = m_repo.clone()
+        let ref_c = m_ref.clone()
+        let sha_c = m_after.clone()
+        let trig = ServerTrigger {
+            run_id: "", run_number: 0u64, repo: m_repo, clone_url: clone_url,
+            event: "push", git_ref: m_ref, ref_name: short_ref, is_tag: is_tag,
+            sha: m_after, before_sha: m_before, actor: sanitize_event_field(m_actor), pr_action: "",
+            is_fork_pr: false, changed_files: [],
+            event_fields: kv_new(), event_payload: ev_json, inputs: kv_new(), workflow_filter: "",
+            cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+        }
+        if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
+            record_mirror_tested_sha(st_shared, r_c, ref_c, sha_c)
+            record_seen_sha_disk(seen_lock, opts.state_dir, std.text.ascii_lower_str(r_c), ref_c, sha_c)
+            send_http_resp(client_fd, 202, "Accepted", "application/json", "{\"ok\":true,\"run_id\":\"${rid}\",\"run_number\":${num}}")
+        } else {
+            send_http_resp(client_fd, 503, "Service Unavailable", "application/json", "{\"error\":\"execution queue full\"}")
+        }
         std.sys.Net.close_quiet(move client_fd)
         return
     }
@@ -3372,8 +3677,9 @@ priv fn run_poller_loop(
                     while bi < branches.items.len() {
                         let bname = branches.items[bi].key.clone()
                         let bsha = branches.items[bi].val.clone()
-                        let skey = "${repo}::refs/heads/${bname}"
-                        let prev = kv_get(seen, skey)
+                        if bname.starts_with("bloodrun-reconcile/") { bi += 1u64; continue }
+                        let skey = "${std.text.ascii_lower_str(repo)}::refs/heads/${bname}"
+                        let prev: Option<str> = if kv_get(seen, skey) is .Some(v) { .Some(v) } else { kv_get(seen, "${repo}::refs/heads/${bname}") }
                         if prev is .Some(old_sha) {
                             if old_sha != bsha {
                                 let poll_ev = "{\"ref\":${std.json.encode<str>("refs/heads/${bname}")},\"before\":${std.json.encode<str>(old_sha)},\"after\":${std.json.encode<str>(bsha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
@@ -3516,8 +3822,16 @@ priv fn run_cron_loop(
                 let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
                 if resolve_remote_head_ref_and_sha(clone_url, opts.git_base, ctok, base_git_env) is .Some((def_branch, sha)) {
                     let g_ref = "refs/heads/${def_branch}"
-                    if ensure_mirror_has_sha(opts.state_dir, repo, opts.git_base, clone_url, g_ref, sha, ctok, base_git_env, st_shared) is .Ok(mdir) {
-                        if mirror_has_matching_cron(mdir, sha, wf_dir, minute, hour, dom, month, dow) {
+                    if ensure_mirror_has_sha(opts.state_dir, repo, opts.git_base, clone_url, g_ref, sha, ctok, base_git_env, st_shared) is .Ok((mdir, cron_tmp_ref)) {
+                        let matched_cron = mirror_has_matching_cron(mdir, sha, wf_dir, minute, hour, dom, month, dow)
+                        if !cron_tmp_ref.is_empty() {
+                            let dc = std.sys.command("git")
+                            dc.args.push("--git-dir"); dc.args.push(mdir.clone())
+                            dc.args.push("update-ref"); dc.args.push("-d"); dc.args.push(cron_tmp_ref)
+                            dc.timeout_ns = 10000000000u64
+                            let _ = try std.sys.Process.run_status(dc)
+                        }
+                        if matched_cron {
                             let cron_ev = "{\"repository\":{\"full_name\":${std.json.encode<str>(repo)}},\"schedule\":\"${minute} ${hour} ${dom} ${month} ${dow}\"}"
                             let trig = ServerTrigger {
                                 run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url,
@@ -3539,14 +3853,54 @@ priv fn run_cron_loop(
 }
 
 // ============================================================================
-// Bidirectional Push-Back + Durable Check/Status Outbox Reconciler Loop
-//   1. Fast-forward pushes any commits pushed locally during a GitHub outage
-//      back up to GitHub once GitHub is reachable again (NEVER --force!)
-//   2. Replays any queued Check Runs / Commit Statuses once their commit is
-//      on GitHub and GitHub's API responds 2xx!
+// Bidirectional Split-Brain Reconciliation + Outbox Reconciler Engine
+//   1. Fast-forward pushes local offline commits upstream (NEVER --force!)
+//   2. On non-FF: fetches upstream ref & classifies cleanly:
+//        - Ancestor: already merged upstream -> sync mirror & clear pushback
+//        - Tree-identical OR `git cherry` patch-id match (`--amend` / rebase /
+//          cherry-pick): archive superseded WIP ref, sync mirror cleanly to
+//          upstream, clear pushback & stale WIP outbox (ZERO spam, ZERO conflict!)
+//        - True split-brain divergence: push non-destructive rescue branch
+//          `refs/heads/bloodrun-reconcile/<branch>-<sha8>`, record structured
+//          conflict in `<state_dir>/conflicts/`, post `action_required` Check Run,
+//          and unblock offline CI Check Run replay!
+//   3. Inbound fast-forward mirror refresh when no outbound pushback is pending
+//   4. Replays durable Check Runs / Commit Statuses once commit is on upstream
 // ============================================================================
 
-priv fn is_sha_already_on_upstream(
+priv enum ReconcileOutcome {
+    UpstreamUnreachable,
+    FastForwardPushRejected(str),
+    AlreadyMerged(str),
+    SupersededAmended(str),
+    Diverged(str),
+}
+
+priv struct PushbackEntry {
+    fp: str
+    repo: str
+    git_ref: str
+    sha: str
+    created: i64
+    attempts: u64
+    next_r: i64
+    done: bool
+}
+
+priv fn git_rev_parse_quiet(mdir: str, rev: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.timeout_ns = 10000000000u64
+    cmd.args.push("--git-dir"); cmd.args.push(mdir.clone())
+    cmd.args.push("rev-parse"); cmd.args.push("--verify"); cmd.args.push("--quiet"); cmd.args.push(rev.clone())
+    if (try std.sys.Process.run_status(cmd)) is .Ok(o) {
+        if o.status == (std.sys.Exit.Code { code: 0u8 }) {
+            return str_own(o.stdout.trim())
+        }
+    }
+    ""
+}
+
+priv fn classify_non_ff_against_upstream(
     mdir: str,
     clone_url: str,
     git_base: str,
@@ -3554,7 +3908,7 @@ priv fn is_sha_already_on_upstream(
     sha: str,
     tok: str,
     base_git_env: [str],
-) -> bool needs { std.sys.Process, BrCore } {
+) -> ReconcileOutcome needs { std.sys.Process, BrCore } {
     let tmp_ref = "refs/bloodrun/upcheck-${ffi_random_hex(4)}"
     let fc = std.sys.command("git")
     fc.env = .Some(make_git_fetch_env(base_git_env, git_base, tok))
@@ -3566,23 +3920,250 @@ priv fn is_sha_already_on_upstream(
     let fetched = if (try std.sys.Process.run_status(fc)) is .Ok(o) {
         o.status == (std.sys.Exit.Code { code: 0u8 })
     } else { false }
-    if !fetched { return false }
-    let mb = std.sys.command("git")
-    mb.timeout_ns = 10000000000u64
-    mb.args.push("--git-dir"); mb.args.push(mdir.clone())
-    mb.args.push("merge-base"); mb.args.push("--is-ancestor"); mb.args.push(sha.clone()); mb.args.push(tmp_ref.clone())
-    let is_anc = if (try std.sys.Process.run_status(mb)) is .Ok(o) {
-        o.status == (std.sys.Exit.Code { code: 0u8 })
-    } else { false }
+    if !fetched { return .UpstreamUnreachable }
+
+    let up_sha = git_rev_parse_quiet(mdir, tmp_ref.clone())
+    let res: ReconcileOutcome = .Diverged(up_sha.clone())
+
+    // Case A: local sha is already a direct ancestor of upstream ref
+    let is_anc = git_is_ancestor(mdir, sha, tmp_ref)
+
+    if is_anc {
+        res = .AlreadyMerged(up_sha.clone())
+    } else if !up_sha.is_empty() && git_is_ancestor(mdir, tmp_ref, sha) {
+        // Upstream is strictly behind local sha -> push failed due to transient error, auth, or branch rule (NOT split-brain!)
+        res = .FastForwardPushRejected(up_sha.clone())
+    } else {
+        // Case B: `--amend` / rebase / cherry-pick check via identical tree OR `git cherry` patch-id!
+        let local_tree = git_rev_parse_quiet(mdir, "${sha}^{tree}")
+        let up_tree = git_rev_parse_quiet(mdir, "${tmp_ref}^{tree}")
+        let same_tree = !local_tree.is_empty() && local_tree == up_tree
+        let same_patch: bool = false
+        if !same_tree {
+            // NEVER trust `git cherry` when `tmp_ref..sha` contains merge commits (`git cherry` silently ignores merges!)
+            let mc = std.sys.command("git")
+            mc.timeout_ns = 10000000000u64
+            mc.args.push("--git-dir"); mc.args.push(mdir.clone())
+            mc.args.push("rev-list"); mc.args.push("--merges"); mc.args.push("--count"); mc.args.push("${tmp_ref}..${sha}")
+            let has_merges: bool = true
+            if (try std.sys.Process.run_status(mc)) is .Ok(mo) {
+                if mo.status == (std.sys.Exit.Code { code: 0u8 }) && mo.stdout.trim() == "0" {
+                    has_merges = false
+                }
+            }
+            if !has_merges {
+                let ch = std.sys.command("git")
+                ch.timeout_ns = 15000000000u64
+                ch.args.push("--git-dir"); ch.args.push(mdir.clone())
+                ch.args.push("cherry"); ch.args.push(tmp_ref.clone()); ch.args.push(sha.clone())
+                if (try std.sys.Process.run_status(ch)) is .Ok(o) {
+                    if o.status == (std.sys.Exit.Code { code: 0u8 }) {
+                        // If every commit in `sha` not in `tmp_ref` is prefixed `- ` (patch-equivalent), it's superseded!
+                        let lines = o.stdout.lines()
+                        let saw_any: bool = false
+                        let all_equiv: bool = true
+                        let li: u64 = 0u64
+                        while li < lines.len() {
+                            let ln = lines[li].trim()
+                            if !ln.is_empty() {
+                                saw_any = true
+                                if !ln.starts_with("- ") { all_equiv = false; break }
+                            }
+                            li += 1u64
+                        }
+                        if saw_any && all_equiv { same_patch = true }
+                    }
+                }
+            }
+        }
+        if same_tree || same_patch {
+            res = .SupersededAmended(up_sha.clone())
+        }
+    }
+
     let dc = std.sys.command("git")
     dc.timeout_ns = 10000000000u64
     dc.args.push("--git-dir"); dc.args.push(mdir.clone())
     dc.args.push("update-ref"); dc.args.push("-d"); dc.args.push(tmp_ref)
     let _ = try std.sys.Process.run_status(dc)
-    is_anc
+    res
 }
 
-priv fn run_reconciler_loop(
+priv fn sanitize_branch_for_rescue(git_ref: str) -> str {
+    let raw = if git_ref.starts_with("refs/heads/") { str_own(git_ref[11u64..git_ref.len()]) }
+        else if git_ref.starts_with("refs/tags/") { str_own(git_ref[10u64..git_ref.len()]) }
+        else { git_ref.clone() }
+    let sb = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < raw.len() && sb.len() < 48u64 {
+        let c = raw.byte(i)
+        if is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8 {
+            sb.push_byte(c)
+        } else {
+            sb.push_byte(45u8)
+        }
+        i += 1u64
+    }
+    let out = sb.to_str() ?? "branch"
+    if out.is_empty() { "branch" } else { out }
+}
+
+priv fn record_conflict_json(
+    conflicts_dir: str,
+    repo: str,
+    git_ref: str,
+    local_sha: str,
+    upstream_sha: str,
+    rescue_ref: str,
+    reason: str,
+) needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    let _ = try std.sys.Fs.make_dir_all(conflicts_dir)
+    let _ = ffi_chmod(conflicts_dir, 0o700u32)
+    let now_s = std.time.wall_ns() / 1000000000
+    let id = "${now_s}-${ffi_random_hex(4)}"
+    let body = "{\"id\":${std.json.encode<str>(id)},\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"local_sha\":${std.json.encode<str>(local_sha)},\"upstream_sha\":${std.json.encode<str>(upstream_sha)},\"rescue_ref\":${std.json.encode<str>(rescue_ref)},\"reason\":${std.json.encode<str>(reason)},\"created_unix\":${now_s}}\n"
+    let dst = std.path.join(conflicts_dir, "${id}.json")
+    let tmp = "${dst}.tmp"
+    if ffi_write_file_private(tmp, body) {
+        if (try std.sys.Fs.rename(tmp, dst)).is_err() { let _ = ffi_rm_rf(tmp) }
+    }
+}
+
+priv fn drop_superseded_outbox_entries(ob_dir: str, repo: str, sha: str) needs { std.sys.Fs, BrCore } {
+    if !dir_exists(ob_dir) { return }
+    let entries = std.sys.Fs.list(ob_dir) catch { _ => return }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".json") && !nm.ends_with(".tmp") {
+            let fp = std.path.join(ob_dir, nm)
+            if (try std.sys.Fs.read(fp)) is .Ok(raw) {
+                let c = std.json.Cursor.new(raw.view_of())
+                let r = c.str_or("repo", "") catch { _ => "" }
+                let s = c.str_or("sha", "") catch { _ => "" }
+                if std.text.eq_ignore_ascii_case(r, repo) && s == sha {
+                    let _ = ffi_rm_rf(fp)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn build_reconcile_status_json(
+    state_dir: str,
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+) -> str needs { std.sys.Fs } {
+    let (rec_tot, last_rec) = std.sync.Shared.with_mutex(st_shared) { st => (st.reconciled_total, st.last_reconcile_unix) }
+    let pb_dir = std.path.join(state_dir, "pushback")
+    let ob_dir = std.path.join(state_dir, "outbox")
+    let cf_dir = std.path.join(state_dir, "conflicts")
+    let pb_cnt = count_json_queue_dir(pb_dir)
+    let ob_cnt = count_json_queue_dir(ob_dir)
+    let sb = std.bytes.Bytes.with_capacity(512u64)
+    sb.push_str("{\"ok\":true,\"reconciled_total\":${rec_tot},\"last_reconcile_unix\":${last_rec},\"pushback_pending\":${pb_cnt},\"outbox_pending\":${ob_cnt},\"conflicts\":[")
+    let first_c: bool = true
+    if dir_exists(cf_dir) {
+        let raw_cf = std.sys.Fs.list(cf_dir) catch { _ => [] }
+        let names: Vec<str> = []
+        let ci: u64 = 0u64
+        while ci < raw_cf.len() {
+            let nm = raw_cf[ci].name
+            if nm.ends_with(".json") && !nm.ends_with(".tmp") { names.push(nm.clone()) }
+            ci += 1u64
+        }
+        names.sort()
+        let j: u64 = 0u64
+        while j < names.len() {
+            let fp = std.path.join(cf_dir, names[j])
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(fp)
+            if txt_opt is .Some(txt) {
+                let t = txt.trim()
+                if t.starts_with("{") && t.ends_with("}") {
+                    if !first_c { sb.push_byte(44u8) }
+                    first_c = false
+                    sb.push_str(t)
+                }
+            }
+            j += 1u64
+        }
+    }
+    sb.push_str("]}")
+    sb.to_str() ?? "{}"
+}
+
+priv fn reconcile_once(
+    opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    base_git_env: [str],
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    reconcile_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    force_now: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
+    std.sync.Shared.with_mutex(reconcile_lock) { _ =>
+        reconcile_once_locked(opts, app_cfg, app_cache, base_git_env, st_shared, force_now)
+    }
+}
+
+priv fn git_push_capture(
+    mdir: str,
+    clone_url: str,
+    refspec: str,
+    git_base: str,
+    tok: str,
+    base_git_env: [str],
+) -> (bool, str) needs { std.sys.Process } {
+    let pc = std.sys.command("git")
+    pc.env = .Some(make_git_fetch_env(base_git_env, git_base, tok))
+    pc.timeout_ns = 60000000000u64
+    pc.args.push("--git-dir"); pc.args.push(mdir.clone())
+    pc.args.push("push"); pc.args.push("--quiet"); pc.args.push("--")
+    pc.args.push(clone_url.clone())
+    pc.args.push(refspec.clone())
+    if (try std.sys.Process.run_status(pc)) is .Ok(o) {
+        (o.status == (std.sys.Exit.Code { code: 0u8 }), str_own(o.stderr.trim()))
+    } else {
+        (false, "failed to invoke git push")
+    }
+}
+
+priv fn is_git_auth_err(stderr_s: str) -> bool {
+    let low = std.text.ascii_lower_str(stderr_s)
+    low.contains("authentication failed") || low.contains("invalid username or password") ||
+        low.contains("returned error: 401") || low.contains("returned error: 403")
+}
+
+priv fn is_git_policy_rejection(stderr_s: str) -> bool {
+    let low = std.text.ascii_lower_str(stderr_s)
+    low.contains("gh006") || low.contains("protected branch") || low.contains("pre-receive hook declined") ||
+        low.contains("repository rule violations")
+}
+
+priv fn prune_resolved_conflicts_for_repo(cf_dir: str, repo: str, live_upstream_refs: KvMap) needs { std.sys.Fs, BrCore } {
+    if !dir_exists(cf_dir) { return }
+    let entries = std.sys.Fs.list(cf_dir) catch { _ => return }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".json") && !nm.ends_with(".tmp") {
+            let fp = std.path.join(cf_dir, nm)
+            if (try std.sys.Fs.read(fp)) is .Ok(raw) {
+                let c = std.json.Cursor.new(raw.view_of())
+                let r = c.str_or("repo", "") catch { _ => "" }
+                let rref = c.str_or("rescue_ref", "") catch { _ => "" }
+                if std.text.eq_ignore_ascii_case(r, repo) && rref.starts_with("refs/heads/bloodrun-reconcile/") {
+                    if kv_get(live_upstream_refs, rref).is_none() {
+                        let _ = ffi_rm_rf(fp)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn sync_inbound_mirrors_once(
     opts: ServerOpts,
     app_cfg: GhAppConfig,
     app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
@@ -3590,24 +4171,127 @@ priv fn run_reconciler_loop(
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
     let pb_dir = std.path.join(opts.state_dir, "pushback")
-    let ob_dir = std.path.join(opts.state_dir, "outbox")
-    while true {
-        let now_s = std.time.wall_ns() / 1000000000
-        // 1. Flush bidirectional Git push-back queue strictly in chronological filename order
-        if dir_exists(pb_dir) {
-            let raw_entries = std.sys.Fs.list(pb_dir) catch { _ => [] }
-            let pb_names: Vec<str> = []
-            let ei: u64 = 0u64
-            while ei < raw_entries.len() {
-                let nm = raw_entries[ei].name
-                if nm.ends_with(".json") && !nm.ends_with(".tmp") { pb_names.push(nm.clone()) }
-                ei += 1u64
+    let cf_dir = std.path.join(opts.state_dir, "conflicts")
+    let ri: u64 = 0u64
+    while ri < opts.repos.len() {
+        let repo = opts.repos[ri]
+        let slug = safe_repo_dir_slug(repo)
+        let mdir = std.path.join(std.path.join(opts.state_dir, "mirrors"), "${slug}.git")
+        if !dir_exists(std.path.join(mdir, "objects")) {
+            ri += 1u64
+            continue
+        }
+        let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+        let (tok, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+        let ns_prefix = "refs/bloodrun/in-${ffi_random_hex(4)}"
+
+        // Run upstream fetch OUTSIDE exclusive mirror lock so pushes & clones NEVER block!
+        let fc = std.sys.command("git")
+        fc.env = .Some(make_git_fetch_env(base_git_env, opts.git_base, tok))
+        fc.timeout_ns = 30000000000u64
+        fc.args.push("--git-dir"); fc.args.push(mdir.clone())
+        fc.args.push("fetch"); fc.args.push("--no-tags"); fc.args.push("--quiet"); fc.args.push("--")
+        fc.args.push(clone_url)
+        fc.args.push("+refs/heads/*:${ns_prefix}/*")
+        let fetched = if (try std.sys.Process.run_status(fc)) is .Ok(o) {
+            o.status == (std.sys.Exit.Code { code: 0u8 })
+        } else { false }
+
+        if fetched {
+            // Enumerate fetched upstream refs
+            let lc = std.sys.command("git")
+            lc.timeout_ns = 15000000000u64
+            lc.args.push("--git-dir"); lc.args.push(mdir.clone())
+            lc.args.push("for-each-ref"); lc.args.push("--format=%(refname) %(objectname)"); lc.args.push(ns_prefix.clone())
+            let up_refs = kv_new()
+            let tmp_refs: Vec<str> = []
+            if (try std.sys.Process.run_status(lc)) is .Ok(lo) {
+                if lo.status == (std.sys.Exit.Code { code: 0u8 }) {
+                    let lines = lo.stdout.lines()
+                    let li: u64 = 0u64
+                    while li < lines.len() {
+                        let ln = lines[li].trim()
+                        if (try ln.find(" ")) is .Ok(sp) {
+                            let tref = str_own(ln[0u64..sp])
+                            let tsha = str_own(ln[sp + 1u64..ln.len()].trim())
+                            tmp_refs.push(tref.clone())
+                            if tref.starts_with("${ns_prefix}/") && is_valid_git_sha40(tsha) {
+                                let br = str_own(tref[ns_prefix.len() + 1u64..tref.len()])
+                                let real_ref = "refs/heads/${br}"
+                                if is_safe_git_ref(real_ref) { kv_set(mut up_refs, real_ref, tsha) }
+                            }
+                        }
+                        li += 1u64
+                    }
+                }
             }
-            pb_names.sort()
-            let i: u64 = 0u64
-            while i < pb_names.len() {
-                let nm = pb_names[i]
-                let fp = std.path.join(pb_dir, nm)
+            // Brief exclusive lock ONLY to update local mirror branch refs that have NO pending outbound pushback!
+            if acquire_mirror_lock_fd(opts.state_dir, st_shared, slug, 5000) is .Some(lfd) {
+                let ui: u64 = 0u64
+                while ui < up_refs.items.len() {
+                    let rref = up_refs.items[ui].key
+                    let usha = up_refs.items[ui].val
+                    if !rref.starts_with("refs/heads/bloodrun-reconcile/") && !pushback_has_pending_ref(pb_dir, repo, rref) {
+                        let cur = git_rev_parse_quiet(mdir, rref.clone())
+                        if cur != usha {
+                            let uc = std.sys.command("git")
+                            uc.timeout_ns = 10000000000u64
+                            uc.args.push("--git-dir"); uc.args.push(mdir.clone())
+                            uc.args.push("update-ref"); uc.args.push("--"); uc.args.push(rref.clone()); uc.args.push(usha.clone())
+                            let _ = try std.sys.Process.run_status(uc)
+                        }
+                    }
+                    ui += 1u64
+                }
+                let ti: u64 = 0u64
+                while ti < tmp_refs.len() {
+                    let dc = std.sys.command("git")
+                    dc.timeout_ns = 10000000000u64
+                    dc.args.push("--git-dir"); dc.args.push(mdir.clone())
+                    dc.args.push("update-ref"); dc.args.push("-d"); dc.args.push(tmp_refs[ti].clone())
+                    let _ = try std.sys.Process.run_status(dc)
+                    ti += 1u64
+                }
+                release_mirror_lock_fd(st_shared, slug, lfd)
+            }
+            if !up_refs.items.is_empty() {
+                prune_resolved_conflicts_for_repo(cf_dir, repo, up_refs)
+            }
+        }
+        ri += 1u64
+    }
+}
+
+priv fn reconcile_once_locked(
+    opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    base_git_env: [str],
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    force_now: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
+    let pb_dir = std.path.join(opts.state_dir, "pushback")
+    let ob_dir = std.path.join(opts.state_dir, "outbox")
+    let cf_dir = std.path.join(opts.state_dir, "conflicts")
+    let now_s = std.time.wall_ns() / 1000000000
+    let synced_delta: u64 = 0u64
+
+    // 1. Flush bidirectional Git push-back queue (newest-tip-first per repo/ref, ZERO network I/O under mirror lock!)
+    if dir_exists(pb_dir) {
+        let raw_entries = std.sys.Fs.list(pb_dir) catch { _ => [] }
+        let pb_names: Vec<str> = []
+        let ei: u64 = 0u64
+        while ei < raw_entries.len() {
+            let nm = raw_entries[ei].name
+            if nm.ends_with(".json") && !nm.ends_with(".tmp") { pb_names.push(nm.clone()) }
+            ei += 1u64
+        }
+        pb_names.sort()
+        let items: Vec<PushbackEntry> = []
+        let pi: u64 = 0u64
+        while pi < pb_names.len() {
+            let fp = std.path.join(pb_dir, pb_names[pi])
+            if file_exists(fp) {
                 if (try std.sys.Fs.read(fp)) is .Ok(raw) {
                     let c = std.json.Cursor.new(raw.view_of())
                     let repo = c.str_or("repo", "") catch { _ => "" }
@@ -3618,62 +4302,238 @@ priv fn run_reconciler_loop(
                     let next_r = c.i64_or("next_retry_unix", 0) catch { _ => 0 }
                     if now_s - created > 259200 {
                         let _ = ffi_rm_rf(fp)
-                    } else if now_s >= next_r && repo_is_allowed(opts.repos.view_of(), repo) && is_safe_git_ref(git_ref) && is_valid_git_sha40(sha) {
-                        // Deterministically derive upstream URL from --git-base + allowlisted repo (never trust disk JSON URL!)
-                        let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
-                        let slug = safe_repo_dir_slug(repo)
-                        if acquire_mirror_lock(st_shared, slug, 5000) {
-                            let mdir = std.path.join(std.path.join(opts.state_dir, "mirrors"), "${slug}.git")
-                            let (tok, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
-                            let pc = std.sys.command("git")
-                            pc.env = .Some(make_git_fetch_env(base_git_env, opts.git_base, tok))
-                            pc.timeout_ns = 60000000000u64
-                            pc.args.push("--git-dir"); pc.args.push(mdir.clone())
-                            pc.args.push("push"); pc.args.push("--quiet"); pc.args.push("--")
-                            pc.args.push(clone_url.clone())
-                            pc.args.push("${sha}:${git_ref}")
-                            let pushed_ok = if (try std.sys.Process.run_status(pc)) is .Ok(o) {
-                                o.status == (std.sys.Exit.Code { code: 0u8 })
-                            } else { false }
-                            let already_up = if !pushed_ok {
-                                is_sha_already_on_upstream(mdir, clone_url, opts.git_base, git_ref, sha, tok, base_git_env)
-                            } else { false }
-                            release_mirror_lock(st_shared, slug)
+                    } else if repo_is_allowed(opts.repos.view_of(), repo) && is_safe_git_ref(git_ref) && is_valid_git_sha40(sha) {
+                        items.push(PushbackEntry {
+                            fp: fp, repo: repo, git_ref: git_ref, sha: sha,
+                            created: created, attempts: attempts, next_r: next_r, done: false,
+                        })
+                    }
+                }
+            }
+            pi += 1u64
+        }
 
-                            if pushed_ok || already_up {
-                                let _ = ffi_rm_rf(fp)
-                                write_stdout_str("[bloodrun reconcile] synced ${repo} ${git_ref} (${sha[0u64..8u64]}) to upstream!\n")
-                            } else {
-                                let next_att = attempts + 1u64
-                                let delay: i64 = if next_att <= 1u64 { 2 } else if next_att == 2u64 { 5 } else if next_att == 3u64 { 15 } else if next_att == 4u64 { 30 } else { 120 }
-                                let upd = "{\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"sha\":${std.json.encode<str>(sha)},\"created_unix\":${created},\"attempts\":${next_att},\"next_retry_unix\":${now_s + delay}}"
-                                let tmp = "${fp}.tmp"
-                                if ffi_write_file_private(tmp, upd) {
-                                    if (try std.sys.Fs.rename(tmp, fp)).is_err() { let _ = ffi_rm_rf(tmp) }
+        // Walk newest -> oldest so a multi-commit chain pushes/rescues its tip once & coalesces ancestors!
+        let idx = items.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if items[idx].done || !file_exists(items[idx].fp) { continue }
+            if !force_now && now_s < items[idx].next_r { continue }
+
+            let fp = items[idx].fp.clone()
+            let repo = items[idx].repo.clone()
+            let git_ref = items[idx].git_ref.clone()
+            let sha = items[idx].sha.clone()
+            let created = items[idx].created
+            let attempts = items[idx].attempts
+            let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+            let slug = safe_repo_dir_slug(repo)
+            let mdir = std.path.join(std.path.join(opts.state_dir, "mirrors"), "${slug}.git")
+            if !dir_exists(std.path.join(mdir, "objects")) { continue }
+
+            // Phase A (brief ~1ms local lock): check if shadowed by a newer unresolved descendant & peel tag SHA!
+            let shadowed_by_tip: bool = false
+            let peeled_sha = sha.clone()
+            if acquire_mirror_lock_fd(opts.state_dir, st_shared, slug, 5000) is .Some(lfd_pre) {
+                if git_ref.starts_with("refs/tags/") {
+                    peeled_sha = peel_mirror_commit_sha(mdir, sha)
+                }
+                let ki = idx + 1u64
+                while ki < items.len() {
+                    if !items[ki].done && std.text.eq_ignore_ascii_case(items[ki].repo, repo) && items[ki].git_ref == git_ref && items[ki].sha != sha {
+                        if git_is_ancestor(mdir, sha, items[ki].sha) {
+                            shadowed_by_tip = true
+                            break
+                        }
+                    }
+                    ki += 1u64
+                }
+                release_mirror_lock_fd(st_shared, slug, lfd_pre)
+            } else {
+                continue
+            }
+            if shadowed_by_tip { continue }
+
+            // Phase B (LOCK-FREE network I/O!): git push, classify_non_ff, rescue push, and Check Run API!
+            let (tok, use_cr) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+            let (pushed_ok, push_err) = git_push_capture(mdir, clone_url, "${sha}:${git_ref}", opts.git_base, tok, base_git_env)
+            if !pushed_ok && app_cfg.enabled && is_git_auth_err(push_err) {
+                gh_app_invalidate_repo_tokens(app_cache, repo)
+                let (tok2, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+                tok = tok2
+                let (ok2, err2) = git_push_capture(mdir, clone_url, "${sha}:${git_ref}", opts.git_base, tok, base_git_env)
+                pushed_ok = ok2
+                push_err = err2
+            }
+
+            let resolved: bool = false
+            let was_superseded: bool = false
+            let align_up_sha: str = ""
+            let archive_superseded: bool = false
+            let local_rescue_ref: str = ""
+
+            if pushed_ok {
+                resolved = true
+                write_stdout_str("[bloodrun reconcile] fast-forward pushed ${repo} ${git_ref} (${sha[0u64..8u64]}) to upstream\n")
+            } else {
+                let err_masks: Vec<str> = if tok.len() >= 3u64 { [tok.clone()] } else { [] }
+                let safe_err = mask_text_with(push_err, err_masks.view_of())
+                let policy_reject = is_git_policy_rejection(push_err)
+                let outcome = classify_non_ff_against_upstream(mdir, clone_url, opts.git_base, git_ref, sha, tok, base_git_env)
+                let force_rescue_reason: str = ""
+                let force_rescue_up: str = ""
+
+                match outcome {
+                    .UpstreamUnreachable => {
+                        if !safe_err.is_empty() {
+                            write_stderr_str("[bloodrun reconcile] push deferred for ${repo} ${git_ref} (${sha[0u64..8u64]}): ${safe_err}")
+                        }
+                        resolved = false
+                    }
+                    .FastForwardPushRejected(up_sha) => {
+                        if policy_reject || attempts >= 2u64 {
+                            force_rescue_reason = "protected_branch"
+                            force_rescue_up = up_sha
+                        } else {
+                            write_stderr_str("[bloodrun reconcile] fast-forward push rejected for ${repo} ${git_ref} (${sha[0u64..8u64]}): ${safe_err}; retrying with backoff")
+                            resolved = false
+                        }
+                    }
+                    .AlreadyMerged(up_sha) => {
+                        align_up_sha = up_sha
+                        resolved = true
+                        write_stdout_str("[bloodrun reconcile] ${repo} ${git_ref} (${sha[0u64..8u64]}) already merged upstream\n")
+                    }
+                    .SupersededAmended(up_sha) => {
+                        archive_superseded = true
+                        align_up_sha = up_sha.clone()
+                        drop_superseded_outbox_entries(ob_dir, repo, peeled_sha)
+                        if peeled_sha != sha { drop_superseded_outbox_entries(ob_dir, repo, sha) }
+                        resolved = true
+                        was_superseded = true
+                        let up8 = if up_sha.len() >= 8u64 { str_own(up_sha[0u64..8u64]) } else { up_sha.clone() }
+                        write_stdout_str("[bloodrun reconcile] ${repo} ${git_ref}: local ${sha[0u64..8u64]} superseded by amended/rebased upstream ${up8} (tree/patch match; mirror synced)\n")
+                    }
+                    .Diverged(up_sha) => {
+                        force_rescue_reason = "diverged"
+                        force_rescue_up = up_sha
+                    }
+                }
+
+                if !force_rescue_reason.is_empty() {
+                    // Non-destructive rescue branch (or tag for annotated tags!) — NEVER --force!
+                    let br_clean = sanitize_branch_for_rescue(git_ref)
+                    let rescue_ref = if git_ref.starts_with("refs/tags/") {
+                        "refs/tags/bloodrun-reconcile/${br_clean}-${sha[0u64..8u64]}"
+                    } else {
+                        "refs/heads/bloodrun-reconcile/${br_clean}-${sha[0u64..8u64]}"
+                    }
+                    let (rescue_ok, rerr) = git_push_capture(mdir, clone_url, "${sha}:${rescue_ref}", opts.git_base, tok, base_git_env)
+                    if rescue_ok {
+                        local_rescue_ref = rescue_ref.clone()
+                        if force_rescue_reason == "diverged" { align_up_sha = force_rescue_up.clone() }
+                        record_conflict_json(cf_dir, repo, git_ref, peeled_sha, force_rescue_up, rescue_ref, force_rescue_reason)
+                        let sum_md = "Reconciliation (${force_rescue_reason}) on `${git_ref}`.\n\n- **Local offline commit:** `${peeled_sha}`\n- **Upstream commit:** `${force_rescue_up}`\n- **Preserved rescue ref:** `${rescue_ref}` (Bloodrun never force-pushes)\n\nOpen a PR or merge `${rescue_ref}` into `${git_ref}` when ready."
+                        let ttl = "Preserved commit on ${rescue_ref} (${force_rescue_reason})"
+                        if use_cr {
+                            let ok_c = if !tok.is_empty() {
+                                let (ok1, _) = gh_check_run_replay_raw(opts.api_base, tok, repo, peeled_sha, "bloodrun / reconcile", "action_required", ttl, sum_md, "", "", "reconcile:${peeled_sha[0u64..8u64]}", 0u64, "")
+                                ok1
+                            } else { false }
+                            if !ok_c {
+                                let _ = outbox_enqueue(ob_dir, "check_run", repo, peeled_sha, "bloodrun / reconcile", "action_required", ttl, sum_md, "", "", "reconcile:${peeled_sha[0u64..8u64]}", 0u64, "", [])
+                            }
+                        } else if !opts.token.is_empty() {
+                            let ok_s = if !tok.is_empty() {
+                                github_post_status(opts.api_base, tok, repo, peeled_sha, "error", "bloodrun / reconcile", ttl, "", [])
+                            } else { false }
+                            if !ok_s {
+                                let _ = outbox_enqueue(ob_dir, "status", repo, peeled_sha, "bloodrun / reconcile", "failure", ttl, sum_md, "", "", "reconcile:${peeled_sha[0u64..8u64]}", 0u64, "", [])
+                            }
+                        }
+                        resolved = true
+                        write_stdout_str("[bloodrun reconcile] ${force_rescue_reason} on ${repo} ${git_ref}: preserved ${sha[0u64..8u64]} at ${rescue_ref} (never force-pushed)\n")
+                    } else {
+                        let sr = mask_text_with(rerr, err_masks.view_of())
+                        if !sr.is_empty() { write_stderr_str("[bloodrun reconcile] rescue push failed for ${repo} ${rescue_ref}: ${sr}") }
+                    }
+                }
+            }
+
+            // Phase C (brief ~1ms local lock): CAS update-ref, archive, coalesce ancestors & clean up pushback file!
+            if acquire_mirror_lock_fd(opts.state_dir, st_shared, slug, 5000) is .Some(lfd_post) {
+                if archive_superseded {
+                    let arch_ref = "refs/bloodrun/superseded/${sha[0u64..8u64]}"
+                    let ac = std.sys.command("git")
+                    ac.timeout_ns = 10000000000u64
+                    ac.args.push("--git-dir"); ac.args.push(mdir.clone())
+                    ac.args.push("update-ref"); ac.args.push("--"); ac.args.push(arch_ref); ac.args.push(sha.clone())
+                    let _ = try std.sys.Process.run_status(ac)
+                }
+                if !local_rescue_ref.is_empty() {
+                    let lc = std.sys.command("git")
+                    lc.timeout_ns = 10000000000u64
+                    lc.args.push("--git-dir"); lc.args.push(mdir.clone())
+                    lc.args.push("update-ref"); lc.args.push("--"); lc.args.push(local_rescue_ref); lc.args.push(sha.clone())
+                    let _ = try std.sys.Process.run_status(lc)
+                }
+                // Compare-and-swap update-ref: ONLY realign mirror branch if it STILL points at `sha`!
+                if is_valid_git_sha40(align_up_sha) {
+                    let uc = std.sys.command("git")
+                    uc.timeout_ns = 10000000000u64
+                    uc.args.push("--git-dir"); uc.args.push(mdir.clone())
+                    uc.args.push("update-ref"); uc.args.push("--"); uc.args.push(git_ref.clone()); uc.args.push(align_up_sha.clone()); uc.args.push(sha.clone())
+                    let _ = try std.sys.Process.run_status(uc)
+                }
+
+                if resolved {
+                    let _ = ffi_rm_rf(fp)
+                    items[idx].done = true
+                    synced_delta += 1u64
+                    let ji: u64 = 0u64
+                    while ji < idx {
+                        if !items[ji].done && std.text.eq_ignore_ascii_case(items[ji].repo, repo) && items[ji].git_ref == git_ref {
+                            if items[ji].sha == sha || git_is_ancestor(mdir, items[ji].sha, sha) {
+                                let _ = ffi_rm_rf(items[ji].fp)
+                                items[ji].done = true
+                                synced_delta += 1u64
+                                if was_superseded {
+                                    drop_superseded_outbox_entries(ob_dir, repo, items[ji].sha)
                                 }
                             }
                         }
+                        ji += 1u64
+                    }
+                } else {
+                    let next_att = attempts + 1u64
+                    let delay: i64 = if next_att <= 1u64 { 2 } else if next_att == 2u64 { 5 } else if next_att == 3u64 { 15 } else if next_att == 4u64 { 30 } else { 120 }
+                    let upd = "{\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"sha\":${std.json.encode<str>(sha)},\"created_unix\":${created},\"attempts\":${next_att},\"next_retry_unix\":${now_s + delay}}"
+                    let tmp = "${fp}.${ffi_random_hex(4)}.tmp"
+                    if ffi_write_file_private(tmp, upd) {
+                        if (try std.sys.Fs.rename(tmp, fp)).is_err() { let _ = ffi_rm_rf(tmp) }
                     }
                 }
-                i += 1u64
+                release_mirror_lock_fd(st_shared, slug, lfd_post)
             }
         }
+    }
 
-        // 2. Flush durable Check Run / Commit Status outbox (chronological, waiting if commit still pending push-back!)
-        if dir_exists(ob_dir) {
-            let raw_ob = std.sys.Fs.list(ob_dir) catch { _ => [] }
-            let ob_names: Vec<str> = []
-            let oi: u64 = 0u64
-            while oi < raw_ob.len() {
-                let nm = raw_ob[oi].name
-                if nm.ends_with(".json") && !nm.ends_with(".tmp") { ob_names.push(nm.clone()) }
-                oi += 1u64
-            }
-            ob_names.sort()
-            let i: u64 = 0u64
-            while i < ob_names.len() {
-                let nm = ob_names[i]
-                let fp = std.path.join(ob_dir, nm)
+    // 2. Flush durable Check Run / Commit Status outbox (chronological, waiting if commit still pending push-back!)
+    if dir_exists(ob_dir) {
+        let raw_ob = std.sys.Fs.list(ob_dir) catch { _ => [] }
+        let ob_names: Vec<str> = []
+        let oi: u64 = 0u64
+        while oi < raw_ob.len() {
+            let nm = raw_ob[oi].name
+            if nm.ends_with(".json") && !nm.ends_with(".tmp") { ob_names.push(nm.clone()) }
+            oi += 1u64
+        }
+        ob_names.sort()
+        let i: u64 = 0u64
+        while i < ob_names.len() {
+            let nm = ob_names[i]
+            let fp = std.path.join(ob_dir, nm)
+            if file_exists(fp) {
                 if (try std.sys.Fs.read(fp)) is .Ok(raw) {
                     let c = std.json.Cursor.new(raw.view_of())
                     let kind = c.str_or("kind", "status") catch { _ => "status" }
@@ -3693,20 +4553,22 @@ priv fn run_reconciler_loop(
                     let next_r = c.i64_or("next_retry_unix", 0) catch { _ => 0 }
                     if now_s - created > 259200 {
                         let _ = ffi_rm_rf(fp)
-                    } else if now_s >= next_r && !pushback_has_pending_sha(pb_dir, repo, sha) {
+                    } else if (force_now || now_s >= next_r) && !pushback_has_pending_sha(pb_dir, repo, sha) {
                         let (tok, use_cr) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
                         let ok_sent: bool = false
+                        let perm_drop: bool = false
                         if !tok.is_empty() {
                             if kind == "check_run" && use_cr {
                                 let (ok1, st1) = gh_check_run_replay_raw(opts.api_base, tok, repo, sha, name, concl, title, summary, text, durl, ext_id, cid, anns_j)
                                 if !ok1 && st1 == 401 && app_cfg.enabled {
-                                    // Stale/revoked App installation token: invalidate cache and retry once!
                                     gh_app_invalidate_repo_tokens(app_cache, repo)
                                     let (tok2, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
-                                    let (ok2, _) = gh_check_run_replay_raw(opts.api_base, tok2, repo, sha, name, concl, title, summary, text, durl, ext_id, cid, anns_j)
+                                    let (ok2, st2) = gh_check_run_replay_raw(opts.api_base, tok2, repo, sha, name, concl, title, summary, text, durl, ext_id, cid, anns_j)
                                     ok_sent = ok2
+                                    if !ok2 && st2 == 422 { perm_drop = true }
                                 } else {
                                     ok_sent = ok1
+                                    if !ok1 && st1 == 422 { perm_drop = true }
                                 }
                             } else {
                                 let st_s = if concl == "success" || concl == "skipped" { "success" } else { "failure" }
@@ -3715,22 +4577,52 @@ priv fn run_reconciler_loop(
                         }
                         if ok_sent {
                             let _ = ffi_rm_rf(fp)
+                            synced_delta += 1u64
                             write_stdout_str("[bloodrun reconcile] replayed ${kind} '${name}' for ${repo}@${sha[0u64..8u64]}\n")
+                        } else if perm_drop {
+                            // HTTP 422 when commit is no longer in pushback (e.g. superseded WIP SHA): drop cleanly!
+                            let _ = ffi_rm_rf(fp)
+                            write_stderr_str("[bloodrun reconcile] dropped stale outbox ${kind} '${name}' for ${repo}@${sha[0u64..8u64]} (HTTP 422)")
                         } else {
                             let next_att = attempts + 1u64
                             let delay: i64 = if next_att <= 1u64 { 2 } else if next_att == 2u64 { 5 } else if next_att == 3u64 { 15 } else if next_att == 4u64 { 30 } else { 120 }
                             let sb = std.bytes.Bytes.with_capacity(raw.len() + 64u64)
                             sb.push_str("{\"kind\":${std.json.encode<str>(kind)},\"repo\":${std.json.encode<str>(repo)},\"sha\":${std.json.encode<str>(sha)},\"name\":${std.json.encode<str>(name)},\"conclusion\":${std.json.encode<str>(concl)},\"title\":${std.json.encode<str>(title)},\"summary\":${std.json.encode<str>(summary)},\"text\":${std.json.encode<str>(text)},\"details_url\":${std.json.encode<str>(durl)},\"external_id\":${std.json.encode<str>(ext_id)},\"check_run_id\":${cid},\"annotations_json\":${std.json.encode<str>(anns_j)},\"created_unix\":${created},\"attempts\":${next_att},\"next_retry_unix\":${now_s + delay}}")
-                            let tmp = "${fp}.tmp"
+                            let tmp = "${fp}.${ffi_random_hex(4)}.tmp"
                             if ffi_write_file_private(tmp, sb.to_str() ?? "{}") {
                                 if (try std.sys.Fs.rename(tmp, fp)).is_err() { let _ = ffi_rm_rf(tmp) }
                             }
                         }
                     }
                 }
-                i += 1u64
             }
+            i += 1u64
         }
+    }
+
+    // 3. Inbound mirror refresh (on `POST /api/reconcile` or every 30s) so local mirrors NEVER go stale!
+    let last_in = std.sync.Shared.with_mutex(st_shared) { st => st.last_inbound_sync_unix }
+    if force_now || (now_s - last_in >= 30) {
+        sync_inbound_mirrors_once(opts, app_cfg, app_cache, base_git_env, st_shared)
+        std.sync.Shared.with_mutex(st_shared) { mut st => st.last_inbound_sync_unix = now_s }
+    }
+
+    std.sync.Shared.with_mutex(st_shared) { mut st =>
+        st.reconciled_total += synced_delta
+        st.last_reconcile_unix = now_s
+    }
+}
+
+priv fn run_reconciler_loop(
+    opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    base_git_env: [str],
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    reconcile_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
+    while true {
+        reconcile_once(opts, app_cfg, app_cache, base_git_env, st_shared, reconcile_lock, false)
         let _ = BrCore.sleep_ms(2000)
     }
 }
@@ -3826,6 +4718,8 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     }
     if opts.api_base.is_empty() { opts.api_base = "https://api.github.com" }
     if opts.git_base.is_empty() { opts.git_base = "https://github.com" }
+    if opts.ssh_bind.is_empty() { opts.ssh_bind = std.sys.Env.var("BLOODRUN_SSH_BIND") ?? "" }
+    if opts.ssh_authorized_keys.is_empty() { opts.ssh_authorized_keys = std.sys.Env.var("BLOODRUN_SSH_AUTHORIZED_KEYS") ?? "" }
     if opts.max_git_pack_mb == 0u64 {
         let env_mb = std.sys.Env.var("BLOODRUN_MAX_GIT_PACK_MB") ?? ""
         if !env_mb.is_empty() {
@@ -3900,18 +4794,21 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let arts_d = std.path.join(opts.state_dir, "artifacts")
     let ob_d = std.path.join(opts.state_dir, "outbox")
     let pb_d = std.path.join(opts.state_dir, "pushback")
+    let cf_d = std.path.join(opts.state_dir, "conflicts")
     let _ = try std.sys.Fs.make_dir_all(runs_d)
     let _ = try std.sys.Fs.make_dir_all(mirrors_d)
     let _ = try std.sys.Fs.make_dir_all(work_d)
     let _ = try std.sys.Fs.make_dir_all(arts_d)
     let _ = try std.sys.Fs.make_dir_all(ob_d)
     let _ = try std.sys.Fs.make_dir_all(pb_d)
+    let _ = try std.sys.Fs.make_dir_all(cf_d)
     let _ = ffi_chmod(runs_d, 0o700u32)
     let _ = ffi_chmod(mirrors_d, 0o700u32)
     let _ = ffi_chmod(work_d, 0o700u32)
     let _ = ffi_chmod(arts_d, 0o700u32)
     let _ = ffi_chmod(ob_d, 0o700u32)
     let _ = ffi_chmod(pb_d, 0o700u32)
+    let _ = ffi_chmod(cf_d, 0o700u32)
     if opts.serve_cas {
         let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.cache_dir, "steps"))
         let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.cache_dir, "blobs"))
@@ -3947,6 +4844,30 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let base_git_env = snapshot_base_git_env()
     let (server_bin_dir, server_self_exe, server_real_gh) = install_server_gh_shim(opts.state_dir, host_path)
 
+    // Always write 0600 `<state_dir>/ssh/serve.json` with dedicated ephemeral internal notify token!
+    let internal_notify_token = ffi_random_hex(32)
+    let internal_host = if host_part == "0.0.0.0" { "127.0.0.1" } else if host_part == "[::]" { "[::1]" } else { host_part.clone() }
+    let internal_srv_url = "http://${internal_host}:${bound_port}"
+    let _ = ssh_write_serve_config(opts.state_dir, internal_srv_url, internal_notify_token, opts.git_base, opts.repos.view_of())
+
+    let sshd_bin: str = ""
+    let sshd_cfg: str = ""
+    if !opts.ssh_bind.is_empty() {
+        let eff_exe = if !server_self_exe.is_empty() { server_self_exe.clone() } else { "bloodrun" }
+        match prepare_managed_sshd(opts.state_dir, opts.ssh_bind, opts.ssh_authorized_keys, eff_exe, host_path) {
+            .Ok((sb, sc, ssh_user)) => {
+                sshd_bin = sb
+                sshd_cfg = sc
+                write_stdout_str("bloodrun server: SSH Git mirror listening on ssh://${ssh_user}@${opts.ssh_bind} (git remote add bloodrun ssh://${ssh_user}@${opts.ssh_bind}/<owner>/<repo>.git)\n")
+            }
+            .Err(e) => {
+                write_stderr_str("bloodrun server: ${e}")
+                std.sys.Net.close_quiet(move listener)
+                return 2u8
+            }
+        }
+    }
+
     let already_has_app = gh_app_load_saved_creds(opts.state_dir).is_some()
     let setup_csrf = if opts.setup_app && !already_has_app { ffi_random_hex(16) } else { "" }
     let st_shared = std.sync.Shared.new_mutex(ServerState {
@@ -3954,12 +4875,17 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
         deliveries: [],
         latest_sha: Map.new(),
         mirror_inflight: [],
+        mirror_tested_shas: [],
         runs: init_runs,
         setup_csrf_state: setup_csrf,
         setup_done: already_has_app,
         setup_inflight: false,
+        reconciled_total: 0u64,
+        last_reconcile_unix: 0,
+        last_inbound_sync_unix: 0,
     })
     let seen_lock = std.sync.Shared.new_mutex(false)
+    let reconcile_lock = std.sync.Shared.new_mutex(false)
     let app_cache = std.sync.Shared.new_mutex(gh_app_token_cache_new())
     let ch_http: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(32u64)
     let ch_exec: std.sync.Channel<ServerTrigger> = std.sync.Channel.new(64u64)
@@ -3972,11 +4898,13 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
                 let w_st = st_shared.share()
                 let w_ac = app_cache.share()
                 let w_sl = seen_lock.share()
+                let w_rl = reconcile_lock.share()
                 while true {
                     let rr = try std.sync.Channel.recv(ch_http)
                     let .Ok(cfd) = rr else { break }
-                    handle_server_http_conn(move cfd, opts, app_cfg, w_ac, base_git_env.view_of(), listen_url, ch_exec, w_st, w_sl)
+                    handle_server_http_conn(move cfd, opts, app_cfg, w_ac, base_git_env.view_of(), listen_url, internal_notify_token, ch_exec, w_st, w_sl, w_rl)
                 }
+                std.sync.Shared.release_mutex(move w_rl)
                 std.sync.Shared.release_mutex(move w_sl)
                 std.sync.Shared.release_mutex(move w_ac)
                 std.sync.Shared.release_mutex(move w_st)
@@ -4004,12 +4932,28 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
         let rt = fork {
             let r_st = st_shared.share()
             let r_ac = app_cache.share()
-            run_reconciler_loop(opts, app_cfg, r_ac, base_git_env.view_of(), r_st)
+            let r_rl = reconcile_lock.share()
+            run_reconciler_loop(opts, app_cfg, r_ac, base_git_env.view_of(), r_st, r_rl)
+            std.sync.Shared.release_mutex(move r_rl)
             std.sync.Shared.release_mutex(move r_ac)
             std.sync.Shared.release_mutex(move r_st)
             0u64
         }
         workers.push_linear(move rt)
+        // Optional managed hardened OpenSSH daemon (`--ssh-bind`) with PR_SET_PDEATHSIG(SIGTERM)
+        if !sshd_bin.is_empty() && !sshd_cfg.is_empty() {
+            let st_ssh = fork {
+                while true {
+                    let rc = ffi_run_sshd_pdeath(sshd_bin, sshd_cfg)
+                    if rc != 0 {
+                        write_stderr_str("[bloodrun server] warning: managed sshd exited with code ${rc}; restarting in 1s")
+                    }
+                    let _ = BrCore.sleep_ms(1000)
+                }
+                0u64
+            }
+            workers.push_linear(move st_ssh)
+        }
         // Optional zero-tunnel GitHub poller (works with GitHub App auth OR PAT!)
         if opts.poll_sec > 0u64 {
             let pt = fork {
@@ -4062,6 +5006,7 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
         std.sys.Net.close_quiet(move fd)
     }
     std.sync.Channel.close_drain(move ch_exec) { move _tr => () }
+    std.sync.Shared.release_mutex(move reconcile_lock)
     std.sync.Shared.release_mutex(move seen_lock)
     std.sync.Shared.release_mutex(move app_cache)
     std.sync.Shared.release_mutex(move st_shared)
