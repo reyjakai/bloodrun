@@ -23,6 +23,7 @@ pub struct ServerOpts {
     pub webhook_secret: str
     pub poll_sec: u64
     pub run_initial: bool
+    pub enable_cron: bool
     pub allow_fork_prs: bool
     pub workflows_dir: str
     pub state_dir: str
@@ -60,6 +61,14 @@ priv struct ServerTrigger {
     pub pr_action: str
     pub is_fork_pr: bool
     pub changed_files: Vec<str>
+    pub event_fields: KvMap
+    pub inputs: KvMap
+    pub workflow_filter: str
+    pub cron_min: u64
+    pub cron_hour: u64
+    pub cron_dom: u64
+    pub cron_mon: u64
+    pub cron_dow: u64
 }
 
 priv struct RunSummary {
@@ -170,6 +179,19 @@ pub fn is_safe_git_ref(s: str) -> bool {
         if c <= 32u8 || c >= 127u8 || c == 58u8 || c == 126u8 || c == 94u8 || c == 63u8 || c == 42u8 || c == 91u8 || c == 92u8 {
             return false
         }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_workflow_filename(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 || s.contains("..") || s.contains("/") || s.contains("\\") { return false }
+    let low = std.text.ascii_lower_str(s)
+    if !((low.ends_with(".yml") && s.len() > 4u64) || (low.ends_with(".yaml") && s.len() > 5u64)) { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8 || c == 46u8) { return false }
         i += 1u64
     }
     true
@@ -302,6 +324,158 @@ priv fn make_git_fetch_env(base_env: [str], git_base: str, token: str) -> Vec<st
         out.push("GIT_CONFIG_VALUE_0=Authorization: Basic ${b64}")
     }
     out
+}
+
+priv fn sanitize_event_field(s: str) -> str {
+    let clean = s.replace("\r", " ").replace("\n", " ")
+    if clean.len() <= 2048u64 { return clean }
+    let cut = clean.floor_char_boundary(2048u64)
+    str_own(clean[0u64..cut])
+}
+
+priv fn resolve_remote_ref_sha(
+    clone_url: str,
+    git_base: str,
+    git_ref: str,
+    token: str,
+    base_git_env: [str],
+) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("ls-remote")
+    cmd.args.push("--")
+    cmd.args.push(clone_url.clone())
+    cmd.args.push(git_ref.clone())
+    if git_ref.starts_with("refs/tags/") {
+        cmd.args.push("${git_ref}^{}")
+    }
+    cmd.env = .Some(make_git_fetch_env(base_git_env, git_base, token))
+    cmd.timeout_ns = 15000000000u64
+    if (try std.sys.Process.run_status(cmd)) is .Ok(o) {
+        if o.status == (std.sys.Exit.Code { code: 0u8 }) {
+            let lines = o.stdout.lines()
+            let fallback: str = ""
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let ln = lines[i].trim()
+                if ln.len() >= 40u64 {
+                    let sha = str_own(ln[0u64..40u64])
+                    if is_valid_git_sha40(sha) {
+                        if ln.ends_with("^{}") { return .Some(sha) }
+                        if fallback.is_empty() { fallback = sha }
+                    }
+                }
+                i += 1u64
+            }
+            if !fallback.is_empty() { return .Some(fallback) }
+        }
+    }
+    .None
+}
+
+priv fn resolve_remote_head_ref_and_sha(
+    clone_url: str,
+    git_base: str,
+    token: str,
+    base_git_env: [str],
+) -> Option<(str, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("ls-remote")
+    cmd.args.push("--symref")
+    cmd.args.push("--")
+    cmd.args.push(clone_url.clone())
+    cmd.args.push("HEAD")
+    cmd.env = .Some(make_git_fetch_env(base_git_env, git_base, token))
+    cmd.timeout_ns = 15000000000u64
+    if (try std.sys.Process.run_status(cmd)) is .Ok(o) {
+        if o.status == (std.sys.Exit.Code { code: 0u8 }) {
+            let branch: str = "main"
+            let sha: str = ""
+            let lines = o.stdout.lines()
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let ln = lines[i].trim()
+                if ln.starts_with("ref: refs/heads/") {
+                    let rest = ln[16u64..ln.len()]
+                    let b_cand: str = if (try rest.find("\t")) is .Ok(ti) {
+                        str_own(rest[0u64..ti].trim())
+                    } else if (try rest.find(" ")) is .Ok(si) {
+                        str_own(rest[0u64..si].trim())
+                    } else {
+                        str_own(rest.trim())
+                    }
+                    if is_safe_git_ref(b_cand) { branch = b_cand }
+                } else if ln.len() >= 40u64 {
+                    let cand = str_own(ln[0u64..40u64])
+                    if is_valid_git_sha40(cand) { sha = cand }
+                }
+                i += 1u64
+            }
+            if !sha.is_empty() { return .Some((branch, sha)) }
+        }
+    }
+    .None
+}
+
+priv fn ensure_mirror_has_sha(
+    state_dir: str,
+    repo: str,
+    git_base: str,
+    clone_url: str,
+    git_ref: str,
+    sha: str,
+    token: str,
+    base_git_env: [str],
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let slug = repo.replace("/", "__")
+    let mirrors_dir = std.path.join(state_dir, "mirrors")
+    let _ = try std.sys.Fs.make_dir_all(mirrors_dir)
+    let mirror_dir = std.path.join(mirrors_dir, "${slug}.git")
+
+    while true {
+        let acquired = std.sync.Shared.with_mutex(st_shared) { mut st =>
+            if st.mirror_inflight.contains(slug) { false } else {
+                st.mirror_inflight.push(slug.clone())
+                true
+            }
+        }
+        if acquired { break }
+        let _ = BrCore.sleep_ms(20)
+    }
+
+    let err_msg: str = ""
+    if !dir_exists(std.path.join(mirror_dir, "objects")) {
+        let _ = ffi_rm_rf(mirror_dir)
+        let ic = std.sys.command("git")
+        ic.args.push("init"); ic.args.push("--bare"); ic.args.push("--quiet"); ic.args.push("--"); ic.args.push(mirror_dir.clone())
+        ic.timeout_ns = 30000000000u64
+        if (try std.sys.Process.run_status(ic)) is .Ok(o) {
+            if o.status != (std.sys.Exit.Code { code: 0u8 }) { err_msg = "git init --bare failed" }
+        } else { err_msg = "failed to invoke git init" }
+    }
+    if err_msg.is_empty() {
+        let cat = std.sys.command("git")
+        cat.args.push("--git-dir"); cat.args.push(mirror_dir.clone()); cat.args.push("cat-file"); cat.args.push("-e"); cat.args.push("${sha}^{commit}")
+        cat.timeout_ns = 15000000000u64
+        let have_obj = if (try std.sys.Process.run_status(cat)) is .Ok(o) { o.status == (std.sys.Exit.Code { code: 0u8 }) } else { false }
+        if !have_obj {
+            let fc = std.sys.command("git")
+            fc.env = .Some(make_git_fetch_env(base_git_env, git_base, token))
+            fc.timeout_ns = 120000000000u64
+            fc.args.push("--git-dir"); fc.args.push(mirror_dir.clone())
+            fc.args.push("fetch"); fc.args.push("--no-tags"); fc.args.push("--quiet"); fc.args.push("--")
+            fc.args.push(clone_url.clone())
+            let dst_ref = if git_ref.starts_with("refs/heads/") && is_safe_git_ref(git_ref) { "+${git_ref}:${git_ref}" } else { "${sha}:refs/bloodrun/cron-${sha}" }
+            fc.args.push(dst_ref)
+            let ok_f = if (try std.sys.Process.run_status(fc)) is .Ok(o) { o.status == (std.sys.Exit.Code { code: 0u8 }) } else { false }
+            if !ok_f { err_msg = "git fetch failed for ${repo}@${sha}" }
+        }
+    }
+    std.sync.Shared.with_mutex(st_shared) { mut st =>
+        st.mirror_inflight = vec_remove_str(st.mirror_inflight.view_of(), slug)
+    }
+    if !err_msg.is_empty() { return .Err(err_msg) }
+    .Ok(mirror_dir)
 }
 
 priv fn sync_mirror_and_checkout(
@@ -445,6 +619,14 @@ priv fn sync_mirror_and_checkout(
         if (try std.sys.Process.run_status(gc)) is .Ok(o) {
             if o.status != (std.sys.Exit.Code { code: 0u8 }) { err_msg = "git checkout ${sha} failed" }
         } else { err_msg = "git checkout ${sha} failed" }
+    }
+    // Retain branch refs in the bare mirror so subsequent fetches are fast incremental deltas & objects never dangle!
+    if err_msg.is_empty() && git_ref.starts_with("refs/heads/") && is_safe_git_ref(git_ref) {
+        let uc = std.sys.command("git")
+        uc.args.push("--git-dir"); uc.args.push(mirror_dir.clone())
+        uc.args.push("update-ref"); uc.args.push("--"); uc.args.push(git_ref.clone()); uc.args.push(sha.clone())
+        uc.timeout_ns = 10000000000u64
+        let _ = try std.sys.Process.run_status(uc)
     }
     if !tmp_ref_created.is_empty() {
         let dc = std.sys.command("git")
@@ -849,10 +1031,12 @@ priv fn execute_server_trigger(
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore } {
     let t0 = now_ms_f64()
     let runs_dir = std.path.join(opts.state_dir, "runs")
-    let branch_key = "${trig.repo}::${trig.git_ref}"
-    let superseded = std.sync.Shared.with_mutex(st_shared) { st =>
-        if st.latest_sha.lookup(branch_key) is .Some(cur) { cur != trig.sha } else { false }
-    }
+    let branch_key = "${trig.repo}::${trig.event}::${trig.git_ref}"
+    let superseded = if trig.event == "push" || trig.event == "pull_request" {
+        std.sync.Shared.with_mutex(st_shared) { st =>
+            if st.latest_sha.lookup(branch_key) is .Some(cur) { cur != trig.sha } else { false }
+        }
+    } else { false }
     if superseded {
         let empty_wfs: Vec<WorkflowExecReport> = []
         write_run_json_atomic(runs_dir, trig.run_id, encode_run_detail_json(trig, "skipped", 0.0, "superseded by newer commit", empty_wfs.view_of()))
@@ -909,6 +1093,13 @@ priv fn execute_server_trigger(
         let wi: u64 = 0u64
         while wi < wfs.len() {
             let wp = wfs[wi].clone()
+            if !trig.workflow_filter.is_empty() {
+                let base_fn = std.path.file_name(wp) catch { _ => "" }
+                if base_fn != trig.workflow_filter {
+                    wi += 1u64
+                    continue
+                }
+            }
             let wf_r = try workflow_load(wp)
             let .Ok(wf) = wf_r else {
                 let em = if wf_r is .Err(WorkflowError { message }) { message } else { "workflow parse error" }
@@ -918,7 +1109,12 @@ priv fn execute_server_trigger(
                 wi += 1u64
                 continue
             }
-            if !workflow_matches_event(wf, trig.event, trig.ref_name, trig.is_tag, trig.pr_action, changed.view_of()) {
+            let event_matched = if trig.event == "schedule" {
+                workflow_matches_cron_utc(wf, trig.cron_min, trig.cron_hour, trig.cron_dom, trig.cron_mon, trig.cron_dow)
+            } else {
+                workflow_matches_event(wf, trig.event, trig.ref_name, trig.is_tag, trig.pr_action, changed.view_of())
+            }
+            if !event_matched {
                 wi += 1u64
                 continue
             }
@@ -939,20 +1135,24 @@ priv fn execute_server_trigger(
                 masks_c.push(masks[mci].clone())
                 mci += 1u64
             }
-            // Withhold configured secrets from fork PRs even when --allow-fork-prs is enabled!
+            // Withhold configured secrets AND isolate cache on fork PRs even when --allow-fork-prs is enabled!
             let eff_secrets = if trig.is_fork_pr { kv_new() } else { kv_clone(opts.secrets) }
+            let eff_use_cache = if trig.is_fork_pr { false } else { opts.use_cache }
+            let eff_remote_cache = if trig.is_fork_pr { "" } else { opts.remote_cache.clone() }
+            let eff_remote_token = if trig.is_fork_pr { "" } else { opts.remote_token.clone() }
+            let eff_cache_scope = if trig.is_fork_pr { "" } else { "repo:${trig.repo}" }
             let ro = RunOpts {
                 workflow_path: wp,
                 repo_root: work_dir.clone(),
                 event: trig.event.clone(),
                 job_filter: "",
                 cache_dir: opts.cache_dir.clone(),
-                remote_cache: opts.remote_cache.clone(),
-                remote_token: opts.remote_token.clone(),
+                remote_cache: eff_remote_cache,
+                remote_token: eff_remote_token,
                 workers: opts.workers,
                 shard_tests: opts.shard_tests,
                 no_subshard: false,
-                use_cache: opts.use_cache,
+                use_cache: eff_use_cache,
                 smart_cache: true,
                 sandbox: opts.sandbox,
                 dry_run: false,
@@ -963,7 +1163,7 @@ priv fn execute_server_trigger(
                 isolate_jobs: true,
                 secrets: eff_secrets,
                 vars: kv_clone(opts.vars),
-                inputs: kv_new(),
+                inputs: kv_clone(trig.inputs),
                 gh_repo: trig.repo.clone(),
                 gh_ref: trig.git_ref.clone(),
                 gh_ref_name: trig.ref_name.clone(),
@@ -971,6 +1171,8 @@ priv fn execute_server_trigger(
                 gh_actor: trig.actor.clone(),
                 gh_run_id: "${trig.run_number}",
                 gh_run_number: "${trig.run_number}",
+                cache_scope: eff_cache_scope,
+                gh_event_fields: kv_clone(trig.event_fields),
                 capture_logs: true,
                 extra_masks: step_masks,
             }
@@ -1011,13 +1213,18 @@ priv fn enqueue_trigger(
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
 ) -> Option<(str, u64)> {
-    let bkey = "${trig_in.repo}::${trig_in.git_ref}"
+    let bkey = "${trig_in.repo}::${trig_in.event}::${trig_in.git_ref}"
+    let track_latest = trig_in.event == "push" || trig_in.event == "pull_request"
     let assigned = std.sync.Shared.with_mutex(st_shared) { mut st =>
         let num = st.next_run_num
         st.next_run_num += 1u64
         let rid = "r${num}-${trig_in.sha[0u64..8u64]}"
-        let prev_sha: Option<str> = if st.latest_sha.lookup(bkey) is .Some(ps) { .Some(ps.clone()) } else { .None }
-        st.latest_sha.insert(bkey.clone(), trig_in.sha.clone())
+        let prev_sha: Option<str> = if track_latest {
+            if st.latest_sha.lookup(bkey) is .Some(ps) { .Some(ps.clone()) } else { .None }
+        } else { .None }
+        if track_latest {
+            st.latest_sha.insert(bkey.clone(), trig_in.sha.clone())
+        }
         if st.runs.len() >= 200u64 {
             let trimmed: Vec<RunSummary> = []
             let ti: u64 = 1u64
@@ -1038,16 +1245,22 @@ priv fn enqueue_trigger(
         event: trig_in.event, git_ref: trig_in.git_ref, ref_name: trig_in.ref_name, is_tag: trig_in.is_tag,
         sha: trig_in.sha, before_sha: trig_in.before_sha, actor: trig_in.actor, pr_action: trig_in.pr_action,
         is_fork_pr: trig_in.is_fork_pr, changed_files: trig_in.changed_files,
+        event_fields: trig_in.event_fields, inputs: trig_in.inputs,
+        workflow_filter: trig_in.workflow_filter,
+        cron_min: trig_in.cron_min, cron_hour: trig_in.cron_hour, cron_dom: trig_in.cron_dom,
+        cron_mon: trig_in.cron_mon, cron_dow: trig_in.cron_dow,
     }
     match std.sync.Channel.try_send(ch_exec, move trig) {
         .Ok(_) => .Some((rid, num))
         .Err(_) => {
             // Roll back st.latest_sha & queued run entry so earlier queued commits are NEVER poisoned!
             std.sync.Shared.with_mutex(st_shared) { mut st =>
-                if prev_sha is .Some(ps) {
-                    st.latest_sha.insert(bkey, ps)
-                } else {
-                    let _ = st.latest_sha.remove(bkey)
+                if track_latest {
+                    if prev_sha is .Some(ps) {
+                        st.latest_sha.insert(bkey, ps)
+                    } else {
+                        let _ = st.latest_sha.remove(bkey)
+                    }
                 }
                 let kept: Vec<RunSummary> = []
                 let i: u64 = 0u64
@@ -1127,7 +1340,7 @@ priv fn handle_webhook_http(
         send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"pong\":true}")
         return
     }
-    if gh_event != "push" && gh_event != "pull_request" {
+    if gh_event != "push" && gh_event != "pull_request" && gh_event != "deployment_status" {
         send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"ignored\":\"unsupported event\"}")
         return
     }
@@ -1189,6 +1402,71 @@ priv fn handle_webhook_http(
             event: "push", git_ref: git_ref, ref_name: ref_name, is_tag: is_tag,
             sha: after_sha, before_sha: before_sha, actor: actor, pr_action: "",
             is_fork_pr: false, changed_files: changed,
+            event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+            cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+        }
+        if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
+            record_delivery_id(st_shared, gh_delivery)
+            send_http_resp(client_fd, 202, "Accepted", "application/json", "{\"ok\":true,\"queued\":true,\"run_id\":\"${rid}\",\"run_number\":${num}}")
+        } else {
+            send_http_resp(client_fd, 503, "Service Unavailable", "application/json", "{\"error\":\"execution queue full\"}")
+        }
+        return
+    }
+
+    if gh_event == "deployment_status" {
+        let dep_sha: str = ""
+        let dep_ref: str = "main"
+        let dep_env: str = ""
+        let st_state: str = ""
+        let st_env: str = ""
+        let st_target_url: str = ""
+        let st_env_url: str = ""
+        let actor: str = "bloodrun"
+        if (try c.get_field("deployment")) is .Ok(opt_d) {
+            if opt_d is .Some(dc) {
+                dep_sha = dc.str_or("sha", "") catch { _ => "" }
+                let dr = dc.str_or("ref", "main") catch { _ => "main" }
+                if !dr.is_empty() { dep_ref = dr }
+                dep_env = dc.str_or("environment", "") catch { _ => "" }
+            }
+        }
+        if (try c.get_field("deployment_status")) is .Ok(opt_ds) {
+            if opt_ds is .Some(dsc) {
+                st_state = dsc.str_or("state", "") catch { _ => "" }
+                st_env = dsc.str_or("environment", dep_env) catch { _ => dep_env.clone() }
+                st_target_url = dsc.str_or("target_url", "") catch { _ => "" }
+                st_env_url = dsc.str_or("environment_url", st_target_url) catch { _ => st_target_url.clone() }
+            }
+        }
+        if (try c.get_field("sender")) is .Ok(opt_s) {
+            if opt_s is .Some(sc) { actor = sc.str_or("login", "bloodrun") catch { _ => "bloodrun" } }
+        }
+        if !is_valid_git_sha40(dep_sha) || !is_safe_git_ref(dep_ref) {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid deployment sha or ref\"}")
+            return
+        }
+        let g_ref = if dep_ref.starts_with("refs/") { dep_ref.clone() } else { "refs/heads/${dep_ref}" }
+        let r_name = if dep_ref.starts_with("refs/heads/") {
+            str_own(dep_ref[11u64..dep_ref.len()])
+        } else if dep_ref.starts_with("refs/tags/") {
+            str_own(dep_ref[10u64..dep_ref.len()])
+        } else { dep_ref.clone() }
+        let ef = kv_new()
+        kv_set(mut ef, "event.deployment.sha", dep_sha)
+        kv_set(mut ef, "event.deployment.ref", dep_ref)
+        kv_set(mut ef, "event.deployment.environment", sanitize_event_field(dep_env))
+        kv_set(mut ef, "event.deployment_status.state", sanitize_event_field(st_state))
+        kv_set(mut ef, "event.deployment_status.environment", sanitize_event_field(st_env))
+        kv_set(mut ef, "event.deployment_status.target_url", sanitize_event_field(st_target_url))
+        kv_set(mut ef, "event.deployment_status.environment_url", sanitize_event_field(st_env_url))
+        let trig = ServerTrigger {
+            run_id: "", run_number: 0u64, repo: repo, clone_url: clone_url,
+            event: "deployment_status", git_ref: g_ref.clone(), ref_name: r_name, is_tag: g_ref.starts_with("refs/tags/"),
+            sha: dep_sha, before_sha: "", actor: actor, pr_action: "",
+            is_fork_pr: false, changed_files: [],
+            event_fields: ef, inputs: kv_new(), workflow_filter: "",
+            cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
         }
         if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
             record_delivery_id(st_shared, gh_delivery)
@@ -1252,6 +1530,8 @@ priv fn handle_webhook_http(
         event: "pull_request", git_ref: pr_ref, ref_name: base_ref, is_tag: false,
         sha: head_sha, before_sha: base_sha, actor: actor, pr_action: action,
         is_fork_pr: is_fork, changed_files: [],
+        event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+        cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
     }
     if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
         record_delivery_id(st_shared, gh_delivery)
@@ -1272,12 +1552,136 @@ priv fn ui_auth_ok(opts: ServerOpts, got_auth: str) -> bool {
     is_loopback_bind(opts.bind_addr) || opts.public_ui
 }
 
+// Fail-closed auth for mutating endpoints like POST /api/dispatch (--public-ui NEVER grants dispatch,
+// and reverse-proxy deployments with a non-loopback --public-url MUST configure --ui-token!)
+priv fn dispatch_auth_ok(opts: ServerOpts, got_auth: str) -> bool {
+    if !opts.ui_token.is_empty() {
+        return ct_eq_str(got_auth, "Bearer ${opts.ui_token}")
+    }
+    let pub_ok = opts.public_url.is_empty() || is_loopback_url(opts.public_url)
+    is_loopback_bind(opts.bind_addr) && pub_ok
+}
+
+priv fn handle_dispatch_http(
+    client_fd: std.os.Fd,
+    body_bytes: [u8],
+    opts: ServerOpts,
+    base_git_env: [str],
+    ch_exec: std.sync.Channel<ServerTrigger>,
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+) needs { std.sys.Net, std.sys.Process, std.sys.Stdio, BrCore } {
+    if body_bytes.is_empty() {
+        send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"empty dispatch body\"}")
+        return
+    }
+    let c = std.json.Cursor.new(body_bytes)
+    let rk = try c.kind()
+    if rk is .Ok(k) {
+        if k != .Object {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"dispatch body must be a JSON object\"}")
+            return
+        }
+    } else {
+        send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"malformed JSON dispatch body\"}")
+        return
+    }
+    let repo = c.str_or("repo", "") catch { _ => "" }
+    if repo.is_empty() && opts.repos.len() == 1u64 {
+        repo = opts.repos[0u64].clone()
+    }
+    if !repo_is_allowed(opts.repos.view_of(), repo) {
+        send_http_resp(client_fd, 403, "Forbidden", "application/json", "{\"error\":\"repository not allowlisted\"}")
+        return
+    }
+    let ref_in = c.str_or("ref", "main") catch { _ => "main" }
+    if ref_in.is_empty() { ref_in = "main" }
+    if !is_safe_git_ref(ref_in) {
+        send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid git ref\"}")
+        return
+    }
+    let wf_filter = c.str_or("workflow", "") catch { _ => "" }
+    if !wf_filter.is_empty() && !is_safe_workflow_filename(wf_filter) {
+        send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid workflow filename\"}")
+        return
+    }
+    let g_ref = if ref_in.starts_with("refs/") { ref_in.clone() } else { "refs/heads/${ref_in}" }
+    let r_name = if ref_in.starts_with("refs/heads/") {
+        str_own(ref_in[11u64..ref_in.len()])
+    } else if ref_in.starts_with("refs/tags/") {
+        str_own(ref_in[10u64..ref_in.len()])
+    } else { ref_in.clone() }
+    let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+
+    let sha = c.str_or("sha", "") catch { _ => "" }
+    if sha.is_empty() {
+        let .Some(resolved) = resolve_remote_ref_sha(clone_url, opts.git_base, g_ref, opts.token, base_git_env) else {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"could not resolve ref sha\"}")
+            return
+        }
+        sha = resolved
+    } else if !is_valid_git_sha40(sha) {
+        send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid commit sha\"}")
+        return
+    }
+
+    let in_map = kv_new()
+    let ef = kv_new()
+    if (try c.get_field("inputs")) is .Ok(opt_in) {
+        if opt_in is .Some(inc) {
+            let ik = try inc.kind()
+            if ik is .Ok(ikv) {
+                if ikv != .Object {
+                    send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"inputs must be a JSON object\"}")
+                    return
+                }
+            } else {
+                send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"malformed inputs object\"}")
+                return
+            }
+            let inm = inc
+            let cnt: u64 = 0u64
+            while cnt < 64u64 {
+                let rf = try inm.next_field()
+                let .Ok(opt_f) = rf else { break }
+                let .Some(f) = opt_f else { break }
+                let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
+                kb.push_bytes(f.key_raw)
+                let k = kb.to_str() ?? ""
+                if !k.is_empty() && k.len() <= 128u64 {
+                    let v: str = if (try f.value.as_str()) is .Ok(sv) { sanitize_event_field(sv) }
+                        else if (try f.value.as_bool()) is .Ok(bv) { if bv { "true" } else { "false" } }
+                        else if (try f.value.as_i64()) is .Ok(iv) { "${iv}" }
+                        else { "" }
+                    kv_set(mut in_map, k, v)
+                    kv_set(mut ef, "event.inputs.${k}", v)
+                }
+                cnt += 1u64
+            }
+        }
+    }
+
+    let trig = ServerTrigger {
+        run_id: "", run_number: 0u64, repo: repo, clone_url: clone_url,
+        event: "workflow_dispatch", git_ref: g_ref.clone(), ref_name: r_name, is_tag: g_ref.starts_with("refs/tags/"),
+        sha: sha, before_sha: "", actor: "dispatch", pr_action: "",
+        is_fork_pr: false, changed_files: [],
+        event_fields: ef, inputs: in_map, workflow_filter: wf_filter,
+        cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+    }
+    if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
+        send_http_resp(client_fd, 202, "Accepted", "application/json", "{\"ok\":true,\"queued\":true,\"run_id\":\"${rid}\",\"run_number\":${num}}")
+    } else {
+        send_http_resp(client_fd, 503, "Service Unavailable", "application/json", "{\"error\":\"execution queue full\"}")
+    }
+}
+
 priv fn handle_server_http_conn(
     move client_fd: std.os.Fd,
     opts: ServerOpts,
+    base_git_env: [str],
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, BrCore } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, BrCore } {
     let req_buf = std.bytes.Bytes.with_capacity(4096u64)
     let hdr_deadline = std.perf.now_ns() + 10000000000u64
     let hdr_end: u64 = 0u64
@@ -1326,6 +1730,7 @@ priv fn handle_server_http_conn(
     let saw_sig: bool = false
     let saw_del: bool = false
     let got_auth: str = ""
+    let got_ct: str = ""
     let gh_event: str = ""
     let gh_sig: str = ""
     let gh_delivery: str = ""
@@ -1359,6 +1764,8 @@ priv fn handle_server_http_conn(
                 }
                 content_len = cl
                 saw_cl = true
+            } else if std.text.eq_ignore_ascii_case(hk, "content-type") {
+                got_ct = str_own(hv)
             } else if std.text.eq_ignore_ascii_case(hk, "authorization") {
                 if saw_auth { send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"duplicate authorization header\"}"); std.sys.Net.close_quiet(move client_fd); return }
                 saw_auth = true; got_auth = str_own(hv)
@@ -1450,6 +1857,53 @@ priv fn handle_server_http_conn(
         let bi = hdr_end
         while bi < want_total { body.push_byte(rv1[bi]); bi += 1u64 }
         handle_webhook_http(client_fd, gh_event, gh_sig, gh_delivery, body.view_of(), opts, ch_exec, st_shared)
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if method == "POST" && path == "/api/dispatch" {
+        if !dispatch_auth_ok(opts, got_auth) {
+            let code = if !opts.ui_token.is_empty() { 401 } else { 403 }
+            let reason = if !opts.ui_token.is_empty() { "Unauthorized" } else { "Forbidden" }
+            send_http_resp(client_fd, code, reason, "application/json", "{\"error\":\"dispatch requires --ui-token on non-loopback or proxied servers\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        // Require application/json Content-Type to force CORS preflight and block browser localhost CSRF!
+        let ct_low = std.text.ascii_lower_str(got_ct)
+        if !ct_low.starts_with("application/json") {
+            send_http_resp(client_fd, 415, "Unsupported Media Type", "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if !saw_cl || content_len == 0u64 {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"missing or empty JSON body\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if content_len > 65536u64 {
+            send_http_resp(client_fd, 413, "Payload Too Large", "application/json", "{\"error\":\"dispatch payload too large\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let want_total = hdr_end + content_len
+        let body_deadline = std.perf.now_ns() + 10000000000u64
+        while req_buf.len() < want_total {
+            let need = want_total - req_buf.len()
+            let chunk = if need > 16384u64 { 16384u64 } else { need }
+            let .Some(got) = recv_with_deadline(client_fd, mut req_buf, chunk, body_deadline) else { break }
+            if got == 0u64 { break }
+        }
+        if req_buf.len() < want_total {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"truncated dispatch body\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let body = std.bytes.Bytes.with_capacity(content_len)
+        let rv_d = req_buf.view_of()
+        let bi_d = hdr_end
+        while bi_d < want_total { body.push_byte(rv_d[bi_d]); bi_d += 1u64 }
+        handle_dispatch_http(client_fd, body.view_of(), opts, base_git_env, ch_exec, st_shared)
         std.sys.Net.close_quiet(move client_fd)
         return
     }
@@ -1631,6 +2085,8 @@ priv fn run_poller_loop(
                                 event: "push", git_ref: "refs/heads/${bname}", ref_name: bname, is_tag: false,
                                 sha: bsha.clone(), before_sha: old_sha, actor: "poller", pr_action: "",
                                 is_fork_pr: false, changed_files: [],
+                                event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+                                cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
                             }
                             // Only advance seen.json if enqueue succeeded (never drop commits on full queue!)
                             if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
@@ -1646,6 +2102,8 @@ priv fn run_poller_loop(
                                 event: "push", git_ref: "refs/heads/${bname}", ref_name: bname, is_tag: false,
                                 sha: bsha.clone(), before_sha: "", actor: "poller", pr_action: "",
                                 is_fork_pr: false, changed_files: [],
+                                event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+                                cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
                             }
                             if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
                                 kv_set(mut seen, skey, bsha)
@@ -1666,12 +2124,121 @@ priv fn run_poller_loop(
     }
 }
 
+priv fn weekday_to_cron_dow(w: std.time.Weekday) -> u64 {
+    match w {
+        .Sun => 0u64
+        .Mon => 1u64
+        .Tue => 2u64
+        .Wed => 3u64
+        .Thu => 4u64
+        .Fri => 5u64
+        .Sat => 6u64
+    }
+}
+
+priv fn mirror_has_matching_cron(
+    mirror_dir: str,
+    sha: str,
+    workflows_dir: str,
+    minute: u64,
+    hour: u64,
+    dom: u64,
+    month: u64,
+    dow: u64,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !dir_exists(std.path.join(mirror_dir, "objects")) || !is_valid_git_sha40(sha) { return false }
+    let lcmd = std.sys.command("git")
+    lcmd.args.push("--git-dir")
+    lcmd.args.push(mirror_dir.clone())
+    lcmd.args.push("ls-tree")
+    lcmd.args.push("--name-only")
+    lcmd.args.push("--")
+    lcmd.args.push("${sha}:${workflows_dir}")
+    lcmd.timeout_ns = 10000000000u64
+    let .Ok(lo) = (try std.sys.Process.run_status(lcmd)) else { return false }
+    if lo.status != (std.sys.Exit.Code { code: 0u8 }) { return false }
+    let lines = lo.stdout.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let fname = str_own(lines[i].trim())
+        if is_safe_workflow_filename(fname) {
+            let scmd = std.sys.command("git")
+            scmd.args.push("--git-dir")
+            scmd.args.push(mirror_dir.clone())
+            scmd.args.push("show")
+            scmd.args.push("--")
+            scmd.args.push("${sha}:${workflows_dir}/${fname}")
+            scmd.timeout_ns = 10000000000u64
+            if (try std.sys.Process.run_status(scmd)) is .Ok(so) {
+                if so.status == (std.sys.Exit.Code { code: 0u8 }) {
+                    if (try workflow_parse_text(fname, so.stdout)) is .Ok(wf) {
+                        if workflow_matches_cron_utc(wf, minute, hour, dom, month, dow) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn run_cron_loop(
+    opts: ServerOpts,
+    base_git_env: [str],
+    ch_exec: std.sync.Channel<ServerTrigger>,
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, BrCore } {
+    let last_tick: str = ""
+    let wf_dir = if opts.workflows_dir.is_empty() { ".bloodrun/workflows" } else { opts.workflows_dir }
+    while true {
+        let dt = std.time.utc(std.sys.Clock.wall())
+        let m_u8: u8 = dt.time.minute
+        let h_u8: u8 = dt.time.hour
+        let d_u8: u8 = dt.date.day
+        let mo_u8: u8 = dt.date.month
+        let minute = m_u8.to_u64()
+        let hour = h_u8.to_u64()
+        let dom = d_u8.to_u64()
+        let month = mo_u8.to_u64()
+        let dow = weekday_to_cron_dow(std.time.weekday(dt.date))
+        let tick_key = "${dt.date.year}-${month}-${dom}T${hour}:${minute}"
+        if tick_key != last_tick {
+            last_tick = tick_key
+            let ri: u64 = 0u64
+            while ri < opts.repos.len() {
+                let repo = opts.repos[ri]
+                let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+                if resolve_remote_head_ref_and_sha(clone_url, opts.git_base, opts.token, base_git_env) is .Some((def_branch, sha)) {
+                    let g_ref = "refs/heads/${def_branch}"
+                    if ensure_mirror_has_sha(opts.state_dir, repo, opts.git_base, clone_url, g_ref, sha, opts.token, base_git_env, st_shared) is .Ok(mdir) {
+                        if mirror_has_matching_cron(mdir, sha, wf_dir, minute, hour, dom, month, dow) {
+                            let trig = ServerTrigger {
+                                run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url,
+                                event: "schedule", git_ref: g_ref, ref_name: def_branch, is_tag: false,
+                                sha: sha, before_sha: "", actor: "schedule", pr_action: "",
+                                is_fork_pr: false, changed_files: [],
+                                event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+                                cron_min: minute, cron_hour: hour, cron_dom: dom, cron_mon: month, cron_dow: dow,
+                            }
+                            let _ = enqueue_trigger(move trig, ch_exec, st_shared)
+                        }
+                    }
+                }
+                ri += 1u64
+            }
+        }
+        let _ = BrCore.sleep_ms(5000)
+    }
+}
+
 // ============================================================================
 // Main Server Entrypoint (`bloodrun server`)
 // ============================================================================
 
 pub fn cmd_server(move opts_in: ServerOpts) -> u8
-    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, BrCore }
 {
     let opts = opts_in
     if opts.token.is_empty() {
@@ -1795,7 +2362,7 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
                 while true {
                     let rr = try std.sync.Channel.recv(ch_http)
                     let .Ok(cfd) = rr else { break }
-                    handle_server_http_conn(move cfd, opts, ch_exec, w_st)
+                    handle_server_http_conn(move cfd, opts, base_git_env.view_of(), ch_exec, w_st)
                 }
                 std.sync.Shared.release_mutex(move w_st)
                 0u64
@@ -1825,6 +2392,16 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
                 0u64
             }
             workers.push_linear(move pt)
+        }
+        // Optional 5-field UTC cron scheduler for `on.schedule` workflows
+        if opts.enable_cron {
+            let ct = fork {
+                let c_st = st_shared.share()
+                run_cron_loop(opts, base_git_env.view_of(), ch_exec, c_st)
+                std.sync.Shared.release_mutex(move c_st)
+                0u64
+            }
+            workers.push_linear(move ct)
         }
 
         while true {

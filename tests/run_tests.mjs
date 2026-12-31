@@ -36,10 +36,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.9.0');
+  assert.equal(v.stdout.trim(), '0.9.1');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.9\.0/);
+  assert.match(h.stdout, /bloodrun 0\.9\.1/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -2715,6 +2715,11 @@ test('47. bloodrun server --ui-token auth & fail-closed non-loopback startup gua
   assert.equal(rCas.code, 2);
   assert.match(rCas.stderr, /without --cas-token/i);
 
+  // Typo'd security flag MUST fail closed with exit 2 (never silently ignored!)
+  const rTypo = await runBr(['server', '--bind', '127.0.0.1:0', '--repo', 'acme/demo', '--ui_token', 'oops']);
+  assert.equal(rTypo.code, 2);
+  assert.match(rTypo.stderr, /unknown or incomplete server option/i);
+
   // --ui-token protects /api/runs and hides repos on /health
   const { port } = await startServerAndWait(t, [
     'server', '--bind', '127.0.0.1:0', '--repo', 'acme/private-repo',
@@ -2728,4 +2733,413 @@ test('47. bloodrun server --ui-token auth & fail-closed non-loopback startup gua
 
   const authApi = await fetch(`http://127.0.0.1:${port}/api/runs`, { headers: { Authorization: 'Bearer ui_tok_777' } });
   assert.equal(authApi.status, 200);
+});
+
+test('48. bloodrun migrate --help / --copy and bare validate discovery with leftover actions.lock', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  await mkdir(join(dir, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(dir, '.github', 'workflows', 'actions.lock'), '# lockfile\n');
+  await writeFile(join(dir, '.github', 'workflows', 'ci.yml'), `name: CI
+on: push
+jobs:
+  ok:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`);
+
+  // --help must print help and NEVER move files
+  const mh = await runBr(['migrate', '--help', '-C', dir]);
+  assert.equal(mh.code, 0, mh.stderr + mh.stdout);
+  assert.match(mh.stdout, /bloodrun migrate/i);
+  assert.equal(existsSync(join(dir, '.github', 'workflows', 'ci.yml')), true);
+  assert.equal(existsSync(join(dir, '.bloodrun', 'workflows', 'ci.yml')), false);
+
+  // --copy copies into .bloodrun/workflows/ while preserving .github/workflows/
+  const mc = await runBr(['migrate', '--copy', '-C', dir]);
+  assert.equal(mc.code, 0, mc.stderr + mc.stdout);
+  assert.equal(existsSync(join(dir, '.github', 'workflows', 'ci.yml')), true);
+  assert.equal(existsSync(join(dir, '.bloodrun', 'workflows', 'ci.yml')), true);
+
+  // Remove .github/workflows/ci.yml leaving actions.lock behind; bare `bloodrun validate -C dir` MUST find .bloodrun/workflows/ci.yml!
+  await rm(join(dir, '.github', 'workflows', 'ci.yml'));
+  const val = await runBr(['validate', '-C', dir]);
+  assert.equal(val.code, 0, val.stderr + val.stdout);
+  assert.match(val.stdout, /VALID .*\.bloodrun\/workflows\/ci\.yml/);
+});
+
+test('49. bloodrun server handles deployment_status webhooks with github.event.deployment_status.*', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'deprepo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'a11y.yml'), `name: Accessibility
+on:
+  deployment_status:
+jobs:
+  audit:
+    if: github.event.deployment_status.state == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "URL=\${{ github.event.deployment_status.environment_url }} ENV=\${{ github.event.deployment_status.environment }}"
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  const sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+
+  const statuses = [];
+  const ghMock = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString(); });
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url.includes('/statuses/')) {
+        statuses.push(JSON.parse(body || '{}'));
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end('{"id":1}');
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((r) => ghMock.listen(0, '127.0.0.1', r));
+  t.after(() => ghMock.close());
+  const ghPort = ghMock.address().port;
+
+  const secret = 'dep_wh_sec';
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/deprepo',
+    '--webhook-secret', secret, '--token', 'dep_tok',
+    '--api-base', `http://127.0.0.1:${ghPort}`, '--git-base', gitBase,
+    '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const payload = JSON.stringify({
+    repository: { full_name: 'acme/deprepo' },
+    sender: { login: 'vercel[bot]' },
+    deployment: { sha, ref: 'main', environment: 'Preview' },
+    deployment_status: { state: 'success', environment: 'Preview', environment_url: 'https://preview.example.dev' },
+  });
+  const sig = 'sha256=' + createHmac('sha256', secret).update(payload).digest('hex');
+  const r = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'deployment_status', 'X-Hub-Signature-256': sig, 'X-GitHub-Delivery': 'dep-1' },
+    body: payload,
+  });
+  assert.equal(r.status, 202);
+  const rid = (await r.json()).run_id;
+
+  let detail = null;
+  for (let i = 0; i < 80; i++) {
+    const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`)).json();
+    if (j.status === 'success' || j.status === 'failure') { detail = j; break; }
+    await new Promise((res) => setTimeout(res, 80));
+  }
+  assert.equal(detail.status, 'success');
+  assert.match(detail.workflows[0].jobs[0].steps[0].log, /URL=https:\/\/preview\.example\.dev ENV=Preview/);
+  assert.ok(statuses.some((s) => s.context === 'Accessibility / audit' && s.state === 'success'));
+
+  // Non-success deployment_status (`in_progress`) MUST skip `audit` WITHOUT posting a premature green Commit Status!
+  const beforeCnt = statuses.length;
+  const p2 = JSON.stringify({
+    repository: { full_name: 'acme/deprepo' },
+    sender: { login: 'vercel[bot]' },
+    deployment: { sha, ref: 'main', environment: 'Preview' },
+    deployment_status: { state: 'in_progress', environment: 'Preview', environment_url: 'https://preview.example.dev' },
+  });
+  const sig2 = 'sha256=' + createHmac('sha256', secret).update(p2).digest('hex');
+  const r2 = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'deployment_status', 'X-Hub-Signature-256': sig2, 'X-GitHub-Delivery': 'dep-2' },
+    body: p2,
+  });
+  assert.equal(r2.status, 202);
+  const rid2 = (await r2.json()).run_id;
+  for (let i = 0; i < 80; i++) {
+    const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid2}`)).json();
+    if (j.status === 'success' || j.status === 'failure') break;
+    await new Promise((res) => setTimeout(res, 60));
+  }
+  assert.equal(statuses.length, beforeCnt, 'skipped conditional job on in_progress deployment_status must not post premature green check');
+});
+
+test('50. bloodrun server POST /api/dispatch triggers workflow_dispatch with inputs & auth enforcement', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'disprepo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'manual.yml'), `name: Manual
+on:
+  workflow_dispatch:
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "TARGET=\${{ inputs.target }} GH=\${{ github.event.inputs.target }}"
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/disprepo',
+    '--ui-token', 'disp_secret_99', '--git-base', gitBase,
+    '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const body = JSON.stringify({ repo: 'acme/disprepo', ref: 'main', workflow: 'manual.yml', inputs: { target: 'prod-eu' } });
+
+  // Unauthenticated dispatch MUST be rejected (401)
+  const unauth = await fetch(`http://127.0.0.1:${port}/api/dispatch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  });
+  assert.equal(unauth.status, 401);
+
+  // Browser CSRF simple request (text/plain) MUST be rejected with 415 Unsupported Media Type!
+  const csrf = await fetch(`http://127.0.0.1:${port}/api/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer disp_secret_99', 'Content-Type': 'text/plain' },
+    body,
+  });
+  assert.equal(csrf.status, 415);
+
+  // Malformed JSON MUST be rejected with 400 (never silently run main!)
+  const badJson = await fetch(`http://127.0.0.1:${port}/api/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer disp_secret_99', 'Content-Type': 'application/json' },
+    body: '{not-json',
+  });
+  assert.equal(badJson.status, 400);
+
+  // Authenticated dispatch resolves ref HEAD via git ls-remote and runs workflow_dispatch with inputs
+  const ok = await fetch(`http://127.0.0.1:${port}/api/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer disp_secret_99', 'Content-Type': 'application/json' },
+    body,
+  });
+  assert.equal(ok.status, 202);
+  const rid = (await ok.json()).run_id;
+  let detail = null;
+  for (let i = 0; i < 80; i++) {
+    const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`, {
+      headers: { Authorization: 'Bearer disp_secret_99' },
+    })).json();
+    if (j.status === 'success' || j.status === 'failure') { detail = j; break; }
+    await new Promise((res) => setTimeout(res, 80));
+  }
+  assert.equal(detail.status, 'success');
+  assert.match(detail.workflows[0].jobs[0].steps[0].log, /TARGET=prod-eu GH=prod-eu/);
+});
+
+test('51. bloodrun server preserves stable (repo, job_id) workspace & step cache across consecutive pushes', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'wsrepo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, 'a.txt'), 'v1\n');
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'ci.yml'), `name: StableWS
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "WS=$PWD VAL=$(cat a.txt)"
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'c1'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  const sha1 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/wsrepo',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const sendPush = async (sha, before, deliv) => {
+    const r = await fetch(`http://127.0.0.1:${port}/webhook`, {
+      method: 'POST',
+      headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': deliv },
+      body: JSON.stringify({
+        ref: 'refs/heads/main', after: sha, before, deleted: false,
+        pusher: { name: 'dev' }, repository: { full_name: 'acme/wsrepo' }, commits: [],
+      }),
+    });
+    assert.equal(r.status, 202);
+    const rid = (await r.json()).run_id;
+    for (let i = 0; i < 80; i++) {
+      const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`)).json();
+      if (j.status === 'success' || j.status === 'failure') return j;
+      await new Promise((res) => setTimeout(res, 60));
+    }
+    throw new Error('run timed out');
+  };
+
+  const r1 = await sendPush(sha1, '0'.repeat(40), 'ws-d1');
+  assert.equal(r1.status, 'success');
+  const ws1 = r1.workflows[0].jobs[0].steps[0].log.match(/WS=(\S+)/)?.[1];
+  assert.ok(ws1, 'must capture isolated workspace path on push 1');
+
+  // Push 2 (changed file) -> MUST reuse the exact same deterministic workspace path!
+  await writeFile(join(srcRepo, 'a.txt'), 'v2\n');
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'c2'], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  const sha2 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+  const r2 = await sendPush(sha2, sha1, 'ws-d2');
+  assert.equal(r2.status, 'success');
+  const ws2 = r2.workflows[0].jobs[0].steps[0].log.match(/WS=(\S+)/)?.[1];
+  assert.equal(ws2, ws1, `Server must reuse stable workspace across pushes: got ${ws2} vs ${ws1}`);
+
+  // Push 3 (same SHA2) -> MUST hit step cache!
+  const r3 = await sendPush(sha2, sha1, 'ws-d3');
+  assert.equal(r3.status, 'success');
+  assert.equal(r3.workflows[0].cached_steps, 1);
+});
+
+test('52. Automatic docker compose down --remove-orphans -v teardown on job exit (success & failure)', async (t) => {
+  if (isWin) return;
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  const logDir = await mkWork(t);
+  const dlog = join(logDir, 'dc-teardown.log');
+  const binDir = join(dir, 'fakebin');
+  await mkdir(binDir, { recursive: true });
+  await writeFile(join(binDir, 'docker'), `#!/bin/sh
+echo "DC:$PWD:$*" >> ${JSON.stringify(dlog)}
+exit 0
+`, { mode: 0o755 });
+  await writeFile(join(dir, 'compose.yml'), 'services:\n  redis:\n    image: redis:7\n');
+  await writeFile(join(dir, '.gitignore'), 'fakebin/\n');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  // Case A: job runs `docker compose -f compose.yml up -d --wait` and succeeds without explicit down -> bloodrun MUST auto-teardown!
+  const wfOk = join(dir, 'dc-ok.yml');
+  await writeFile(wfOk, `name: AutoDownOk
+on: push
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: docker compose -f compose.yml up -d --wait
+      - shell: bash
+        run: echo tests-ok
+`);
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+  const r1 = await runBr(['run', wfOk, '-C', dir, '--cache', '--cache-dir', cdir, '--json'], { env });
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const lines1 = (await readFile(dlog, 'utf8')).trim().split('\n');
+  assert.equal(lines1.length, 2, `expected up + auto-down, got: ${lines1.join(' | ')}`);
+  assert.match(lines1[0], /compose -f compose\.yml up -d --wait/);
+  assert.match(lines1[1], /compose -f compose\.yml down --remove-orphans -v/);
+
+  // Case B: later step FAILS -> bloodrun MUST STILL auto-teardown compose!
+  await writeFile(dlog, '');
+  const wfFail = join(dir, 'dc-fail.yml');
+  await writeFile(wfFail, `name: AutoDownFail
+on: push
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: docker compose up -d --wait
+      - shell: bash
+        run: exit 1
+`);
+  const r2 = await runBr(['run', wfFail, '-C', dir, '--json'], { env });
+  assert.equal(r2.code, 1);
+  const lines2 = (await readFile(dlog, 'utf8')).trim().split('\n');
+  assert.equal(lines2.length, 2, `expected up + auto-down on failure, got: ${lines2.join(' | ')}`);
+  assert.match(lines2[1], /compose down --remove-orphans -v/);
+});
+
+test('53. bloodrun server --cron fires on.schedule workflows on cold server without prior push', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'cronrepo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+  await execFileAsync('git', ['--git-dir', bareDir, 'symbolic-ref', 'HEAD', 'refs/heads/trunk']);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'nightly.yml'), `name: EveryMinute
+on:
+  schedule:
+    - cron: "* * * * *"
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "CRON_REF=\${{ github.ref_name }}"
+`);
+  await execFileAsync('git', ['init', '-b', 'trunk'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'trunk'], { cwd: srcRepo });
+
+  // Cold server with --cron (NO webhook, NO prior mirror!) MUST resolve default branch `trunk`, sync mirror, and fire!
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/cronrepo',
+    '--cron', '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  let detail = null;
+  for (let i = 0; i < 100; i++) {
+    const r = await (await fetch(`http://127.0.0.1:${port}/api/runs`)).json();
+    if (r.runs.length >= 1 && (r.runs[0].status === 'success' || r.runs[0].status === 'failure')) {
+      detail = await (await fetch(`http://127.0.0.1:${port}/api/runs/${r.runs[0].run_id}`)).json();
+      break;
+    }
+    await new Promise((res) => setTimeout(res, 100));
+  }
+  assert.ok(detail, 'cron workflow must trigger automatically on cold server');
+  assert.equal(detail.status, 'success');
+  assert.equal(detail.event, 'schedule');
+  assert.equal(detail.ref, 'trunk');
+  assert.match(detail.workflows[0].jobs[0].steps[0].log, /CRON_REF=trunk/);
 });

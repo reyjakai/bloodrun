@@ -12,7 +12,7 @@ namespace bloodrun
 //   • Minimal C OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
 // ============================================================================
 
-const APP_VERSION: str = "0.9.0"
+const APP_VERSION: str = "0.9.1"
 
 priv fn is_nonneg_int_str(s: str) -> bool {
     if s.is_empty() { return false }
@@ -46,8 +46,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("bloodrun ${APP_VERSION} — Pure-Blood GitHub Actions Runner & Local CI Engine\n\n")
     write_stdout_str("USAGE:\n")
     write_stdout_str("  bloodrun run [workflow.yml] [options]       Run workflow(s) with parallel DAG scheduler\n")
-    write_stdout_str("  bloodrun server [options]                   Zero-GHA CI server (webhooks/poll + GitHub statuses + UI)\n")
-    write_stdout_str("  bloodrun migrate [--dry-run] [-C <dir>]     Move .github/workflows/*.yml -> .bloodrun/workflows/\n")
+    write_stdout_str("  bloodrun server [options]                   Zero-GHA CI server (webhooks/poll/cron/dispatch + UI)\n")
+    write_stdout_str("  bloodrun migrate [--dry-run|--copy] [-C d]  Move or copy .github/workflows/*.yml -> .bloodrun/workflows/\n")
     write_stdout_str("  bloodrun list [workflow.yml] [--json]       List workflows, jobs, matrix & DAG deps\n")
     write_stdout_str("  bloodrun validate [workflow.yml]            Validate YAML syntax & job dependency DAG\n")
     write_stdout_str("  bloodrun graph [workflow.yml]               Print Mermaid job dependency graph\n")
@@ -83,8 +83,19 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("  bloodrun agent run [--slots N] [--once] [--sandbox] [--cache] [--config <f>] [--json]\n\n")
     write_stdout_str("SERVER OPTIONS (Zero-GitHub-Orchestration CI):\n")
     write_stdout_str("  bloodrun server --repo <owner/name> [--bind 127.0.0.1:8788] [--webhook-secret <sec>]\n")
-    write_stdout_str("                  [--poll <sec>] [--run-initial] [--token <gh_tok>] [--public-url <url>]\n")
+    write_stdout_str("                  [--poll <sec>] [--run-initial] [--cron] [--token <gh_tok>] [--public-url <url>]\n")
     write_stdout_str("                  [--workflows-dir .bloodrun/workflows] [--cache] [--serve-cas] [--allow-fork-prs]\n")
+}
+
+priv fn print_migrate_help() needs { std.sys.Stdio } {
+    write_stdout_str("bloodrun migrate — Move or copy GitHub Actions workflows into .bloodrun/workflows/\n\n")
+    write_stdout_str("USAGE:\n")
+    write_stdout_str("  bloodrun migrate [options]\n\n")
+    write_stdout_str("OPTIONS:\n")
+    write_stdout_str("  -C, --workdir <dir>   Repository root directory (default: cwd)\n")
+    write_stdout_str("  --dry-run             Preview changes without modifying files\n")
+    write_stdout_str("  --copy                Copy workflows into .bloodrun/workflows/ (preserve .github/workflows/)\n")
+    write_stdout_str("  -h, --help            Show this help message\n")
 }
 
 priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
@@ -118,6 +129,8 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
         gh_actor: "",
         gh_run_id: "",
         gh_run_number: "",
+        cache_scope: "",
+        gh_event_fields: kv_new(),
         capture_logs: false,
         extra_masks: [],
     }
@@ -246,7 +259,7 @@ priv fn parse_agent_opts(args: [str], start_idx: u64) -> AgentCliOpts {
     opts
 }
 
-priv fn parse_server_opts(args: [str], start_idx: u64) -> ServerOpts {
+priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str> {
     let opts = ServerOpts {
         bind_addr: "127.0.0.1:8788",
         repos: [],
@@ -254,6 +267,7 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> ServerOpts {
         webhook_secret: "",
         poll_sec: 0u64,
         run_initial: false,
+        enable_cron: false,
         allow_fork_prs: false,
         workflows_dir: ".bloodrun/workflows",
         state_dir: "",
@@ -291,6 +305,7 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> ServerOpts {
             }
         }
         else if a == "--run-initial" { opts.run_initial = true }
+        else if a == "--cron" { opts.enable_cron = true }
         else if a == "--allow-fork-prs" { opts.allow_fork_prs = true }
         else if a == "--workflows-dir" && i + 1u64 < args.len() { i += 1u64; opts.workflows_dir = args[i].clone() }
         else if a == "--state-dir" && i + 1u64 < args.len() { i += 1u64; opts.state_dir = args[i].clone() }
@@ -333,11 +348,16 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> ServerOpts {
             i += 1u64
             if find_eq(args[i]) is .Some(eq) {
                 kv_set(mut opts.vars, kv_key(args[i], eq), kv_val(args[i], eq))
+            } else {
+                return .Err("invalid --var '${args[i]}' (expected KEY=VAL)")
             }
+        }
+        else {
+            return .Err("unknown or incomplete server option '${a}' (run 'bloodrun server --help')")
         }
         i += 1u64
     }
-    opts
+    .Ok(opts)
 }
 
 pub fn main() -> u8
@@ -364,13 +384,48 @@ pub fn main() -> u8
             return cmd_run(opts)
         }
         if cmd == "server" || cmd == "serve" {
-            let opts = parse_server_opts(raw_args.view_of(), 1u64)
-            return cmd_server(move opts)
+            let si_h: u64 = 1u64
+            while si_h < raw_args.len() {
+                if raw_args[si_h] == "--help" || raw_args[si_h] == "-h" {
+                    print_help()
+                    return 0u8
+                }
+                si_h += 1u64
+            }
+            let opts_r = parse_server_opts(raw_args.view_of(), 1u64)
+            match move opts_r {
+                .Ok(opts) => return cmd_server(move opts)
+                .Err(e) => {
+                    write_stderr_str("bloodrun server: ${e}")
+                    return 2u8
+                }
+            }
         }
         if cmd == "migrate" {
-            let opts = parse_run_opts(raw_args.view_of(), 1u64)
-            let repo_root = ffi_realpath(opts.repo_root)
-            return cmd_migrate(repo_root, opts.dry_run)
+            let dry_run: bool = false
+            let copy_mode: bool = false
+            let repo_arg: str = ""
+            let mi: u64 = 1u64
+            while mi < raw_args.len() {
+                let a = raw_args[mi]
+                if a == "--help" || a == "-h" {
+                    print_migrate_help()
+                    return 0u8
+                } else if a == "--dry-run" {
+                    dry_run = true
+                } else if a == "--copy" {
+                    copy_mode = true
+                } else if (a == "-C" || a == "--workdir") && mi + 1u64 < raw_args.len() {
+                    mi += 1u64
+                    repo_arg = raw_args[mi].clone()
+                } else {
+                    write_stderr_str("bloodrun migrate: unknown option '${a}' (run 'bloodrun migrate --help')")
+                    return 2u8
+                }
+                mi += 1u64
+            }
+            let repo_root = ffi_realpath(repo_arg)
+            return cmd_migrate(repo_root, dry_run, copy_mode)
         }
         if cmd == "list" || cmd == "ls" {
             let opts = parse_run_opts(raw_args.view_of(), 1u64)

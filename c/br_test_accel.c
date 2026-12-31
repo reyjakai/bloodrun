@@ -138,9 +138,15 @@ static void compute_accel_env_hash(const char *tag, const char *workspace, const
         if (sorted) {
             memcpy(sorted, env->items, env->len * sizeof(br_kv));
             qsort(sorted, env->len, sizeof(br_kv), cmp_kv_accel);
+            bool is_tsc = tag && strcmp(tag, "tsbuild-v2") == 0;
             for (size_t i = 0; i < env->len; i++) {
                 if (strcmp(sorted[i].key, "GITHUB_WORKSPACE") == 0) continue;
                 if (strcmp(sorted[i].key, "GITHUB_SHA") == 0) continue;
+                if (strcmp(sorted[i].key, "GITHUB_RUN_ID") == 0) continue;
+                if (strcmp(sorted[i].key, "GITHUB_RUN_NUMBER") == 0) continue;
+                if (strcmp(sorted[i].key, "GITHUB_ACTOR") == 0) continue;
+                if (is_tsc && strcmp(sorted[i].key, "GITHUB_REF") == 0) continue;
+                if (is_tsc && strcmp(sorted[i].key, "GITHUB_REF_NAME") == 0) continue;
                 br_sha256_update(&ctx, sorted[i].key, strlen(sorted[i].key) + 1);
                 br_sha256_update(&ctx, sorted[i].val, strlen(sorted[i].val) + 1);
             }

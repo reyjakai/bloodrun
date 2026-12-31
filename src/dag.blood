@@ -63,6 +63,7 @@ pub struct EventTrigger {
     pub paths: Vec<str>
     pub paths_ignore: Vec<str>
     pub types: Vec<str>
+    pub crons: Vec<str>
 }
 
 pub struct Workflow {
@@ -380,8 +381,115 @@ priv fn parse_str_seq_yaml(doc: YamlDoc, map_id: u64, key: str) -> Vec<str> {
 priv fn event_trigger_bare(ev: str) -> EventTrigger {
     EventTrigger {
         event: ev.clone(), branches: [], branches_ignore: [], tags: [], tags_ignore: [],
-        paths: [], paths_ignore: [], types: [],
+        paths: [], paths_ignore: [], types: [], crons: [],
     }
+}
+
+priv fn cron_field_matches(field: str, val: u64, min_v: u64, max_v: u64, is_dow: bool) -> bool {
+    let f = field.trim()
+    if f.is_empty() { return false }
+    let eff_max = if is_dow { 7u64 } else { max_v }
+    let parts = f.split(",")
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        let tok = parts[pi].trim()
+        if !tok.is_empty() {
+            let step: u64 = 1u64
+            let saw_slash: bool = false
+            let range_part: str = str_own(tok)
+            if (try tok.find("/")) is .Ok(sl) {
+                saw_slash = true
+                range_part = str_own(tok[0u64..sl].trim())
+                let step_s = str_own(tok[sl + 1u64..tok.len()].trim())
+                if !is_nonneg_int_str(step_s) { pi += 1u64; continue }
+                let st_o: Option<u64> = try std.num.parse_u64(step_s)
+                let .Some(sv) = st_o else { pi += 1u64; continue }
+                if sv == 0u64 { pi += 1u64; continue }
+                step = sv
+            }
+            let lo: u64 = min_v
+            let hi: u64 = max_v
+            let range_ok: bool = true
+            if range_part == "*" {
+                lo = min_v
+                hi = max_v
+            } else if (try range_part.find("-")) is .Ok(dash) {
+                let ls = str_own(range_part[0u64..dash].trim())
+                let hs = str_own(range_part[dash + 1u64..range_part.len()].trim())
+                if !is_nonneg_int_str(ls) || !is_nonneg_int_str(hs) {
+                    range_ok = false
+                } else {
+                    let lo_o: Option<u64> = try std.num.parse_u64(ls)
+                    let hi_o: Option<u64> = try std.num.parse_u64(hs)
+                    if lo_o is .Some(lv) && hi_o is .Some(hv) {
+                        lo = lv
+                        hi = hv
+                    } else {
+                        range_ok = false
+                    }
+                }
+            } else if is_nonneg_int_str(range_part) {
+                let v_o: Option<u64> = try std.num.parse_u64(range_part)
+                if v_o is .Some(v) {
+                    lo = v
+                    hi = if saw_slash { eff_max } else { v }
+                } else {
+                    range_ok = false
+                }
+            } else {
+                range_ok = false
+            }
+            if range_ok && lo >= min_v && hi <= eff_max && lo <= hi {
+                let cur = lo
+                while cur <= hi {
+                    let norm = if is_dow && cur == 7u64 { 0u64 } else { cur }
+                    if norm == val { return true }
+                    if step > hi - cur { break }
+                    cur += step
+                }
+            }
+        }
+        pi += 1u64
+    }
+    false
+}
+
+pub fn cron_matches_utc(expr: str, minute: u64, hour: u64, dom: u64, month: u64, dow: u64) -> bool {
+    let norm = expr.replace("\t", " ")
+    let raw_toks = norm.split(" ")
+    let fields: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_toks.len() {
+        let t = raw_toks[i].trim()
+        if !t.is_empty() { fields.push(str_own(t)) }
+        i += 1u64
+    }
+    if fields.len() != 5u64 { return false }
+    let min_ok = cron_field_matches(fields[0u64], minute, 0u64, 59u64, false)
+    let hour_ok = cron_field_matches(fields[1u64], hour, 0u64, 23u64, false)
+    let mon_ok = cron_field_matches(fields[3u64], month, 1u64, 12u64, false)
+    if !min_ok || !hour_ok || !mon_ok { return false }
+    let dom_ok = cron_field_matches(fields[2u64], dom, 1u64, 31u64, false)
+    let dow_ok = cron_field_matches(fields[4u64], dow, 0u64, 6u64, true)
+    let dom_wild = fields[2u64].starts_with("*")
+    let dow_wild = fields[4u64].starts_with("*")
+    if !dom_wild && !dow_wild { dom_ok || dow_ok } else { dom_ok && dow_ok }
+}
+
+pub fn workflow_matches_cron_utc(wf: Workflow, minute: u64, hour: u64, dom: u64, month: u64, dow: u64) -> bool {
+    let i: u64 = 0u64
+    while i < wf.triggers.len() {
+        let tr = wf.triggers[i]
+        if std.text.eq_ignore_ascii_case(tr.event, "schedule") {
+            let ci: u64 = 0u64
+            while ci < tr.crons.len() {
+                if cron_matches_utc(tr.crons[ci], minute, hour, dom, month, dow) { return true }
+                ci += 1u64
+            }
+        }
+        i += 1u64
+    }
+    false
 }
 
 pub fn gh_glob_match(pat: str, text: str) -> bool {
@@ -582,6 +690,23 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                         paths: parse_str_seq_yaml(doc, ev_node, "paths"),
                         paths_ignore: parse_str_seq_yaml(doc, ev_node, "paths-ignore"),
                         types: parse_str_seq_yaml(doc, ev_node, "types"),
+                        crons: [],
+                    })
+                } else if std.text.eq_ignore_ascii_case(ev, "schedule") && doc.nodes[ev_node].kind == .Seq {
+                    let crons: Vec<str> = []
+                    let si: u64 = 0u64
+                    while si < doc.nodes[ev_node].vals.len() {
+                        let snode = doc.nodes[ev_node].vals[si]
+                        if doc.nodes[snode].kind == .Map {
+                            let cexpr = str_own(yaml_str(doc, snode, "cron", "").trim())
+                            if !cexpr.is_empty() { crons.push(cexpr) }
+                        }
+                        si += 1u64
+                    }
+                    triggers.push(EventTrigger {
+                        event: ev,
+                        branches: [], branches_ignore: [], tags: [], tags_ignore: [],
+                        paths: [], paths_ignore: [], types: [], crons: crons,
                     })
                 } else {
                     triggers.push(event_trigger_bare(ev))
@@ -814,6 +939,26 @@ pub fn discover_workflows_confined(rel_dir: str, work_dir: str) -> Vec<str> need
     out
 }
 
+priv fn dir_has_workflow_yamls(dir: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))
+    let .Ok(meta) = st else { return false }
+    if meta.kind != .Dir { return false }
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        let low = std.text.ascii_lower_str(name)
+        if (low.ends_with(".yml") && name.len() > 4u64) || (low.ends_with(".yaml") && name.len() > 5u64) {
+            let full = std.path.join(dir, name)
+            if (try std.sys.Fs.lstat(full)) is .Ok(fm) {
+                if fm.kind == .File { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn discover_workflows(workflow_path: str, repo_root: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let target: str = if !workflow_path.is_empty() {
@@ -825,10 +970,9 @@ pub fn discover_workflows(workflow_path: str, repo_root: str) -> Vec<str> needs 
             workflow_path.clone()
         }
     } else {
-        let gh_dir = std.path.join(std.path.join(repo_root, ".github"), "workflows")
         let br_dir = std.path.join(std.path.join(repo_root, ".bloodrun"), "workflows")
-        let gh_ex = std.sys.Fs.exists(gh_dir) catch { _ => false }
-        if gh_ex { gh_dir } else { br_dir }
+        let gh_dir = std.path.join(std.path.join(repo_root, ".github"), "workflows")
+        if dir_has_workflow_yamls(br_dir) { br_dir } else { gh_dir }
     }
 
     let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))
@@ -844,7 +988,10 @@ pub fn discover_workflows(workflow_path: str, repo_root: str) -> Vec<str> needs 
                 let name = entries[i].name
                 let low = std.text.ascii_lower_str(name)
                 if (low.ends_with(".yml") && name.len() > 4u64) || (low.ends_with(".yaml") && name.len() > 5u64) {
-                    out.push(std.path.join(target, name))
+                    let full = std.path.join(target, name)
+                    if (try std.sys.Fs.lstat(full)) is .Ok(fm) {
+                        if fm.kind == .File { out.push(full) }
+                    }
                 }
                 i += 1u64
             }
@@ -1089,7 +1236,7 @@ pub fn cmd_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-pub fn cmd_migrate(repo_root: str, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, BrCore } {
+pub fn cmd_migrate(repo_root: str, dry_run: bool, copy_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, BrCore } {
     let gh_dir = std.path.join(repo_root, ".github")
     let br_dir = std.path.join(repo_root, ".bloodrun")
     if (try std.sys.Fs.lstat(gh_dir)) is .Ok(gm) {
@@ -1148,16 +1295,12 @@ pub fn cmd_migrate(repo_root: str, dry_run: bool) -> u8 needs { std.sys.Fs, std.
         write_stderr_str("bloodrun migrate: no workflow YAML files found in .github/workflows/")
         return 2u8
     }
-    if !dry_run {
-        if (try std.sys.Fs.make_dir_all(dst_dir)).is_err() {
-            write_stderr_str("bloodrun migrate: failed to create ${dst_dir}")
-            return 1u8
-        }
-    }
-    let moved: u64 = 0u64
-    let fi: u64 = 0u64
-    while fi < files.len() {
-        let fname = files[fi]
+    // Pass 1: validate EVERY source and destination path before mutating anything (atomic pre-flight!)
+    let plan_src: Vec<str> = []
+    let plan_dst: Vec<str> = []
+    let vi: u64 = 0u64
+    while vi < files.len() {
+        let fname = files[vi]
         let .Some(sp) = ffi_resolve_confined(repo_root, ".github/workflows/${fname}") else {
             write_stderr_str("bloodrun migrate: refusing unsafe source path '${fname}'")
             return 1u8
@@ -1176,8 +1319,32 @@ pub fn cmd_migrate(repo_root: str, dry_run: bool) -> u8 needs { std.sys.Fs, std.
             write_stderr_str("bloodrun migrate: destination already exists (refusing to overwrite): .bloodrun/workflows/${fname}")
             return 1u8
         }
+        plan_src.push(sp)
+        plan_dst.push(dp)
+        vi += 1u64
+    }
+
+    if !dry_run {
+        if (try std.sys.Fs.make_dir_all(dst_dir)).is_err() {
+            write_stderr_str("bloodrun migrate: failed to create ${dst_dir}")
+            return 1u8
+        }
+    }
+    let moved: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let fname = files[fi]
+        let sp = plan_src[fi]
+        let dp = plan_dst[fi]
         if dry_run {
-            write_stdout_str("[dry-run] move .github/workflows/${fname} -> .bloodrun/workflows/${fname}\n")
+            let verb = if copy_mode { "copy" } else { "move" }
+            write_stdout_str("[dry-run] ${verb} .github/workflows/${fname} -> .bloodrun/workflows/${fname}\n")
+        } else if copy_mode {
+            if !ffi_copy_file_fast(sp, dp, false) {
+                write_stderr_str("bloodrun migrate: failed to copy .github/workflows/${fname}")
+                return 1u8
+            }
+            write_stdout_str("copied .github/workflows/${fname} -> .bloodrun/workflows/${fname}\n")
         } else {
             if (try std.sys.Fs.rename(sp, dp)).is_err() {
                 write_stderr_str("bloodrun migrate: failed to move .github/workflows/${fname}")
@@ -1189,11 +1356,34 @@ pub fn cmd_migrate(repo_root: str, dry_run: bool) -> u8 needs { std.sys.Fs, std.
         fi += 1u64
     }
     if dry_run {
-        write_stdout_str("bloodrun migrate: ${moved} workflow(s) ready to move (re-run without --dry-run to apply)\n")
+        let verb = if copy_mode { "copy" } else { "move" }
+        write_stdout_str("bloodrun migrate: ${moved} workflow(s) ready to ${verb} (re-run without --dry-run to apply)\n")
+    } else if copy_mode {
+        write_stdout_str("bloodrun migrate: copied ${moved} workflow(s) into .bloodrun/workflows/ (.github/workflows/ preserved)\n")
     } else {
         write_stdout_str("bloodrun migrate: moved ${moved} workflow(s) into .bloodrun/workflows/ (GitHub Actions disabled; run 'bloodrun server' to orchestrate)\n")
     }
     0u8
+}
+
+test "cron_matches_utc evaluates 5-field POSIX schedules accurately" {
+    assert cron_matches_utc("23 13 * * *", 23u64, 13u64, 15u64, 6u64, 2u64)
+    assert !cron_matches_utc("23 13 * * *", 24u64, 13u64, 15u64, 6u64, 2u64)
+    assert cron_matches_utc("0 14 * * 1", 0u64, 14u64, 15u64, 6u64, 1u64)
+    assert !cron_matches_utc("0 14 * * 1", 0u64, 14u64, 15u64, 6u64, 2u64)
+    assert cron_matches_utc("*/15 9-17 1,15 * 0,7", 30u64, 12u64, 15u64, 4u64, 0u64)
+    // POSIX/GHA DOM+DOW OR semantics when both are restricted:
+    assert cron_matches_utc("0 9 1 * 1", 0u64, 9u64, 1u64, 4u64, 3u64)
+    assert cron_matches_utc("0 9 1 * 1", 0u64, 9u64, 14u64, 4u64, 1u64)
+    assert !cron_matches_utc("0 9 1 * 1", 0u64, 9u64, 14u64, 4u64, 3u64)
+    // Step starting points & overflow-safe huge step:
+    assert cron_matches_utc("0/1 * * * *", 42u64, 5u64, 1u64, 1u64, 0u64)
+    assert cron_matches_utc("1/18446744073709551615 * * * *", 1u64, 5u64, 1u64, 1u64, 0u64)
+    assert !cron_matches_utc("*/0 * * * *", 0u64, 0u64, 1u64, 1u64, 0u64)
+    assert !cron_matches_utc("* * *", 0u64, 0u64, 1u64, 1u64, 0u64)
+    let sched_wf = workflow_parse_text("sched.yml", "name: Sched\non:\n  schedule:\n    - cron: '0 14 * * 1'\n  workflow_dispatch:\njobs:\n  c:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n") catch { WorkflowError { .. } => { assert false; return } }
+    assert workflow_matches_cron_utc(sched_wf, 0u64, 14u64, 8u64, 6u64, 1u64)
+    assert !workflow_matches_cron_utc(sched_wf, 1u64, 14u64, 8u64, 6u64, 1u64)
 }
 
 test "workflow_matches_event evaluates branches, paths, zero-dir double-star, negations and PR types" {

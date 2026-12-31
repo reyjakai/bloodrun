@@ -153,7 +153,7 @@ pub fn cache_blob_path(cache_dir: str, sha: str) -> str {
     std.path.join(std.path.join(cache_dir, "blobs"), sha)
 }
 
-pub fn cache_store_blob(cache_dir: str, src_path: str) -> Option<str> needs { std.sys.Fs } {
+pub fn cache_store_blob(cache_dir: str, src_path: str) -> Option<str> needs { std.sys.Fs, BrCore } {
     let blobs_dir = std.path.join(cache_dir, "blobs")
     std.sys.Fs.make_dir_all(blobs_dir) catch { _ => return .None }
     let lst = std.sys.Fs.lstat(src_path) catch { _ => return .None }
@@ -167,6 +167,7 @@ pub fn cache_store_blob(cache_dir: str, src_path: str) -> Option<str> needs { st
         let ex2 = std.sys.Fs.exists(dst) catch { _ => false }
         if !ex2 { return .None }
     } }
+    let _ = ffi_chmod(dst, 0o600u32)
     .Some(sha)
 }
 

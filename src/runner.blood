@@ -45,6 +45,8 @@ pub struct RunOpts {
     pub gh_actor: str
     pub gh_run_id: str
     pub gh_run_number: str
+    pub cache_scope: str
+    pub gh_event_fields: KvMap
     pub capture_logs: bool
     pub extra_masks: Vec<str>
 }
@@ -742,6 +744,169 @@ priv struct DeferredDcUp {
     pub timeout_ms: i64
 }
 
+priv struct StartedCompose {
+    pub wd: str
+    pub extra_args: Vec<str>
+    pub env: KvMap
+    pub extra_path: Vec<str>
+    pub use_v1: bool
+}
+
+priv fn is_safe_compose_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 || s.starts_with("-") { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_compose_rel_file(s: str) -> bool {
+    if s.is_empty() || s.len() > 256u64 || s.starts_with("-") || path_is_abs(s) || s.contains("..") { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8 || c == 46u8 || c == 47u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn extract_compose_project_flags(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let tok_r = tokenize_shell_words(cmd)
+    let .Ok(toks) = tok_r else { return out }
+    let i: u64 = 0u64
+    if toks.len() >= 2u64 && toks[0u64] == "docker" && toks[1u64] == "compose" {
+        i = 2u64
+    } else if !toks.is_empty() && toks[0u64] == "docker-compose" {
+        i = 1u64
+    } else {
+        return out
+    }
+    while i < toks.len() {
+        let tk = toks[i]
+        if tk == "up" || tk == "down" { break }
+        if (tk == "-f" || tk == "--file" || tk == "--env-file") && i + 1u64 < toks.len() {
+            let val = toks[i + 1u64]
+            if is_safe_compose_rel_file(val) {
+                out.push(tk.clone())
+                out.push(val.clone())
+            }
+            i += 2u64
+            continue
+        }
+        if (tk == "-p" || tk == "--project-name" || tk == "--profile") && i + 1u64 < toks.len() {
+            let val = toks[i + 1u64]
+            if is_safe_compose_ident(val) {
+                out.push(tk.clone())
+                out.push(val.clone())
+            }
+            i += 2u64
+            continue
+        }
+        if tk.starts_with("--file=") || tk.starts_with("--env-file=") {
+            if (try tk.find("=")) is .Ok(eq) {
+                let val = str_own(tk[eq + 1u64..tk.len()])
+                if is_safe_compose_rel_file(val) { out.push(tk.clone()) }
+            }
+        } else if tk.starts_with("--project-name=") || tk.starts_with("--profile=") {
+            if (try tk.find("=")) is .Ok(eq) {
+                let val = str_own(tk[eq + 1u64..tk.len()])
+                if is_safe_compose_ident(val) { out.push(tk.clone()) }
+            }
+        } else if !tk.starts_with("-") {
+            break
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn same_str_vec(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn record_started_compose(mut list: Vec<StartedCompose>, wd: str, cmd: str, env: KvMap, extra_path: [str]) {
+    if wd.is_empty() { return }
+    let flags = extract_compose_project_flags(cmd)
+    let use_v1 = is_docker_compose_v1(cmd)
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].wd == wd && list[i].use_v1 == use_v1 && same_str_vec(list[i].extra_args.view_of(), flags.view_of()) {
+            return
+        }
+        i += 1u64
+    }
+    let ep_c: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < extra_path.len() { ep_c.push(extra_path[pi].clone()); pi += 1u64 }
+    list.push(StartedCompose { wd: wd.clone(), extra_args: flags, env: kv_clone(env), extra_path: ep_c, use_v1: use_v1 })
+}
+
+priv fn remove_started_compose(mut list: Vec<StartedCompose>, wd: str, cmd: str) {
+    if wd.is_empty() || list.is_empty() { return }
+    let flags = extract_compose_project_flags(cmd)
+    let kept: Vec<StartedCompose> = []
+    let i: u64 = 0u64
+    while i < list.len() {
+        let same_target = list[i].wd == wd && same_str_vec(list[i].extra_args.view_of(), flags.view_of())
+        if !same_target {
+            let ea: Vec<str> = []
+            let k: u64 = 0u64
+            while k < list[i].extra_args.len() { ea.push(list[i].extra_args[k].clone()); k += 1u64 }
+            let ep: Vec<str> = []
+            let m: u64 = 0u64
+            while m < list[i].extra_path.len() { ep.push(list[i].extra_path[m].clone()); m += 1u64 }
+            kept.push(StartedCompose { wd: list[i].wd.clone(), extra_args: ea, env: kv_clone(list[i].env), extra_path: ep, use_v1: list[i].use_v1 })
+        }
+        i += 1u64
+    }
+    list = kept
+}
+
+priv fn stop_job_compose(started: [StartedCompose], masks: [str]) needs { BrCore } {
+    let sh = if is_windows_target() { "cmd" } else { "sh" }
+    let i = started.len()
+    while i > 0u64 {
+        i -= 1u64
+        let sc = started[i]
+        let sb = std.bytes.Bytes.new()
+        sb.push_str(if sc.use_v1 { "docker-compose" } else { "docker compose" })
+        let ai: u64 = 0u64
+        while ai < sc.extra_args.len() {
+            let q = shell_quote_arg(sc.extra_args[ai]) ?? sc.extra_args[ai].clone()
+            sb.push_byte(32u8)
+            sb.push_str(q)
+            ai += 1u64
+        }
+        sb.push_str(" down --remove-orphans -v")
+        let _ = ffi_exec_run(sb.to_str() ?? "docker compose down --remove-orphans -v", sh, sc.wd, sc.env, sc.extra_path.view_of(), masks, 30000, false, false, "")
+    }
+}
+
+test "extract_compose_project_flags preserves safe -f/-p flags and blocks traversal" {
+    assert is_docker_compose_up("docker compose -f compose.ci.yml -p myproj up -d --wait")
+    assert is_docker_compose_down("docker compose -f compose.ci.yml down --remove-orphans")
+    assert !is_docker_compose_up("docker compose -f compose.yml ps")
+    let f1 = extract_compose_project_flags("docker compose up -d --wait")
+    assert f1.is_empty()
+    let f2 = extract_compose_project_flags("docker compose -f compose.ci.yml -p myproj up -d --file ignored.yml")
+    assert f2.len() == 4u64
+    assert f2[0u64] == "-f" && f2[1u64] == "compose.ci.yml"
+    assert f2[2u64] == "-p" && f2[3u64] == "myproj"
+    let f3 = extract_compose_project_flags("docker compose -f ../escape.yml -f /etc/passwd --project-name=-bad up -d")
+    assert f3.is_empty()
+}
+
 priv fn has_host_node_modules(dir: str, depth: i64) -> bool needs { std.sys.Fs } {
     if depth > 2 { return false }
     if dir_exists(std.path.join(dir, "node_modules")) { return true }
@@ -778,6 +943,22 @@ priv fn compute_compose_ok_sig(
         "compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml",
         "compose.override.yml", "docker-compose.override.yml", ".env",
     ]
+    let cflags = extract_compose_project_flags(cmd_str)
+    let cfi: u64 = 0u64
+    while cfi < cflags.len() {
+        let cf = cflags[cfi]
+        if (cf == "-f" || cf == "--file" || cf == "--env-file") && cfi + 1u64 < cflags.len() {
+            vec_push_unique(mut cfgs, cflags[cfi + 1u64])
+            cfi += 2u64
+            continue
+        }
+        if cf.starts_with("--file=") || cf.starts_with("--env-file=") {
+            if (try cf.find("=")) is .Ok(eq) {
+                vec_push_unique(mut cfgs, str_own(cf[eq + 1u64..cf.len()]))
+            }
+        }
+        cfi += 1u64
+    }
     compute_blood_accel_key("compose-ok-v1", plat, "", "", logical_wd, "${shell}::${cmd_str}", repo_root, base_dir, step_env, extra_path, cfgs.view_of())
 }
 
@@ -791,6 +972,7 @@ priv fn replay_deferred_dc_up(
     masks: [str],
     sandbox: bool,
     mut deferred_dc_up: Vec<DeferredDcUp>,
+    mut started_compose: Vec<StartedCompose>,
 ) -> bool needs { std.sys.Fs, BrCore } {
     if deferred_dc_up.is_empty() { return true }
     let ok_all: bool = true
@@ -806,6 +988,9 @@ priv fn replay_deferred_dc_up(
         } else { ws.clone() }
         let denv = kv_clone(d.env)
         kv_set(mut denv, "GITHUB_WORKSPACE", ws)
+        if is_docker_compose_up(d.cmd) {
+            record_started_compose(mut started_compose, dwd, d.cmd, denv, d.extra_path.view_of())
+        }
         let er = ffi_exec_run(d.cmd, d.shell, dwd, denv, d.extra_path.view_of(), masks, d.timeout_ms, sandbox, false, "[${job_instance_id}] ")
         if !er.ran || er.exit_code != 0 { ok_all = false; break }
         di += 1u64
@@ -1026,13 +1211,14 @@ priv fn flush_deferred_materialize(
     mut deferred_arts: Vec<DeferredArt>,
     mut deferred_locals: Vec<u64>,
     mut deferred_dc_up: Vec<DeferredDcUp>,
+    mut started_compose: Vec<StartedCompose>,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
 ) -> bool needs { std.sys.Fs, std.sys.Process, BrCore } {
     if isolated_ws.is_empty() {
-        return replay_deferred_dc_up(repo_root, job.instance_id, masks.view_of(), sandbox, mut deferred_dc_up)
+        return replay_deferred_dc_up(repo_root, job.instance_id, masks.view_of(), sandbox, mut deferred_dc_up, mut started_compose)
     }
     if isolated_materialized {
-        return replay_deferred_dc_up(isolated_ws, job.instance_id, masks.view_of(), sandbox, mut deferred_dc_up)
+        return replay_deferred_dc_up(isolated_ws, job.instance_id, masks.view_of(), sandbox, mut deferred_dc_up, mut started_compose)
     }
     let _ = ffi_rm_rf(isolated_ws)
     let _ = ffi_copy_tree_workspace(repo_root, isolated_ws)
@@ -1090,7 +1276,7 @@ priv fn flush_deferred_materialize(
         dl += 1u64
     }
     deferred_locals.clear()
-    let dc_ok = replay_deferred_dc_up(isolated_ws, job.instance_id, masks.view_of(), sandbox, mut deferred_dc_up)
+    let dc_ok = replay_deferred_dc_up(isolated_ws, job.instance_id, masks.view_of(), sandbox, mut deferred_dc_up, mut started_compose)
     ok_all && dc_ok
 }
 
@@ -1121,8 +1307,9 @@ priv fn execute_single_job(
     let ws_lock_fd: i32 = -1
     let isolated_materialized: bool = false
     let workspace: str = repo_root.clone()
+    let stable_repo_key: str = if !opts.cache_scope.is_empty() { opts.cache_scope.clone() } else { repo_root.clone() }
     if isolate_this_run && !opts.dry_run {
-        let slot = ffi_acquire_ws_slot(repo_root, job.instance_id)
+        let slot = ffi_acquire_ws_slot(stable_repo_key, job.instance_id)
         isolated_ws = slot.path
         ws_lock_fd = slot.lock_fd
         workspace = isolated_ws.clone()
@@ -1141,6 +1328,7 @@ priv fn execute_single_job(
     kv_set(mut ectx.github, "repository", if opts.gh_repo.is_empty() { "local/repo" } else { opts.gh_repo })
     kv_set(mut ectx.github, "run_id", if opts.gh_run_id.is_empty() { "1" } else { opts.gh_run_id })
     kv_set(mut ectx.github, "run_number", if opts.gh_run_number.is_empty() { "1" } else { opts.gh_run_number })
+    kv_copy(mut ectx.github, opts.gh_event_fields)
     kv_set(mut ectx.runner, "os", if is_windows_target() { "Windows" } else { "Linux" })
     kv_set(mut ectx.runner, "arch", "X64")
     kv_set(mut ectx.runner, "name", "bloodrun")
@@ -1199,6 +1387,7 @@ priv fn execute_single_job(
     let deferred_arts: Vec<DeferredArt> = []
     let deferred_locals: Vec<u64> = []
     let deferred_dc_up: Vec<DeferredDcUp> = []
+    let started_compose: Vec<StartedCompose> = []
     let started_services: Vec<str> = []
     let deferred_services: bool = false
     let svc_sig: str = ""
@@ -1324,7 +1513,7 @@ priv fn execute_single_job(
                 (st.uses.len() >= 16u64 && std.text.eq_ignore_ascii_case(st.uses[0u64..16u64], "actions/checkout") && !co_path.is_empty() && co_path != ".")
             let mutating_mat_ok: bool = true
             if !isolated_ws.is_empty() && !isolated_materialized && (!opts.use_cache || mutating_native) {
-                mutating_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                mutating_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, locks)
             }
             if !mutating_mat_ok {
                 step_ok = false
@@ -1406,7 +1595,7 @@ priv fn execute_single_job(
                         }
                     }
                     if ext_mat_ok {
-                        ext_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                        ext_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, locks)
                     }
                     if !ext_mat_ok {
                         step_ok = false
@@ -1566,7 +1755,7 @@ priv fn execute_single_job(
                             })
                         } else {
                             if !isolated_ws.is_empty() && !isolated_materialized {
-                                let art_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                                let art_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, locks)
                                 if !art_mat_ok { step_ok = false; job_err = "deferred setup/service replay failed"; break }
                             }
                             if ffi_resolve_confined(workdir, centry.artifacts[ai].path) is .Some(dst_art) {
@@ -1593,7 +1782,7 @@ priv fn execute_single_job(
                             npm_hit_handled = true
                         } else {
                             if !isolated_ws.is_empty() && !isolated_materialized {
-                                let art_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                                let art_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, locks)
                                 if !art_mat_ok { step_ok = false; job_err = "deferred setup/service replay failed"; break }
                             }
                             let dst_pkg = if npm_pkg_rel == "." { workdir.clone() } else { ffi_resolve_confined(workdir, npm_pkg_rel) ?? workdir.clone() }
@@ -1638,7 +1827,7 @@ priv fn execute_single_job(
                             }
                         }
                         if mat_ok {
-                            mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, locks)
+                            mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, repo_root, cache_dir, artifact_dir, opts.use_cache, opts.sandbox, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, locks)
                         }
                         if !mat_ok {
                             step_ok = false
@@ -1923,6 +2112,7 @@ priv fn execute_single_job(
                                     let ntmin2 = if nst.timeout_minutes > 0 { nst.timeout_minutes } else { job.timeout_minutes }
                                     let ntms2: i64 = if ntmin2 > 0 { (if ntmin2 > 35000 { 35000 } else { ntmin2 }) * 60000 } else { 0 }
                                     let xr2 = action_result_unhandled("")
+                                    record_started_compose(mut started_compose, dc_wd, dc_cmd, dc_env, dc_ep.view_of())
 
                                     scope {
                                         let dc_task = fork {
@@ -2058,7 +2248,7 @@ priv fn execute_single_job(
                                                 let es_nw: u64 = if wf.jobs.len() <= 1u64 { 1u64 } else { nworkers }
                                                 scope {
                                                     let es_task = fork {
-                                                        let ar_es = accel_try_eslint(plat, repo_root, job.instance_id, e_cmd, e_sh, workspace, e_wd, e_lwd, cache_dir, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, false, log_pfx, es_nw)
+                                                        let ar_es = accel_try_eslint(plat, stable_repo_key, job.instance_id, e_cmd, e_sh, workspace, e_wd, e_lwd, cache_dir, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, false, log_pfx, es_nw)
                                                         if ar_es.handled { ar_es } else {
                                                             let fx = ffi_exec_run(e_cmd, e_sh, e_wd, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, false, log_pfx)
                                                             AccelOutput { handled: true, ok: fx.ran && fx.exit_code == 0, ms: fx.elapsed_ms, err: if fx.ran && fx.exit_code == 0 { "" } else { fx.err }, out_env: fx.out_env, out_path: fx.out_path, out_outputs: fx.out_outputs, out_state: fx.out_state, out_masks: fx.out_masks, out_summary: fx.out_summary, out_log: fx.out_log }
@@ -2073,7 +2263,7 @@ priv fn execute_single_job(
                                                         pr_out_path = n_ce3.path_delta
                                                         pr_log = n_ce3.log
                                                     } else {
-                                                        let ar_pr = accel_try_prettier(plat, repo_root, job.instance_id, ncmd_str, nshell, workspace, nwd_abs, nwd_log, cache_dir, n_step_env, extra_path.view_of(), masks.view_of(), ntms3, opts.sandbox, false, log_pfx)
+                                                        let ar_pr = accel_try_prettier(plat, stable_repo_key, job.instance_id, ncmd_str, nshell, workspace, nwd_abs, nwd_log, cache_dir, n_step_env, extra_path.view_of(), masks.view_of(), ntms3, opts.sandbox, false, log_pfx)
                                                         if ar_pr.handled {
                                                             pr_ok = ar_pr.ok; pr_ms = ar_pr.ms; pr_err = ar_pr.err; pr_log = ar_pr.out_log
                                                             pr_out_env = ar_pr.out_env; pr_out_outputs = ar_pr.out_outputs; pr_out_path = ar_pr.out_path; pr_out_masks = ar_pr.out_masks
@@ -2179,13 +2369,13 @@ priv fn execute_single_job(
                                     } else { empty_acc }
                                     if !ar.handled && opts.use_cache && opts.smart_cache {
                                         let es_nw2: u64 = if wf.jobs.len() <= 1u64 { 1u64 } else { nworkers }
-                                        ar = accel_try_eslint(plat, repo_root, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx, es_nw2)
+                                        ar = accel_try_eslint(plat, stable_repo_key, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx, es_nw2)
                                     }
                                     if !ar.handled && opts.use_cache && opts.smart_cache {
-                                        ar = accel_try_prettier(plat, repo_root, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
+                                        ar = accel_try_prettier(plat, stable_repo_key, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
                                     }
                                     if !ar.handled && opts.use_cache && opts.smart_cache {
-                                        ar = accel_try_vitest_related(plat, repo_root, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, repo_idx, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
+                                        ar = accel_try_vitest_related(plat, stable_repo_key, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, repo_idx, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
                                     }
                                     if !ar.handled {
                                         ar = ffi_accel_node_test(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.use_cache, opts.shard_tests, opts.no_subshard, opts.sandbox, stream_live, log_pfx)
@@ -2207,6 +2397,9 @@ priv fn execute_single_job(
                                 }
 
                                 if !accel_handled {
+                                    if is_dc_up {
+                                        record_started_compose(mut started_compose, workdir, cmd_str, step_env, extra_path.view_of())
+                                    }
                                     let er = ffi_exec_run(cmd_str, shell, workdir, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, stream_live, log_pfx)
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
@@ -2235,6 +2428,9 @@ priv fn execute_single_job(
                                 step_cap_log = step_log.clone()
 
                                 if step_ok {
+                                    if is_dc_down {
+                                        remove_started_compose(mut started_compose, workdir, cmd_str)
+                                    }
                                     if is_dc_up && opts.use_cache && !dc_ok_sig.is_empty() {
                                         let ok_dir = std.path.join(cache_dir, "compose-ok")
                                         let _ = try std.sys.Fs.make_dir_all(ok_dir)
@@ -2319,6 +2515,10 @@ priv fn execute_single_job(
             }
         }
         stop_job_services(started_services.view_of())
+    }
+
+    if !started_compose.is_empty() {
+        stop_job_compose(started_compose.view_of(), masks.view_of())
     }
 
     if !isolated_ws.is_empty() {
@@ -2476,9 +2676,11 @@ priv fn clone_workflow(wf: Workflow) -> Workflow {
         let k4: u64 = 0u64; while k4 < tr.paths.len() { pt.push(tr.paths[k4].clone()); k4 += 1u64 }
         let k5: u64 = 0u64; while k5 < tr.paths_ignore.len() { pti.push(tr.paths_ignore[k5].clone()); k5 += 1u64 }
         let k6: u64 = 0u64; while k6 < tr.types.len() { tp.push(tr.types[k6].clone()); k6 += 1u64 }
+        let cr: Vec<str> = []
+        let k7: u64 = 0u64; while k7 < tr.crons.len() { cr.push(tr.crons[k7].clone()); k7 += 1u64 }
         trs.push(EventTrigger {
             event: tr.event.clone(), branches: br, branches_ignore: bri, tags: tg, tags_ignore: tgi,
-            paths: pt, paths_ignore: pti, types: tp,
+            paths: pt, paths_ignore: pti, types: tp, crons: cr,
         })
         ti += 1u64
     }
@@ -2505,6 +2707,7 @@ priv fn clone_run_opts(o: RunOpts) -> RunOpts {
         gh_repo: o.gh_repo.clone(), gh_ref: o.gh_ref.clone(), gh_ref_name: o.gh_ref_name.clone(),
         gh_sha: o.gh_sha.clone(), gh_actor: o.gh_actor.clone(),
         gh_run_id: o.gh_run_id.clone(), gh_run_number: o.gh_run_number.clone(),
+        cache_scope: o.cache_scope.clone(), gh_event_fields: kv_clone(o.gh_event_fields),
         capture_logs: o.capture_logs, extra_masks: em_c,
     }
 }
@@ -2567,13 +2770,14 @@ pub fn run_workflow_loaded(
     if opts.workers > 1024 { opts.workers = 1024 }
 
     let repo_root = ffi_realpath(opts.repo_root)
+    let stable_key = if !opts.cache_scope.is_empty() { opts.cache_scope.clone() } else { repo_root.clone() }
     let cache_dir = if !opts.cache_dir.is_empty() { opts.cache_dir.clone() } else { std.path.join(ffi_temp_dir(), "bloodrun-cache") }
     let rnd = ffi_random_hex(8)
     let artifact_dir = std.path.join(ffi_temp_dir(), "br-art-${rnd}")
     let _ = try std.sys.Fs.make_dir_all(artifact_dir)
 
     let repo_idx = build_repo_index(repo_root)
-    let priorities = load_job_priorities(cache_dir, repo_root, wf)
+    let priorities = load_job_priorities(cache_dir, stable_key, wf)
     let selected = select_job_with_deps(wf, opts.job_filter)
     let remaining: u64 = 0u64
     let si: u64 = 0u64
@@ -2608,11 +2812,13 @@ pub fn run_workflow_loaded(
         d_i += 1u64
     }
 
-    // Immediately post `pending` GitHub Commit Status for every selected job before running!
+    // Immediately post `pending` GitHub Commit Status for every selected UNCONDITIONAL job before running!
+    // Jobs with a job-level `if:` (e.g. `deployment_status.state == 'success'`) defer posting until `if:` evaluates true
+    // so non-matching events never flip required branch-protection checks green prematurely!
     if status_cfg.enabled {
         let psi: u64 = 0u64
         while psi < wf.jobs.len() {
-            if selected[psi] {
+            if selected[psi] && wf.jobs[psi].if_cond.is_empty() {
                 let ctx_name = "${status_cfg.wf_name} / ${job_names[psi]}"
                 let _ = github_post_status(
                     status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
@@ -2667,21 +2873,25 @@ pub fn run_workflow_loaded(
                             isolate_this_run, nworkers, host_path, host_node_env, dst, dout, df, ds, w_locks,
                         )
                         // Report live per-job status to GitHub the instant this job finishes!
-                        // Never report green `success` for a downstream job skipped due to an upstream dependency failure!
+                        // Never report green `success` for a downstream job skipped due to an upstream dependency failure,
+                        // and do not post a premature status when a conditional `if:` job cleanly evaluated to skipped!
                         if status_cfg.enabled {
-                            let gh_state = if jres.state == .Success { "success" }
-                                else if jres.state == .Skipped && !df { "success" }
-                                else { "failure" }
-                            let ctx_name = "${status_cfg.wf_name} / ${job_names[jidx]}"
-                            let desc = if jres.state == .Skipped && df {
-                                "Skipped (upstream dependency failed) via bloodrun"
-                            } else {
-                                format_job_status_desc(jres)
+                            let conditional_skip = jres.state == .Skipped && !df && !wf.jobs[jidx].if_cond.is_empty()
+                            if !conditional_skip {
+                                let gh_state = if jres.state == .Success { "success" }
+                                    else if jres.state == .Skipped && !df { "success" }
+                                    else { "failure" }
+                                let ctx_name = "${status_cfg.wf_name} / ${job_names[jidx]}"
+                                let desc = if jres.state == .Skipped && df {
+                                    "Skipped (upstream dependency failed) via bloodrun"
+                                } else {
+                                    format_job_status_desc(jres)
+                                }
+                                let _ = github_post_status(
+                                    status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                                    gh_state, ctx_name, desc, status_cfg.target_url, status_cfg.masks.view_of(),
+                                )
                             }
-                            let _ = github_post_status(
-                                status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
-                                gh_state, ctx_name, desc, status_cfg.target_url, status_cfg.masks.view_of(),
-                            )
                         }
                         let skipped_fast: Vec<u64> = []
                         std.sync.Shared.with_mutex(w_sched) { mut st =>
@@ -2774,7 +2984,7 @@ pub fn run_workflow_loaded(
     }
 
     if !opts.dry_run && failed == 0u64 && passed > 0u64 {
-        persist_job_timings(cache_dir, repo_root, wf, selected.view_of(), final_results.view_of())
+        persist_job_timings(cache_dir, stable_key, wf, selected.view_of(), final_results.view_of())
     }
     let _ = ffi_rm_rf(artifact_dir)
 

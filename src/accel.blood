@@ -150,7 +150,10 @@ pub fn compute_blood_accel_key(
         let ki: u64 = 0u64
         while ki < keys.len() {
             let k = keys[ki]
-            if k == "GITHUB_WORKSPACE" || k == "GITHUB_SHA" { ki += 1u64; continue }
+            let skip_ref = tag != "vitest-base-v1"
+            if k == "GITHUB_WORKSPACE" || k == "GITHUB_SHA" || k == "GITHUB_RUN_ID" ||
+               k == "GITHUB_RUN_NUMBER" || k == "GITHUB_ACTOR" ||
+               (skip_ref && (k == "GITHUB_REF" || k == "GITHUB_REF_NAME")) { ki += 1u64; continue }
             sha_update_cstr(mut h, k)
             sha_update_cstr(mut h, kv_get(env, k) ?? "")
             ki += 1u64
@@ -298,7 +301,8 @@ pub fn accel_try_eslint(
         ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
         ".eslintignore", "tsconfig.json", "node_modules/eslint/package.json",
     ]
-    let ekey = compute_blood_accel_key("eslint-v1", plat, repo_root, job_id, logical_wd, args, workspace, workdir, env, extra_path, cfgs.view_of())
+    let ws_slot = std.path.file_name(workspace) catch { _ => "" }
+    let ekey = compute_blood_accel_key("eslint-v1", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of())
 
     let edir = std.path.join(cache_dir, "eslint")
     let tmp_dir = std.path.join(cache_dir, "tmp")
@@ -460,7 +464,8 @@ pub fn accel_try_prettier(
         "prettier.config.js", "prettier.config.cjs", "prettier.config.mjs",
         ".prettierignore", ".editorconfig", "node_modules/prettier/package.json",
     ]
-    let pkey = compute_blood_accel_key("prettier-v1", plat, repo_root, job_id, logical_wd, args, workspace, workdir, env, extra_path, cfgs.view_of())
+    let ws_slot = std.path.file_name(workspace) catch { _ => "" }
+    let pkey = compute_blood_accel_key("prettier-v1", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of())
 
     let pdir = std.path.join(cache_dir, "prettier")
     let tmp_dir = std.path.join(cache_dir, "tmp")

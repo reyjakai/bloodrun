@@ -513,18 +513,58 @@ priv fn has_shell_metachar_dc(s: str) -> bool {
     s.contains("GITHUB_ENV") || s.contains("GITHUB_PATH") || s.contains("GITHUB_OUTPUT")
 }
 
-pub fn is_docker_compose_up(cmd: str) -> bool {
+priv fn docker_compose_subcmd(cmd: str) -> str {
     let s = cmd.trim()
-    if has_shell_metachar_dc(s) { return false }
-    s == "docker compose up" || s.starts_with("docker compose up ") ||
-    s == "docker-compose up" || s.starts_with("docker-compose up ")
+    if has_shell_metachar_dc(s) { return "" }
+    let norm = s.replace("\t", " ")
+    let raw = norm.split(" ")
+    let toks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() { toks.push(str_own(t)) }
+        i += 1u64
+    }
+    let idx: u64 = 0u64
+    if toks.len() >= 2u64 && toks[0u64] == "docker" && toks[1u64] == "compose" {
+        idx = 2u64
+    } else if !toks.is_empty() && toks[0u64] == "docker-compose" {
+        idx = 1u64
+    } else {
+        return ""
+    }
+    while idx < toks.len() {
+        let tk = toks[idx]
+        if tk == "-f" || tk == "--file" || tk == "-p" || tk == "--project-name" ||
+           tk == "--env-file" || tk == "--profile" || tk == "--project-directory" {
+            if idx + 1u64 >= toks.len() { return "" }
+            idx += 2u64
+            continue
+        }
+        if tk.starts_with("--file=") || tk.starts_with("--project-name=") ||
+           tk.starts_with("--env-file=") || tk.starts_with("--profile=") ||
+           tk.starts_with("--project-directory=") || tk == "--ansi" || tk.starts_with("--ansi=") ||
+           tk == "--compatibility" {
+            idx += 1u64
+            continue
+        }
+        if tk.starts_with("-") { return "" }
+        return tk.clone()
+    }
+    ""
+}
+
+pub fn is_docker_compose_v1(cmd: str) -> bool {
+    let s = cmd.trim()
+    s == "docker-compose" || s.starts_with("docker-compose ") || s.starts_with("docker-compose\t")
+}
+
+pub fn is_docker_compose_up(cmd: str) -> bool {
+    docker_compose_subcmd(cmd) == "up"
 }
 
 pub fn is_docker_compose_down(cmd: str) -> bool {
-    let s = cmd.trim()
-    if has_shell_metachar_dc(s) { return false }
-    s == "docker compose down" || s.starts_with("docker compose down ") ||
-    s == "docker-compose down" || s.starts_with("docker-compose down ")
+    docker_compose_subcmd(cmd) == "down"
 }
 
 priv fn is_safe_root_scoped_cmd(cmd: str) -> bool {
