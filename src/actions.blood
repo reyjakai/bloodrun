@@ -2145,7 +2145,7 @@ priv struct StoredArtifactMeta {
     pub expired: bool
 }
 
-priv fn parse_query_param(query: str, key: str) -> str {
+pub fn parse_query_param(query: str, key: str) -> str {
     let q_r = try query.find("?")
     let .Ok(qi) = q_r else { return "" }
     let qs = str_own(query[qi + 1u64..query.len()])
