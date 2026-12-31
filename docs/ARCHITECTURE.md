@@ -1,10 +1,10 @@
-# Bloodrun Architecture (`v0.9.1` — Pure Blood `0.0.28`)
+# Bloodrun Architecture (`v0.9.2` — Pure Blood `0.0.28`)
 
 <p align="center">
-  <img src="assets/architecture.png" alt="Bloodrun v0.9.1 Pure-Blood Architecture" width="100%">
+  <img src="assets/architecture.png" alt="Bloodrun v0.9.2 Pure-Blood Architecture" width="100%">
 </p>
 
-Bloodrun compiles into a single **2.28 MiB** Linux `x86_64` executable (`blood 0.0.28 --release --opt=3 --lto=thin`, linking only `libc.so.6` and `libm.so.6`) where **73.7% of the codebase (`14,886` lines across 13 modules)** is Pure Blood `0.0.28`, backed by 5 slim C23 OS/kernel/accelerator FFI shims (`5,309` lines).
+Bloodrun compiles into a single **2.38 MiB** Linux `x86_64` executable (`blood 0.0.28 --release --opt=3 --lto=thin`, linking only `libc.so.6` and `libm.so.6`) where **74.9% of the codebase (`15,920` lines across 13 modules)** is Pure Blood `0.0.28`, backed by 5 slim C23 OS/kernel/accelerator FFI shims (`5,342` lines).
 
 ---
 
@@ -26,7 +26,7 @@ flowchart LR
 
 ---
 
-## Pure-Blood `0.0.28` Core Modules (`src/`, 14,886 lines)
+## Pure-Blood `0.0.28` Core Modules (`src/`, 15,920 lines)
 
 | Module | Responsibilities |
 | :--- | :--- |
@@ -46,7 +46,7 @@ flowchart LR
 
 ---
 
-## Slim C23 OS / Accelerator FFI Shims (`c/`, 5,309 lines)
+## Slim C23 OS / Accelerator FFI Shims (`c/`, 5,342 lines)
 
 Seven obsolete C engine files (`br_yaml.c`, `br_expr.c`, `br_cache.c`, `br_actions.c`, `br_action_rt.c`, `br_engine.c`, `br_agent.c`) were deleted in `v0.7.0`. Only thin platform primitives remain:
 
