@@ -3645,3 +3645,47 @@ jobs:
   const finalOrder = await readFile(join(work, 'order.log'), 'utf8');
   assert.equal(finalOrder.trim(), 'main\nstep2\npost:post-secret-val-99');
 });
+
+test('61. Workflow-level and job-level env: expressions interpolate github.event.*, needs.*.outputs.*, matrix.* & wf.env', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 'jobenv.yml'), `name: JobEnvInterp
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        type: string
+        default: https://preview.example.test
+env:
+  WF_PREFIX: "repo=\${{ github.event_name }}"
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      branch: \${{ steps.g.outputs.branch }}
+    steps:
+      - id: g
+        shell: bash
+        run: echo "branch=feat/a11y" >> "$GITHUB_OUTPUT"
+  axe:
+    needs: gate
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [1, 2]
+    env:
+      TARGET: \${{ inputs.target_url || 'https://fallback.invalid' }}
+      JOB_TAG: "\${{ env.WF_PREFIX }}|\${{ needs.gate.outputs.branch }}|shard=\${{ matrix.shard }}"
+    steps:
+      - shell: bash
+        run: |
+          test "$TARGET" = "https://preview.example.test"
+          test "$JOB_TAG" = "repo=workflow_dispatch|feat/a11y|shard=\${{ matrix.shard }}"
+          echo "OK_SHARD_\${{ matrix.shard }}=$TARGET|$JOB_TAG"
+`);
+  const res = await runBr(['run', '.github/workflows/jobenv.yml', '-C', work, '--event', 'workflow_dispatch', '--no-cache']);
+  assert.equal(res.code, 0, res.stderr + '\n' + res.stdout);
+  assert.match(res.stdout, /OK_SHARD_1=https:\/\/preview\.example\.test\|repo=workflow_dispatch\|feat\/a11y\|shard=1/);
+  assert.match(res.stdout, /OK_SHARD_2=https:\/\/preview\.example\.test\|repo=workflow_dispatch\|feat\/a11y\|shard=2/);
+});

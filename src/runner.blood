@@ -1399,13 +1399,6 @@ priv fn execute_single_job(
     kv_set(mut ectx.runner, "name", "bloodrun")
     kv_set(mut ectx.runner, "temp", ffi_temp_dir())
     kv_set(mut ectx.runner, "tool_cache", cache_dir)
-    kv_copy(mut ectx.env, wf.env)
-    kv_copy(mut ectx.env, job.env)
-    if !opts.persistent_artifacts_dir.is_empty() {
-        kv_set(mut ectx.env, "BLOODRUN_ARTIFACTS_DIR", opts.persistent_artifacts_dir)
-        if !opts.server_self_exe.is_empty() { kv_set(mut ectx.env, "BLOODRUN_SELF", opts.server_self_exe) }
-        if !opts.server_real_gh.is_empty() { kv_set(mut ectx.env, "BLOODRUN_REAL_GH", opts.server_real_gh) }
-    }
     kv_copy(mut ectx.vars, opts.vars)
     kv_copy(mut ectx.secrets, opts.secrets)
     if !eff_gh_tok.is_empty() {
@@ -1438,6 +1431,14 @@ priv fn execute_single_job(
     ectx.job_failed = dep_failed
     ectx.job_cancelled = dep_skipped
 
+    // Interpolate workflow-level `env:` expressions (available to job `if:` and job `env:`)
+    let wfi: u64 = 0u64
+    while wfi < wf.env.items.len() {
+        let wv = expr_interpolate(wf.env.items[wfi].val, ectx) catch { _ => wf.env.items[wfi].val.clone() }
+        kv_set(mut ectx.env, wf.env.items[wfi].key, wv)
+        wfi += 1u64
+    }
+
     // Evaluate job-level `if:`
     let should_run: bool = true
     if !job.if_cond.is_empty() {
@@ -1456,6 +1457,19 @@ priv fn execute_single_job(
     if !should_run {
         let _ = BrCore.release_ws_slot(ws_lock_fd)
         return JobRunResult { state: .Skipped, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "" }
+    }
+
+    // Interpolate job-level `env:` expressions (with full access to github, needs, matrix, inputs, vars, secrets, wf.env)
+    let jei: u64 = 0u64
+    while jei < job.env.items.len() {
+        let jv = expr_interpolate(job.env.items[jei].val, ectx) catch { _ => job.env.items[jei].val.clone() }
+        kv_set(mut ectx.env, job.env.items[jei].key, jv)
+        jei += 1u64
+    }
+    if !opts.persistent_artifacts_dir.is_empty() {
+        kv_set(mut ectx.env, "BLOODRUN_ARTIFACTS_DIR", opts.persistent_artifacts_dir)
+        if !opts.server_self_exe.is_empty() { kv_set(mut ectx.env, "BLOODRUN_SELF", opts.server_self_exe) }
+        if !opts.server_real_gh.is_empty() { kv_set(mut ectx.env, "BLOODRUN_REAL_GH", opts.server_real_gh) }
     }
 
     ectx.job_failed = false
