@@ -20,6 +20,8 @@ pub struct ServerOpts {
     pub bind_addr: str
     pub repos: Vec<str>
     pub token: str
+    pub job_token: str
+    pub forward_github_token: bool
     pub webhook_secret: str
     pub poll_sec: u64
     pub run_initial: bool
@@ -62,6 +64,7 @@ priv struct ServerTrigger {
     pub is_fork_pr: bool
     pub changed_files: Vec<str>
     pub event_fields: KvMap
+    pub event_payload: str
     pub inputs: KvMap
     pub workflow_filter: str
     pub cron_min: u64
@@ -416,6 +419,12 @@ priv fn resolve_remote_head_ref_and_sha(
     .None
 }
 
+priv fn safe_repo_dir_slug(repo: str) -> str {
+    let hx = sha256_hex_str(repo)
+    let tag = if hx.len() >= 8u64 { str_own(hx[0u64..8u64]) } else { hx }
+    "${repo.replace("/", "__")}-${tag}"
+}
+
 priv fn ensure_mirror_has_sha(
     state_dir: str,
     repo: str,
@@ -427,7 +436,7 @@ priv fn ensure_mirror_has_sha(
     base_git_env: [str],
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, BrCore } {
-    let slug = repo.replace("/", "__")
+    let slug = safe_repo_dir_slug(repo)
     let mirrors_dir = std.path.join(state_dir, "mirrors")
     let _ = try std.sys.Fs.make_dir_all(mirrors_dir)
     let mirror_dir = std.path.join(mirrors_dir, "${slug}.git")
@@ -490,7 +499,7 @@ priv fn sync_mirror_and_checkout(
     base_git_env: [str],
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, BrCore } {
-    let slug = repo.replace("/", "__")
+    let slug = safe_repo_dir_slug(repo)
     let mirrors_dir = std.path.join(state_dir, "mirrors")
     let _ = try std.sys.Fs.make_dir_all(mirrors_dir)
     let mirror_dir = std.path.join(mirrors_dir, "${slug}.git")
@@ -686,8 +695,8 @@ priv fn write_run_json_atomic(runs_dir: str, run_id: str, content: str) needs { 
     }
 }
 
-priv fn load_existing_runs_and_cleanup(state_dir: str) -> (u64, Vec<RunSummary>) needs { std.sys.Fs, BrCore } {
-    // Reap any stale work/* directories from prior crashes
+priv fn load_existing_runs_and_cleanup(state_dir: str) -> (u64, Vec<RunSummary>) needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    // Reap any stale work/* and legacy events/* directories/files from prior crashes
     let work_root = std.path.join(state_dir, "work")
     if dir_exists(work_root) {
         let wentries = std.sys.Fs.list(work_root) catch { _ => [] }
@@ -698,6 +707,30 @@ priv fn load_existing_runs_and_cleanup(state_dir: str) -> (u64, Vec<RunSummary>)
                 let _ = ffi_rm_rf(std.path.join(work_root, nm))
             }
             wi += 1u64
+        }
+    }
+    let events_root = std.path.join(state_dir, "events")
+    if dir_exists(events_root) {
+        let eentries = std.sys.Fs.list(events_root) catch { _ => [] }
+        let ei: u64 = 0u64
+        while ei < eentries.len() {
+            let nm = eentries[ei].name
+            if nm != "." && nm != ".." {
+                let _ = ffi_rm_rf(std.path.join(events_root, nm))
+            }
+            ei += 1u64
+        }
+    }
+    let arts_root = std.path.join(state_dir, "artifacts")
+    if dir_exists(arts_root) {
+        let aentries = std.sys.Fs.list(arts_root) catch { _ => [] }
+        let ai: u64 = 0u64
+        while ai < aentries.len() {
+            let nm = aentries[ai].name
+            if nm != "." && nm != ".." {
+                prune_expired_artifacts(std.path.join(arts_root, nm))
+            }
+            ai += 1u64
         }
     }
 
@@ -1021,14 +1054,164 @@ priv fn update_run_summary(
     }
 }
 
+priv fn install_server_gh_shim(state_dir: str, host_path: str) -> (str, str, str) needs { std.sys.Fs, std.sys.Env, BrCore } {
+    if is_windows_target() { return ("", "", "") }
+    let self_exe = ffi_realpath("/proc/self/exe")
+    if self_exe.is_empty() || !file_exists(self_exe) {
+        if std.sys.Env.arg(0u64) is .Some(a0) {
+            if a0.contains("/") {
+                let rp = ffi_realpath(a0)
+                if !rp.is_empty() && file_exists(rp) { self_exe = rp }
+            } else if find_exe_on_path(a0, host_path) is .Some(sd) {
+                let rp = ffi_realpath(std.path.join(sd, a0))
+                if !rp.is_empty() && file_exists(rp) { self_exe = rp }
+            }
+        }
+    }
+    if self_exe.is_empty() || !file_exists(self_exe) { return ("", "", "") }
+    let bin_dir = std.path.join(state_dir, "bin")
+    let _ = try std.sys.Fs.make_dir_all(bin_dir)
+    let _ = ffi_chmod(bin_dir, 0o700u32)
+    let shim_path = std.path.join(bin_dir, "gh")
+    let shim_real = ffi_realpath(shim_path)
+    let real_gh: str = ""
+    let sep = ":"
+    let p_parts = host_path.split(sep)
+    let pi: u64 = 0u64
+    while pi < p_parts.len() {
+        let d = p_parts[pi]
+        if !d.is_empty() {
+            let cand = std.path.join(d, "gh")
+            if file_exists(cand) {
+                let cand_real = ffi_realpath(cand)
+                if cand != shim_path && (shim_real.is_empty() || cand_real != shim_real) {
+                    real_gh = cand
+                    break
+                }
+            }
+        }
+        pi += 1u64
+    }
+    let script = r#"#!/bin/sh
+set -eu
+if [ -n "${BLOODRUN_ARTIFACTS_DIR:-}" ] && [ -n "${BLOODRUN_SELF:-}" ]; then
+  if [ "${1:-}" = "api" ]; then
+    endpoint=""
+    jq_expr=""
+    http_method="GET"
+    paginate=0
+    want=""
+    first=1
+    for a in "$@"; do
+      if [ "$first" = "1" ]; then first=0; continue; fi
+      if [ "$want" = "jq" ]; then jq_expr="$a"; want=""; continue; fi
+      if [ "$want" = "method" ]; then http_method="$a"; want=""; continue; fi
+      if [ "$want" = "skip" ]; then want=""; continue; fi
+      case "$a" in
+        --jq|-q) want="jq" ;;
+        --jq=*) jq_expr="${a#--jq=}" ;;
+        -q=*) jq_expr="${a#-q=}" ;;
+        -X|--method) want="method" ;;
+        -X=*|--method=*) http_method="${a#*=}" ;;
+        --paginate) paginate=1 ;;
+        -H|--header|-f|--raw-field|-F|--field|-t|--template|--hostname|--cache|--input|-p|--preview) want="skip" ;;
+        -*) ;;
+        *) if [ -z "$endpoint" ]; then endpoint="$a"; fi ;;
+      esac
+    done
+    ep="${endpoint#/}"
+    ep_path="${ep%%\?*}"
+    repo_match=0
+    case "$ep_path" in
+      repos/*/actions/artifacts|repos/*/*/actions/artifacts)
+        ep_repo="${ep_path#repos/}"
+        ep_repo="${ep_repo%/actions/artifacts}"
+        if [ -z "${GITHUB_REPOSITORY:-}" ] || [ "$ep_repo" = "$GITHUB_REPOSITORY" ] || [ "$ep_repo" = "{owner}/{repo}" ] || [ "$ep_repo" = ":owner/:repo" ]; then
+          repo_match=1
+        fi
+        ;;
+    esac
+    if [ "$repo_match" = "1" ] && { [ "$http_method" = "GET" ] || [ "$http_method" = "get" ]; }; then
+      if [ "$paginate" = "1" ]; then
+        json=$("$BLOODRUN_SELF" artifact api --store "$BLOODRUN_ARTIFACTS_DIR" --query "$ep" --paginate)
+      else
+        json=$("$BLOODRUN_SELF" artifact api --store "$BLOODRUN_ARTIFACTS_DIR" --query "$ep")
+      fi
+      if [ -n "$jq_expr" ]; then
+        if ! command -v jq >/dev/null 2>&1; then
+          echo "gh: --jq requested for local artifacts API, but 'jq' is not installed on PATH" >&2
+          exit 1
+        fi
+        printf '%s\n' "$json" | jq -r -- "$jq_expr"
+      else
+        printf '%s\n' "$json"
+      fi
+      exit 0
+    fi
+  elif [ "${1:-}" = "run" ] && [ "${2:-}" = "download" ]; then
+    run_id=""
+    art_name=""
+    dest_dir="."
+    target_repo=""
+    want=""
+    idx=0
+    for a in "$@"; do
+      idx=$((idx + 1))
+      if [ "$idx" -le 2 ]; then continue; fi
+      if [ "$want" = "name" ]; then art_name="$a"; want=""; continue; fi
+      if [ "$want" = "dir" ]; then dest_dir="$a"; want=""; continue; fi
+      if [ "$want" = "run" ]; then run_id="$a"; want=""; continue; fi
+      if [ "$want" = "repo" ]; then target_repo="$a"; want=""; continue; fi
+      if [ "$want" = "skip" ]; then want=""; continue; fi
+      case "$a" in
+        -n|--name) want="name" ;;
+        -n=*|--name=*) art_name="${a#*=}" ;;
+        -D|--dir) want="dir" ;;
+        -D=*|--dir=*) dest_dir="${a#*=}" ;;
+        --run-id) want="run" ;;
+        --run-id=*) run_id="${a#*=}" ;;
+        -R|--repo) want="repo" ;;
+        -R=*|--repo=*) target_repo="${a#*=}" ;;
+        -p|--pattern) want="skip" ;;
+        -*) ;;
+        *) if [ -z "$run_id" ]; then run_id="$a"; fi ;;
+      esac
+    done
+    if [ -n "$run_id" ] && [ -n "$art_name" ]; then
+      if [ -z "$target_repo" ] || [ -z "${GITHUB_REPOSITORY:-}" ] || [ "$target_repo" = "$GITHUB_REPOSITORY" ]; then
+        exec "$BLOODRUN_SELF" artifact download --store "$BLOODRUN_ARTIFACTS_DIR" --run "$run_id" --name "$art_name" --dir "$dest_dir"
+      fi
+    fi
+  fi
+fi
+if [ -n "${BLOODRUN_REAL_GH:-}" ] && [ -x "$BLOODRUN_REAL_GH" ]; then
+  exec "$BLOODRUN_REAL_GH" "$@"
+fi
+echo "gh: real gh binary not found on PATH" >&2
+exit 127
+"#
+    let rnd = ffi_random_hex(4)
+    let tmp = "${shim_path}.${rnd}.tmp"
+    if ffi_write_file_private(tmp, script) {
+        let _ = ffi_chmod(tmp, 0o755u32)
+        if (try std.sys.Fs.rename(tmp, shim_path)).is_err() {
+            let _ = ffi_rm_rf(tmp)
+        }
+    }
+    (bin_dir, self_exe, real_gh)
+}
+
 priv fn execute_server_trigger(
     move trig: ServerTrigger,
     opts: ServerOpts,
     host_path: str,
     host_node_env: str,
+    server_bin_dir: str,
+    server_self_exe: str,
+    server_real_gh: str,
     base_git_env: [str],
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, BrCore } {
     let t0 = now_ms_f64()
     let runs_dir = std.path.join(opts.state_dir, "runs")
     let branch_key = "${trig.repo}::${trig.event}::${trig.git_ref}"
@@ -1052,6 +1235,7 @@ priv fn execute_server_trigger(
 
     let masks: Vec<str> = []
     if opts.token.len() >= 3u64 { masks.push(opts.token.clone()) }
+    if opts.job_token.len() >= 3u64 { masks.push(opts.job_token.clone()) }
     if opts.webhook_secret.len() >= 3u64 { masks.push(opts.webhook_secret.clone()) }
     if opts.remote_token.len() >= 3u64 { masks.push(opts.remote_token.clone()) }
     if opts.cas_token.len() >= 3u64 { masks.push(opts.cas_token.clone()) }
@@ -1067,6 +1251,12 @@ priv fn execute_server_trigger(
     } else { "" }
 
     let work_dir = std.path.join(std.path.join(opts.state_dir, "work"), trig.run_id)
+    let run_priv_dir = std.path.join(std.path.join(opts.state_dir, "work"), "${trig.run_id}.priv")
+    let _ = try std.sys.Fs.make_dir_all(run_priv_dir)
+    let _ = ffi_chmod(run_priv_dir, 0o700u32)
+    let event_file = std.path.join(run_priv_dir, "event.json")
+    let ev_body = if !trig.event_payload.is_empty() { trig.event_payload.clone() } else { "{}" }
+    let _ = ffi_write_file_private(event_file, ev_body)
     let sync_r = sync_mirror_and_checkout(opts.state_dir, trig.repo, opts.git_base, trig.clone_url, trig.git_ref, trig.sha, opts.token, work_dir, base_git_env, st_shared)
     let errs: Vec<str> = []
     let wf_reports: Vec<WorkflowExecReport> = []
@@ -1083,7 +1273,7 @@ priv fn execute_server_trigger(
         let cfi: u64 = 0u64
         while cfi < trig.changed_files.len() { changed.push(trig.changed_files[cfi].clone()); cfi += 1u64 }
         if changed.is_empty() && is_valid_git_sha40(trig.before_sha) {
-            let slug = trig.repo.replace("/", "__")
+            let slug = safe_repo_dir_slug(trig.repo)
             let mdir = std.path.join(std.path.join(opts.state_dir, "mirrors"), "${slug}.git")
             changed = compute_git_changed_files(mdir, trig.before_sha, trig.sha)
         }
@@ -1102,7 +1292,7 @@ priv fn execute_server_trigger(
             }
             let wf_r = try workflow_load(wp)
             let .Ok(wf) = wf_r else {
-                let em = if wf_r is .Err(WorkflowError { message }) { message } else { "workflow parse error" }
+                let em = mask_text_with(if wf_r is .Err(WorkflowError { message }) { message } else { "workflow parse error" }, masks.view_of())
                 failed_jobs += 1u64
                 errs.push(em.clone())
                 let _ = github_post_status(opts.api_base, opts.token, trig.repo, trig.sha, "error", "bloodrun / parse", em, target_url, masks.view_of())
@@ -1120,9 +1310,10 @@ priv fn execute_server_trigger(
             }
             let dv = try dag_validate(wf)
             if dv is .Err(WorkflowError { message }) {
+                let em = mask_text_with(message, masks.view_of())
                 failed_jobs += 1u64
-                errs.push(message.clone())
-                let _ = github_post_status(opts.api_base, opts.token, trig.repo, trig.sha, "error", "${wf.name} / validate", message, target_url, masks.view_of())
+                errs.push(em.clone())
+                let _ = github_post_status(opts.api_base, opts.token, trig.repo, trig.sha, "error", "${wf.name} / validate", em, target_url, masks.view_of())
                 wi += 1u64
                 continue
             }
@@ -1135,18 +1326,37 @@ priv fn execute_server_trigger(
                 masks_c.push(masks[mci].clone())
                 mci += 1u64
             }
-            // Withhold configured secrets AND isolate cache on fork PRs even when --allow-fork-prs is enabled!
+            // Withhold secrets, tokens, persistent artifacts, shared action-cache & remote cache on fork PRs!
+            // Also disable step caching for time/external-state triggers (`schedule`, `workflow_dispatch`, `deployment_status`)!
             let eff_secrets = if trig.is_fork_pr { kv_new() } else { kv_clone(opts.secrets) }
-            let eff_use_cache = if trig.is_fork_pr { false } else { opts.use_cache }
+            let eff_use_cache = opts.use_cache && !trig.is_fork_pr && (trig.event == "push" || trig.event == "pull_request")
+            let eff_cache_dir = if trig.is_fork_pr {
+                let fc = std.path.join(run_priv_dir, "cache")
+                let _ = try std.sys.Fs.make_dir_all(fc)
+                let _ = ffi_chmod(fc, 0o700u32)
+                fc
+            } else { opts.cache_dir.clone() }
             let eff_remote_cache = if trig.is_fork_pr { "" } else { opts.remote_cache.clone() }
             let eff_remote_token = if trig.is_fork_pr { "" } else { opts.remote_token.clone() }
             let eff_cache_scope = if trig.is_fork_pr { "" } else { "repo:${trig.repo}" }
+            let eff_gh_token: str = if trig.is_fork_pr {
+                ""
+            } else if !opts.job_token.is_empty() {
+                opts.job_token.clone()
+            } else if kv_get_ci(opts.secrets, "GITHUB_TOKEN") is .Some(st_tok) {
+                st_tok
+            } else if opts.forward_github_token {
+                opts.token.clone()
+            } else { "" }
+            let repo_slug = safe_repo_dir_slug(trig.repo)
+            let eff_art_store = if trig.is_fork_pr { "" } else { std.path.join(std.path.join(opts.state_dir, "artifacts"), repo_slug) }
+            let eff_bin_dir = if trig.is_fork_pr { "" } else { server_bin_dir.clone() }
             let ro = RunOpts {
                 workflow_path: wp,
                 repo_root: work_dir.clone(),
                 event: trig.event.clone(),
                 job_filter: "",
-                cache_dir: opts.cache_dir.clone(),
+                cache_dir: eff_cache_dir,
                 remote_cache: eff_remote_cache,
                 remote_token: eff_remote_token,
                 workers: opts.workers,
@@ -1171,6 +1381,14 @@ priv fn execute_server_trigger(
                 gh_actor: trig.actor.clone(),
                 gh_run_id: "${trig.run_number}",
                 gh_run_number: "${trig.run_number}",
+                gh_server_url: normalize_remote_url(opts.git_base),
+                gh_api_url: normalize_remote_url(opts.api_base),
+                gh_event_path: event_file.clone(),
+                gh_token: eff_gh_token,
+                persistent_artifacts_dir: eff_art_store,
+                server_bin_dir: eff_bin_dir,
+                server_self_exe: server_self_exe.clone(),
+                server_real_gh: server_real_gh.clone(),
                 cache_scope: eff_cache_scope,
                 gh_event_fields: kv_clone(trig.event_fields),
                 capture_logs: true,
@@ -1196,6 +1414,7 @@ priv fn execute_server_trigger(
     }
 
     let _ = ffi_rm_rf(work_dir)
+    let _ = ffi_rm_rf(run_priv_dir)
 
     let total_ms = now_ms_f64() - t0
     let err_msg = if errs.is_empty() { "" } else { std.text.join(errs, "; ") }
@@ -1245,7 +1464,7 @@ priv fn enqueue_trigger(
         event: trig_in.event, git_ref: trig_in.git_ref, ref_name: trig_in.ref_name, is_tag: trig_in.is_tag,
         sha: trig_in.sha, before_sha: trig_in.before_sha, actor: trig_in.actor, pr_action: trig_in.pr_action,
         is_fork_pr: trig_in.is_fork_pr, changed_files: trig_in.changed_files,
-        event_fields: trig_in.event_fields, inputs: trig_in.inputs,
+        event_fields: trig_in.event_fields, event_payload: trig_in.event_payload, inputs: trig_in.inputs,
         workflow_filter: trig_in.workflow_filter,
         cron_min: trig_in.cron_min, cron_hour: trig_in.cron_hour, cron_dom: trig_in.cron_dom,
         cron_mon: trig_in.cron_mon, cron_dow: trig_in.cron_dow,
@@ -1359,6 +1578,10 @@ priv fn handle_webhook_http(
     // NEVER trust `repository.clone_url` from webhook JSON — derive deterministically from `--git-base` + allowlisted repo!
     let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
 
+    let raw_payload_b = std.bytes.Bytes.with_capacity(body_bytes.len())
+    raw_payload_b.push_bytes(body_bytes)
+    let raw_payload = raw_payload_b.to_str() ?? "{}"
+
     if gh_event == "push" {
         let deleted = c.bool_or("deleted", false) catch { _ => false }
         let after_sha = c.str_or("after", "") catch { _ => "" }
@@ -1402,7 +1625,7 @@ priv fn handle_webhook_http(
             event: "push", git_ref: git_ref, ref_name: ref_name, is_tag: is_tag,
             sha: after_sha, before_sha: before_sha, actor: actor, pr_action: "",
             is_fork_pr: false, changed_files: changed,
-            event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+            event_fields: kv_new(), event_payload: raw_payload, inputs: kv_new(), workflow_filter: "",
             cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
         }
         if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
@@ -1465,7 +1688,7 @@ priv fn handle_webhook_http(
             event: "deployment_status", git_ref: g_ref.clone(), ref_name: r_name, is_tag: g_ref.starts_with("refs/tags/"),
             sha: dep_sha, before_sha: "", actor: actor, pr_action: "",
             is_fork_pr: false, changed_files: [],
-            event_fields: ef, inputs: kv_new(), workflow_filter: "",
+            event_fields: ef, event_payload: raw_payload, inputs: kv_new(), workflow_filter: "",
             cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
         }
         if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
@@ -1485,17 +1708,25 @@ priv fn handle_webhook_http(
         return
     }
     let head_sha: str = ""
+    let head_ref: str = ""
     let base_ref: str = ""
     let base_sha: str = ""
     let head_repo: str = ""
     let pr_num: u64 = 0u64
+    let pr_title: str = ""
+    let pr_html_url: str = ""
+    let pr_draft: bool = false
     let actor: str = "bloodrun"
     if (try c.get_field("pull_request")) is .Ok(opt_pr) {
         if opt_pr is .Some(prc) {
             pr_num = prc.u64_or("number", 0u64) catch { _ => 0u64 }
+            pr_title = prc.str_or("title", "") catch { _ => "" }
+            pr_html_url = prc.str_or("html_url", "") catch { _ => "" }
+            pr_draft = prc.bool_or("draft", false) catch { _ => false }
             if (try prc.get_field("head")) is .Ok(opt_h) {
                 if opt_h is .Some(hc) {
                     head_sha = hc.str_or("sha", "") catch { _ => "" }
+                    head_ref = hc.str_or("ref", "") catch { _ => "" }
                     if (try hc.get_field("repo")) is .Ok(opt_hr) {
                         if opt_hr is .Some(hrc) { head_repo = hrc.str_or("full_name", "") catch { _ => "" } }
                     }
@@ -1512,7 +1743,7 @@ priv fn handle_webhook_http(
             }
         }
     }
-    if !is_valid_git_sha40(head_sha) || (!base_ref.is_empty() && !is_safe_git_ref(base_ref)) {
+    if !is_valid_git_sha40(head_sha) || (pr_num == 0u64 && base_ref.is_empty()) || (!base_ref.is_empty() && !is_safe_git_ref(base_ref)) {
         send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid pr head sha or base ref\"}")
         return
     }
@@ -1525,12 +1756,24 @@ priv fn handle_webhook_http(
         return
     }
     let pr_ref = if pr_num > 0u64 { "refs/pull/${pr_num}/head" } else { "refs/heads/${base_ref}" }
+    let pr_ef = kv_new()
+    kv_set(mut pr_ef, "event.action", sanitize_event_field(action))
+    kv_set(mut pr_ef, "event.pull_request.number", "${pr_num}")
+    kv_set(mut pr_ef, "event.pull_request.title", sanitize_event_field(pr_title))
+    kv_set(mut pr_ef, "event.pull_request.html_url", sanitize_event_field(pr_html_url))
+    kv_set(mut pr_ef, "event.pull_request.draft", if pr_draft { "true" } else { "false" })
+    kv_set(mut pr_ef, "event.pull_request.user.login", sanitize_event_field(actor))
+    kv_set(mut pr_ef, "event.pull_request.head.ref", sanitize_event_field(head_ref))
+    kv_set(mut pr_ef, "event.pull_request.head.sha", head_sha)
+    if !head_repo.is_empty() { kv_set(mut pr_ef, "event.pull_request.head.repo.full_name", sanitize_event_field(head_repo)) }
+    kv_set(mut pr_ef, "event.pull_request.base.ref", sanitize_event_field(base_ref))
+    kv_set(mut pr_ef, "event.pull_request.base.sha", base_sha)
     let trig = ServerTrigger {
         run_id: "", run_number: 0u64, repo: repo, clone_url: clone_url,
         event: "pull_request", git_ref: pr_ref, ref_name: base_ref, is_tag: false,
         sha: head_sha, before_sha: base_sha, actor: actor, pr_action: action,
         is_fork_pr: is_fork, changed_files: [],
-        event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+        event_fields: pr_ef, event_payload: raw_payload, inputs: kv_new(), workflow_filter: "",
         cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
     }
     if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
@@ -1659,12 +1902,13 @@ priv fn handle_dispatch_http(
         }
     }
 
+    let disp_payload = "{\"inputs\":${kv_to_json(in_map)},\"ref\":${std.json.encode<str>(g_ref)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
     let trig = ServerTrigger {
         run_id: "", run_number: 0u64, repo: repo, clone_url: clone_url,
         event: "workflow_dispatch", git_ref: g_ref.clone(), ref_name: r_name, is_tag: g_ref.starts_with("refs/tags/"),
         sha: sha, before_sha: "", actor: "dispatch", pr_action: "",
         is_fork_pr: false, changed_files: [],
-        event_fields: ef, inputs: in_map, workflow_filter: wf_filter,
+        event_fields: ef, event_payload: disp_payload, inputs: in_map, workflow_filter: wf_filter,
         cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
     }
     if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
@@ -2079,12 +2323,13 @@ priv fn run_poller_loop(
                     let prev = kv_get(seen, skey)
                     if prev is .Some(old_sha) {
                         if old_sha != bsha {
+                            let poll_ev = "{\"ref\":${std.json.encode<str>("refs/heads/${bname}")},\"before\":${std.json.encode<str>(old_sha)},\"after\":${std.json.encode<str>(bsha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
                             let trig = ServerTrigger {
                                 run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
                                 event: "push", git_ref: "refs/heads/${bname}", ref_name: bname, is_tag: false,
                                 sha: bsha.clone(), before_sha: old_sha, actor: "poller", pr_action: "",
                                 is_fork_pr: false, changed_files: [],
-                                event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+                                event_fields: kv_new(), event_payload: poll_ev, inputs: kv_new(), workflow_filter: "",
                                 cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
                             }
                             // Only advance seen.json if enqueue succeeded (never drop commits on full queue!)
@@ -2096,12 +2341,13 @@ priv fn run_poller_loop(
                     } else {
                         let should_fire = !first_cycle || had_prior_state || (opts.run_initial && (bname == "main" || bname == "master"))
                         if should_fire {
+                            let poll_ev2 = "{\"ref\":${std.json.encode<str>("refs/heads/${bname}")},\"after\":${std.json.encode<str>(bsha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
                             let trig = ServerTrigger {
                                 run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
                                 event: "push", git_ref: "refs/heads/${bname}", ref_name: bname, is_tag: false,
                                 sha: bsha.clone(), before_sha: "", actor: "poller", pr_action: "",
                                 is_fork_pr: false, changed_files: [],
-                                event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+                                event_fields: kv_new(), event_payload: poll_ev2, inputs: kv_new(), workflow_filter: "",
                                 cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
                             }
                             if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
@@ -2212,12 +2458,13 @@ priv fn run_cron_loop(
                     let g_ref = "refs/heads/${def_branch}"
                     if ensure_mirror_has_sha(opts.state_dir, repo, opts.git_base, clone_url, g_ref, sha, opts.token, base_git_env, st_shared) is .Ok(mdir) {
                         if mirror_has_matching_cron(mdir, sha, wf_dir, minute, hour, dom, month, dow) {
+                            let cron_ev = "{\"repository\":{\"full_name\":${std.json.encode<str>(repo)}},\"schedule\":\"${minute} ${hour} ${dom} ${month} ${dow}\"}"
                             let trig = ServerTrigger {
                                 run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url,
                                 event: "schedule", git_ref: g_ref, ref_name: def_branch, is_tag: false,
                                 sha: sha, before_sha: "", actor: "schedule", pr_action: "",
                                 is_fork_pr: false, changed_files: [],
-                                event_fields: kv_new(), inputs: kv_new(), workflow_filter: "",
+                                event_fields: kv_new(), event_payload: cron_ev, inputs: kv_new(), workflow_filter: "",
                                 cron_min: minute, cron_hour: hour, cron_dom: dom, cron_mon: month, cron_dow: dow,
                             }
                             let _ = enqueue_trigger(move trig, ch_exec, st_shared)
@@ -2242,6 +2489,9 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     if opts.token.is_empty() {
         let t1 = std.sys.Env.var("BLOODRUN_GITHUB_TOKEN") ?? ""
         opts.token = if !t1.is_empty() { t1 } else { std.sys.Env.var("GITHUB_TOKEN") ?? "" }
+    }
+    if opts.job_token.is_empty() {
+        opts.job_token = std.sys.Env.var("BLOODRUN_JOB_TOKEN") ?? ""
     }
     if opts.webhook_secret.is_empty() {
         opts.webhook_secret = std.sys.Env.var("BLOODRUN_WEBHOOK_SECRET") ?? ""
@@ -2309,9 +2559,20 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
             return 2u8
         }
     }
-    let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.state_dir, "runs"))
-    let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.state_dir, "mirrors"))
-    let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.state_dir, "work"))
+    let _ = try std.sys.Fs.make_dir_all(opts.state_dir)
+    let _ = ffi_chmod(opts.state_dir, 0o700u32)
+    let runs_d = std.path.join(opts.state_dir, "runs")
+    let mirrors_d = std.path.join(opts.state_dir, "mirrors")
+    let work_d = std.path.join(opts.state_dir, "work")
+    let arts_d = std.path.join(opts.state_dir, "artifacts")
+    let _ = try std.sys.Fs.make_dir_all(runs_d)
+    let _ = try std.sys.Fs.make_dir_all(mirrors_d)
+    let _ = try std.sys.Fs.make_dir_all(work_d)
+    let _ = try std.sys.Fs.make_dir_all(arts_d)
+    let _ = ffi_chmod(runs_d, 0o700u32)
+    let _ = ffi_chmod(mirrors_d, 0o700u32)
+    let _ = ffi_chmod(work_d, 0o700u32)
+    let _ = ffi_chmod(arts_d, 0o700u32)
     if opts.serve_cas {
         let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.cache_dir, "steps"))
         let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.cache_dir, "blobs"))
@@ -2340,6 +2601,7 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let host_path = std.sys.Env.var("PATH") ?? ""
     let host_node_env = std.sys.Env.var("NODE_ENV") ?? ""
     let base_git_env = snapshot_base_git_env()
+    let (server_bin_dir, server_self_exe, server_real_gh) = install_server_gh_shim(opts.state_dir, host_path)
 
     let st_shared = std.sync.Shared.new_mutex(ServerState {
         next_run_num: init_run_num,
@@ -2374,7 +2636,7 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
                 while true {
                     let rr = try std.sync.Channel.recv(ch_exec)
                     let .Ok(trig) = rr else { break }
-                    execute_server_trigger(move trig, opts, host_path, host_node_env, base_git_env.view_of(), w_st)
+                    execute_server_trigger(move trig, opts, host_path, host_node_env, server_bin_dir, server_self_exe, server_real_gh, base_git_env.view_of(), w_st)
                 }
                 std.sync.Shared.release_mutex(move w_st)
                 0u64

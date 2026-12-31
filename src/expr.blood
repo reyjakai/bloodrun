@@ -116,6 +116,7 @@ pub struct ExprCtx {
     pub steps: KvMap
     pub needs: KvMap
     pub workspace: str
+    pub bool_inputs: Vec<str>
     pub job_failed: bool
     pub job_cancelled: bool
 }
@@ -134,12 +135,16 @@ pub fn expr_ctx_new() -> ExprCtx {
         steps: kv_new(),
         needs: kv_new(),
         workspace: "",
+        bool_inputs: [],
         job_failed: false,
         job_cancelled: false,
     }
 }
 
 pub fn expr_ctx_clone(c: ExprCtx) -> ExprCtx {
+    let bi: Vec<str> = []
+    let i: u64 = 0u64
+    while i < c.bool_inputs.len() { bi.push(c.bool_inputs[i].clone()); i += 1u64 }
     ExprCtx {
         github: kv_clone(c.github),
         env: kv_clone(c.env),
@@ -153,6 +158,7 @@ pub fn expr_ctx_clone(c: ExprCtx) -> ExprCtx {
         steps: kv_clone(c.steps),
         needs: kv_clone(c.needs),
         workspace: c.workspace.clone(),
+        bool_inputs: bi,
         job_failed: c.job_failed,
         job_cancelled: c.job_cancelled,
     }
@@ -700,6 +706,35 @@ priv fn resolve_path_lookup(ctx: ExprCtx, root: str, parts: [str]) -> EvalVal {
     }
     let key = joined.to_str() ?? ""
     if kv_get_ci(m, key) is .Some(v) {
+        let is_bool_in: bool = if std.text.eq_ignore_ascii_case(root, "inputs") {
+            let b: bool = false
+            let bi: u64 = 0u64
+            while bi < ctx.bool_inputs.len() {
+                if std.text.eq_ignore_ascii_case(ctx.bool_inputs[bi], key) { b = true; break }
+                bi += 1u64
+            }
+            b
+        } else if std.text.eq_ignore_ascii_case(root, "github") && key.len() > 13u64 && std.text.eq_ignore_ascii_case(key[0u64..13u64], "event.inputs.") {
+            let in_k = str_own(key[13u64..key.len()])
+            let b: bool = false
+            let bi: u64 = 0u64
+            while bi < ctx.bool_inputs.len() {
+                if std.text.eq_ignore_ascii_case(ctx.bool_inputs[bi], in_k) { b = true; break }
+                bi += 1u64
+            }
+            b
+        } else if std.text.eq_ignore_ascii_case(root, "github") && (
+            std.text.eq_ignore_ascii_case(key, "event.pull_request.draft") ||
+            std.text.eq_ignore_ascii_case(key, "event.deleted") ||
+            std.text.eq_ignore_ascii_case(key, "event.forced") ||
+            std.text.eq_ignore_ascii_case(key, "event.created")
+        ) {
+            true
+        } else { false }
+        if is_bool_in {
+            if std.text.eq_ignore_ascii_case(v, "true") { return ev_bool(true) }
+            if std.text.eq_ignore_ascii_case(v, "false") || v.is_empty() { return ev_bool(false) }
+        }
         return ev_str(v)
     }
     ev_null()

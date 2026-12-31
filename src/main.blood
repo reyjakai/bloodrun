@@ -12,7 +12,7 @@ namespace bloodrun
 //   • Minimal C OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
 // ============================================================================
 
-const APP_VERSION: str = "0.9.1"
+const APP_VERSION: str = "0.9.2"
 
 priv fn is_nonneg_int_str(s: str) -> bool {
     if s.is_empty() { return false }
@@ -83,8 +83,9 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("  bloodrun agent run [--slots N] [--once] [--sandbox] [--cache] [--config <f>] [--json]\n\n")
     write_stdout_str("SERVER OPTIONS (Zero-GitHub-Orchestration CI):\n")
     write_stdout_str("  bloodrun server --repo <owner/name> [--bind 127.0.0.1:8788] [--webhook-secret <sec>]\n")
-    write_stdout_str("                  [--poll <sec>] [--run-initial] [--cron] [--token <gh_tok>] [--public-url <url>]\n")
-    write_stdout_str("                  [--workflows-dir .bloodrun/workflows] [--cache] [--serve-cas] [--allow-fork-prs]\n")
+    write_stdout_str("                  [--poll <sec>] [--run-initial] [--cron] [--token <gh_tok>] [--job-token <tok>]\n")
+    write_stdout_str("                  [--forward-github-token] [--public-url <url>] [--workflows-dir .bloodrun/workflows]\n")
+    write_stdout_str("                  [--cache] [--serve-cas] [--allow-fork-prs]\n")
 }
 
 priv fn print_migrate_help() needs { std.sys.Stdio } {
@@ -129,6 +130,14 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
         gh_actor: "",
         gh_run_id: "",
         gh_run_number: "",
+        gh_server_url: "",
+        gh_api_url: "",
+        gh_event_path: "",
+        gh_token: "",
+        persistent_artifacts_dir: "",
+        server_bin_dir: "",
+        server_self_exe: "",
+        server_real_gh: "",
         cache_scope: "",
         gh_event_fields: kv_new(),
         capture_logs: false,
@@ -264,6 +273,8 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         bind_addr: "127.0.0.1:8788",
         repos: [],
         token: "",
+        job_token: "",
+        forward_github_token: false,
         webhook_secret: "",
         poll_sec: 0u64,
         run_initial: false,
@@ -296,6 +307,8 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         else if a == "--port" && i + 1u64 < args.len() { i += 1u64; opts.bind_addr = "127.0.0.1:${args[i]}" }
         else if a == "--repo" && i + 1u64 < args.len() { i += 1u64; opts.repos.push(args[i].clone()) }
         else if a == "--token" && i + 1u64 < args.len() { i += 1u64; opts.token = args[i].clone() }
+        else if a == "--job-token" && i + 1u64 < args.len() { i += 1u64; opts.job_token = args[i].clone() }
+        else if a == "--forward-github-token" { opts.forward_github_token = true }
         else if a == "--webhook-secret" && i + 1u64 < args.len() { i += 1u64; opts.webhook_secret = args[i].clone() }
         else if a == "--poll" && i + 1u64 < args.len() {
             i += 1u64
@@ -478,6 +491,12 @@ pub fn main() -> u8
         if cmd == "agent" {
             let opts = parse_agent_opts(raw_args.view_of(), 1u64)
             return cmd_agent(opts)
+        }
+        if cmd == "artifact" {
+            let sub_args: Vec<str> = []
+            let ai: u64 = 1u64
+            while ai < raw_args.len() { sub_args.push(raw_args[ai].clone()); ai += 1u64 }
+            return cmd_artifact(sub_args.view_of())
         }
         if cmd == "bench" {
             return cmd_bench()

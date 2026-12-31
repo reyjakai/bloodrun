@@ -855,7 +855,7 @@ bool br_copy_file_fast(const char *src, const char *dst, bool try_hardlink) {
 }
 
 #ifndef _WIN32
-/* Verify a relative symlink target stays within `depth` parent hops from the copied tree root */
+/* Verify a relative symlink target stays within `depth` parent hops AND its resolved realpath stays inside `root_real` */
 static bool is_safe_rel_symlink(const char *target, int depth) {
     if (!target || !*target || target[0] == '/') return false;
     int cur = depth;
@@ -876,9 +876,19 @@ static bool is_safe_rel_symlink(const char *target, int depth) {
     }
     return true;
 }
+
+static bool symlink_target_confined(const char *link_path, const char *root_real) {
+    if (!root_real || !*root_real) return false;
+    char resolved[4096];
+    if (!realpath(link_path, resolved)) return false;
+    size_t rlen = strlen(root_real);
+    while (rlen > 1 && root_real[rlen - 1] == '/') rlen--;
+    if (strncmp(resolved, root_real, rlen) != 0) return false;
+    return resolved[rlen] == '\0' || resolved[rlen] == '/';
+}
 #endif
 
-static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardlink, bool skip_git_and_cache, int depth) {
+static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardlink, bool skip_git_and_cache, int depth, const char *root_real) {
     if (depth > 128) return false;
     if (br_same_file(src, dst)) return true;
     if (!br_mkdir_p(dst)) return false;
@@ -903,7 +913,7 @@ static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardli
         snprintf(s, slen + fn + 2, "%s\\%s", src, fd.cFileName);
         snprintf(d, dlen + fn + 2, "%s\\%s", dst, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!br_copy_tree_depth(s, d, try_hardlink, skip_git_and_cache, depth + 1)) ok = false;
+            if (!br_copy_tree_depth(s, d, try_hardlink, skip_git_and_cache, depth + 1, root_real)) ok = false;
         } else {
             if (!br_copy_file_fast(s, d, try_hardlink)) ok = false;
         }
@@ -929,13 +939,13 @@ static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardli
         struct stat st;
         if (lstat(s, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
-                if (!br_copy_tree_depth(s, d, try_hardlink, skip_git_and_cache, depth + 1)) ok = false;
+                if (!br_copy_tree_depth(s, d, try_hardlink, skip_git_and_cache, depth + 1, root_real)) ok = false;
             } else if (S_ISLNK(st.st_mode)) {
                 char target[4096];
                 ssize_t ln = readlink(s, target, sizeof(target) - 1);
                 if (ln > 0) {
                     target[ln] = '\0';
-                    if (is_safe_rel_symlink(target, depth)) {
+                    if (is_safe_rel_symlink(target, depth) && symlink_target_confined(s, root_real)) {
                         unlink(d);
                         if (symlink(target, d) != 0) ok = false;
                     }
@@ -952,15 +962,21 @@ static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardli
 }
 
 bool br_copy_tree_fast(const char *src, const char *dst, bool try_hardlink, bool skip_git_and_cache) {
-    return br_copy_tree_depth(src, dst, try_hardlink, skip_git_and_cache, 0);
+#ifdef _WIN32
+    return br_copy_tree_depth(src, dst, try_hardlink, skip_git_and_cache, 0, NULL);
+#else
+    char root_real[4096];
+    const char *rr = realpath(src, root_real) ? root_real : NULL;
+    return br_copy_tree_depth(src, dst, try_hardlink, skip_git_and_cache, 0, rr);
+#endif
 }
 
 /* Safe isolated workspace creator:
  * - Copies (never hardlinks) writable working-tree files so concurrent jobs cannot mutate host repo
- * - Preserves safe relative symlinks on POSIX
+ * - Preserves safe relative symlinks on POSIX (both lexically and via realpath confinement)
  * - Isolates `.git` by hardlinking immutable `.git/objects/` (O(1) zero-copy!) and copying
  *   mutable HEAD/refs/config/index so git & Docker-mounted tools (like TruffleHog) work cleanly! */
-static bool br_copy_ws_depth(const char *src, const char *dst, int depth) {
+static bool br_copy_ws_depth(const char *src, const char *dst, int depth, const char *root_real) {
     if (depth > 128) return false;
     if (br_same_file(src, dst)) return true;
     if (!br_mkdir_p(dst)) return false;
@@ -986,7 +1002,7 @@ static bool br_copy_ws_depth(const char *src, const char *dst, int depth) {
         snprintf(s, slen + fn + 2, "%s\\%s", src, fd.cFileName);
         snprintf(d, dlen + fn + 2, "%s\\%s", dst, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!br_copy_ws_depth(s, d, depth + 1)) ok = false;
+            if (!br_copy_ws_depth(s, d, depth + 1, root_real)) ok = false;
         } else {
             if (!br_copy_file_fast(s, d, false)) ok = false;
         }
@@ -1013,13 +1029,13 @@ static bool br_copy_ws_depth(const char *src, const char *dst, int depth) {
         struct stat st;
         if (lstat(s, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
-                if (!br_copy_ws_depth(s, d, depth + 1)) ok = false;
+                if (!br_copy_ws_depth(s, d, depth + 1, root_real)) ok = false;
             } else if (S_ISLNK(st.st_mode)) {
                 char target[4096];
                 ssize_t ln = readlink(s, target, sizeof(target) - 1);
                 if (ln > 0) {
                     target[ln] = '\0';
-                    if (is_safe_rel_symlink(target, depth)) {
+                    if (is_safe_rel_symlink(target, depth) && symlink_target_confined(s, root_real)) {
                         unlink(d);
                         if (symlink(target, d) != 0) ok = false;
                     }
@@ -1085,7 +1101,13 @@ static bool copy_git_dir_isolated(const char *src_git, const char *dst_git) {
 }
 
 bool br_copy_tree_workspace(const char *src, const char *dst) {
-    if (!br_copy_ws_depth(src, dst, 0)) return false;
+#ifdef _WIN32
+    if (!br_copy_ws_depth(src, dst, 0, NULL)) return false;
+#else
+    char root_real[4096];
+    const char *rr = realpath(src, root_real) ? root_real : NULL;
+    if (!br_copy_ws_depth(src, dst, 0, rr)) return false;
+#endif
     char src_git[4096], dst_git[4096];
     br_path_join(src_git, sizeof(src_git), src, ".git");
     br_path_join(dst_git, sizeof(dst_git), dst, ".git");

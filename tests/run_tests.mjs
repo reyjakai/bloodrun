@@ -36,10 +36,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.9.1');
+  assert.equal(v.stdout.trim(), '0.9.2');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.9\.1/);
+  assert.match(h.stdout, /bloodrun 0\.9\.2/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -3142,4 +3142,503 @@ jobs:
   assert.equal(detail.event, 'schedule');
   assert.equal(detail.ref, 'trunk');
   assert.match(detail.workflows[0].jobs[0].steps[0].log, /CRON_REF=trunk/);
+});
+
+test('54. bloodrun server persistent cross-run artifacts + gh shim + typed boolean workflow_dispatch inputs (IndexNow pattern)', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  const fakeBin = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'artrepo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  // Stub real `gh` to verify non-artifact `gh` calls pass through untouched with all args intact!
+  await writeFile(join(fakeBin, 'gh'), '#!/bin/sh\necho "REAL_GH_PASSTHROUGH:$*"\n', { mode: 0o755 });
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'indexnow.yml'), `name: IndexNowTest
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: false
+env:
+  MANIFEST: indexnow-manifest
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Check passthrough
+        shell: bash
+        run: gh api repos/acme/artrepo/commits/abc/pulls --jq '.[0]'
+      - name: Fetch previous manifest
+        shell: bash
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$MANIFEST&per_page=1" --jq '.artifacts[] | select(.expired | not) | .workflow_run.id')
+          if [ -n "$run" ]; then
+            gh run download "$run" --name "$MANIFEST" --dir previous
+            echo "PREV=$(cat previous/manifest.json)"
+          else
+            echo "PREV=NONE"
+          fi
+      - name: Write manifest
+        shell: bash
+        env:
+          DRY_RUN: \${{ inputs.dry_run && '1' || '' }}
+        run: |
+          echo "DRY=$DRY_RUN"
+          echo "manifest-run-$GITHUB_RUN_NUMBER" > manifest.json
+      - if: \${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: \${{ env.MANIFEST }}
+          path: manifest.json
+          retention-days: 90
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+
+  const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH || ''}` };
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/artrepo',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ], env);
+
+  const dispatch = async (inputs) => {
+    const r = await fetch(`http://127.0.0.1:${port}/api/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo: 'acme/artrepo', ref: 'main', workflow: 'indexnow.yml', inputs }),
+    });
+    assert.equal(r.status, 202);
+    const rid = (await r.json()).run_id;
+    for (let i = 0; i < 80; i++) {
+      const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`)).json();
+      if (j.status === 'success' || j.status === 'failure') return j;
+      await new Promise((res) => setTimeout(res, 60));
+    }
+    throw new Error('dispatch timed out');
+  };
+
+  // Run 1: default dry_run=false -> PREV=NONE, uploads manifest-run-1, non-artifact gh passed through verbatim!
+  const d1 = await dispatch({});
+  assert.equal(d1.status, 'success', JSON.stringify(d1));
+  const steps1 = d1.workflows[0].jobs[0].steps;
+  assert.match(steps1[1].log, /REAL_GH_PASSTHROUGH:api repos\/acme\/artrepo\/commits\/abc\/pulls --jq \.\[0\]/);
+  assert.match(steps1[2].log, /PREV=NONE/);
+  assert.match(steps1[3].log, /DRY=$/m);
+  assert.equal(steps1[4].outcome, 'success');
+
+  // Run 2: dry_run=true -> downloads manifest-run-1 via gh shim AND skips upload because !inputs.dry_run is false!
+  const d2 = await dispatch({ dry_run: true });
+  assert.equal(d2.status, 'success', JSON.stringify(d2));
+  const steps2 = d2.workflows[0].jobs[0].steps;
+  assert.match(steps2[2].log, /PREV=manifest-run-1/);
+  assert.match(steps2[3].log, /DRY=1/);
+  assert.equal(steps2[4].outcome, 'skipped');
+});
+
+test('55. bloodrun server full pull_request context, GITHUB_EVENT_PATH, scoped --job-token masking & host env isolation', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'prrepo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'automerge.yml'), `name: DependabotAuto
+on: pull_request
+jobs:
+  automerge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        name: Inspect context
+        env:
+          PR_URL: \${{ github.event.pull_request.html_url }}
+          GTOK: \${{ github.token }}
+          STOK: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          test -f "$GITHUB_EVENT_PATH"
+          echo "PR=$PR_URL"
+          echo "API=$GITHUB_API_URL SRV=$GITHUB_SERVER_URL"
+          echo "EV_LOGIN=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.env.GITHUB_EVENT_PATH,"utf8")).pull_request.user.login)')"
+          test "$GTOK" = "$STOK"
+          echo "LEAK_TEST=$GTOK"
+          test -z "\${BLOODRUN_JOB_TOKEN:-}"
+          test -z "\${GITHUB_TOKEN:-}"
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  const sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/prrepo',
+    '--job-token', 'ghs_super_scoped_job_token_42',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const prBody = JSON.stringify({
+    action: 'opened',
+    repository: { full_name: 'acme/prrepo' },
+    pull_request: {
+      number: 17,
+      title: 'chore(deps): bump vitest',
+      html_url: 'https://github.com/acme/prrepo/pull/17',
+      draft: false,
+      user: { login: 'dependabot[bot]' },
+      head: { sha, ref: 'dependabot/npm_and_yarn/vitest-4', repo: { full_name: 'acme/prrepo' } },
+      base: { sha, ref: 'main' },
+    },
+  });
+  const r = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'pull_request', 'X-GitHub-Delivery': 'pr-db-1' },
+    body: prBody,
+  });
+  assert.equal(r.status, 202);
+  const rid = (await r.json()).run_id;
+  let detail = null;
+  for (let i = 0; i < 80; i++) {
+    const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`)).json();
+    if (j.status === 'success' || j.status === 'failure') { detail = j; break; }
+    await new Promise((res) => setTimeout(res, 60));
+  }
+  assert.equal(detail.status, 'success', JSON.stringify(detail));
+  const log = detail.workflows[0].jobs[0].steps[0].log;
+  assert.match(log, /PR=https:\/\/github\.com\/acme\/prrepo\/pull\/17/);
+  assert.match(log, /EV_LOGIN=dependabot\[bot\]/);
+  assert.match(log, /LEAK_TEST=\*\*\*/);
+  assert.ok(!log.includes('ghs_super_scoped_job_token_42'), 'job token MUST be masked in logs');
+});
+
+test('56. bloodrun artifact CLI enforces path confinement and rejects unsafe inputs', async (t) => {
+  if (isWin) return;
+  const store = await mkWork(t);
+  const badRun = await runBr(['artifact', 'download', '--store', store, '--run', '../etc', '--name', 'x', '--dir', store]);
+  assert.notEqual(badRun.code, 0);
+  const badName = await runBr(['artifact', 'download', '--store', store, '--run', '1', '--name', '../passwd', '--dir', store]);
+  assert.notEqual(badName.code, 0);
+  const emptyApi = await runBr(['artifact', 'api', '--store', store]);
+  assert.equal(emptyApi.code, 0);
+  assert.deepEqual(JSON.parse(emptyApi.stdout), { total_count: 0, artifacts: [] });
+});
+
+test('57. Fork PR isolation (--allow-fork-prs: actions/cache, GH_TOKEN, artifacts) + !pull_request.draft boolean coercion', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'forkiso.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'pr.yml'), `name: ForkIso
+on: [push, pull_request]
+jobs:
+  check:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        id: c
+        with:
+          path: .secret-cache
+          key: shared-cache-v1
+      - shell: bash
+        env:
+          GTOK: \${{ github.token }}
+        run: |
+          test -z "\${GH_TOKEN:-}"
+          echo "HIT=\${{ steps.c.outputs.cache-hit }}"
+          echo "HAS_TOK=\$([ -n "\$GTOK" ] && echo yes || echo no)"
+          echo "HAS_ART=\$([ -n "\${BLOODRUN_ARTIFACTS_DIR:-}" ] && echo yes || echo no)"
+          if [ "\$GITHUB_EVENT_NAME" = "push" ]; then
+            mkdir -p .secret-cache && echo "trusted-data" > .secret-cache/data.txt
+          else
+            test ! -f .secret-cache/data.txt
+            mkdir -p .secret-cache && echo "fork-poison" > .secret-cache/data.txt
+          fi
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  const sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+
+  // Plant a stale legacy events/ file to verify startup crash cleanup
+  await mkdir(join(stateDir, 'events'), { recursive: true });
+  await writeFile(join(stateDir, 'events', 'stale-crash.json'), '{"stale":true}');
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/forkiso',
+    '--allow-fork-prs', '--job-token', 'ghs_trusted_only_tok',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ], { ...process.env, GH_TOKEN: 'gho_host_leaked_token_must_strip' });
+
+  // Verify stale events/ file was reaped on startup
+  assert.equal(existsSync(join(stateDir, 'events', 'stale-crash.json')), false);
+
+  const sendWh = async (ev, delivery, bodyObj) => {
+    const r = await fetch(`http://127.0.0.1:${port}/webhook`, {
+      method: 'POST',
+      headers: { 'X-GitHub-Event': ev, 'X-GitHub-Delivery': delivery },
+      body: JSON.stringify(bodyObj),
+    });
+    assert.equal(r.status, 202);
+    const rid = (await r.json()).run_id;
+    for (let i = 0; i < 80; i++) {
+      const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`)).json();
+      if (j.status === 'success' || j.status === 'failure') return j;
+      await new Promise((res) => setTimeout(res, 60));
+    }
+    throw new Error('webhook timed out');
+  };
+
+  // 1. Trusted push populates shared actions/cache slot
+  const dPush = await sendWh('push', 'f-push-1', {
+    ref: 'refs/heads/main', after: sha, before: '0'.repeat(40), deleted: false,
+    pusher: { name: 'owner' }, repository: { full_name: 'acme/forkiso' },
+  });
+  assert.equal(dPush.status, 'success', JSON.stringify(dPush));
+  assert.match(dPush.workflows[0].jobs[0].steps[1].log, /HAS_TOK=yes/);
+  assert.match(dPush.workflows[0].jobs[0].steps[1].log, /HAS_ART=yes/);
+
+  // 2. Non-draft Fork PR: runs (!draft == true), gets NO token, NO artifacts dir, NO shared actions/cache hit!
+  const dFork = await sendWh('pull_request', 'f-pr-1', {
+    action: 'opened', repository: { full_name: 'acme/forkiso' },
+    pull_request: {
+      number: 9, title: 'fork pr', html_url: 'https://github.com/acme/forkiso/pull/9', draft: false,
+      user: { login: 'outsider' },
+      head: { sha, ref: 'patch-1', repo: { full_name: 'outsider/forkiso' } },
+      base: { sha, ref: 'main' },
+    },
+  });
+  assert.equal(dFork.status, 'success', JSON.stringify(dFork));
+  const forkLog = dFork.workflows[0].jobs[0].steps[1].log;
+  assert.match(forkLog, /HIT=false/);
+  assert.match(forkLog, /HAS_TOK=no/);
+  assert.match(forkLog, /HAS_ART=no/);
+
+  // 3. Draft PR: skipped because !github.event.pull_request.draft is false!
+  const dDraft = await sendWh('pull_request', 'f-pr-2', {
+    action: 'opened', repository: { full_name: 'acme/forkiso' },
+    pull_request: {
+      number: 10, title: 'draft pr', html_url: 'https://github.com/acme/forkiso/pull/10', draft: true,
+      user: { login: 'owner' },
+      head: { sha, ref: 'wip', repo: { full_name: 'acme/forkiso' } },
+      base: { sha, ref: 'main' },
+    },
+  });
+  assert.equal(dDraft.status, 'success', JSON.stringify(dDraft));
+  assert.equal(dDraft.workflows[0].skipped, 1);
+  assert.equal(dDraft.workflows[0].passed, 0);
+});
+
+test('58. Non-dispatch events do NOT inherit workflow_dispatch defaults + dispatch never false-caches', async (t) => {
+  if (isWin) return;
+  const gitBase = await mkWork(t);
+  const srcRepo = await mkWork(t);
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  const bareDir = join(gitBase, 'acme', 'disprepo.git');
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+
+  await mkdir(join(srcRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(srcRepo, '.bloodrun', 'workflows', 'pub.yml'), `name: Publish
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        env:
+          DRY: \${{ inputs.dry_run && '1' || '0' }}
+          EV_DRY: \${{ github.event.inputs.dry_run }}
+        run: echo "EV=$GITHUB_EVENT_NAME DRY=$DRY EV_DRY=$EV_DRY RUN=$GITHUB_RUN_NUMBER"
+`);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: srcRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo });
+  await execFileAsync('git', ['add', '.'], { cwd: srcRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: srcRepo });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: srcRepo });
+  await execFileAsync('git', ['push', 'origin', 'main'], { cwd: srcRepo });
+  const sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
+
+  // Direct CLI push run must NOT inherit workflow_dispatch default: true
+  const pushCli = await runBr(['run', '.bloodrun/workflows/pub.yml', '-C', srcRepo, '--event', 'push', '--no-cache', '--json']);
+  assert.equal(pushCli.code, 0, pushCli.stderr);
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/disprepo',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const waitRun = async (rid) => {
+    for (let i = 0; i < 80; i++) {
+      const j = await (await fetch(`http://127.0.0.1:${port}/api/runs/${rid}`)).json();
+      if (j.status === 'success' || j.status === 'failure') return j;
+      await new Promise((res) => setTimeout(res, 60));
+    }
+    throw new Error('run timed out');
+  };
+
+  // Push webhook: DRY=0 (does NOT inherit workflow_dispatch default: true!)
+  const rPush = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'd-nd-1' },
+    body: JSON.stringify({ ref: 'refs/heads/main', after: sha, before: '0'.repeat(40), deleted: false, repository: { full_name: 'acme/disprepo' } }),
+  });
+  const dPush = await waitRun((await rPush.json()).run_id);
+  assert.match(dPush.workflows[0].jobs[0].steps[0].log, /EV=push DRY=0 EV_DRY= RUN=/);
+
+  // Two consecutive workflow_dispatch runs on same SHA: BOTH inherit default dry_run=true AND Run 2 is NOT false-cached!
+  const rD1 = await fetch(`http://127.0.0.1:${port}/api/dispatch`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo: 'acme/disprepo', ref: 'main', workflow: 'pub.yml', inputs: {} }),
+  });
+  const dD1 = await waitRun((await rD1.json()).run_id);
+  assert.match(dD1.workflows[0].jobs[0].steps[0].log, /EV=workflow_dispatch DRY=1 EV_DRY=true/);
+  assert.equal(dD1.workflows[0].jobs[0].steps[0].cached, false);
+
+  const rD2 = await fetch(`http://127.0.0.1:${port}/api/dispatch`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo: 'acme/disprepo', ref: 'main', workflow: 'pub.yml', inputs: {} }),
+  });
+  const dD2 = await waitRun((await rD2.json()).run_id);
+  assert.equal(dD2.workflows[0].jobs[0].steps[0].cached, false, 'workflow_dispatch must NEVER false-cache-hit on same SHA');
+});
+
+test('59. Symlink-chain escape blocked in upload-artifact + multiline/glob path + if-no-files-found + URL-decoded artifact query', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, 'dist', 'd'), { recursive: true });
+  await writeFile(join(work, 'dist', 'ok.txt'), 'safe-payload\n');
+  await writeFile(join(work, 'dist', 'skip.tmp'), 'excluded\n');
+  // Plant lexical symlink-chain escape: dist/d/p -> .. and dist/escape -> d/p/../../etc/hosts
+  await execFileAsync('ln', ['-s', '..', join(work, 'dist', 'd', 'p')]);
+  await execFileAsync('ln', ['-s', 'd/p/../../../../etc/hosts', join(work, 'dist', 'escape')]);
+
+  await writeFile(join(work, '.github', 'workflows', 'art.yml'), `name: ArtSec
+on: push
+jobs:
+  updown:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sym-test
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: sym-test
+          path: out-sym
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glob-test
+          path: |
+            dist/*.txt
+            !dist/*.tmp
+      - uses: actions/download-artifact@v4
+        with:
+          name: glob-test
+          path: out-glob
+      - uses: actions/upload-artifact@v4
+        with:
+          name: missing-ok
+          path: does-not-exist/**
+          if-no-files-found: ignore
+      - shell: bash
+        run: |
+          test -f out-sym/ok.txt
+          test ! -e out-sym/escape && test ! -L out-sym/escape
+          test -f out-glob/dist/ok.txt
+          test ! -e out-glob/dist/skip.tmp
+          echo "ART_SEC_OK"
+`);
+  const res = await runBr(['run', '.github/workflows/art.yml', '-C', work, '--no-cache']);
+  assert.equal(res.code, 0, res.stderr + '\n' + res.stdout);
+  assert.match(res.stdout, /ART_SEC_OK/);
+
+  // Verify URL percent-decoding & pagination in `bloodrun artifact api`
+  const store = await mkWork(t);
+  await mkdir(join(store, '1', 'my art'), { recursive: true });
+  await writeFile(join(store, '1', 'my art.meta.json'), JSON.stringify({ id: 100001, name: 'my art', run_id: 1, created_unix: 1, expires_unix: 0 }));
+  const apiRes = await runBr(['artifact', 'api', '--store', store, '--query', 'repos/acme/demo/actions/artifacts?name=my%20art&per_page=1']);
+  assert.equal(apiRes.code, 0, apiRes.stderr);
+  const parsed = JSON.parse(apiRes.stdout);
+  assert.equal(parsed.total_count, 1);
+  assert.equal(parsed.artifacts[0].name, 'my art');
+});
+
+test('60. Deferred Node.js action.yml post: runs at job end in LIFO order with STATE_* & ::add-mask::', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  await mkdir(join(work, '.github', 'actions', 'n1'), { recursive: true });
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'actions', 'n1', 'action.yml'), `name: NodePost
+runs:
+  using: node20
+  main: main.js
+  post: post.js
+  post-if: always()
+`);
+  await writeFile(join(work, '.github', 'actions', 'n1', 'main.js'), `
+const fs = require('fs');
+fs.appendFileSync('order.log', 'main\\n');
+fs.appendFileSync(process.env.GITHUB_STATE, 'TOKEN_TAG=post-secret-val-99\\n');
+`);
+  await writeFile(join(work, '.github', 'actions', 'n1', 'post.js'), `
+const fs = require('fs');
+fs.appendFileSync('order.log', 'post:' + (process.env.STATE_TOKEN_TAG || '') + '\\n');
+console.log('::add-mask::post-secret-val-99');
+console.log('POST_RAN=post-secret-val-99');
+`);
+  await writeFile(join(work, '.github', 'workflows', 'post.yml'), `name: PostOrder
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/n1
+      - shell: bash
+        run: echo "step2" >> order.log && test "$(cat order.log)" = "main
+step2"
+`);
+  const res = await runBr(['run', '.github/workflows/post.yml', '-C', work, '--no-cache', '--json']);
+  assert.equal(res.code, 0, res.stderr + '\n' + res.stdout);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.workflows[0].passed, 1);
+  assert.ok(!res.stdout.includes('post-secret-val-99'), 'post::add-mask must mask secret');
 });

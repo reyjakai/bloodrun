@@ -71,6 +71,8 @@ pub struct Workflow {
     pub name: str
     pub events: Vec<str>
     pub triggers: Vec<EventTrigger>
+    pub dispatch_defaults: KvMap
+    pub dispatch_bool_inputs: Vec<str>
     pub env: KvMap
     pub defaults_shell: str
     pub defaults_workdir: str
@@ -657,6 +659,8 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
 
     let events: Vec<str> = []
     let triggers: Vec<EventTrigger> = []
+    let dispatch_defaults = kv_new()
+    let dispatch_bool_inputs: Vec<str> = []
     if yaml_get(doc, doc.root, "on") is .Some(on_id) {
         let okind = doc.nodes[on_id].kind
         if okind == .Scalar {
@@ -681,6 +685,30 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                 let ev_node = doc.nodes[on_id].vals[ei]
                 events.push(ev.clone())
                 if doc.nodes[ev_node].kind == .Map {
+                    if std.text.eq_ignore_ascii_case(ev, "workflow_dispatch") {
+                        if yaml_get(doc, ev_node, "inputs") is .Some(in_id) {
+                            if doc.nodes[in_id].kind == .Map {
+                                let ii: u64 = 0u64
+                                while ii < doc.nodes[in_id].keys.len() {
+                                    let in_name = doc.nodes[in_id].keys[ii]
+                                    let in_node = doc.nodes[in_id].vals[ii]
+                                    if doc.nodes[in_node].kind == .Map {
+                                        let itype = yaml_str(doc, in_node, "type", "")
+                                        if std.text.eq_ignore_ascii_case(itype, "boolean") {
+                                            dispatch_bool_inputs.push(in_name.clone())
+                                        }
+                                        let idef = yaml_str(doc, in_node, "default", "")
+                                        if !idef.is_empty() {
+                                            kv_set(mut dispatch_defaults, in_name, idef)
+                                        } else if std.text.eq_ignore_ascii_case(itype, "boolean") {
+                                            kv_set(mut dispatch_defaults, in_name, "false")
+                                        }
+                                    }
+                                    ii += 1u64
+                                }
+                            }
+                        }
+                    }
                     triggers.push(EventTrigger {
                         event: ev,
                         branches: parse_str_seq_yaml(doc, ev_node, "branches"),
@@ -836,6 +864,8 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
         name: wf_name,
         events: events,
         triggers: triggers,
+        dispatch_defaults: dispatch_defaults,
+        dispatch_bool_inputs: dispatch_bool_inputs,
         env: wf_env,
         defaults_shell: def_shell,
         defaults_workdir: def_wd,
@@ -1381,9 +1411,22 @@ test "cron_matches_utc evaluates 5-field POSIX schedules accurately" {
     assert cron_matches_utc("1/18446744073709551615 * * * *", 1u64, 5u64, 1u64, 1u64, 0u64)
     assert !cron_matches_utc("*/0 * * * *", 0u64, 0u64, 1u64, 1u64, 0u64)
     assert !cron_matches_utc("* * *", 0u64, 0u64, 1u64, 1u64, 0u64)
-    let sched_wf = workflow_parse_text("sched.yml", "name: Sched\non:\n  schedule:\n    - cron: '0 14 * * 1'\n  workflow_dispatch:\njobs:\n  c:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n") catch { WorkflowError { .. } => { assert false; return } }
+    let sched_wf = workflow_parse_text("sched.yml", "name: Sched\non:\n  schedule:\n    - cron: '0 14 * * 1'\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        type: boolean\n        default: false\n      all:\n        type: boolean\n        default: true\njobs:\n  c:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n") catch { WorkflowError { .. } => { assert false; return } }
     assert workflow_matches_cron_utc(sched_wf, 0u64, 14u64, 8u64, 6u64, 1u64)
     assert !workflow_matches_cron_utc(sched_wf, 1u64, 14u64, 8u64, 6u64, 1u64)
+    assert kv_get(sched_wf.dispatch_defaults, "dry_run") == .Some("false")
+    assert kv_get(sched_wf.dispatch_defaults, "all") == .Some("true")
+    provide { std.sys.Host } {
+        let ectx = expr_ctx_new()
+        kv_copy(mut ectx.inputs, sched_wf.dispatch_defaults)
+        ectx.bool_inputs = sched_wf.dispatch_bool_inputs
+        let r_neg = expr_eval("!inputs.dry_run", ectx) catch { ExprError { .. } => { assert false; return } }
+        assert r_neg.truthy
+        let r_tern_f = expr_eval("inputs.dry_run && '1' || ''", ectx) catch { ExprError { .. } => { assert false; return } }
+        assert r_tern_f.text == ""
+        let r_tern_t = expr_eval("inputs.all && '1' || ''", ectx) catch { ExprError { .. } => { assert false; return } }
+        assert r_tern_t.text == "1"
+    }
 }
 
 test "workflow_matches_event evaluates branches, paths, zero-dir double-star, negations and PR types" {

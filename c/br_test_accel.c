@@ -145,6 +145,13 @@ static void compute_accel_env_hash(const char *tag, const char *workspace, const
                 if (strcmp(sorted[i].key, "GITHUB_RUN_ID") == 0) continue;
                 if (strcmp(sorted[i].key, "GITHUB_RUN_NUMBER") == 0) continue;
                 if (strcmp(sorted[i].key, "GITHUB_ACTOR") == 0) continue;
+                if (strcmp(sorted[i].key, "GITHUB_EVENT_PATH") == 0) continue;
+                if (strcmp(sorted[i].key, "GITHUB_SERVER_URL") == 0) continue;
+                if (strcmp(sorted[i].key, "GITHUB_API_URL") == 0) continue;
+                if (strcmp(sorted[i].key, "GITHUB_GRAPHQL_URL") == 0) continue;
+                if (strcmp(sorted[i].key, "BLOODRUN_ARTIFACTS_DIR") == 0) continue;
+                if (strcmp(sorted[i].key, "BLOODRUN_SELF") == 0) continue;
+                if (strcmp(sorted[i].key, "BLOODRUN_REAL_GH") == 0) continue;
                 if (is_tsc && strcmp(sorted[i].key, "GITHUB_REF") == 0) continue;
                 if (is_tsc && strcmp(sorted[i].key, "GITHUB_REF_NAME") == 0) continue;
                 br_sha256_update(&ctx, sorted[i].key, strlen(sorted[i].key) + 1);

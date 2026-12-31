@@ -197,7 +197,7 @@ priv fn execute_acquired_job(
     json_out: bool,
     host_path: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
-) -> AgentJobResult needs { std.sys.Fs, std.sys.Process, BrCore } {
+) -> AgentJobResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, BrCore } {
     let jt0 = now_ms_f64()
     let tmp_root = ffi_temp_dir()
     let rnd = ffi_random_hex(8)
@@ -240,6 +240,7 @@ priv fn execute_acquired_job(
     kv_copy(mut ectx.env, vars_kv)
 
     let extra_path: Vec<str> = []
+    let agent_posts: Vec<DeferredNodePost> = []
     let all_logs = std.bytes.Bytes.new()
     let job_outputs = kv_new()
     let all_ok: bool = true
@@ -292,7 +293,7 @@ priv fn execute_acquired_job(
                     } else {
                         let xr = action_run_external(
                             suses, with_m, ectx.env, ectx, extra_path.view_of(), masks.view_of(),
-                            job_ws, job_ws, cache_dir, art_dir, 0, 0, false, sandbox, !json_out, "[agent] ", host_path, "", locks,
+                            job_ws, job_ws, cache_dir, art_dir, 0, 0, false, sandbox, !json_out, "[agent] ", host_path, "", locks, mut agent_posts,
                         )
                         if xr.handled {
                             step_ok = xr.ok
@@ -346,6 +347,16 @@ priv fn execute_acquired_job(
         }
     }
 
+    let pi_post = agent_posts.len()
+    while pi_post > 0u64 {
+        pi_post -= 1u64
+        let pr = run_deferred_node_post(agent_posts[pi_post], ectx, job_ws, masks.view_of(), sandbox, !json_out, "[agent] ")
+        let pmi: u64 = 0u64
+        while pmi < pr.out_masks.len() { masks.push(pr.out_masks[pmi].clone()); pmi += 1u64 }
+        if !pr.out_log.is_empty() { all_logs.push_str(mask_text_with(pr.out_log, masks.view_of())) }
+        if !pr.ok { all_ok = false }
+    }
+
     let logs_str = all_logs.to_str() ?? ""
     if !logs_url.is_empty() && !logs_str.is_empty() {
         let lb = "{\"log\":${std.json.encode<str>(logs_str)}}"
@@ -371,7 +382,7 @@ priv fn run_agent_slot(
     cache_dir: str,
     host_path: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
-) -> SlotOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, BrCore } {
+) -> SlotOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, BrCore } {
     let auth = "Bearer ${cfg.token}"
     let sess_id = ffi_uuid_v4()
 
@@ -459,7 +470,7 @@ priv fn run_agent_slot(
     SlotOutcome { completed: completed, failed: failed }
 }
 
-pub fn cmd_agent(opts: AgentCliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BrCore } {
+pub fn cmd_agent(opts: AgentCliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, BrCore } {
     let cfg_path = if opts.config.is_empty() { ".bloodrun-agent.json" } else { opts.config }
     if opts.action == "config" {
         return agent_cmd_config(opts, cfg_path)

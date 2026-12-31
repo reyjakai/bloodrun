@@ -152,7 +152,9 @@ pub fn compute_blood_accel_key(
             let k = keys[ki]
             let skip_ref = tag != "vitest-base-v1"
             if k == "GITHUB_WORKSPACE" || k == "GITHUB_SHA" || k == "GITHUB_RUN_ID" ||
-               k == "GITHUB_RUN_NUMBER" || k == "GITHUB_ACTOR" ||
+               k == "GITHUB_RUN_NUMBER" || k == "GITHUB_ACTOR" || k == "GITHUB_EVENT_PATH" ||
+               k == "GITHUB_SERVER_URL" || k == "GITHUB_API_URL" || k == "GITHUB_GRAPHQL_URL" ||
+               k == "BLOODRUN_ARTIFACTS_DIR" || k == "BLOODRUN_SELF" || k == "BLOODRUN_REAL_GH" ||
                (skip_ref && (k == "GITHUB_REF" || k == "GITHUB_REF_NAME")) { ki += 1u64; continue }
             sha_update_cstr(mut h, k)
             sha_update_cstr(mut h, kv_get(env, k) ?? "")

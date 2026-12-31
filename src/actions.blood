@@ -38,6 +38,17 @@ priv fn vec_remove_str(xs: [str], key: str) -> Vec<str> {
     out
 }
 
+pub struct DeferredNodePost {
+    pub uses: str
+    pub action_dir: str
+    pub script_rel: str
+    pub post_if: str
+    pub inputs: KvMap
+    pub env: KvMap
+    pub path: Vec<str>
+    pub timeout_ms: i64
+}
+
 pub struct ActionResult {
     pub handled: bool
     pub ok: bool
@@ -131,7 +142,7 @@ priv fn atomic_save_cache_slot(target: str, slot_dir: str) -> bool needs { std.s
     atomic_save_cache_slot_ex(target, slot_dir, false)
 }
 
-priv fn find_exe_on_path(exe_name: str, host_path: str) -> Option<str> needs { std.sys.Fs } {
+pub fn find_exe_on_path(exe_name: str, host_path: str) -> Option<str> needs { std.sys.Fs } {
     if host_path.is_empty() { return .None }
     let sep = if is_windows_target() { ";" } else { ":" }
     let parts = host_path.split(sep)
@@ -356,6 +367,54 @@ priv fn provision_node_toolchain(
         st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
     }
     result_opt
+}
+
+priv fn upload_artifact_glob_walk(
+    root: str,
+    rel: str,
+    pat: str,
+    excludes: [str],
+    dst_root: str,
+    depth: i64,
+    mut matched: u64,
+) -> bool needs { std.sys.Fs, BrCore } {
+    if depth > 48 { return true }
+    let cur_dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(cur_dir) catch { _ => return true }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." || nm == ".git" || nm == ".bloodrun" { i += 1u64; continue }
+        let child_rel = if rel.is_empty() { nm.clone() } else { "${rel}/${nm}" }
+        let full = std.path.join(cur_dir, nm)
+        if (try std.sys.Fs.lstat(full)) is .Ok(m) {
+            if m.kind == .Dir {
+                if nm == "node_modules" && !pat.contains("node_modules") { i += 1u64; continue }
+                if !upload_artifact_glob_walk(root, child_rel, pat, excludes, dst_root, depth + 1, mut matched) {
+                    return false
+                }
+            } else if m.kind == .File {
+                if glob_match(pat, child_rel) {
+                    let excl: bool = false
+                    let ei: u64 = 0u64
+                    while ei < excludes.len() {
+                        if glob_match(excludes[ei], child_rel) { excl = true; break }
+                        ei += 1u64
+                    }
+                    if !excl {
+                        let dst_f = std.path.join(dst_root, child_rel)
+                        if (try std.path.parent(dst_f)) is .Ok(dp) {
+                            let _ = try std.sys.Fs.make_dir_all(dp)
+                        }
+                        if !ffi_copy_file_fast(full, dst_f, false) { return false }
+                        matched += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
 }
 
 pub fn action_try_native(
@@ -692,6 +751,7 @@ pub fn action_try_native(
         let name = kv_get_ci(with_map, "name") ?? "artifact"
         let name_eff = if name.is_empty() { "artifact" } else { name }
         let path_arg = kv_get_ci(with_map, "path") ?? ""
+        let no_files_mode = std.text.ascii_lower_str((kv_get_ci(with_map, "if-no-files-found") ?? "warn").trim())
         if !is_safe_artifact_name(name_eff) {
             return ActionResult {
                 handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/upload-artifact: invalid artifact name '${name_eff}'",
@@ -699,50 +759,111 @@ pub fn action_try_native(
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
-        if path_arg.is_empty() {
+        if path_arg.trim().is_empty() {
             return ActionResult {
                 handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/upload-artifact requires 'path'",
                 out_env: out_env, out_path: out_path, out_outputs: out_outputs,
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
-        let .Some(src) = ffi_resolve_confined(workspace, path_arg) else {
-            return ActionResult {
-                handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/upload-artifact: path escapes workspace: '${path_arg}'",
-                out_env: out_env, out_path: out_path, out_outputs: out_outputs,
-                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+        let includes: Vec<str> = []
+        let excludes: Vec<str> = []
+        let raw_lines = path_arg.lines()
+        let li: u64 = 0u64
+        while li < raw_lines.len() {
+            let ln = raw_lines[li].trim()
+            if !ln.is_empty() {
+                if ln.starts_with("!") {
+                    let ex = normalize_slashes(str_own(ln[1u64..ln.len()]).trim())
+                    if !ex.is_empty() { excludes.push(ex) }
+                } else {
+                    includes.push(str_own(ln))
+                }
             }
+            li += 1u64
         }
         let dst = std.path.join(artifact_dir, name_eff)
         let _ = ffi_rm_rf(dst)
         let _ = try std.sys.Fs.make_dir_all(dst)
-        if dir_exists(src) {
-            if !ffi_copy_tree_fast(src, dst, false, false) {
+        let matched: u64 = 0u64
+        let multi_inc = includes.len() > 1u64
+        let ii: u64 = 0u64
+        while ii < includes.len() {
+            let inc = includes[ii]
+            let is_glob = inc.contains("*") || inc.contains("?")
+            if is_glob {
+                let norm_pat = normalize_slashes(inc)
+                while norm_pat.starts_with("./") { norm_pat = str_own(norm_pat[2u64..norm_pat.len()]) }
+                if norm_pat.starts_with("/") || norm_pat.contains("..") {
+                    return ActionResult {
+                        handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/upload-artifact: path escapes workspace: '${inc}'",
+                        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                        out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                    }
+                }
+                if !upload_artifact_glob_walk(workspace, "", norm_pat, excludes.view_of(), dst, 0, mut matched) {
+                    return ActionResult {
+                        handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact failed copying glob '${inc}'",
+                        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                        out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                    }
+                }
+            } else {
+                let .Some(src) = ffi_resolve_confined(workspace, inc) else {
+                    return ActionResult {
+                        handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/upload-artifact: path escapes workspace: '${inc}'",
+                        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                        out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                    }
+                }
+                if dir_exists(src) {
+                    let target_dst = if multi_inc {
+                        let b = std.path.file_name(src) catch { _ => "" }
+                        if !b.is_empty() && b != "." { std.path.join(dst, b) } else { dst.clone() }
+                    } else { dst.clone() }
+                    if !ffi_copy_tree_fast(src, target_dst, false, false) {
+                        return ActionResult {
+                            handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact failed copying dir ${src}",
+                            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                            out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                        }
+                    }
+                    matched += 1u64
+                } else if file_exists(src) {
+                    let base = std.path.file_name(src) catch { _ => src.clone() }
+                    let dstf = std.path.join(dst, base)
+                    if !ffi_copy_file_fast(src, dstf, false) {
+                        return ActionResult {
+                            handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact failed copying file ${src}",
+                            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                            out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                        }
+                    }
+                    matched += 1u64
+                }
+            }
+            ii += 1u64
+        }
+        if matched == 0u64 {
+            let _ = ffi_rm_rf(dst)
+            if no_files_mode == "error" {
                 return ActionResult {
-                    handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact failed copying dir ${src}",
+                    handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact: no files found for path '${path_arg}'",
                     out_env: out_env, out_path: out_path, out_outputs: out_outputs,
                     out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
                 }
             }
-        } else if file_exists(src) {
-            let base = std.path.file_name(src) catch { _ => src.clone() }
-            let dstf = std.path.join(dst, base)
-            if !ffi_copy_file_fast(src, dstf, false) {
-                return ActionResult {
-                    handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact failed copying file ${src}",
-                    out_env: out_env, out_path: out_path, out_outputs: out_outputs,
-                    out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
-                }
+            if no_files_mode != "ignore" {
+                log.push_str("[bloodrun/upload-artifact] warning: no files found for '${name_eff}' (${path_arg})\n")
             }
-        } else {
             return ActionResult {
-                handled: true, ok: false, ms: now_ms_f64() - t0, err: "upload-artifact path not found: ${src}",
+                handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
                 out_env: out_env, out_path: out_path, out_outputs: out_outputs,
-                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
             }
         }
         kv_set(mut out_outputs, "artifact-id", name_eff)
-        log.push_str("[bloodrun/upload-artifact] uploaded '${name_eff}' from ${src}\n")
+        log.push_str("[bloodrun/upload-artifact] uploaded '${name_eff}' (${matched} match(es))\n")
         return ActionResult {
             handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
             out_env: out_env, out_path: out_path, out_outputs: out_outputs,
@@ -1186,7 +1307,8 @@ pub fn action_run_external(
     host_path: str,
     host_node_env: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
-) -> ActionResult needs { std.sys.Fs, std.sys.Process, BrCore } {
+    mut post_hooks: Vec<DeferredNodePost>,
+) -> ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, BrCore } {
     if uses.is_empty() { return action_result_unhandled("") }
     if depth >= 10 {
         return ActionResult {
@@ -1368,6 +1490,20 @@ pub fn action_run_external(
                             let npi: u64 = 0u64
                             while npi < nr.out_path.len() { cur_path.push(nr.out_path[npi].clone()); npi += 1u64 }
                             total_log.push_str(nr.out_log)
+                            if step_ok && uses_matches(suses, "actions/upload-artifact") {
+                                let art_store = kv_get(senv, "BLOODRUN_ARTIFACTS_DIR") ?? ""
+                                let aid = kv_get_ci(step_out, "artifact-id") ?? ""
+                                if !art_store.is_empty() && !aid.is_empty() {
+                                    let rdays_s = kv_get_ci(swith, "retention-days") ?? "90"
+                                    let rdays_opt: Option<i64> = try std.num.parse_i64(rdays_s.trim())
+                                    let rdays: i64 = rdays_opt ?? 90
+                                    let rn_eff = kv_get(act_ctx.github, "run_number") ?? "1"
+                                    if !persist_uploaded_artifact(art_store, rn_eff, aid, std.path.join(artifact_dir, aid), rdays) {
+                                        step_ok = false
+                                        last_err = "actions/upload-artifact: failed persisting '${aid}'"
+                                    }
+                                }
+                            }
                             if step_ok && uses_matches(suses, "actions/cache") && post_caches.len() < 8u64 {
                                 let hit = kv_get_ci(step_out, "cache-hit") ?? ""
                                 let cp = kv_get_ci(swith, "path") ?? ""
@@ -1380,7 +1516,7 @@ pub fn action_run_external(
                             let sr = action_run_external(
                                 suses, swith, senv, act_ctx, cur_path.view_of(), cur_masks.view_of(),
                                 repo_root, workspace, cache_dir, artifact_dir, timeout_ms, depth + 1,
-                                use_cache, sandbox, stream_live, log_prefix, host_path, host_node_env, locks,
+                                use_cache, sandbox, stream_live, log_prefix, host_path, host_node_env, locks, mut post_hooks,
                             )
                             if !sr.handled || !sr.ok {
                                 step_ok = false
@@ -1518,8 +1654,10 @@ pub fn action_run_external(
 
     if using_rt.len() >= 4u64 && std.text.eq_ignore_ascii_case(using_rt[0u64..4u64], "node") {
         let pre_s = yaml_str(doc, runs_id, "pre", "")
+        let pre_if = yaml_str(doc, runs_id, "pre-if", "always()")
         let main_s = yaml_str(doc, runs_id, "main", "")
         let post_s = yaml_str(doc, runs_id, "post", "")
+        let post_if = yaml_str(doc, runs_id, "post-if", "always()")
         let cur_env = kv_clone(step_env)
         let cur_path: Vec<str> = []
         let pi0: u64 = 0u64
@@ -1539,20 +1677,23 @@ pub fn action_run_external(
         let err: str = ""
 
         if !pre_s.is_empty() {
-            let r = run_node_action(uses, action_dir, pre_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, timeout_ms, sandbox, stream_live, log_prefix)
-            ok = r.ok; err = r.err
-            kv_copy(mut cur_env, r.out_env); kv_copy(mut total_env, r.out_env)
-            kv_copy(mut total_out, r.out_outputs); kv_copy(mut total_state, r.out_state)
-            let sk: u64 = 0u64
-            while sk < r.out_state.items.len() {
-                kv_set(mut cur_env, "STATE_${r.out_state.items[sk].key}", r.out_state.items[sk].val)
-                sk += 1u64
+            let run_pre = expr_eval_if(pre_if, parent_ctx) catch { _ => true }
+            if run_pre {
+                let r = run_node_action(uses, action_dir, pre_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, timeout_ms, sandbox, stream_live, log_prefix)
+                ok = r.ok; err = r.err
+                kv_copy(mut cur_env, r.out_env); kv_copy(mut total_env, r.out_env)
+                kv_copy(mut total_out, r.out_outputs); kv_copy(mut total_state, r.out_state)
+                let sk: u64 = 0u64
+                while sk < r.out_state.items.len() {
+                    kv_set(mut cur_env, "STATE_${r.out_state.items[sk].key}", r.out_state.items[sk].val)
+                    sk += 1u64
+                }
+                total_sum.push_str(r.out_summary); total_log.push_str(r.out_log)
+                let i: u64 = 0u64
+                while i < r.out_path.len() { cur_path.push(r.out_path[i].clone()); total_path.push(r.out_path[i].clone()); i += 1u64 }
+                let j: u64 = 0u64
+                while j < r.out_masks.len() { cur_masks.push(r.out_masks[j].clone()); total_masks.push(r.out_masks[j].clone()); j += 1u64 }
             }
-            total_sum.push_str(r.out_summary); total_log.push_str(r.out_log)
-            let i: u64 = 0u64
-            while i < r.out_path.len() { cur_path.push(r.out_path[i].clone()); total_path.push(r.out_path[i].clone()); i += 1u64 }
-            let j: u64 = 0u64
-            while j < r.out_masks.len() { cur_masks.push(r.out_masks[j].clone()); total_masks.push(r.out_masks[j].clone()); j += 1u64 }
         }
         if ok && !main_s.is_empty() {
             let r = run_node_action(uses, action_dir, main_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, timeout_ms, sandbox, stream_live, log_prefix)
@@ -1570,9 +1711,20 @@ pub fn action_run_external(
             let j: u64 = 0u64
             while j < r.out_masks.len() { cur_masks.push(r.out_masks[j].clone()); total_masks.push(r.out_masks[j].clone()); j += 1u64 }
         }
-        if !post_s.is_empty() {
-            let r = run_node_action(uses, action_dir, post_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, timeout_ms, sandbox, stream_live, log_prefix)
-            total_log.push_str(r.out_log)
+        if !post_s.is_empty() && post_hooks.len() < 32u64 {
+            let ph_path: Vec<str> = []
+            let phi: u64 = 0u64
+            while phi < cur_path.len() { ph_path.push(cur_path[phi].clone()); phi += 1u64 }
+            post_hooks.push(DeferredNodePost {
+                uses: uses.clone(),
+                action_dir: action_dir.clone(),
+                script_rel: post_s.clone(),
+                post_if: post_if.clone(),
+                inputs: kv_clone(merged_inputs),
+                env: kv_clone(cur_env),
+                path: ph_path,
+                timeout_ms: timeout_ms,
+            })
         }
         return ActionResult {
             handled: true, ok: ok, ms: now_ms_f64() - t0, err: err,
@@ -1825,4 +1977,339 @@ pub fn npm_ci_save(cmd: str, workdir: str, cache_dir: str, key: str, locks: std.
             st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), save_key)
         }
     }
+}
+
+// ============================================================================
+// Deferred Node Action Post-Hooks + Persistent Cross-Run Artifact Store
+// ============================================================================
+
+pub fn run_deferred_node_post(
+    p: DeferredNodePost,
+    ectx: ExprCtx,
+    workspace: str,
+    masks: [str],
+    sandbox: bool,
+    stream_live: bool,
+    log_prefix: str,
+) -> ActionResult needs { std.sys.Fs, BrCore } {
+    let should = expr_eval_if(p.post_if, ectx) catch { _ => true }
+    if !should {
+        return ActionResult {
+            handled: true, ok: true, ms: 0.0, err: "",
+            out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+            out_masks: [], out_summary: "", out_log: "",
+        }
+    }
+    run_node_action(p.uses, p.action_dir, p.script_rel, p.inputs, p.env, p.path.view_of(), masks, workspace, p.timeout_ms, sandbox, stream_live, log_prefix)
+}
+
+pub fn prune_expired_artifacts(store_dir: str) needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if !dir_exists(store_dir) { return }
+    let now_s = std.time.wall_ns() / 1000000000
+    let r_entries = std.sys.Fs.list(store_dir) catch { _ => return }
+    let ri: u64 = 0u64
+    while ri < r_entries.len() {
+        let rname = r_entries[ri].name
+        if is_nonneg_int_str(rname) {
+            let rdir = std.path.join(store_dir, rname)
+            if (try std.sys.Fs.lstat(rdir)) is .Ok(rm) {
+                if rm.kind == .Dir {
+                    let f_entries = std.sys.Fs.list(rdir) catch { _ => [] }
+                    let fi: u64 = 0u64
+                    while fi < f_entries.len() {
+                        let fnm = f_entries[fi].name
+                        if fnm.ends_with(".meta.json") && !fnm.ends_with(".tmp") {
+                            let mp = std.path.join(rdir, fnm)
+                            if (try std.sys.Fs.read(mp)) is .Ok(raw) {
+                                let c = std.json.Cursor.new(raw.view_of())
+                                let aname = c.str_or("name", "") catch { _ => "" }
+                                let aexp = c.i64_or("expires_unix", 0) catch { _ => 0 }
+                                if aexp > 0 && now_s > aexp && is_safe_artifact_name(aname) {
+                                    let _ = ffi_rm_rf(std.path.join(rdir, aname))
+                                    let _ = ffi_rm_rf(mp)
+                                }
+                            }
+                        }
+                        fi += 1u64
+                    }
+                }
+            }
+        }
+        ri += 1u64
+    }
+}
+
+priv fn hex_nibble_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 97u8 + 10u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 65u8 + 10u8) }
+    .None
+}
+
+priv fn url_decode_query_val(s: str) -> str {
+    let sb = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if c == 43u8 {
+            sb.push_byte(32u8)
+            i += 1u64
+        } else if c == 37u8 && i + 2u64 < n {
+            if hex_nibble_val(s.byte(i + 1u64)) is .Some(hi) {
+                if hex_nibble_val(s.byte(i + 2u64)) is .Some(lo) {
+                    sb.push_byte(hi * 16u8 + lo)
+                    i += 3u64
+                    continue
+                }
+            }
+            sb.push_byte(c)
+            i += 1u64
+        } else {
+            sb.push_byte(c)
+            i += 1u64
+        }
+    }
+    sb.to_str() ?? s.clone()
+}
+
+priv fn artifact_sub_id(run_number: str, name: str) -> u64 {
+    let hx = sha256_hex_str("${run_number}:${name}")
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 && i < hx.len() {
+        let nib: u64 = (hex_nibble_val(hx.byte(i)) ?? 0u8).to_u64()
+        v = v * 16u64 + nib
+        i += 1u64
+    }
+    (v % 99999u64) + 1u64
+}
+
+pub fn persist_uploaded_artifact(
+    store_dir: str,
+    run_number: str,
+    name: str,
+    src_art_dir: str,
+    retention_days_in: i64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if store_dir.is_empty() || !is_nonneg_int_str(run_number) || !is_safe_artifact_name(name) || !dir_exists(src_art_dir) {
+        return false
+    }
+    let ret_days = if retention_days_in < 1 { 90 } else if retention_days_in > 400 { 400 } else { retention_days_in }
+    let run_dir = std.path.join(store_dir, run_number)
+    let _ = try std.sys.Fs.make_dir_all(run_dir)
+    let _ = ffi_chmod(store_dir, 0o700u32)
+    let _ = ffi_chmod(run_dir, 0o700u32)
+
+    let dst_dir = std.path.join(run_dir, name)
+    let rnd = ffi_random_hex(4)
+    let stage = "${dst_dir}.${rnd}.tmp"
+    let _ = ffi_rm_rf(stage)
+    let _ = try std.sys.Fs.make_dir_all(stage)
+    if !ffi_copy_tree_fast(src_art_dir, stage, false, false) {
+        let _ = ffi_rm_rf(stage)
+        return false
+    }
+    let old_dir = "${dst_dir}.${rnd}.old"
+    if dir_exists(dst_dir) {
+        let _ = try std.sys.Fs.rename(dst_dir, old_dir)
+    }
+    if (try std.sys.Fs.rename(stage, dst_dir)).is_err() {
+        let _ = ffi_rm_rf(stage)
+        if dir_exists(old_dir) { let _ = try std.sys.Fs.rename(old_dir, dst_dir) }
+        return false
+    }
+    let _ = ffi_rm_rf(old_dir)
+
+    let now_s = std.time.wall_ns() / 1000000000
+    let exp_s = now_s + ret_days * 86400
+    let rn_opt: Option<u64> = try std.num.parse_u64(run_number)
+    let rn_u: u64 = rn_opt ?? 1u64
+    let art_id = rn_u * 100000u64 + artifact_sub_id(run_number, name)
+    let meta = "{\"id\":${art_id},\"name\":${std.json.encode<str>(name)},\"run_id\":${rn_u},\"created_unix\":${now_s},\"expires_unix\":${exp_s}}"
+    let meta_path = std.path.join(run_dir, "${name}.meta.json")
+    let meta_tmp = "${meta_path}.${rnd}.tmp"
+    if !ffi_write_file_private(meta_tmp, meta) { return false }
+    if (try std.sys.Fs.rename(meta_tmp, meta_path)).is_err() {
+        let _ = ffi_rm_rf(meta_tmp)
+        return false
+    }
+    prune_expired_artifacts(store_dir)
+    true
+}
+
+priv struct StoredArtifactMeta {
+    pub id: u64
+    pub name: str
+    pub run_id: u64
+    pub expired: bool
+}
+
+priv fn parse_query_param(query: str, key: str) -> str {
+    let q_r = try query.find("?")
+    let .Ok(qi) = q_r else { return "" }
+    let qs = str_own(query[qi + 1u64..query.len()])
+    let parts = qs.split("&")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if (try p.find("=")) is .Ok(eq) {
+            let k = p[0u64..eq]
+            if k == key {
+                return url_decode_query_val(str_own(p[eq + 1u64..p.len()]))
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn cmd_artifact(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, BrCore } {
+    if args.is_empty() {
+        write_stderr_str("usage: bloodrun artifact <api|download> --store <dir> ...")
+        return 2u8
+    }
+    let sub = args[0u64]
+    let store_dir: str = ""
+    let name_filter: str = ""
+    let run_id_s: str = ""
+    let dest_dir: str = "."
+    let query_s: str = ""
+    let per_page: u64 = 30u64
+    let page_num: u64 = 1u64
+    let paginate: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--store" && i + 1u64 < args.len() { i += 1u64; store_dir = args[i].clone() }
+        else if (a == "--name" || a == "-n") && i + 1u64 < args.len() { i += 1u64; name_filter = args[i].clone() }
+        else if (a == "--run" || a == "--run-id") && i + 1u64 < args.len() { i += 1u64; run_id_s = args[i].clone() }
+        else if (a == "--dir" || a == "-D") && i + 1u64 < args.len() { i += 1u64; dest_dir = args[i].clone() }
+        else if a == "--query" && i + 1u64 < args.len() { i += 1u64; query_s = args[i].clone() }
+        else if a == "--paginate" { paginate = true }
+        else if a == "--per-page" && i + 1u64 < args.len() {
+            i += 1u64
+            if is_nonneg_int_str(args[i]) {
+                let p: Option<u64> = try std.num.parse_u64(args[i])
+                if p is .Some(v) && v > 0u64 { per_page = if v > 100u64 { 100u64 } else { v } }
+            }
+        }
+        i += 1u64
+    }
+    if store_dir.is_empty() {
+        write_stderr_str("bloodrun artifact: --store <dir> is required")
+        return 2u8
+    }
+
+    if sub == "api" {
+        if !query_s.is_empty() {
+            let qn = parse_query_param(query_s, "name")
+            if !qn.is_empty() && name_filter.is_empty() { name_filter = qn }
+            let qp = parse_query_param(query_s, "per_page")
+            if is_nonneg_int_str(qp) {
+                let p: Option<u64> = try std.num.parse_u64(qp)
+                if p is .Some(v) && v > 0u64 { per_page = if v > 100u64 { 100u64 } else { v } }
+            }
+            let qpg = parse_query_param(query_s, "page")
+            if is_nonneg_int_str(qpg) {
+                let pg: Option<u64> = try std.num.parse_u64(qpg)
+                if pg is .Some(v) && v > 0u64 { page_num = v }
+            }
+        }
+        if paginate {
+            per_page = 10000u64
+            page_num = 1u64
+        }
+        let found: Vec<StoredArtifactMeta> = []
+        let now_s = std.time.wall_ns() / 1000000000
+        if dir_exists(store_dir) {
+            let r_entries = std.sys.Fs.list(store_dir) catch { _ => [] }
+            let ri: u64 = 0u64
+            while ri < r_entries.len() {
+                let rname = r_entries[ri].name
+                if is_nonneg_int_str(rname) {
+                    let rdir = std.path.join(store_dir, rname)
+                    if (try std.sys.Fs.lstat(rdir)) is .Ok(rm) {
+                        if rm.kind == .Dir {
+                            let f_entries = std.sys.Fs.list(rdir) catch { _ => [] }
+                            let fi: u64 = 0u64
+                            while fi < f_entries.len() {
+                                let fnm = f_entries[fi].name
+                                if fnm.ends_with(".meta.json") && !fnm.ends_with(".tmp") {
+                                    let mp = std.path.join(rdir, fnm)
+                                    if (try std.sys.Fs.lstat(mp)) is .Ok(fm) {
+                                        if fm.kind == .File {
+                                            if (try std.sys.Fs.read(mp)) is .Ok(raw) {
+                                                let c = std.json.Cursor.new(raw.view_of())
+                                                let aid = c.u64_or("id", 0u64) catch { _ => 0u64 }
+                                                let aname = c.str_or("name", "") catch { _ => "" }
+                                                let arun = c.u64_or("run_id", 0u64) catch { _ => 0u64 }
+                                                let aexp = c.i64_or("expires_unix", 0) catch { _ => 0 }
+                                                if aid > 0u64 && arun > 0u64 && is_safe_artifact_name(aname) {
+                                                    if name_filter.is_empty() || aname == name_filter {
+                                                        let is_exp = aexp > 0 && now_s > aexp
+                                                        found.push(StoredArtifactMeta { id: aid, name: aname, run_id: arun, expired: is_exp })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                fi += 1u64
+                            }
+                        }
+                    }
+                }
+                ri += 1u64
+            }
+        }
+        found.sort_by { a, b =>
+            if a.run_id > b.run_id { Ordering.Less }
+            else if a.run_id < b.run_id { Ordering.Greater }
+            else if a.id > b.id { Ordering.Less }
+            else if a.id < b.id { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+        let total = found.len()
+        let start_idx = if page_num > 1u64 { (page_num - 1u64) * per_page } else { 0u64 }
+        let end_idx = if start_idx >= total { start_idx } else if total - start_idx > per_page { start_idx + per_page } else { total }
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("{\"total_count\":${total},\"artifacts\":[")
+        let oi: u64 = start_idx
+        while oi < end_idx {
+            if oi > start_idx { sb.push_byte(44u8) }
+            let it = found[oi]
+            let exp_s = if it.expired { "true" } else { "false" }
+            sb.push_str("{\"id\":${it.id},\"name\":${std.json.encode<str>(it.name)},\"expired\":${exp_s},\"workflow_run\":{\"id\":${it.run_id}}}")
+            oi += 1u64
+        }
+        sb.push_str("]}\n")
+        write_stdout_str(sb.to_str() ?? "{\"total_count\":0,\"artifacts\":[]}\n")
+        return 0u8
+    }
+
+    if sub == "download" {
+        if !is_nonneg_int_str(run_id_s) || !is_safe_artifact_name(name_filter) {
+            write_stderr_str("bloodrun artifact download: valid --run <num> and --name <name> required")
+            return 2u8
+        }
+        let .Some(src_dir) = ffi_resolve_confined(store_dir, "${run_id_s}/${name_filter}") else {
+            write_stderr_str("bloodrun artifact download: invalid artifact path")
+            return 1u8
+        }
+        if !dir_exists(src_dir) {
+            write_stderr_str("bloodrun artifact download: artifact '${name_filter}' for run ${run_id_s} not found")
+            return 1u8
+        }
+        let _ = try std.sys.Fs.make_dir_all(dest_dir)
+        if !ffi_copy_tree_fast(src_dir, dest_dir, false, false) {
+            write_stderr_str("bloodrun artifact download: failed to copy artifact")
+            return 1u8
+        }
+        return 0u8
+    }
+
+    write_stderr_str("bloodrun artifact: unknown action '${sub}' (expected api or download)")
+    2u8
 }

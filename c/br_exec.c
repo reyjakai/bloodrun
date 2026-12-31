@@ -265,7 +265,9 @@ static void lp_flush(log_processor *lp) {
 static bool is_stripped_host_env_key(const char *k) {
     return br_strcasecmp(k, "NODE_TEST_CONTEXT") == 0 ||
            br_strcasecmp(k, "BLOODRUN_GITHUB_TOKEN") == 0 ||
+           br_strcasecmp(k, "BLOODRUN_JOB_TOKEN") == 0 ||
            br_strcasecmp(k, "GITHUB_TOKEN") == 0 ||
+           br_strcasecmp(k, "GH_TOKEN") == 0 ||
            br_strcasecmp(k, "BLOODRUN_WEBHOOK_SECRET") == 0 ||
            br_strcasecmp(k, "BLOODRUN_REMOTE_TOKEN") == 0 ||
            br_strcasecmp(k, "BLOODRUN_CAS_TOKEN") == 0 ||
