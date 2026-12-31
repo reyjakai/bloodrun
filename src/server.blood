@@ -19,6 +19,11 @@ namespace bloodrun
 pub struct ServerOpts {
     pub bind_addr: str
     pub repos: Vec<str>
+    pub app_id: str
+    pub app_private_key_path: str
+    pub app_private_key_pem: str
+    pub app_installation_id: u64
+    pub setup_app: bool
     pub token: str
     pub job_token: str
     pub forward_github_token: bool
@@ -96,6 +101,9 @@ priv struct ServerState {
     pub latest_sha: Map<str, str>
     pub mirror_inflight: Vec<str>
     pub runs: Vec<RunSummary>
+    pub setup_csrf_state: str
+    pub setup_done: bool
+    pub setup_inflight: bool
 }
 
 // ============================================================================
@@ -813,6 +821,7 @@ priv fn encode_run_detail_json(
     elapsed_ms: f64,
     err_msg: str,
     wf_reports: [WorkflowExecReport],
+    masks: [str],
 ) -> str {
     let sb = std.bytes.Bytes.new()
     sb.push_str("{\"run_id\":")
@@ -823,11 +832,25 @@ priv fn encode_run_detail_json(
     sb.push_str(std.json.encode<str>(trig.event))
     sb.push_str(",\"ref\":")
     sb.push_str(std.json.encode<str>(trig.ref_name))
+    sb.push_str(",\"git_ref\":")
+    sb.push_str(std.json.encode<str>(trig.git_ref))
     sb.push_str(",\"sha\":")
     sb.push_str(std.json.encode<str>(trig.sha))
     sb.push_str(",\"actor\":")
     sb.push_str(std.json.encode<str>(trig.actor))
-    sb.push_str(",\"status\":")
+    sb.push_str(",\"pr_action\":")
+    sb.push_str(std.json.encode<str>(trig.pr_action))
+    let fork_b = if trig.is_fork_pr { "true" } else { "false" }
+    sb.push_str(",\"is_fork_pr\":${fork_b},\"inputs\":{")
+    let ini: u64 = 0u64
+    while ini < trig.inputs.items.len() {
+        if ini > 0u64 { sb.push_byte(44u8) }
+        sb.push_str(std.json.encode<str>(trig.inputs.items[ini].key))
+        sb.push_byte(58u8)
+        sb.push_str(std.json.encode<str>(mask_text_with(trig.inputs.items[ini].val, masks)))
+        ini += 1u64
+    }
+    sb.push_str("},\"status\":")
     sb.push_str(std.json.encode<str>(status))
     sb.push_str(",\"elapsed_ms\":${fmt_f64_2(elapsed_ms)},\"error\":")
     sb.push_str(std.json.encode<str>(err_msg))
@@ -1201,9 +1224,139 @@ exit 127
     (bin_dir, self_exe, real_gh)
 }
 
+priv fn resolve_server_gh_token(
+    opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    repo: str,
+) -> (str, bool) needs { std.sys.Clock, std.sys.Stdio, BrCore } {
+    if app_cfg.enabled {
+        let tok = gh_app_get_repo_token(app_cfg, app_cache, repo, .None) ?? ""
+        return (tok, true)
+    }
+    (opts.token.clone(), false)
+}
+
+priv fn mint_job_tokens_for_workflow(
+    wf: Workflow,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    repo: str,
+    mut masks: Vec<str>,
+) -> KvMap needs { std.sys.Clock, std.sys.Stdio, BrCore } {
+    let out = kv_new()
+    let i: u64 = 0u64
+    while i < wf.jobs.len() {
+        let j = wf.jobs[i]
+        let use_perms = kv_new()
+        let explicit_empty: bool = false
+        let has_explicit: bool = false
+        if j.has_permissions {
+            has_explicit = true
+            if j.permissions.items.is_empty() { explicit_empty = true } else { kv_copy(mut use_perms, j.permissions) }
+        } else if wf.has_permissions {
+            has_explicit = true
+            if wf.permissions.items.is_empty() { explicit_empty = true } else { kv_copy(mut use_perms, wf.permissions) }
+        } else {
+            kv_set(mut use_perms, "contents", "read")
+        }
+        let (pj, _) = encode_rest_permissions_json(use_perms)
+        if explicit_empty || (has_explicit && pj.is_empty()) {
+            // Explicit `permissions: {}` or all-`none`/unmapped scopes MUST NEVER fall back to opts.gh_token!
+            kv_set(mut out, j.instance_id, "__BLOODRUN_NO_TOKEN__")
+        } else if app_cfg.enabled {
+            if gh_app_get_repo_token(app_cfg, app_cache, repo, .Some(use_perms)) is .Some(jtok) {
+                if !jtok.is_empty() {
+                    kv_set(mut out, j.instance_id, jtok)
+                    if jtok.len() >= 3u64 && !masks.contains(jtok) { masks.push(jtok) }
+                } else {
+                    kv_set(mut out, j.instance_id, "__BLOODRUN_NO_TOKEN__")
+                }
+            } else {
+                kv_set(mut out, j.instance_id, "__BLOODRUN_NO_TOKEN__")
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn record_seen_sha_disk(
+    seen_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    state_dir: str,
+    repo: str,
+    git_ref: str,
+    sha: str,
+) needs { std.sys.Fs, BrCore } {
+    if !is_safe_repo_slug(repo) || !is_safe_git_ref(git_ref) || !is_valid_git_sha40(sha) { return }
+    let seen_path = std.path.join(state_dir, "seen.json")
+    std.sync.Shared.with_mutex(seen_lock) { _ =>
+        let seen = load_seen_map(seen_path)
+        kv_set(mut seen, "${repo}::${git_ref}", sha)
+        save_seen_map(seen_path, seen)
+    }
+}
+
+priv fn merge_save_seen_map_cas(
+    seen_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    seen_path: str,
+    updates: KvMap,
+    expected_prev: KvMap,
+) needs { std.sys.Fs, BrCore } {
+    if updates.items.is_empty() { return }
+    std.sync.Shared.with_mutex(seen_lock) { _ =>
+        let cur = load_seen_map(seen_path)
+        let changed: bool = false
+        let i: u64 = 0u64
+        while i < updates.items.len() {
+            let k = updates.items[i].key
+            let v = updates.items[i].val
+            let cur_v = kv_get(cur, k) ?? ""
+            let exp_v = kv_get(expected_prev, k) ?? ""
+            // Only advance if disk hasn't been moved forward concurrently by a webhook/mirror push
+            if cur_v == exp_v && cur_v != v {
+                kv_set(mut cur, k, v)
+                changed = true
+            }
+            i += 1u64
+        }
+        if changed { save_seen_map(seen_path, cur) }
+    }
+}
+
+priv fn report_server_error_status(
+    opts: ServerOpts,
+    repo_tok: str,
+    use_checks: bool,
+    outbox_dir: str,
+    trig: ServerTrigger,
+    ctx_name: str,
+    err_msg: str,
+    target_url: str,
+    masks: [str],
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, BrCore } {
+    if opts.api_base.is_empty() || (!use_checks && repo_tok.is_empty() && opts.token.is_empty()) { return }
+    if use_checks {
+        let ext_id = "${trig.run_id}:server-error"
+        let (ok, _) = if !repo_tok.is_empty() {
+            gh_check_run_replay_raw(opts.api_base, repo_tok, trig.repo, trig.sha, ctx_name, "failure", err_msg, "**Error:** `${err_msg}`", "", target_url, ext_id, 0u64, "")
+        } else { (false, 0i64) }
+        if !ok && !outbox_dir.is_empty() {
+            let _ = outbox_enqueue(outbox_dir, "check_run", trig.repo, trig.sha, ctx_name, "failure", err_msg, "**Error:** `${err_msg}`", "", target_url, ext_id, 0u64, "", masks)
+        }
+    } else {
+        let ok = github_post_status(opts.api_base, repo_tok, trig.repo, trig.sha, "error", ctx_name, err_msg, target_url, masks)
+        if !ok && !outbox_dir.is_empty() {
+            let _ = outbox_enqueue(outbox_dir, "status", trig.repo, trig.sha, ctx_name, "error", err_msg, "", "", target_url, "", 0u64, "", masks)
+        }
+    }
+}
+
 priv fn execute_server_trigger(
     move trig: ServerTrigger,
     opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
     host_path: str,
     host_node_env: str,
     server_bin_dir: str,
@@ -1222,20 +1375,16 @@ priv fn execute_server_trigger(
     } else { false }
     if superseded {
         let empty_wfs: Vec<WorkflowExecReport> = []
-        write_run_json_atomic(runs_dir, trig.run_id, encode_run_detail_json(trig, "skipped", 0.0, "superseded by newer commit", empty_wfs.view_of()))
+        write_run_json_atomic(runs_dir, trig.run_id, encode_run_detail_json(trig, "skipped", 0.0, "superseded by newer commit", empty_wfs.view_of(), []))
         update_run_summary(st_shared, trig, "skipped", 0.0, 0u64, 0u64, 0u64, 0u64)
         write_stdout_str("[bloodrun server] run #${trig.run_number} (${trig.repo}@${trig.sha[0u64..8u64]}) skipped: superseded by newer commit\n")
         return
     }
 
-    // Write atomic `"running"` stub immediately so clicking "Details" on a pending GitHub check works live!
-    let empty_init: Vec<WorkflowExecReport> = []
-    write_run_json_atomic(runs_dir, trig.run_id, encode_run_detail_json(trig, "running", 0.0, "", empty_init.view_of()))
-    update_run_summary(st_shared, trig, "running", 0.0, 0u64, 0u64, 0u64, 0u64)
-
     let masks: Vec<str> = []
     if opts.token.len() >= 3u64 { masks.push(opts.token.clone()) }
     if opts.job_token.len() >= 3u64 { masks.push(opts.job_token.clone()) }
+    if opts.app_private_key_pem.len() >= 3u64 { masks.push(opts.app_private_key_pem.clone()) }
     if opts.webhook_secret.len() >= 3u64 { masks.push(opts.webhook_secret.clone()) }
     if opts.remote_token.len() >= 3u64 { masks.push(opts.remote_token.clone()) }
     if opts.cas_token.len() >= 3u64 { masks.push(opts.cas_token.clone()) }
@@ -1245,6 +1394,16 @@ priv fn execute_server_trigger(
         if opts.secrets.items[smi].val.len() >= 3u64 { masks.push(opts.secrets.items[smi].val.clone()) }
         smi += 1u64
     }
+
+    // Write atomic `"running"` stub immediately so clicking "Details" on a pending GitHub check works live!
+    let empty_init: Vec<WorkflowExecReport> = []
+    write_run_json_atomic(runs_dir, trig.run_id, encode_run_detail_json(trig, "running", 0.0, "", empty_init.view_of(), masks.view_of()))
+    update_run_summary(st_shared, trig, "running", 0.0, 0u64, 0u64, 0u64, 0u64)
+
+    let (repo_tok, use_checks) = resolve_server_gh_token(opts, app_cfg, app_cache, trig.repo)
+    if repo_tok.len() >= 3u64 && !masks.contains(repo_tok) { masks.push(repo_tok.clone()) }
+    let outbox_dir = std.path.join(opts.state_dir, "outbox")
+    let has_gh_reporting = !repo_tok.is_empty() || app_cfg.enabled || !opts.token.is_empty()
 
     let target_url = if !opts.public_url.is_empty() {
         "${normalize_remote_url(opts.public_url)}/runs/${trig.run_id}"
@@ -1257,7 +1416,7 @@ priv fn execute_server_trigger(
     let event_file = std.path.join(run_priv_dir, "event.json")
     let ev_body = if !trig.event_payload.is_empty() { trig.event_payload.clone() } else { "{}" }
     let _ = ffi_write_file_private(event_file, ev_body)
-    let sync_r = sync_mirror_and_checkout(opts.state_dir, trig.repo, opts.git_base, trig.clone_url, trig.git_ref, trig.sha, opts.token, work_dir, base_git_env, st_shared)
+    let sync_r = sync_mirror_and_checkout(opts.state_dir, trig.repo, opts.git_base, trig.clone_url, trig.git_ref, trig.sha, repo_tok, work_dir, base_git_env, st_shared)
     let errs: Vec<str> = []
     let wf_reports: Vec<WorkflowExecReport> = []
     let passed_jobs: u64 = 0u64
@@ -1267,7 +1426,7 @@ priv fn execute_server_trigger(
     if sync_r is .Err(e) {
         let em = mask_text_with(e, masks.view_of())
         errs.push(em.clone())
-        let _ = github_post_status(opts.api_base, opts.token, trig.repo, trig.sha, "error", "bloodrun / checkout", em, target_url, masks.view_of())
+        report_server_error_status(opts, repo_tok, use_checks, outbox_dir, trig, "bloodrun / checkout", em, target_url, masks.view_of())
     } else {
         let changed: Vec<str> = []
         let cfi: u64 = 0u64
@@ -1295,7 +1454,7 @@ priv fn execute_server_trigger(
                 let em = mask_text_with(if wf_r is .Err(WorkflowError { message }) { message } else { "workflow parse error" }, masks.view_of())
                 failed_jobs += 1u64
                 errs.push(em.clone())
-                let _ = github_post_status(opts.api_base, opts.token, trig.repo, trig.sha, "error", "bloodrun / parse", em, target_url, masks.view_of())
+                report_server_error_status(opts, repo_tok, use_checks, outbox_dir, trig, "bloodrun / parse", em, target_url, masks.view_of())
                 wi += 1u64
                 continue
             }
@@ -1313,7 +1472,7 @@ priv fn execute_server_trigger(
                 let em = mask_text_with(message, masks.view_of())
                 failed_jobs += 1u64
                 errs.push(em.clone())
-                let _ = github_post_status(opts.api_base, opts.token, trig.repo, trig.sha, "error", "${wf.name} / validate", em, target_url, masks.view_of())
+                report_server_error_status(opts, repo_tok, use_checks, outbox_dir, trig, "${wf.name} / validate", em, target_url, masks.view_of())
                 wi += 1u64
                 continue
             }
@@ -1346,8 +1505,25 @@ priv fn execute_server_trigger(
             } else if kv_get_ci(opts.secrets, "GITHUB_TOKEN") is .Some(st_tok) {
                 st_tok
             } else if opts.forward_github_token {
-                opts.token.clone()
+                repo_tok.clone()
             } else { "" }
+            // In GitHub App mode (non-fork), automatically mint least-privilege per-job tokens matching workflow/job `permissions:`!
+            // Also enforce explicit `permissions: {}` / all-`none` stripping even when PAT/job_token is configured.
+            let job_toks = if !trig.is_fork_pr {
+                let app_for_jobs = if app_cfg.enabled && opts.job_token.is_empty() && kv_get_ci(opts.secrets, "GITHUB_TOKEN").is_none() {
+                    app_cfg
+                } else { gh_app_config_disabled() }
+                let jt = mint_job_tokens_for_workflow(wf, app_for_jobs, app_cache, trig.repo, mut step_masks)
+                let jti: u64 = 0u64
+                while jti < jt.items.len() {
+                    let jtv = jt.items[jti].val
+                    if jtv != "__BLOODRUN_NO_TOKEN__" && jtv.len() >= 3u64 && !masks_c.contains(jtv) {
+                        masks_c.push(jtv.clone())
+                    }
+                    jti += 1u64
+                }
+                jt
+            } else { kv_new() }
             let repo_slug = safe_repo_dir_slug(trig.repo)
             let eff_art_store = if trig.is_fork_pr { "" } else { std.path.join(std.path.join(opts.state_dir, "artifacts"), repo_slug) }
             let eff_bin_dir = if trig.is_fork_pr { "" } else { server_bin_dir.clone() }
@@ -1385,6 +1561,7 @@ priv fn execute_server_trigger(
                 gh_api_url: normalize_remote_url(opts.api_base),
                 gh_event_path: event_file.clone(),
                 gh_token: eff_gh_token,
+                job_tokens: job_toks,
                 persistent_artifacts_dir: eff_art_store,
                 server_bin_dir: eff_bin_dir,
                 server_self_exe: server_self_exe.clone(),
@@ -1395,9 +1572,12 @@ priv fn execute_server_trigger(
                 extra_masks: step_masks,
             }
             let st_cfg = LiveStatusConfig {
-                enabled: !opts.token.is_empty(),
+                enabled: has_gh_reporting,
+                use_check_runs: use_checks,
+                run_id: trig.run_id.clone(),
+                outbox_dir: outbox_dir.clone(),
                 api_base: opts.api_base.clone(),
-                token: opts.token.clone(),
+                token: repo_tok.clone(),
                 repo: trig.repo.clone(),
                 sha: trig.sha.clone(),
                 wf_name: wf.name.clone(),
@@ -1419,7 +1599,7 @@ priv fn execute_server_trigger(
     let total_ms = now_ms_f64() - t0
     let err_msg = if errs.is_empty() { "" } else { std.text.join(errs, "; ") }
     let final_status = if !err_msg.is_empty() || failed_jobs > 0u64 { "failure" } else { "success" }
-    let detail_json = encode_run_detail_json(trig, final_status, total_ms, err_msg, wf_reports.view_of())
+    let detail_json = encode_run_detail_json(trig, final_status, total_ms, err_msg, wf_reports.view_of(), masks.view_of())
     write_run_json_atomic(runs_dir, trig.run_id, detail_json)
     update_run_summary(st_shared, trig, final_status, total_ms, wf_reports.len(), passed_jobs, failed_jobs, cached_steps)
 
@@ -1529,6 +1709,71 @@ priv fn record_delivery_id(st_shared: std.sync.Shared<std.sync.Mutex<ServerState
     }
 }
 
+priv fn load_replay_trigger_from_run_file(
+    state_dir: str,
+    rid_in: str,
+    opts: ServerOpts,
+    actor_override: str,
+) -> Result<ServerTrigger, str> needs { std.sys.Fs } {
+    if !is_safe_run_id(rid_in) { return .Err("invalid run id") }
+    let rpath = std.path.join(std.path.join(state_dir, "runs"), "${rid_in}.json")
+    let .Ok(raw) = (try std.sys.Fs.read(rpath)) else { return .Err("run not found") }
+    let c = std.json.Cursor.new(raw.view_of())
+    let repo = c.str_or("repo", "") catch { _ => "" }
+    let ev = c.str_or("event", "push") catch { _ => "push" }
+    let ref_n = c.str_or("ref", "main") catch { _ => "main" }
+    let git_ref_s = c.str_or("git_ref", "") catch { _ => "" }
+    let sha = c.str_or("sha", "") catch { _ => "" }
+    let pr_act = c.str_or("pr_action", "") catch { _ => "" }
+    let is_fork = c.bool_or("is_fork_pr", false) catch { _ => false }
+    if !repo_is_allowed(opts.repos.view_of(), repo) || !is_valid_git_sha40(sha) || !is_safe_git_ref(ref_n) {
+        return .Err("cannot replay invalid run metadata")
+    }
+    if is_fork && !opts.allow_fork_prs {
+        return .Err("blocked fork PR replay (pass --allow-fork-prs to enable)")
+    }
+    let g_ref = if !git_ref_s.is_empty() && is_safe_git_ref(git_ref_s) {
+        git_ref_s
+    } else if ref_n.starts_with("refs/") {
+        ref_n.clone()
+    } else {
+        "refs/heads/${ref_n}"
+    }
+    let in_map = kv_new()
+    let ef = kv_new()
+    if (try c.get_field("inputs")) is .Ok(opt_in) {
+        if opt_in is .Some(inc) {
+            let inm = inc
+            let cnt: u64 = 0u64
+            while cnt < 64u64 {
+                let rf = try inm.next_field()
+                let .Ok(opt_f) = rf else { break }
+                let .Some(f) = opt_f else { break }
+                let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
+                kb.push_bytes(f.key_raw)
+                let k = kb.to_str() ?? ""
+                if (try f.value.as_str()) is .Ok(sv) {
+                    if !k.is_empty() {
+                        kv_set(mut in_map, k, sv)
+                        kv_set(mut ef, "event.inputs.${k}", sv)
+                    }
+                }
+                cnt += 1u64
+            }
+        }
+    }
+    let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+    let rep_ev = "{\"ref\":${std.json.encode<str>(g_ref)},\"after\":${std.json.encode<str>(sha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}},\"replay_of\":${std.json.encode<str>(rid_in)}}"
+    .Ok(ServerTrigger {
+        run_id: "", run_number: 0u64, repo: repo, clone_url: clone_url,
+        event: ev, git_ref: g_ref.clone(), ref_name: ref_n, is_tag: g_ref.starts_with("refs/tags/"),
+        sha: sha, before_sha: "", actor: actor_override.clone(), pr_action: pr_act,
+        is_fork_pr: is_fork, changed_files: [],
+        event_fields: ef, event_payload: rep_ev, inputs: in_map, workflow_filter: "",
+        cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+    })
+}
+
 priv fn handle_webhook_http(
     client_fd: std.os.Fd,
     gh_event: str,
@@ -1536,9 +1781,13 @@ priv fn handle_webhook_http(
     gh_delivery: str,
     body_bytes: [u8],
     opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    base_git_env: [str],
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) needs { std.sys.Net, std.sys.Stdio, BrCore } {
+    seen_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
     if !opts.webhook_secret.is_empty() {
         if !verify_github_hmac256(opts.webhook_secret, gh_sig, body_bytes) {
             send_http_resp(client_fd, 401, "Unauthorized", "application/json", "{\"error\":\"invalid webhook signature\"}")
@@ -1559,7 +1808,7 @@ priv fn handle_webhook_http(
         send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"pong\":true}")
         return
     }
-    if gh_event != "push" && gh_event != "pull_request" && gh_event != "deployment_status" {
+    if gh_event != "push" && gh_event != "pull_request" && gh_event != "deployment_status" && gh_event != "check_run" {
         send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"ignored\":\"unsupported event\"}")
         return
     }
@@ -1575,12 +1824,123 @@ priv fn handle_webhook_http(
         send_http_resp(client_fd, 403, "Forbidden", "application/json", "{\"error\":\"repository not allowlisted\"}")
         return
     }
+    // Auto-record GitHub App installation ID from every incoming webhook!
+    if (try c.get_field("installation")) is .Ok(opt_inst) {
+        if opt_inst is .Some(ic) {
+            let iid = ic.u64_or("id", 0u64) catch { _ => 0u64 }
+            if iid > 0u64 { gh_app_record_installation_id(app_cache, repo, iid) }
+        }
+    }
     // NEVER trust `repository.clone_url` from webhook JSON — derive deterministically from `--git-base` + allowlisted repo!
     let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
 
     let raw_payload_b = std.bytes.Bytes.with_capacity(body_bytes.len())
     raw_payload_b.push_bytes(body_bytes)
     let raw_payload = raw_payload_b.to_str() ?? "{}"
+
+    // Native GitHub Checks tab "Re-run" button (`X-GitHub-Event: check_run`, `action: "rerequested"`)
+    // Strictly preserves original run's `is_fork_pr`/`event`/`git_ref` (NEVER escalates fork PRs to trusted push!)
+    if gh_event == "check_run" {
+        let cr_action = c.str_or("action", "") catch { _ => "" }
+        if cr_action != "rerequested" {
+            record_delivery_id(st_shared, gh_delivery)
+            send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"ignored\":\"check_run action\"}")
+            return
+        }
+        let head_sha: str = ""
+        let head_branch: str = ""
+        let ext_id: str = ""
+        let has_prs: bool = false
+        let actor: str = "bloodrun"
+        if (try c.get_field("check_run")) is .Ok(opt_cr) {
+            if opt_cr is .Some(crc) {
+                head_sha = crc.str_or("head_sha", "") catch { _ => "" }
+                ext_id = crc.str_or("external_id", "") catch { _ => "" }
+                if (try crc.get_field("pull_requests")) is .Ok(opt_prs) {
+                    if opt_prs is .Some(prc) {
+                        let prm = prc
+                        if (try prm.next_elem()) is .Ok(opt_pe) {
+                            if opt_pe.is_some() { has_prs = true }
+                        }
+                    }
+                }
+                if (try crc.get_field("check_suite")) is .Ok(opt_cs) {
+                    if opt_cs is .Some(csc) {
+                        let hb = csc.str_or("head_branch", "") catch { _ => "" }
+                        if !hb.is_empty() && is_safe_git_ref(hb) { head_branch = hb }
+                        if (try csc.get_field("pull_requests")) is .Ok(opt_sprs) {
+                            if opt_sprs is .Some(sprc) {
+                                let sprm = sprc
+                                if (try sprm.next_elem()) is .Ok(opt_spe) {
+                                    if opt_spe.is_some() { has_prs = true }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (try c.get_field("sender")) is .Ok(opt_s) {
+            if opt_s is .Some(sc) { actor = sc.str_or("login", "bloodrun") catch { _ => "bloodrun" } }
+        }
+        if !is_valid_git_sha40(head_sha) {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid check_run head_sha\"}")
+            return
+        }
+        // 1) Preferred path: look up original run metadata via `external_id` (`<run_id>:<job_id>`)
+        let orig_rid = if (try ext_id.find(":")) is .Ok(ci) { str_own(ext_id[0u64..ci]) } else { ext_id.clone() }
+        if !orig_rid.is_empty() && is_safe_run_id(orig_rid) {
+            match load_replay_trigger_from_run_file(opts.state_dir, orig_rid, opts, actor.clone()) {
+                .Ok(rtrig) => {
+                    if std.text.eq_ignore_ascii_case(rtrig.repo, repo) && rtrig.sha == head_sha {
+                        if enqueue_trigger(move rtrig, ch_exec, st_shared) is .Some((rid, num)) {
+                            record_delivery_id(st_shared, gh_delivery)
+                            send_http_resp(client_fd, 202, "Accepted", "application/json", "{\"ok\":true,\"queued\":true,\"rerun\":true,\"run_id\":\"${rid}\",\"run_number\":${num}}")
+                        } else {
+                            send_http_resp(client_fd, 503, "Service Unavailable", "application/json", "{\"error\":\"execution queue full\"}")
+                        }
+                        return
+                    }
+                }
+                .Err(e) => {
+                    if e.contains("fork PR") {
+                        record_delivery_id(st_shared, gh_delivery)
+                        send_http_resp(client_fd, 403, "Forbidden", "application/json", "{\"error\":${std.json.encode<str>(e)}}")
+                        return
+                    }
+                }
+            }
+        }
+        // 2) Fallback when run history was pruned: fail closed on fork/PR check runs unless head_sha matches real upstream branch!
+        if head_branch.is_empty() {
+            record_delivery_id(st_shared, gh_delivery)
+            send_http_resp(client_fd, 403, "Forbidden", "application/json", "{\"error\":\"refusing check_run rerun without head_branch (possible fork PR)\"}")
+            return
+        }
+        let g_ref = "refs/heads/${head_branch}"
+        let (rtok, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+        let verified_sha = resolve_remote_ref_sha(clone_url, opts.git_base, g_ref, rtok, base_git_env) ?? ""
+        if verified_sha != head_sha || has_prs {
+            record_delivery_id(st_shared, gh_delivery)
+            send_http_resp(client_fd, 403, "Forbidden", "application/json", "{\"error\":\"refusing unverified or PR check_run rerun without recorded run metadata\"}")
+            return
+        }
+        let trig = ServerTrigger {
+            run_id: "", run_number: 0u64, repo: repo, clone_url: clone_url,
+            event: "push", git_ref: g_ref, ref_name: head_branch, is_tag: false,
+            sha: head_sha, before_sha: "", actor: actor, pr_action: "",
+            is_fork_pr: false, changed_files: [],
+            event_fields: kv_new(), event_payload: raw_payload, inputs: kv_new(), workflow_filter: "",
+            cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+        }
+        if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
+            record_delivery_id(st_shared, gh_delivery)
+            send_http_resp(client_fd, 202, "Accepted", "application/json", "{\"ok\":true,\"queued\":true,\"rerun\":true,\"run_id\":\"${rid}\",\"run_number\":${num}}")
+        } else {
+            send_http_resp(client_fd, 503, "Service Unavailable", "application/json", "{\"error\":\"execution queue full\"}")
+        }
+        return
+    }
 
     if gh_event == "push" {
         let deleted = c.bool_or("deleted", false) catch { _ => false }
@@ -1620,6 +1980,9 @@ priv fn handle_webhook_http(
                 }
             }
         }
+        let push_repo_c = repo.clone()
+        let push_ref_c = git_ref.clone()
+        let push_sha_c = after_sha.clone()
         let trig = ServerTrigger {
             run_id: "", run_number: 0u64, repo: repo, clone_url: clone_url,
             event: "push", git_ref: git_ref, ref_name: ref_name, is_tag: is_tag,
@@ -1630,6 +1993,7 @@ priv fn handle_webhook_http(
         }
         if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
             record_delivery_id(st_shared, gh_delivery)
+            record_seen_sha_disk(seen_lock, opts.state_dir, push_repo_c, push_ref_c, push_sha_c)
             send_http_resp(client_fd, 202, "Accepted", "application/json", "{\"ok\":true,\"queued\":true,\"run_id\":\"${rid}\",\"run_number\":${num}}")
         } else {
             send_http_resp(client_fd, 503, "Service Unavailable", "application/json", "{\"error\":\"execution queue full\"}")
@@ -1751,7 +2115,8 @@ priv fn handle_webhook_http(
     let is_fork = head_repo.is_empty() || !std.text.eq_ignore_ascii_case(head_repo, repo)
     if is_fork && !opts.allow_fork_prs {
         record_delivery_id(st_shared, gh_delivery)
-        let _ = github_post_status(opts.api_base, opts.token, repo, head_sha, "error", "bloodrun / security", "Blocked untrusted fork PR (pass --allow-fork-prs to enable)", "", [])
+        let (ftok, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+        let _ = github_post_status(opts.api_base, ftok, repo, head_sha, "error", "bloodrun / security", "Blocked untrusted fork PR (pass --allow-fork-prs to enable)", "", [])
         send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"blocked\":\"fork_pr\"}")
         return
     }
@@ -1809,10 +2174,12 @@ priv fn handle_dispatch_http(
     client_fd: std.os.Fd,
     body_bytes: [u8],
     opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
     base_git_env: [str],
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) needs { std.sys.Net, std.sys.Process, std.sys.Stdio, BrCore } {
+) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
     if body_bytes.is_empty() {
         send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"empty dispatch body\"}")
         return
@@ -1856,7 +2223,8 @@ priv fn handle_dispatch_http(
 
     let sha = c.str_or("sha", "") catch { _ => "" }
     if sha.is_empty() {
-        let .Some(resolved) = resolve_remote_ref_sha(clone_url, opts.git_base, g_ref, opts.token, base_git_env) else {
+        let (dtok, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+        let .Some(resolved) = resolve_remote_ref_sha(clone_url, opts.git_base, g_ref, dtok, base_git_env) else {
             send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"could not resolve ref sha\"}")
             return
         }
@@ -1918,13 +2286,491 @@ priv fn handle_dispatch_http(
     }
 }
 
+// Git Smart HTTP auth: accepts Bearer <ui_token>, Basic <user:ui_token>, or Basic <ui_token:>
+priv fn git_auth_ok(opts: ServerOpts, got_auth: str) -> bool {
+    if !opts.ui_token.is_empty() {
+        if ct_eq_str(got_auth, "Bearer ${opts.ui_token}") { return true }
+        if got_auth.len() > 6u64 && std.text.eq_ignore_ascii_case(got_auth[0u64..6u64], "Basic ") {
+            let b64 = str_own(got_auth[6u64..got_auth.len()].trim())
+            let b64_b = std.bytes.of_str(b64)
+            let dec_buf = std.buf.new<u8>()
+            if (try std.enc.base64_decode(b64_b.view_of(), std.enc.Base64.Standard, mut dec_buf)).is_ok() {
+                let sb = std.bytes.Bytes.with_capacity(dec_buf.len())
+                sb.push_bytes(dec_buf.view_of())
+                let dec = sb.to_str() ?? ""
+                if (try dec.find(":")) is .Ok(col) {
+                    let usr = str_own(dec[0u64..col])
+                    let pwd = str_own(dec[col + 1u64..dec.len()])
+                    if ct_eq_str(pwd, opts.ui_token) || (pwd.is_empty() && ct_eq_str(usr, opts.ui_token)) { return true }
+                }
+            }
+        }
+        return false
+    }
+    let pub_ok = opts.public_url.is_empty() || is_loopback_url(opts.public_url)
+    is_loopback_bind(opts.bind_addr) && pub_ok
+}
+
+priv fn parse_git_http_route(path: str) -> Option<(str, str)> {
+    // Expect `/git/<owner>/<repo>.git/<action>`
+    if !path.starts_with("/git/") { return .None }
+    let rest = str_own(path[5u64..path.len()])
+    let dot_r = try rest.find(".git/")
+    let .Ok(di) = dot_r else { return .None }
+    let repo = str_own(rest[0u64..di])
+    let action = str_own(rest[di + 5u64..rest.len()])
+    if !is_safe_repo_slug(repo) { return .None }
+    .Some((repo, action))
+}
+
+priv fn acquire_mirror_lock(
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    slug: str,
+    timeout_ms: i64,
+) -> bool needs { BrCore } {
+    let waited: i64 = 0
+    while waited <= timeout_ms {
+        let acq = std.sync.Shared.with_mutex(st_shared) { mut st =>
+            if st.mirror_inflight.contains(slug) { false } else { st.mirror_inflight.push(slug.clone()); true }
+        }
+        if acq { return true }
+        let _ = BrCore.sleep_ms(20)
+        waited += 20
+    }
+    false
+}
+
+priv fn release_mirror_lock(st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>, slug: str) {
+    std.sync.Shared.with_mutex(st_shared) { mut st =>
+        st.mirror_inflight = vec_remove_str(st.mirror_inflight.view_of(), slug)
+    }
+}
+
+priv fn ensure_local_bare_mirror(state_dir: str, repo: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let slug = safe_repo_dir_slug(repo)
+    let mirrors_dir = std.path.join(state_dir, "mirrors")
+    let _ = try std.sys.Fs.make_dir_all(mirrors_dir)
+    let _ = ffi_chmod(mirrors_dir, 0o700u32)
+    let mirror_dir = std.path.join(mirrors_dir, "${slug}.git")
+    if !dir_exists(std.path.join(mirror_dir, "objects")) {
+        let _ = ffi_rm_rf(mirror_dir)
+        let ic = std.sys.command("git")
+        ic.args.push("init"); ic.args.push("--bare"); ic.args.push("--initial-branch=main"); ic.args.push("--quiet"); ic.args.push("--"); ic.args.push(mirror_dir.clone())
+        ic.timeout_ns = 30000000000u64
+        let init_ok = if (try std.sys.Process.run_status(ic)) is .Ok(o) {
+            o.status == (std.sys.Exit.Code { code: 0u8 })
+        } else { false }
+        if !init_ok {
+            let _ = ffi_rm_rf(mirror_dir)
+            let ic2 = std.sys.command("git")
+            ic2.args.push("init"); ic2.args.push("--bare"); ic2.args.push("--quiet"); ic2.args.push("--"); ic2.args.push(mirror_dir.clone())
+            ic2.timeout_ns = 30000000000u64
+            let ok2 = if (try std.sys.Process.run_status(ic2)) is .Ok(o2) {
+                o2.status == (std.sys.Exit.Code { code: 0u8 })
+            } else { false }
+            if !ok2 { return .None }
+        }
+        // Reject non-fast-forward pushes to the offline mirror so upstream push-back always stays clean!
+        let cc = std.sys.command("git")
+        cc.args.push("--git-dir"); cc.args.push(mirror_dir.clone())
+        cc.args.push("config"); cc.args.push("receive.denyNonFastForwards"); cc.args.push("true")
+        cc.timeout_ns = 10000000000u64
+        let _ = try std.sys.Process.run_status(cc)
+    }
+    .Some(mirror_dir)
+}
+
+priv fn ensure_bare_mirror_head(mirror_dir: str, refs: KvMap) needs { std.sys.Process } {
+    let chk = std.sys.command("git")
+    chk.args.push("--git-dir"); chk.args.push(mirror_dir.clone())
+    chk.args.push("rev-parse"); chk.args.push("--verify"); chk.args.push("--quiet"); chk.args.push("HEAD")
+    chk.timeout_ns = 10000000000u64
+    if (try std.sys.Process.run_status(chk)) is .Ok(o) {
+        if o.status == (std.sys.Exit.Code { code: 0u8 }) { return }
+    }
+    let pick: str = ""
+    if kv_get(refs, "refs/heads/main").is_some() {
+        pick = "refs/heads/main"
+    } else if kv_get(refs, "refs/heads/master").is_some() {
+        pick = "refs/heads/master"
+    } else {
+        let i: u64 = 0u64
+        while i < refs.items.len() {
+            if refs.items[i].key.starts_with("refs/heads/") && is_safe_git_ref(refs.items[i].key) {
+                pick = refs.items[i].key.clone()
+                break
+            }
+            i += 1u64
+        }
+    }
+    if !pick.is_empty() {
+        let sc = std.sys.command("git")
+        sc.args.push("--git-dir"); sc.args.push(mirror_dir.clone())
+        sc.args.push("symbolic-ref"); sc.args.push("HEAD"); sc.args.push(pick)
+        sc.timeout_ns = 10000000000u64
+        let _ = try std.sys.Process.run_status(sc)
+    }
+}
+
+priv fn handle_git_smart_http(
+    client_fd: std.os.Fd,
+    method: str,
+    raw_path: str,
+    repo: str,
+    action: str,
+    body_bytes: [u8],
+    opts: ServerOpts,
+    ch_exec: std.sync.Channel<ServerTrigger>,
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    seen_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
+    let git_hdrs = "Cache-Control: no-cache, max-age=0, must-revalidate\r\nPragma: no-cache\r\n"
+    if !repo_is_allowed(opts.repos.view_of(), repo) {
+        send_http_resp(client_fd, 403, "Forbidden", "text/plain", "repository not allowlisted")
+        return
+    }
+    let slug = safe_repo_dir_slug(repo)
+    if !acquire_mirror_lock(st_shared, slug, 30000) {
+        send_http_resp_bytes_extra(client_fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", std.bytes.of_str("mirror busy").view_of())
+        return
+    }
+
+    let mdir_opt = ensure_local_bare_mirror(opts.state_dir, repo)
+    let .Some(mirror_dir) = mdir_opt else {
+        release_mirror_lock(st_shared, slug)
+        send_http_resp(client_fd, 500, "Internal Server Error", "text/plain", "failed to initialize bare mirror")
+        return
+    }
+
+    if method == "GET" && action == "info/refs" {
+        let svc = parse_query_param(raw_path, "service")
+        if svc != "git-upload-pack" && svc != "git-receive-pack" {
+            release_mirror_lock(st_shared, slug)
+            send_http_resp(client_fd, 403, "Forbidden", "text/plain", "unsupported git service")
+            return
+        }
+        let adv = git_smart_info_refs(mirror_dir, svc)
+        release_mirror_lock(st_shared, slug)
+        if adv is .Some(pkt) {
+            send_http_resp_bytes_extra(client_fd, 200, "OK", "application/x-${svc}-advertisement", git_hdrs, pkt.view_of())
+        } else {
+            send_http_resp(client_fd, 500, "Internal Server Error", "text/plain", "git info/refs failed")
+        }
+        return
+    }
+
+    if method == "POST" && action == "git-upload-pack" {
+        let res = git_smart_rpc(mirror_dir, "git-upload-pack", body_bytes)
+        release_mirror_lock(st_shared, slug)
+        if res is .Some(pkt) {
+            send_http_resp_bytes_extra(client_fd, 200, "OK", "application/x-git-upload-pack-result", git_hdrs, pkt.view_of())
+        } else {
+            send_http_resp(client_fd, 500, "Internal Server Error", "text/plain", "git-upload-pack failed")
+        }
+        return
+    }
+
+    if method == "POST" && action == "git-receive-pack" {
+        let before_refs = list_mirror_refs(mirror_dir)
+        let res = git_smart_rpc(mirror_dir, "git-receive-pack", body_bytes)
+        let after_refs = if res.is_some() { list_mirror_refs(mirror_dir) } else { kv_new() }
+        if res.is_some() { ensure_bare_mirror_head(mirror_dir, after_refs) }
+        release_mirror_lock(st_shared, slug)
+
+        let .Some(pkt) = res else {
+            send_http_resp(client_fd, 500, "Internal Server Error", "text/plain", "git-receive-pack failed")
+            return
+        }
+        let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+        let pb_dir = std.path.join(opts.state_dir, "pushback")
+        let ai: u64 = 0u64
+        while ai < after_refs.items.len() {
+            let rname = after_refs.items[ai].key.clone()
+            let new_sha = after_refs.items[ai].val.clone()
+            let old_sha = kv_get(before_refs, rname) ?? ""
+            if new_sha != old_sha && is_safe_git_ref(rname) && is_valid_git_sha40(new_sha) {
+                let is_tag = rname.starts_with("refs/tags/")
+                let short_ref = if rname.starts_with("refs/heads/") { str_own(rname[11u64..rname.len()]) }
+                    else if rname.starts_with("refs/tags/") { str_own(rname[10u64..rname.len()]) }
+                    else { rname.clone() }
+                let ev_json = "{\"ref\":${std.json.encode<str>(rname)},\"before\":${std.json.encode<str>(old_sha)},\"after\":${std.json.encode<str>(new_sha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}},\"bloodrun_mirror_push\":true}"
+                let _ = pushback_enqueue(pb_dir, repo, rname, new_sha, clone_url)
+                let rn_c = rname.clone()
+                let ns_c = new_sha.clone()
+                let trig = ServerTrigger {
+                    run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
+                    event: "push", git_ref: rname, ref_name: short_ref, is_tag: is_tag,
+                    sha: new_sha, before_sha: old_sha, actor: "git-mirror", pr_action: "",
+                    is_fork_pr: false, changed_files: [],
+                    event_fields: kv_new(), event_payload: ev_json, inputs: kv_new(), workflow_filter: "",
+                    cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+                }
+                if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
+                    record_seen_sha_disk(seen_lock, opts.state_dir, repo, rn_c, ns_c)
+                }
+            }
+            ai += 1u64
+        }
+        send_http_resp_bytes_extra(client_fd, 200, "OK", "application/x-git-receive-pack-result", git_hdrs, pkt.view_of())
+        return
+    }
+
+    release_mirror_lock(st_shared, slug)
+    send_http_resp(client_fd, 404, "Not Found", "text/plain", "unknown git endpoint")
+}
+
+priv fn fetch_repo_branches_paginated(
+    base: str,
+    repo: str,
+    auth: str,
+) -> Result<KvMap, str> needs { BrCore } {
+    let out = kv_new()
+    let page: u64 = 1u64
+    while page <= 10u64 {
+        let url = "${base}/repos/${repo}/branches?per_page=100&page=${page}"
+        let resp = ffi_http_req(url, "GET", auth, "", 10000)
+        if !resp.ok || resp.status != 200 {
+            return .Err("GET branches failed for ${repo} (status=${resp.status})")
+        }
+        if resp.body.is_empty() { break }
+        let rb = std.bytes.of_str(resp.body)
+        let c = std.json.Cursor.new(rb.view_of())
+        let cm = c
+        let cnt: u64 = 0u64
+        while true {
+            let re = try cm.next_elem()
+            let .Ok(opt_e) = re else { break }
+            let .Some(el) = opt_e else { break }
+            cnt += 1u64
+            let bname = el.str_or("name", "") catch { _ => "" }
+            let bsha: str = ""
+            if (try el.get_field("commit")) is .Ok(opt_cm) {
+                if opt_cm is .Some(cc) { bsha = cc.str_or("sha", "") catch { _ => "" } }
+            }
+            if is_safe_git_ref(bname) && is_valid_git_sha40(bsha) {
+                kv_set(mut out, bname, bsha)
+            }
+        }
+        if cnt < 100u64 { break }
+        page += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn handle_catchup_http(
+    client_fd: std.os.Fd,
+    opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    ch_exec: std.sync.Channel<ServerTrigger>,
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    seen_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, BrCore } {
+    let seen_path = std.path.join(opts.state_dir, "seen.json")
+    let seen = load_seen_map(seen_path)
+    let delta_seen = kv_new()
+    let expected_prev = kv_new()
+    let base = normalize_remote_url(opts.api_base)
+    let queued_cnt: u64 = 0u64
+    let failed_repos: Vec<str> = []
+    let ri: u64 = 0u64
+    while ri < opts.repos.len() {
+        let repo = opts.repos[ri]
+        let (tok, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+        let auth = make_bearer_auth(tok)
+        let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+        match fetch_repo_branches_paginated(base, repo, auth) {
+            .Err(em) => { failed_repos.push(em) }
+            .Ok(branches) => {
+                let bi: u64 = 0u64
+                while bi < branches.items.len() {
+                    let bname = branches.items[bi].key.clone()
+                    let bsha = branches.items[bi].val.clone()
+                    let skey = "${repo}::refs/heads/${bname}"
+                    let prev = kv_get(seen, skey) ?? ""
+                    if prev != bsha {
+                        let ev = "{\"ref\":${std.json.encode<str>("refs/heads/${bname}")},\"before\":${std.json.encode<str>(prev)},\"after\":${std.json.encode<str>(bsha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
+                        let trig = ServerTrigger {
+                            run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
+                            event: "push", git_ref: "refs/heads/${bname}", ref_name: bname, is_tag: false,
+                            sha: bsha.clone(), before_sha: prev.clone(), actor: "catchup", pr_action: "",
+                            is_fork_pr: false, changed_files: [],
+                            event_fields: kv_new(), event_payload: ev, inputs: kv_new(), workflow_filter: "",
+                            cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+                        }
+                        if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
+                            kv_set(mut expected_prev, skey, prev)
+                            kv_set(mut seen, skey, bsha)
+                            kv_set(mut delta_seen, skey, bsha)
+                            queued_cnt += 1u64
+                        }
+                    }
+                    bi += 1u64
+                }
+            }
+        }
+        ri += 1u64
+    }
+    merge_save_seen_map_cas(seen_lock, seen_path, delta_seen, expected_prev)
+    if !failed_repos.is_empty() {
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("{\"ok\":false,\"queued\":${queued_cnt},\"errors\":[")
+        let ei: u64 = 0u64
+        while ei < failed_repos.len() {
+            if ei > 0u64 { sb.push_byte(44u8) }
+            sb.push_str(std.json.encode<str>(failed_repos[ei]))
+            ei += 1u64
+        }
+        sb.push_str("]}")
+        send_http_resp(client_fd, 502, "Bad Gateway", "application/json", sb.to_str() ?? "{}")
+        return
+    }
+    send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"queued\":${queued_cnt}}")
+}
+
+priv fn handle_replay_http(
+    client_fd: std.os.Fd,
+    rid_in: str,
+    opts: ServerOpts,
+    ch_exec: std.sync.Channel<ServerTrigger>,
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+) needs { std.sys.Net, std.sys.Fs, BrCore } {
+    match load_replay_trigger_from_run_file(opts.state_dir, rid_in, opts, "replay") {
+        .Err(e) => {
+            let code = if e == "run not found" { 404 } else if e.contains("fork PR") { 403 } else { 400 }
+            let reason = if code == 404 { "Not Found" } else if code == 403 { "Forbidden" } else { "Bad Request" }
+            send_http_resp(client_fd, code, reason, "application/json", "{\"error\":${std.json.encode<str>(e)}}")
+        }
+        .Ok(trig) => {
+            if enqueue_trigger(move trig, ch_exec, st_shared) is .Some((rid, num)) {
+                send_http_resp(client_fd, 202, "Accepted", "application/json", "{\"ok\":true,\"replayed\":true,\"run_id\":\"${rid}\",\"run_number\":${num}}")
+            } else {
+                send_http_resp(client_fd, 503, "Service Unavailable", "application/json", "{\"error\":\"execution queue full\"}")
+            }
+        }
+    }
+}
+
+priv fn parse_hex_chunk_len(s: str) -> Option<u64> {
+    let t = if (try s.find(";")) is .Ok(si) { s[0u64..si].trim() } else { s.trim() }
+    if t.is_empty() || t.len() > 16u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+            else { return .None }
+        acc = acc * 16u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn read_chunked_body_bounded(
+    client_fd: std.os.Fd,
+    mut req_buf: std.bytes.Bytes,
+    hdr_end: u64,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> Result<std.bytes.Bytes, i64> needs { std.sys.Net, BrCore } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let pos: u64 = hdr_end
+    while true {
+        // Find CRLF ending chunk size line
+        let line_end: Option<u64> = .None
+        while line_end.is_none() {
+            let rv = req_buf.view_of()
+            let i = pos
+            while i + 1u64 < rv.len() {
+                if rv[i] == 13u8 && rv[i + 1u64] == 10u8 {
+                    line_end = .Some(i)
+                    break
+                }
+                if i - pos > 256u64 { return .Err(400) }
+                i += 1u64
+            }
+            if line_end.is_none() {
+                let .Some(got) = recv_with_deadline(client_fd, mut req_buf, 65536u64, deadline_ns) else { return .Err(400) }
+                if got == 0u64 { return .Err(400) }
+            }
+        }
+        let .Some(le) = line_end else { return .Err(400) }
+        let lb = std.bytes.Bytes.with_capacity(le - pos)
+        let rv_l = req_buf.view_of()
+        let li = pos
+        while li < le { lb.push_byte(rv_l[li]); li += 1u64 }
+        let .Some(clen) = parse_hex_chunk_len(lb.to_str() ?? "") else { return .Err(400) }
+        pos = le + 2u64
+        if clen == 0u64 { break }
+        if clen > max_bytes || out.len() + clen > max_bytes { return .Err(413) }
+        let want = pos + clen + 2u64
+        while req_buf.len() < want {
+            let need = want - req_buf.len()
+            let chunk = if need > 65536u64 { 65536u64 } else { need }
+            let .Some(got) = recv_with_deadline(client_fd, mut req_buf, chunk, deadline_ns) else { return .Err(400) }
+            if got == 0u64 { return .Err(400) }
+        }
+        let rv_d = req_buf.view_of()
+        if rv_d[pos + clen] != 13u8 || rv_d[pos + clen + 1u64] != 10u8 { return .Err(400) }
+        let di = pos
+        let dend = pos + clen
+        while di < dend { out.push_byte(rv_d[di]); di += 1u64 }
+        pos = want
+    }
+    .Ok(out)
+}
+
+priv fn gzip_decompress_bounded(data: [u8], max_out: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    let cmd = std.sys.command("gzip")
+    cmd.args.push("-dc")
+    cmd.timeout_ns = 30000000000u64
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let ch_r = try std.sys.spawn_io(cmd, sopts)
+    let .Ok(child) = ch_r else { return .None }
+    let w_ok = (try child.write_all(data)).is_ok()
+    child.close_stdin()
+    if !w_ok {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let overflowed: bool = false
+    while true {
+        let rr = try child.read_stdout_some(mut out)
+        let .Ok(n) = rr else { break }
+        if n == 0u64 { break }
+        if out.len() > max_out { overflowed = true; break }
+    }
+    if overflowed {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    let ex_r = try child.close_exit()
+    let .Ok(ex) = ex_r else { return .None }
+    if ex != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    .Some(out)
+}
+
 priv fn handle_server_http_conn(
     move client_fd: std.os.Fd,
     opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
     base_git_env: [str],
+    listen_url: str,
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, BrCore } {
+    seen_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
     let req_buf = std.bytes.Bytes.with_capacity(4096u64)
     let hdr_deadline = std.perf.now_ns() + 10000000000u64
     let hdr_end: u64 = 0u64
@@ -1964,10 +2810,14 @@ priv fn handle_server_http_conn(
     }
     let method = str_own(rparts[0u64].trim())
     let raw_path = str_own(rparts[1u64].trim())
-    let path = if (try raw_path.find("?")) is .Ok(qi) { str_own(raw_path[0u64..qi]) } else { raw_path }
+    let path = if (try raw_path.find("?")) is .Ok(qi) { str_own(raw_path[0u64..qi]) } else { raw_path.clone() }
 
     let content_len: u64 = 0u64
     let saw_cl: bool = false
+    let is_chunked: bool = false
+    let saw_te: bool = false
+    let expect_100: bool = false
+    let content_enc: str = ""
     let saw_auth: bool = false
     let saw_ev: bool = false
     let saw_sig: bool = false
@@ -1990,9 +2840,18 @@ priv fn handle_server_http_conn(
             let hk = ln[0u64..col].trim()
             let hv = ln[col + 1u64..ln.len()].trim()
             if std.text.eq_ignore_ascii_case(hk, "transfer-encoding") {
-                send_http_resp(client_fd, 501, "Not Implemented", "application/json", "{\"error\":\"transfer-encoding not supported\"}")
-                std.sys.Net.close_quiet(move client_fd)
-                return
+                saw_te = true
+                if std.text.eq_ignore_ascii_case(hv, "chunked") {
+                    is_chunked = true
+                } else {
+                    send_http_resp(client_fd, 501, "Not Implemented", "application/json", "{\"error\":\"transfer-encoding not supported\"}")
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
+            } else if std.text.eq_ignore_ascii_case(hk, "expect") {
+                if std.text.eq_ignore_ascii_case(hv, "100-continue") { expect_100 = true }
+            } else if std.text.eq_ignore_ascii_case(hk, "content-encoding") {
+                content_enc = std.text.ascii_lower_str(str_own(hv))
             } else if std.text.eq_ignore_ascii_case(hk, "content-length") {
                 if saw_cl || !is_nonneg_int_str(hv) {
                     send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid content-length\"}")
@@ -2039,9 +2898,12 @@ priv fn handle_server_http_conn(
 
     if method == "GET" && path == "/health" {
         let run_cnt = std.sync.Shared.with_mutex(st_shared) { st => st.runs.len() }
+        let auth_mode = if app_cfg.enabled { "github-app" } else if !opts.token.is_empty() { "pat" } else { "none" }
+        let ob_cnt = count_json_queue_dir(std.path.join(opts.state_dir, "outbox"))
+        let pb_cnt = count_json_queue_dir(std.path.join(opts.state_dir, "pushback"))
         if ui_auth_ok(opts, got_auth) {
             let sb = std.bytes.Bytes.new()
-            sb.push_str("{\"ok\":true,\"version\":\"${APP_VERSION}\",\"runs\":${run_cnt},\"repos\":[")
+            sb.push_str("{\"ok\":true,\"version\":\"${APP_VERSION}\",\"auth\":\"${auth_mode}\",\"runs\":${run_cnt},\"outbox_pending\":${ob_cnt},\"pushback_pending\":${pb_cnt},\"repos\":[")
             let ri: u64 = 0u64
             while ri < opts.repos.len() {
                 if ri > 0u64 { sb.push_byte(44u8) }
@@ -2051,8 +2913,152 @@ priv fn handle_server_http_conn(
             sb.push_str("]}")
             send_http_resp(client_fd, 200, "OK", "application/json", sb.to_str() ?? "{}")
         } else {
-            send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"version\":\"${APP_VERSION}\"}")
+            send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"version\":\"${APP_VERSION}\",\"auth\":\"${auth_mode}\"}")
         }
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    // One-click GitHub App Manifest setup (`--setup-app`, fail-closed once completed or if saved creds exist!)
+    if opts.setup_app && (path == "/setup" || path == "/setup/callback") {
+        let (done_flag, csrf_st) = std.sync.Shared.with_mutex(st_shared) { st => (st.setup_done, st.setup_csrf_state.clone()) }
+        if done_flag {
+            send_http_resp(client_fd, 410, "Gone", "application/json", "{\"error\":\"GitHub App setup already completed\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if method == "GET" && path == "/setup" {
+            // Strictly require dispatch_auth_ok (--public-ui or unauthenticated reverse proxy NEVER exposes CSRF state!)
+            if !dispatch_auth_ok(opts, got_auth) {
+                send_http_resp(client_fd, 403, "Forbidden", "application/json", "{\"error\":\"setup requires loopback or --ui-token\"}")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            let base_u = if !opts.public_url.is_empty() { opts.public_url.clone() } else { listen_url.clone() }
+            let html = render_setup_app_html(opts.git_base, base_u, csrf_st, "bloodrun-ci")
+            send_http_resp(client_fd, 200, "OK", "text/html; charset=utf-8", html)
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if method == "GET" && path == "/setup/callback" {
+            let got_st = parse_query_param(raw_path, "state")
+            let got_code = parse_query_param(raw_path, "code")
+            if csrf_st.is_empty() || !ct_eq_str(got_st, csrf_st) {
+                send_http_resp(client_fd, 403, "Forbidden", "application/json", "{\"error\":\"invalid setup CSRF state\"}")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            // Atomically claim setup_inflight to prevent concurrent callback races!
+            let claimed = std.sync.Shared.with_mutex(st_shared) { mut st =>
+                if st.setup_done || st.setup_inflight { false } else { st.setup_inflight = true; true }
+            }
+            if !claimed {
+                send_http_resp(client_fd, 409, "Conflict", "application/json", "{\"error\":\"GitHub App setup already in progress or completed\"}")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            match gh_app_exchange_manifest_code(opts.api_base, got_code) {
+                .Ok(creds) => {
+                    if !gh_app_save_creds(opts.state_dir, creds) {
+                        std.sync.Shared.with_mutex(st_shared) { mut st => st.setup_inflight = false }
+                        send_http_resp(client_fd, 500, "Internal Server Error", "application/json", "{\"error\":\"failed to persist app credentials\"}")
+                    } else {
+                        std.sync.Shared.with_mutex(st_shared) { mut st =>
+                            st.setup_done = true
+                            st.setup_inflight = false
+                        }
+                        let body = "<!doctype html><html><body style=\"background:#080a0f;color:#e2e8f0;font-family:system-ui;padding:48px\"><h1>GitHub App Created!</h1><p>App ID: <code>${html_escape(creds.app_id)}</code> (slug: <code>${html_escape(creds.slug)}</code>)</p><p>Saved 0600 private key &amp; webhook secret to <code>${html_escape(std.path.join(opts.state_dir, "app"))}</code>. Restart <code>bloodrun server</code> (without <code>--setup-app</code>) to start using it automatically!</p></body></html>"
+                        send_http_resp(client_fd, 200, "OK", "text/html; charset=utf-8", body)
+                    }
+                }
+                .Err(e) => {
+                    std.sync.Shared.with_mutex(st_shared) { mut st => st.setup_inflight = false }
+                    send_http_resp(client_fd, 502, "Bad Gateway", "application/json", "{\"error\":${std.json.encode<str>(e)}}")
+                }
+            }
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+    }
+
+    // Bidirectional Smart HTTP Git Mirror (`/git/<owner>/<repo>.git/*`) — supports chunked (>1 MiB), 100-continue & gzip!
+    if parse_git_http_route(path) is .Some((g_repo, g_act)) {
+        if saw_te && saw_cl {
+            send_http_resp(client_fd, 400, "Bad Request", "text/plain", "conflicting Transfer-Encoding and Content-Length")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if !git_auth_ok(opts, got_auth) {
+            send_http_resp_bytes_extra(
+                client_fd, 401, "Unauthorized", "text/plain",
+                "WWW-Authenticate: Basic realm=\"bloodrun-git\"\r\nCache-Control: no-cache\r\n",
+                std.bytes.of_str("Unauthorized").view_of(),
+            )
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let gbody = std.bytes.Bytes.new()
+        if method == "POST" {
+            if expect_100 {
+                let _ = send_raw_http_chunk(client_fd, "HTTP/1.1 100 Continue\r\n\r\n")
+            }
+            let body_deadline = std.perf.now_ns() + 60000000000u64
+            if is_chunked {
+                match read_chunked_body_bounded(client_fd, mut req_buf, hdr_end, 33554432u64, body_deadline) {
+                    .Ok(cb) => { gbody = cb }
+                    .Err(code) => {
+                        let rsn = if code == 413 { "Payload Too Large" } else { "Bad Request" }
+                        send_http_resp(client_fd, code, rsn, "text/plain", "invalid or oversized chunked git RPC body")
+                        std.sys.Net.close_quiet(move client_fd)
+                        return
+                    }
+                }
+            } else {
+                if content_len > 33554432u64 {
+                    send_http_resp(client_fd, 413, "Payload Too Large", "text/plain", "git pack exceeds 32 MiB cap")
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
+                let want_total = hdr_end + content_len
+                while req_buf.len() < want_total {
+                    let need = want_total - req_buf.len()
+                    let chunk = if need > 65536u64 { 65536u64 } else { need }
+                    let .Some(got) = recv_with_deadline(client_fd, mut req_buf, chunk, body_deadline) else { break }
+                    if got == 0u64 { break }
+                }
+                if req_buf.len() < want_total {
+                    send_http_resp(client_fd, 400, "Bad Request", "text/plain", "truncated git RPC body")
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
+                gbody = std.bytes.Bytes.with_capacity(content_len)
+                let rvg = req_buf.view_of()
+                let big = hdr_end
+                while big < want_total { gbody.push_byte(rvg[big]); big += 1u64 }
+            }
+            if !content_enc.is_empty() && content_enc != "identity" {
+                if content_enc == "gzip" {
+                    let .Some(dec) = gzip_decompress_bounded(gbody.view_of(), 33554432u64) else {
+                        send_http_resp(client_fd, 400, "Bad Request", "text/plain", "failed to decompress gzip git RPC body")
+                        std.sys.Net.close_quiet(move client_fd)
+                        return
+                    }
+                    gbody = dec
+                } else {
+                    send_http_resp(client_fd, 415, "Unsupported Media Type", "text/plain", "unsupported Content-Encoding")
+                    std.sys.Net.close_quiet(move client_fd)
+                    return
+                }
+            }
+        }
+        handle_git_smart_http(client_fd, method, raw_path, g_repo, g_act, gbody.view_of(), opts, ch_exec, st_shared, seen_lock)
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    // All non-Git routes reject Transfer-Encoding fail-closed (RFC 9112 smuggling defense)
+    if saw_te {
+        send_http_resp(client_fd, 501, "Not Implemented", "application/json", "{\"error\":\"transfer-encoding not supported\"}")
         std.sys.Net.close_quiet(move client_fd)
         return
     }
@@ -2099,7 +3105,44 @@ priv fn handle_server_http_conn(
         let rv1 = req_buf.view_of()
         let bi = hdr_end
         while bi < want_total { body.push_byte(rv1[bi]); bi += 1u64 }
-        handle_webhook_http(client_fd, gh_event, gh_sig, gh_delivery, body.view_of(), opts, ch_exec, st_shared)
+        handle_webhook_http(client_fd, gh_event, gh_sig, gh_delivery, body.view_of(), opts, app_cfg, app_cache, base_git_env, ch_exec, st_shared, seen_lock)
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if method == "POST" && path == "/api/catchup" {
+        if !dispatch_auth_ok(opts, got_auth) {
+            let code = if !opts.ui_token.is_empty() { 401 } else { 403 }
+            let reason = if !opts.ui_token.is_empty() { "Unauthorized" } else { "Forbidden" }
+            send_http_resp(client_fd, code, reason, "application/json", "{\"error\":\"catchup requires --ui-token on non-loopback or proxied servers\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if !std.text.ascii_lower_str(got_ct).starts_with("application/json") {
+            send_http_resp(client_fd, 415, "Unsupported Media Type", "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        handle_catchup_http(client_fd, opts, app_cfg, app_cache, ch_exec, st_shared, seen_lock)
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    if method == "POST" && path.starts_with("/api/replay/") {
+        if !dispatch_auth_ok(opts, got_auth) {
+            let code = if !opts.ui_token.is_empty() { 401 } else { 403 }
+            let reason = if !opts.ui_token.is_empty() { "Unauthorized" } else { "Forbidden" }
+            send_http_resp(client_fd, code, reason, "application/json", "{\"error\":\"replay requires --ui-token on non-loopback or proxied servers\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        if !std.text.ascii_lower_str(got_ct).starts_with("application/json") {
+            send_http_resp(client_fd, 415, "Unsupported Media Type", "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let rid_rep = str_own(path[12u64..path.len()])
+        handle_replay_http(client_fd, rid_rep, opts, ch_exec, st_shared)
         std.sys.Net.close_quiet(move client_fd)
         return
     }
@@ -2146,7 +3189,7 @@ priv fn handle_server_http_conn(
         let rv_d = req_buf.view_of()
         let bi_d = hdr_end
         while bi_d < want_total { body.push_byte(rv_d[bi_d]); bi_d += 1u64 }
-        handle_dispatch_http(client_fd, body.view_of(), opts, base_git_env, ch_exec, st_shared)
+        handle_dispatch_http(client_fd, body.view_of(), opts, app_cfg, app_cache, base_git_env, ch_exec, st_shared)
         std.sys.Net.close_quiet(move client_fd)
         return
     }
@@ -2283,87 +3326,90 @@ priv fn save_seen_map(seen_path: str, m: KvMap) needs { std.sys.Fs, BrCore } {
 
 priv fn run_poller_loop(
     opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) needs { std.sys.Fs, std.sys.Stdio, BrCore } {
+    seen_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, BrCore } {
     let seen_path = std.path.join(opts.state_dir, "seen.json")
     let seen = load_seen_map(seen_path)
     let had_prior_state = !seen.items.is_empty()
     let first_cycle: bool = true
     let base = normalize_remote_url(opts.api_base)
-    let auth = make_bearer_auth(opts.token)
     let clamped_sec: u64 = if opts.poll_sec < 1u64 { 1u64 } else if opts.poll_sec > 3600u64 { 3600u64 } else { opts.poll_sec }
     let sleep_ms: i32 = (clamped_sec * 1000u64).to_i32()
 
     while true {
-        let dirty: bool = false
+        // Reload seen.json each cycle so webhook-delivered pushes are never duplicated by the poller!
+        let disk_seen = std.sync.Shared.with_mutex(seen_lock) { _ => load_seen_map(seen_path) }
+        kv_copy(mut seen, disk_seen)
+        let delta_seen = kv_new()
+        let expected_prev = kv_new()
         let ri: u64 = 0u64
         while ri < opts.repos.len() {
             let repo = opts.repos[ri]
+            let (ptok, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+            let auth = make_bearer_auth(ptok)
             let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
-            let url = "${base}/repos/${repo}/branches?per_page=100"
-            let resp = ffi_http_req(url, "GET", auth, "", 10000)
-            if !resp.ok || resp.status != 200 {
-                write_stderr_str("[bloodrun server] warning: poll GET branches failed for ${repo}: status=${resp.status}")
-            } else if !resp.body.is_empty() {
-                let rb = std.bytes.of_str(resp.body)
-                let c = std.json.Cursor.new(rb.view_of())
-                let cm = c
-                while true {
-                    let re = try cm.next_elem()
-                    let .Ok(opt_e) = re else { break }
-                    let .Some(el) = opt_e else { break }
-                    let bname = el.str_or("name", "") catch { _ => "" }
-                    let bsha: str = ""
-                    if (try el.get_field("commit")) is .Ok(opt_cm) {
-                        if opt_cm is .Some(cc) { bsha = cc.str_or("sha", "") catch { _ => "" } }
-                    }
-                    if !is_safe_git_ref(bname) || !is_valid_git_sha40(bsha) { continue }
-                    let skey = "${repo}::refs/heads/${bname}"
-                    let prev = kv_get(seen, skey)
-                    if prev is .Some(old_sha) {
-                        if old_sha != bsha {
-                            let poll_ev = "{\"ref\":${std.json.encode<str>("refs/heads/${bname}")},\"before\":${std.json.encode<str>(old_sha)},\"after\":${std.json.encode<str>(bsha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
-                            let trig = ServerTrigger {
-                                run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
-                                event: "push", git_ref: "refs/heads/${bname}", ref_name: bname, is_tag: false,
-                                sha: bsha.clone(), before_sha: old_sha, actor: "poller", pr_action: "",
-                                is_fork_pr: false, changed_files: [],
-                                event_fields: kv_new(), event_payload: poll_ev, inputs: kv_new(), workflow_filter: "",
-                                cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
-                            }
-                            // Only advance seen.json if enqueue succeeded (never drop commits on full queue!)
-                            if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
-                                kv_set(mut seen, skey, bsha)
-                                dirty = true
-                            }
-                        }
-                    } else {
-                        let should_fire = !first_cycle || had_prior_state || (opts.run_initial && (bname == "main" || bname == "master"))
-                        if should_fire {
-                            let poll_ev2 = "{\"ref\":${std.json.encode<str>("refs/heads/${bname}")},\"after\":${std.json.encode<str>(bsha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
-                            let trig = ServerTrigger {
-                                run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
-                                event: "push", git_ref: "refs/heads/${bname}", ref_name: bname, is_tag: false,
-                                sha: bsha.clone(), before_sha: "", actor: "poller", pr_action: "",
-                                is_fork_pr: false, changed_files: [],
-                                event_fields: kv_new(), event_payload: poll_ev2, inputs: kv_new(), workflow_filter: "",
-                                cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
-                            }
-                            if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
-                                kv_set(mut seen, skey, bsha)
-                                dirty = true
+            match fetch_repo_branches_paginated(base, repo, auth) {
+                .Err(em) => {
+                    write_stderr_str("[bloodrun server] warning: poll ${em}")
+                }
+                .Ok(branches) => {
+                    let bi: u64 = 0u64
+                    while bi < branches.items.len() {
+                        let bname = branches.items[bi].key.clone()
+                        let bsha = branches.items[bi].val.clone()
+                        let skey = "${repo}::refs/heads/${bname}"
+                        let prev = kv_get(seen, skey)
+                        if prev is .Some(old_sha) {
+                            if old_sha != bsha {
+                                let poll_ev = "{\"ref\":${std.json.encode<str>("refs/heads/${bname}")},\"before\":${std.json.encode<str>(old_sha)},\"after\":${std.json.encode<str>(bsha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
+                                let trig = ServerTrigger {
+                                    run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
+                                    event: "push", git_ref: "refs/heads/${bname}", ref_name: bname, is_tag: false,
+                                    sha: bsha.clone(), before_sha: old_sha.clone(), actor: "poller", pr_action: "",
+                                    is_fork_pr: false, changed_files: [],
+                                    event_fields: kv_new(), event_payload: poll_ev, inputs: kv_new(), workflow_filter: "",
+                                    cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+                                }
+                                if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
+                                    kv_set(mut expected_prev, skey, old_sha)
+                                    kv_set(mut seen, skey, bsha)
+                                    kv_set(mut delta_seen, skey, bsha)
+                                }
                             }
                         } else {
-                            kv_set(mut seen, skey, bsha)
-                            dirty = true
+                            let should_fire = !first_cycle || had_prior_state || (opts.run_initial && (bname == "main" || bname == "master"))
+                            if should_fire {
+                                let poll_ev2 = "{\"ref\":${std.json.encode<str>("refs/heads/${bname}")},\"after\":${std.json.encode<str>(bsha)},\"repository\":{\"full_name\":${std.json.encode<str>(repo)}}}"
+                                let trig = ServerTrigger {
+                                    run_id: "", run_number: 0u64, repo: repo.clone(), clone_url: clone_url.clone(),
+                                    event: "push", git_ref: "refs/heads/${bname}", ref_name: bname, is_tag: false,
+                                    sha: bsha.clone(), before_sha: "", actor: "poller", pr_action: "",
+                                    is_fork_pr: false, changed_files: [],
+                                    event_fields: kv_new(), event_payload: poll_ev2, inputs: kv_new(), workflow_filter: "",
+                                    cron_min: 0u64, cron_hour: 0u64, cron_dom: 0u64, cron_mon: 0u64, cron_dow: 0u64,
+                                }
+                                if enqueue_trigger(move trig, ch_exec, st_shared).is_some() {
+                                    kv_set(mut expected_prev, skey, "")
+                                    kv_set(mut seen, skey, bsha)
+                                    kv_set(mut delta_seen, skey, bsha)
+                                }
+                            } else {
+                                kv_set(mut expected_prev, skey, "")
+                                kv_set(mut seen, skey, bsha)
+                                kv_set(mut delta_seen, skey, bsha)
+                            }
                         }
+                        bi += 1u64
                     }
                 }
             }
             ri += 1u64
         }
-        if dirty { save_seen_map(seen_path, seen) }
+        merge_save_seen_map_cas(seen_lock, seen_path, delta_seen, expected_prev)
         first_cycle = false
         let _ = BrCore.sleep_ms(sleep_ms)
     }
@@ -2430,10 +3476,12 @@ priv fn mirror_has_matching_cron(
 
 priv fn run_cron_loop(
     opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
     base_git_env: [str],
     ch_exec: std.sync.Channel<ServerTrigger>,
     st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, BrCore } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
     let last_tick: str = ""
     let wf_dir = if opts.workflows_dir.is_empty() { ".bloodrun/workflows" } else { opts.workflows_dir }
     while true {
@@ -2453,10 +3501,11 @@ priv fn run_cron_loop(
             let ri: u64 = 0u64
             while ri < opts.repos.len() {
                 let repo = opts.repos[ri]
+                let (ctok, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
                 let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
-                if resolve_remote_head_ref_and_sha(clone_url, opts.git_base, opts.token, base_git_env) is .Some((def_branch, sha)) {
+                if resolve_remote_head_ref_and_sha(clone_url, opts.git_base, ctok, base_git_env) is .Some((def_branch, sha)) {
                     let g_ref = "refs/heads/${def_branch}"
-                    if ensure_mirror_has_sha(opts.state_dir, repo, opts.git_base, clone_url, g_ref, sha, opts.token, base_git_env, st_shared) is .Ok(mdir) {
+                    if ensure_mirror_has_sha(opts.state_dir, repo, opts.git_base, clone_url, g_ref, sha, ctok, base_git_env, st_shared) is .Ok(mdir) {
                         if mirror_has_matching_cron(mdir, sha, wf_dir, minute, hour, dom, month, dow) {
                             let cron_ev = "{\"repository\":{\"full_name\":${std.json.encode<str>(repo)}},\"schedule\":\"${minute} ${hour} ${dom} ${month} ${dow}\"}"
                             let trig = ServerTrigger {
@@ -2479,6 +3528,203 @@ priv fn run_cron_loop(
 }
 
 // ============================================================================
+// Bidirectional Push-Back + Durable Check/Status Outbox Reconciler Loop
+//   1. Fast-forward pushes any commits pushed locally during a GitHub outage
+//      back up to GitHub once GitHub is reachable again (NEVER --force!)
+//   2. Replays any queued Check Runs / Commit Statuses once their commit is
+//      on GitHub and GitHub's API responds 2xx!
+// ============================================================================
+
+priv fn is_sha_already_on_upstream(
+    mdir: str,
+    clone_url: str,
+    git_base: str,
+    git_ref: str,
+    sha: str,
+    tok: str,
+    base_git_env: [str],
+) -> bool needs { std.sys.Process, BrCore } {
+    let tmp_ref = "refs/bloodrun/upcheck-${ffi_random_hex(4)}"
+    let fc = std.sys.command("git")
+    fc.env = .Some(make_git_fetch_env(base_git_env, git_base, tok))
+    fc.timeout_ns = 30000000000u64
+    fc.args.push("--git-dir"); fc.args.push(mdir.clone())
+    fc.args.push("fetch"); fc.args.push("--no-tags"); fc.args.push("--quiet"); fc.args.push("--")
+    fc.args.push(clone_url.clone())
+    fc.args.push("+${git_ref}:${tmp_ref}")
+    let fetched = if (try std.sys.Process.run_status(fc)) is .Ok(o) {
+        o.status == (std.sys.Exit.Code { code: 0u8 })
+    } else { false }
+    if !fetched { return false }
+    let mb = std.sys.command("git")
+    mb.timeout_ns = 10000000000u64
+    mb.args.push("--git-dir"); mb.args.push(mdir.clone())
+    mb.args.push("merge-base"); mb.args.push("--is-ancestor"); mb.args.push(sha.clone()); mb.args.push(tmp_ref.clone())
+    let is_anc = if (try std.sys.Process.run_status(mb)) is .Ok(o) {
+        o.status == (std.sys.Exit.Code { code: 0u8 })
+    } else { false }
+    let dc = std.sys.command("git")
+    dc.timeout_ns = 10000000000u64
+    dc.args.push("--git-dir"); dc.args.push(mdir.clone())
+    dc.args.push("update-ref"); dc.args.push("-d"); dc.args.push(tmp_ref)
+    let _ = try std.sys.Process.run_status(dc)
+    is_anc
+}
+
+priv fn run_reconciler_loop(
+    opts: ServerOpts,
+    app_cfg: GhAppConfig,
+    app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    base_git_env: [str],
+    st_shared: std.sync.Shared<std.sync.Mutex<ServerState>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
+    let pb_dir = std.path.join(opts.state_dir, "pushback")
+    let ob_dir = std.path.join(opts.state_dir, "outbox")
+    while true {
+        let now_s = std.time.wall_ns() / 1000000000
+        // 1. Flush bidirectional Git push-back queue strictly in chronological filename order
+        if dir_exists(pb_dir) {
+            let raw_entries = std.sys.Fs.list(pb_dir) catch { _ => [] }
+            let pb_names: Vec<str> = []
+            let ei: u64 = 0u64
+            while ei < raw_entries.len() {
+                let nm = raw_entries[ei].name
+                if nm.ends_with(".json") && !nm.ends_with(".tmp") { pb_names.push(nm.clone()) }
+                ei += 1u64
+            }
+            pb_names.sort()
+            let i: u64 = 0u64
+            while i < pb_names.len() {
+                let nm = pb_names[i]
+                let fp = std.path.join(pb_dir, nm)
+                if (try std.sys.Fs.read(fp)) is .Ok(raw) {
+                    let c = std.json.Cursor.new(raw.view_of())
+                    let repo = c.str_or("repo", "") catch { _ => "" }
+                    let git_ref = c.str_or("git_ref", "") catch { _ => "" }
+                    let sha = c.str_or("sha", "") catch { _ => "" }
+                    let created = c.i64_or("created_unix", now_s) catch { _ => now_s }
+                    let attempts = c.u64_or("attempts", 0u64) catch { _ => 0u64 }
+                    let next_r = c.i64_or("next_retry_unix", 0) catch { _ => 0 }
+                    if now_s - created > 259200 {
+                        let _ = ffi_rm_rf(fp)
+                    } else if now_s >= next_r && repo_is_allowed(opts.repos.view_of(), repo) && is_safe_git_ref(git_ref) && is_valid_git_sha40(sha) {
+                        // Deterministically derive upstream URL from --git-base + allowlisted repo (never trust disk JSON URL!)
+                        let clone_url = "${normalize_remote_url(opts.git_base)}/${repo}.git"
+                        let slug = safe_repo_dir_slug(repo)
+                        if acquire_mirror_lock(st_shared, slug, 5000) {
+                            let mdir = std.path.join(std.path.join(opts.state_dir, "mirrors"), "${slug}.git")
+                            let (tok, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+                            let pc = std.sys.command("git")
+                            pc.env = .Some(make_git_fetch_env(base_git_env, opts.git_base, tok))
+                            pc.timeout_ns = 60000000000u64
+                            pc.args.push("--git-dir"); pc.args.push(mdir.clone())
+                            pc.args.push("push"); pc.args.push("--quiet"); pc.args.push("--")
+                            pc.args.push(clone_url.clone())
+                            pc.args.push("${sha}:${git_ref}")
+                            let pushed_ok = if (try std.sys.Process.run_status(pc)) is .Ok(o) {
+                                o.status == (std.sys.Exit.Code { code: 0u8 })
+                            } else { false }
+                            let already_up = if !pushed_ok {
+                                is_sha_already_on_upstream(mdir, clone_url, opts.git_base, git_ref, sha, tok, base_git_env)
+                            } else { false }
+                            release_mirror_lock(st_shared, slug)
+
+                            if pushed_ok || already_up {
+                                let _ = ffi_rm_rf(fp)
+                                write_stdout_str("[bloodrun reconcile] synced ${repo} ${git_ref} (${sha[0u64..8u64]}) to upstream!\n")
+                            } else {
+                                let next_att = attempts + 1u64
+                                let delay: i64 = if next_att <= 1u64 { 2 } else if next_att == 2u64 { 5 } else if next_att == 3u64 { 15 } else if next_att == 4u64 { 30 } else { 120 }
+                                let upd = "{\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"sha\":${std.json.encode<str>(sha)},\"created_unix\":${created},\"attempts\":${next_att},\"next_retry_unix\":${now_s + delay}}"
+                                let tmp = "${fp}.tmp"
+                                if ffi_write_file_private(tmp, upd) {
+                                    if (try std.sys.Fs.rename(tmp, fp)).is_err() { let _ = ffi_rm_rf(tmp) }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+
+        // 2. Flush durable Check Run / Commit Status outbox (chronological, waiting if commit still pending push-back!)
+        if dir_exists(ob_dir) {
+            let raw_ob = std.sys.Fs.list(ob_dir) catch { _ => [] }
+            let ob_names: Vec<str> = []
+            let oi: u64 = 0u64
+            while oi < raw_ob.len() {
+                let nm = raw_ob[oi].name
+                if nm.ends_with(".json") && !nm.ends_with(".tmp") { ob_names.push(nm.clone()) }
+                oi += 1u64
+            }
+            ob_names.sort()
+            let i: u64 = 0u64
+            while i < ob_names.len() {
+                let nm = ob_names[i]
+                let fp = std.path.join(ob_dir, nm)
+                if (try std.sys.Fs.read(fp)) is .Ok(raw) {
+                    let c = std.json.Cursor.new(raw.view_of())
+                    let kind = c.str_or("kind", "status") catch { _ => "status" }
+                    let repo = c.str_or("repo", "") catch { _ => "" }
+                    let sha = c.str_or("sha", "") catch { _ => "" }
+                    let name = c.str_or("name", "") catch { _ => "" }
+                    let concl = c.str_or("conclusion", "success") catch { _ => "success" }
+                    let title = c.str_or("title", "") catch { _ => "" }
+                    let summary = c.str_or("summary", "") catch { _ => "" }
+                    let text = c.str_or("text", "") catch { _ => "" }
+                    let durl = c.str_or("details_url", "") catch { _ => "" }
+                    let ext_id = c.str_or("external_id", "") catch { _ => "" }
+                    let cid = c.u64_or("check_run_id", 0u64) catch { _ => 0u64 }
+                    let anns_j = c.str_or("annotations_json", "") catch { _ => "" }
+                    let created = c.i64_or("created_unix", now_s) catch { _ => now_s }
+                    let attempts = c.u64_or("attempts", 0u64) catch { _ => 0u64 }
+                    let next_r = c.i64_or("next_retry_unix", 0) catch { _ => 0 }
+                    if now_s - created > 259200 {
+                        let _ = ffi_rm_rf(fp)
+                    } else if now_s >= next_r && !pushback_has_pending_sha(pb_dir, repo, sha) {
+                        let (tok, use_cr) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+                        let ok_sent: bool = false
+                        if !tok.is_empty() {
+                            if kind == "check_run" && use_cr {
+                                let (ok1, st1) = gh_check_run_replay_raw(opts.api_base, tok, repo, sha, name, concl, title, summary, text, durl, ext_id, cid, anns_j)
+                                if !ok1 && st1 == 401 && app_cfg.enabled {
+                                    // Stale/revoked App installation token: invalidate cache and retry once!
+                                    gh_app_invalidate_repo_tokens(app_cache, repo)
+                                    let (tok2, _) = resolve_server_gh_token(opts, app_cfg, app_cache, repo)
+                                    let (ok2, _) = gh_check_run_replay_raw(opts.api_base, tok2, repo, sha, name, concl, title, summary, text, durl, ext_id, cid, anns_j)
+                                    ok_sent = ok2
+                                } else {
+                                    ok_sent = ok1
+                                }
+                            } else {
+                                let st_s = if concl == "success" || concl == "skipped" { "success" } else { "failure" }
+                                ok_sent = github_post_status(opts.api_base, tok, repo, sha, st_s, name, title, durl, [])
+                            }
+                        }
+                        if ok_sent {
+                            let _ = ffi_rm_rf(fp)
+                            write_stdout_str("[bloodrun reconcile] replayed ${kind} '${name}' for ${repo}@${sha[0u64..8u64]}\n")
+                        } else {
+                            let next_att = attempts + 1u64
+                            let delay: i64 = if next_att <= 1u64 { 2 } else if next_att == 2u64 { 5 } else if next_att == 3u64 { 15 } else if next_att == 4u64 { 30 } else { 120 }
+                            let sb = std.bytes.Bytes.with_capacity(raw.len() + 64u64)
+                            sb.push_str("{\"kind\":${std.json.encode<str>(kind)},\"repo\":${std.json.encode<str>(repo)},\"sha\":${std.json.encode<str>(sha)},\"name\":${std.json.encode<str>(name)},\"conclusion\":${std.json.encode<str>(concl)},\"title\":${std.json.encode<str>(title)},\"summary\":${std.json.encode<str>(summary)},\"text\":${std.json.encode<str>(text)},\"details_url\":${std.json.encode<str>(durl)},\"external_id\":${std.json.encode<str>(ext_id)},\"check_run_id\":${cid},\"annotations_json\":${std.json.encode<str>(anns_j)},\"created_unix\":${created},\"attempts\":${next_att},\"next_retry_unix\":${now_s + delay}}")
+                            let tmp = "${fp}.tmp"
+                            if ffi_write_file_private(tmp, sb.to_str() ?? "{}") {
+                                if (try std.sys.Fs.rename(tmp, fp)).is_err() { let _ = ffi_rm_rf(tmp) }
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+        let _ = BrCore.sleep_ms(2000)
+    }
+}
+
+// ============================================================================
 // Main Server Entrypoint (`bloodrun server`)
 // ============================================================================
 
@@ -2486,6 +3732,38 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, BrCore }
 {
     let opts = opts_in
+    if opts.cache_dir.is_empty() { opts.cache_dir = default_cache_dir() }
+    if opts.state_dir.is_empty() { opts.state_dir = std.path.join(opts.cache_dir, "server") }
+
+    // GitHub App configuration (CLI flags > env vars > auto-loaded <state_dir>/app/ from --setup-app)
+    if opts.app_id.is_empty() { opts.app_id = std.sys.Env.var("BLOODRUN_APP_ID") ?? "" }
+    if opts.app_private_key_path.is_empty() { opts.app_private_key_path = std.sys.Env.var("BLOODRUN_APP_PRIVATE_KEY_PATH") ?? "" }
+    if opts.app_private_key_pem.is_empty() { opts.app_private_key_pem = std.sys.Env.var("BLOODRUN_APP_PRIVATE_KEY") ?? "" }
+    if opts.app_installation_id == 0u64 {
+        let env_iid = std.sys.Env.var("BLOODRUN_APP_INSTALLATION_ID") ?? ""
+        if is_nonneg_int_str(env_iid) {
+            let p: Option<u64> = try std.num.parse_u64(env_iid)
+            if p is .Some(v) { opts.app_installation_id = v }
+        }
+    }
+    if opts.app_id.is_empty() && opts.app_private_key_path.is_empty() && opts.app_private_key_pem.is_empty() && !opts.setup_app {
+        if gh_app_load_saved_creds(opts.state_dir) is .Some(saved) {
+            opts.app_id = saved.app_id
+            opts.app_private_key_pem = saved.private_key_pem
+            if opts.webhook_secret.is_empty() && !saved.webhook_secret.is_empty() {
+                opts.webhook_secret = saved.webhook_secret
+            }
+        }
+    }
+    if !opts.app_private_key_path.is_empty() {
+        let pem_opt: Option<str> = try std.sys.Fs.read_text(opts.app_private_key_path)
+        let .Some(pem_txt) = pem_opt else {
+            write_stderr_str("bloodrun server: failed to read --app-private-key '${opts.app_private_key_path}'")
+            return 2u8
+        }
+        opts.app_private_key_pem = pem_txt
+    }
+
     if opts.token.is_empty() {
         let t1 = std.sys.Env.var("BLOODRUN_GITHUB_TOKEN") ?? ""
         opts.token = if !t1.is_empty() { t1 } else { std.sys.Env.var("GITHUB_TOKEN") ?? "" }
@@ -2518,8 +3796,8 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
             }
         }
     }
-    if opts.repos.is_empty() {
-        write_stderr_str("bloodrun server: at least one --repo <owner/name> (or BLOODRUN_REPOS) is required")
+    if opts.repos.is_empty() && !opts.setup_app {
+        write_stderr_str("bloodrun server: at least one --repo <owner/name> (or BLOODRUN_REPOS, or --setup-app) is required")
         return 2u8
     }
     let ri: u64 = 0u64
@@ -2530,8 +3808,6 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
         }
         ri += 1u64
     }
-    if opts.cache_dir.is_empty() { opts.cache_dir = default_cache_dir() }
-    if opts.state_dir.is_empty() { opts.state_dir = std.path.join(opts.cache_dir, "server") }
     if opts.workflows_dir.is_empty() { opts.workflows_dir = ".bloodrun/workflows" }
     if path_is_abs(opts.workflows_dir) || opts.workflows_dir.contains("..") {
         write_stderr_str("bloodrun server: --workflows-dir must be a clean relative path without '..'")
@@ -2540,8 +3816,33 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     if opts.api_base.is_empty() { opts.api_base = "https://api.github.com" }
     if opts.git_base.is_empty() { opts.git_base = "https://github.com" }
 
+    let app_cfg = gh_app_config_disabled()
+    if !opts.app_id.is_empty() || !opts.app_private_key_pem.is_empty() {
+        if opts.app_id.is_empty() || opts.app_private_key_pem.is_empty() {
+            write_stderr_str("bloodrun server: both --app-id and --app-private-key (or BLOODRUN_APP_PRIVATE_KEY) are required for GitHub App mode")
+            return 2u8
+        }
+        let now_s = std.time.wall_ns() / 1000000000
+        if gh_app_mint_jwt(opts.app_id, opts.app_private_key_pem, now_s).is_none() {
+            write_stderr_str("bloodrun server: invalid RSA private key PEM (RS256 self-sign test failed)")
+            return 2u8
+        }
+        app_cfg = GhAppConfig {
+            enabled: true,
+            app_id: opts.app_id.clone(),
+            private_key_pem: opts.app_private_key_pem.clone(),
+            installation_id: opts.app_installation_id,
+            api_base: opts.api_base.clone(),
+            git_base: opts.git_base.clone(),
+        }
+    }
+
     let is_loop = is_loopback_bind(opts.bind_addr)
-    if !is_loop && opts.webhook_secret.is_empty() && opts.poll_sec == 0u64 {
+    if opts.setup_app && opts.public_ui {
+        write_stderr_str("bloodrun server: refusing --setup-app together with --public-ui (use loopback or --ui-token)")
+        return 2u8
+    }
+    if !is_loop && opts.webhook_secret.is_empty() && opts.poll_sec == 0u64 && !opts.setup_app {
         write_stderr_str("bloodrun server: refusing to bind webhook listener on non-loopback '${opts.bind_addr}' without --webhook-secret")
         return 2u8
     }
@@ -2565,14 +3866,20 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     let mirrors_d = std.path.join(opts.state_dir, "mirrors")
     let work_d = std.path.join(opts.state_dir, "work")
     let arts_d = std.path.join(opts.state_dir, "artifacts")
+    let ob_d = std.path.join(opts.state_dir, "outbox")
+    let pb_d = std.path.join(opts.state_dir, "pushback")
     let _ = try std.sys.Fs.make_dir_all(runs_d)
     let _ = try std.sys.Fs.make_dir_all(mirrors_d)
     let _ = try std.sys.Fs.make_dir_all(work_d)
     let _ = try std.sys.Fs.make_dir_all(arts_d)
+    let _ = try std.sys.Fs.make_dir_all(ob_d)
+    let _ = try std.sys.Fs.make_dir_all(pb_d)
     let _ = ffi_chmod(runs_d, 0o700u32)
     let _ = ffi_chmod(mirrors_d, 0o700u32)
     let _ = ffi_chmod(work_d, 0o700u32)
     let _ = ffi_chmod(arts_d, 0o700u32)
+    let _ = ffi_chmod(ob_d, 0o700u32)
+    let _ = ffi_chmod(pb_d, 0o700u32)
     if opts.serve_cas {
         let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.cache_dir, "steps"))
         let _ = try std.sys.Fs.make_dir_all(std.path.join(opts.cache_dir, "blobs"))
@@ -2595,35 +3902,51 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     } else {
         "127.0.0.1"
     }
+    let listen_url = "http://${host_part}:${bound_port}"
     let mode_tag = if opts.poll_sec > 0u64 { "webhook + poll(${opts.poll_sec}s)" } else { "webhook" }
-    write_stdout_str("bloodrun server v${APP_VERSION} listening on http://${host_part}:${bound_port} [${mode_tag}, workflows: ${opts.workflows_dir}, repos: ${opts.repos.len()}, history: ${init_runs.len()}]\n")
+    let auth_tag = if app_cfg.enabled { "github-app(id=${app_cfg.app_id}, Checks API)" } else if !opts.token.is_empty() { "pat(Statuses API)" } else { "local" }
+    write_stdout_str("bloodrun server v${APP_VERSION} listening on ${listen_url} [${mode_tag}, auth: ${auth_tag}, workflows: ${opts.workflows_dir}, repos: ${opts.repos.len()}, history: ${init_runs.len()}]\n")
+    if opts.setup_app {
+        write_stdout_str("bloodrun server: GitHub App setup ready -> open ${listen_url}/setup\n")
+    }
 
     let host_path = std.sys.Env.var("PATH") ?? ""
     let host_node_env = std.sys.Env.var("NODE_ENV") ?? ""
     let base_git_env = snapshot_base_git_env()
     let (server_bin_dir, server_self_exe, server_real_gh) = install_server_gh_shim(opts.state_dir, host_path)
 
+    let already_has_app = gh_app_load_saved_creds(opts.state_dir).is_some()
+    let setup_csrf = if opts.setup_app && !already_has_app { ffi_random_hex(16) } else { "" }
     let st_shared = std.sync.Shared.new_mutex(ServerState {
         next_run_num: init_run_num,
         deliveries: [],
         latest_sha: Map.new(),
         mirror_inflight: [],
         runs: init_runs,
+        setup_csrf_state: setup_csrf,
+        setup_done: already_has_app,
+        setup_inflight: false,
     })
+    let seen_lock = std.sync.Shared.new_mutex(false)
+    let app_cache = std.sync.Shared.new_mutex(gh_app_token_cache_new())
     let ch_http: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(32u64)
     let ch_exec: std.sync.Channel<ServerTrigger> = std.sync.Channel.new(64u64)
 
     scope {
         let workers = Vec.new_linear()
-        // 12 HTTP workers (webhooks + dashboard + API + optional CAS)
+        // 12 HTTP workers (webhooks + Git Smart HTTP mirror + setup + dashboard + API + optional CAS)
         for _hi in 0u64..12u64 {
             let t = fork {
                 let w_st = st_shared.share()
+                let w_ac = app_cache.share()
+                let w_sl = seen_lock.share()
                 while true {
                     let rr = try std.sync.Channel.recv(ch_http)
                     let .Ok(cfd) = rr else { break }
-                    handle_server_http_conn(move cfd, opts, base_git_env.view_of(), ch_exec, w_st)
+                    handle_server_http_conn(move cfd, opts, app_cfg, w_ac, base_git_env.view_of(), listen_url, ch_exec, w_st, w_sl)
                 }
+                std.sync.Shared.release_mutex(move w_sl)
+                std.sync.Shared.release_mutex(move w_ac)
                 std.sync.Shared.release_mutex(move w_st)
                 0u64
             }
@@ -2633,21 +3956,37 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
         for _ei in 0u64..2u64 {
             let t = fork {
                 let w_st = st_shared.share()
+                let w_ac = app_cache.share()
                 while true {
                     let rr = try std.sync.Channel.recv(ch_exec)
                     let .Ok(trig) = rr else { break }
-                    execute_server_trigger(move trig, opts, host_path, host_node_env, server_bin_dir, server_self_exe, server_real_gh, base_git_env.view_of(), w_st)
+                    execute_server_trigger(move trig, opts, app_cfg, w_ac, host_path, host_node_env, server_bin_dir, server_self_exe, server_real_gh, base_git_env.view_of(), w_st)
                 }
+                std.sync.Shared.release_mutex(move w_ac)
                 std.sync.Shared.release_mutex(move w_st)
                 0u64
             }
             workers.push_linear(move t)
         }
-        // Optional zero-tunnel GitHub poller
+        // Background bidirectional push-back + durable Check-Run/Status outbox reconciler
+        let rt = fork {
+            let r_st = st_shared.share()
+            let r_ac = app_cache.share()
+            run_reconciler_loop(opts, app_cfg, r_ac, base_git_env.view_of(), r_st)
+            std.sync.Shared.release_mutex(move r_ac)
+            std.sync.Shared.release_mutex(move r_st)
+            0u64
+        }
+        workers.push_linear(move rt)
+        // Optional zero-tunnel GitHub poller (works with GitHub App auth OR PAT!)
         if opts.poll_sec > 0u64 {
             let pt = fork {
                 let p_st = st_shared.share()
-                run_poller_loop(opts, ch_exec, p_st)
+                let p_ac = app_cache.share()
+                let p_sl = seen_lock.share()
+                run_poller_loop(opts, app_cfg, p_ac, ch_exec, p_st, p_sl)
+                std.sync.Shared.release_mutex(move p_sl)
+                std.sync.Shared.release_mutex(move p_ac)
                 std.sync.Shared.release_mutex(move p_st)
                 0u64
             }
@@ -2657,7 +3996,9 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
         if opts.enable_cron {
             let ct = fork {
                 let c_st = st_shared.share()
-                run_cron_loop(opts, base_git_env.view_of(), ch_exec, c_st)
+                let c_ac = app_cache.share()
+                run_cron_loop(opts, app_cfg, c_ac, base_git_env.view_of(), ch_exec, c_st)
+                std.sync.Shared.release_mutex(move c_ac)
                 std.sync.Shared.release_mutex(move c_st)
                 0u64
             }
@@ -2689,6 +4030,8 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
         std.sys.Net.close_quiet(move fd)
     }
     std.sync.Channel.close_drain(move ch_exec) { move _tr => () }
+    std.sync.Shared.release_mutex(move seen_lock)
+    std.sync.Shared.release_mutex(move app_cache)
     std.sync.Shared.release_mutex(move st_shared)
     std.sys.Net.close_quiet(move listener)
     0u8

@@ -1,0 +1,1012 @@
+namespace bloodrun
+
+// ============================================================================
+// Pure-Blood 0.0.28 Native GitHub App Authentication, Checks API & Manifest Setup
+//   - RS256 App JWT minting (`iss`, `iat`, `exp`) via zero-dep OS/libcrypto FFI
+//   - Per-repo auto-discovered installation IDs & short-lived repo-scoped tokens
+//   - Least-privilege per-job token minting from workflow/job `permissions:`
+//   - Native GitHub Checks API (`POST/PATCH /repos/{owner}/{repo}/check-runs`)
+//     with Markdown step summaries, masked logs & inline `::error`/`::warning` annotations
+//   - One-click GitHub App Manifest bootstrapper (`GET /setup`, `GET /setup/callback`)
+// ============================================================================
+
+pub struct GhAppConfig {
+    pub enabled: bool
+    pub app_id: str
+    pub private_key_pem: str
+    pub installation_id: u64
+    pub api_base: str
+    pub git_base: str
+}
+
+pub fn gh_app_config_disabled() -> GhAppConfig {
+    GhAppConfig {
+        enabled: false,
+        app_id: "",
+        private_key_pem: "",
+        installation_id: 0u64,
+        api_base: "https://api.github.com",
+        git_base: "https://github.com",
+    }
+}
+
+pub fn gh_app_config_clone(c: GhAppConfig) -> GhAppConfig {
+    GhAppConfig {
+        enabled: c.enabled,
+        app_id: c.app_id.clone(),
+        private_key_pem: c.private_key_pem.clone(),
+        installation_id: c.installation_id,
+        api_base: c.api_base.clone(),
+        git_base: c.git_base.clone(),
+    }
+}
+
+pub struct CachedInstallToken {
+    pub token: str
+    pub expires_unix: i64
+}
+
+pub struct GhAppTokenCache {
+    pub install_ids: Map<str, u64>
+    pub tokens: Map<str, CachedInstallToken>
+}
+
+pub fn gh_app_token_cache_new() -> GhAppTokenCache {
+    GhAppTokenCache {
+        install_ids: Map.new<str, u64>(),
+        tokens: Map.new<str, CachedInstallToken>(),
+    }
+}
+
+pub fn b64url_nopad_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let std_b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    let sb = std.bytes.Bytes.with_capacity(std_b64.len())
+    let i: u64 = 0u64
+    while i < std_b64.len() {
+        let c = std_b64.byte(i)
+        if c == 43u8 { sb.push_byte(45u8) }       // '+' -> '-'
+        else if c == 47u8 { sb.push_byte(95u8) }  // '/' -> '_'
+        else if c == 61u8 { }                     // strip '='
+        else { sb.push_byte(c) }
+        i += 1u64
+    }
+    sb.to_str() ?? ""
+}
+
+priv fn pad2_u64(v: u64) -> str {
+    if v < 10u64 { "0${v}" } else { "${v}" }
+}
+
+pub fn iso8601_utc_now() -> str needs { std.sys.Clock } {
+    let dt = std.time.utc(std.sys.Clock.wall())
+    let mo: u64 = dt.date.month.to_u64()
+    let dy: u64 = dt.date.day.to_u64()
+    let hr: u64 = dt.time.hour.to_u64()
+    let mn: u64 = dt.time.minute.to_u64()
+    let sc: u64 = dt.time.second.to_u64()
+    "${dt.date.year}-${pad2_u64(mo)}-${pad2_u64(dy)}T${pad2_u64(hr)}:${pad2_u64(mn)}:${pad2_u64(sc)}Z"
+}
+
+pub fn gh_app_mint_jwt(app_id: str, private_key_pem: str, now_s: i64) -> Option<str> needs { BrCore } {
+    if app_id.is_empty() || private_key_pem.is_empty() { return .None }
+    let hdr = b64url_nopad_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")
+    let iat = now_s - 60
+    let exp = now_s + 540
+    let iss_json = std.json.encode<str>(app_id)
+    let pay = b64url_nopad_str("{\"iat\":${iat},\"exp\":${exp},\"iss\":${iss_json}}")
+    let signing_input = "${hdr}.${pay}"
+    let .Some(sig) = ffi_rsa_sha256_sign_b64url(private_key_pem, signing_input) else { return .None }
+    .Some("${signing_input}.${sig}")
+}
+
+pub fn gh_app_invalidate_repo_tokens(
+    cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    repo: str,
+) {
+    if repo.is_empty() { return }
+    let prefix = "${std.text.ascii_lower_str(repo)}::"
+    std.sync.Shared.with_mutex(cache) { mut st =>
+        let rm_keys: Vec<str> = []
+        let ks = st.tokens.keys()
+        let i: u64 = 0u64
+        while i < ks.len() {
+            if ks[i].starts_with(prefix) { rm_keys.push(ks[i].clone()) }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < rm_keys.len() {
+            let _ = st.tokens.remove(rm_keys[j])
+            j += 1u64
+        }
+    }
+}
+
+pub fn gh_app_record_installation_id(
+    cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    repo: str,
+    install_id: u64,
+) {
+    if install_id == 0u64 || !is_safe_repo_slug(repo) { return }
+    let key = std.text.ascii_lower_str(repo)
+    let changed = std.sync.Shared.with_mutex(cache) { mut st =>
+        let prev = st.install_ids.lookup(key) ?? 0u64
+        st.install_ids.insert(key, install_id)
+        prev != 0u64 && prev != install_id
+    }
+    if changed {
+        gh_app_invalidate_repo_tokens(cache, repo)
+    }
+}
+
+priv fn gh_app_resolve_installation_id(
+    cfg: GhAppConfig,
+    cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    repo: str,
+    jwt: str,
+) -> Option<u64> needs { std.sys.Stdio, BrCore } {
+    if cfg.installation_id > 0u64 { return .Some(cfg.installation_id) }
+    let rkey = std.text.ascii_lower_str(repo)
+    let cached_id = std.sync.Shared.with_mutex(cache) { st =>
+        st.install_ids.lookup(rkey)
+    }
+    if cached_id is .Some(id) {
+        if id > 0u64 { return .Some(id) }
+    }
+    let base = normalize_remote_url(cfg.api_base)
+    let url = "${base}/repos/${repo}/installation"
+    let resp = ffi_http_req(url, "GET", "Bearer ${jwt}", "", 10000)
+    if !resp.ok || resp.status != 200 || resp.body.is_empty() {
+        write_stderr_str("[bloodrun app] warning: GET /repos/${repo}/installation failed (status=${resp.status})")
+        return .None
+    }
+    let rb = std.bytes.of_str(resp.body)
+    let c = std.json.Cursor.new(rb.view_of())
+    let iid = c.u64_or("id", 0u64) catch { _ => 0u64 }
+    if iid == 0u64 { return .None }
+    gh_app_record_installation_id(cache, repo, iid)
+    .Some(iid)
+}
+
+pub fn map_yaml_perm_key_to_rest(k: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(k.trim())
+    if low == "contents" { return .Some("contents") }
+    if low == "issues" { return .Some("issues") }
+    if low == "pull-requests" || low == "pull_requests" { return .Some("pull_requests") }
+    if low == "checks" { return .Some("checks") }
+    if low == "statuses" { return .Some("statuses") }
+    if low == "deployments" { return .Some("deployments") }
+    if low == "actions" { return .Some("actions") }
+    if low == "packages" { return .Some("packages") }
+    if low == "pages" { return .Some("pages") }
+    if low == "security-events" || low == "security_events" { return .Some("security_events") }
+    if low == "metadata" { return .Some("metadata") }
+    .None
+}
+
+pub fn encode_rest_permissions_json(perms: KvMap) -> (str, str) {
+    let norm = kv_new()
+    let i: u64 = 0u64
+    while i < perms.items.len() {
+        if map_yaml_perm_key_to_rest(perms.items[i].key) is .Some(rk) {
+            let v = std.text.ascii_lower_str(perms.items[i].val.trim())
+            if v == "read" || v == "write" {
+                kv_set(mut norm, rk, v)
+            }
+        }
+        i += 1u64
+    }
+    if norm.items.is_empty() { return ("", "") }
+    let keys: Vec<str> = []
+    let ki: u64 = 0u64
+    while ki < norm.items.len() { keys.push(norm.items[ki].key.clone()); ki += 1u64 }
+    keys.sort()
+    let jb = std.bytes.Bytes.new()
+    let sig = std.bytes.Bytes.new()
+    jb.push_byte(123u8)
+    let oi: u64 = 0u64
+    while oi < keys.len() {
+        let k = keys[oi]
+        let v = kv_get(norm, k) ?? "read"
+        if oi > 0u64 { jb.push_byte(44u8); sig.push_byte(44u8) }
+        jb.push_str(std.json.encode<str>(k))
+        jb.push_byte(58u8)
+        jb.push_str(std.json.encode<str>(v))
+        sig.push_str("${k}=${v}")
+        oi += 1u64
+    }
+    jb.push_byte(125u8)
+    (jb.to_str() ?? "", sig.to_str() ?? "")
+}
+
+priv fn repo_short_name(repo: str) -> str {
+    if (try repo.find("/")) is .Ok(sl) {
+        if sl + 1u64 < repo.len() { return str_own(repo[sl + 1u64..repo.len()]) }
+    }
+    repo.clone()
+}
+
+pub fn gh_app_get_repo_token(
+    cfg: GhAppConfig,
+    cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
+    repo: str,
+    perms_opt: Option<KvMap>,
+) -> Option<str> needs { std.sys.Clock, std.sys.Stdio, BrCore } {
+    if !cfg.enabled || !is_safe_repo_slug(repo) { return .None }
+    let perms_json: str = ""
+    let perms_sig: str = "full"
+    if perms_opt is .Some(pm) {
+        let (pj, ps) = encode_rest_permissions_json(pm)
+        // Fail closed: if caller requested scoped permissions and none map to read/write (e.g. `contents: none`),
+        // NEVER omit `"permissions"` (which would mint full installation permissions)!
+        if pj.is_empty() { return .None }
+        perms_json = pj
+        perms_sig = ps
+    }
+    let now_s = std.time.wall_ns() / 1000000000
+    let ckey = "${std.text.ascii_lower_str(repo)}::${perms_sig}"
+    let hit: Option<str> = std.sync.Shared.with_mutex(cache) { st =>
+        if st.tokens.lookup(ckey) is .Some(ct) {
+            if ct.expires_unix > now_s + 300 && !ct.token.is_empty() {
+                Option<str>.Some(ct.token.clone())
+            } else { Option<str>.None }
+        } else { Option<str>.None }
+    }
+    if hit is .Some(tok) { return .Some(tok) }
+
+    let .Some(jwt) = gh_app_mint_jwt(cfg.app_id, cfg.private_key_pem, now_s) else {
+        write_stderr_str("[bloodrun app] error: failed to sign RS256 App JWT (check --app-private-key PEM)")
+        return .None
+    }
+    let .Some(iid) = gh_app_resolve_installation_id(cfg, cache, repo, jwt) else {
+        return .None
+    }
+
+    let short_name = repo_short_name(repo)
+    let body = if !perms_json.is_empty() {
+        "{\"repositories\":[${std.json.encode<str>(short_name)}],\"permissions\":${perms_json}}"
+    } else {
+        "{\"repositories\":[${std.json.encode<str>(short_name)}]}"
+    }
+    let base = normalize_remote_url(cfg.api_base)
+    let url = "${base}/app/installations/${iid}/access_tokens"
+    let resp = ffi_http_req(url, "POST", "Bearer ${jwt}", body, 10000)
+    if !resp.ok || (resp.status != 200 && resp.status != 201) || resp.body.is_empty() {
+        write_stderr_str("[bloodrun app] warning: POST /app/installations/${iid}/access_tokens failed for ${repo} (status=${resp.status})")
+        return .None
+    }
+    let rb = std.bytes.of_str(resp.body)
+    let c = std.json.Cursor.new(rb.view_of())
+    let tok = c.str_or("token", "") catch { _ => "" }
+    if tok.is_empty() { return .None }
+    // Cache strictly in memory for 55 min (GitHub tokens expire at 60 min; refresh 5 min early)
+    std.sync.Shared.with_mutex(cache) { mut st =>
+        st.tokens.insert(ckey, CachedInstallToken { token: tok.clone(), expires_unix: now_s + 3300 })
+    }
+    .Some(tok)
+}
+
+// ============================================================================
+// Native GitHub Checks API (`POST/PATCH /repos/{owner}/{repo}/check-runs`)
+// ============================================================================
+
+pub struct CheckAnnotation {
+    pub path: str
+    pub start_line: i64
+    pub end_line: i64
+    pub level: str
+    pub title: str
+    pub message: str
+}
+
+priv fn parse_annotation_line(line: str, masks: [str]) -> Option<CheckAnnotation> {
+    let trimmed = line.trim()
+    let level: str = ""
+    let rest: str = ""
+    if trimmed.starts_with("::error ") {
+        level = "failure"
+        rest = str_own(trimmed[8u64..trimmed.len()])
+    } else if trimmed.starts_with("::warning ") {
+        level = "warning"
+        rest = str_own(trimmed[10u64..trimmed.len()])
+    } else {
+        return .None
+    }
+    let sep_r = try rest.find("::")
+    let .Ok(si) = sep_r else { return .None }
+    let meta = str_own(rest[0u64..si])
+    let msg = mask_text_with(str_own(rest[si + 2u64..rest.len()].trim()), masks)
+    if msg.is_empty() { return .None }
+
+    let file_p: str = ""
+    let line_n: i64 = 1
+    let end_line_n: i64 = 0
+    let title_s: str = ""
+    let parts = meta.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if (try p.find("=")) is .Ok(eq) {
+            let k = str_own(p[0u64..eq].trim())
+            let v = str_own(p[eq + 1u64..p.len()].trim())
+            if k == "file" { file_p = v }
+            else if k == "line" {
+                let lo: Option<i64> = try std.num.parse_i64(v)
+                if lo is .Some(n) && n >= 1 { line_n = n }
+            } else if k == "endLine" {
+                let eo: Option<i64> = try std.num.parse_i64(v)
+                if eo is .Some(n) && n >= 1 { end_line_n = n }
+            } else if k == "title" {
+                title_s = mask_text_with(v, masks)
+            }
+        }
+        i += 1u64
+    }
+    if file_p.is_empty() || file_p.starts_with("/") || file_p.contains("..") || file_p.contains("\\") || file_p.contains(":") {
+        return .None
+    }
+    let fbi: u64 = 0u64
+    while fbi < file_p.len() {
+        let fb = file_p.byte(fbi)
+        if fb < 32u8 || fb == 127u8 { return .None }
+        fbi += 1u64
+    }
+    if end_line_n < line_n { end_line_n = line_n }
+    .Some(CheckAnnotation {
+        path: file_p,
+        start_line: line_n,
+        end_line: end_line_n,
+        level: level,
+        title: title_s,
+        message: msg,
+    })
+}
+
+pub fn collect_check_annotations(steps: [StepReport], masks: [str]) -> Vec<CheckAnnotation> {
+    let out: Vec<CheckAnnotation> = []
+    let i: u64 = 0u64
+    while i < steps.len() && out.len() < 50u64 {
+        if !steps[i].log.is_empty() {
+            let lines = steps[i].log.lines()
+            let li: u64 = 0u64
+            while li < lines.len() && out.len() < 50u64 {
+                if parse_annotation_line(lines[li], masks) is .Some(ann) {
+                    out.push(ann)
+                }
+                li += 1u64
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn format_check_run_output(jr: JobRunResult, masks: [str]) -> (str, str) {
+    let sum = std.bytes.Bytes.with_capacity(1024u64)
+    sum.push_str("| Step | Outcome | Duration | Cache |\n| :--- | :--- | ---: | :--- |\n")
+    let i: u64 = 0u64
+    while i < jr.steps.len() {
+        let s = jr.steps[i]
+        let icon = if s.outcome == "success" { "pass" } else if s.outcome == "skipped" { "skip" } else { "fail" }
+        let safe_n = mask_text_with(s.name, masks).replace("|", "\\|").replace("\n", " ")
+        let ctag = if s.cached { "HIT" } else if s.native_action { "native" } else { "run" }
+        sum.push_str("| `${safe_n}` | **${icon}** | ${fmt_f64_1(s.ms)} ms | ${ctag} |\n")
+        i += 1u64
+    }
+    if !jr.error.is_empty() {
+        let safe_e = mask_text_with(jr.error, masks)
+        sum.push_str("\n**Error:** `${safe_e}`\n")
+    }
+    let sum_s = sum.to_str() ?? ""
+    if sum_s.len() > 60000u64 {
+        let cut_s = sum_s.floor_char_boundary(59960u64)
+        sum_s = "${sum_s[0u64..cut_s]}\n\n... [summary truncated]"
+    }
+
+    // Build masked log text capped safely under GitHub's 65,535 byte Checks API output.text limit
+    // Prioritize failed steps first so failures are never truncated!
+    let txt = std.bytes.Bytes.with_capacity(4096u64)
+    let max_bytes: u64 = 58000u64
+    let pass_idx: u64 = 0u64
+    while pass_idx < 2u64 {
+        let si: u64 = 0u64
+        while si < jr.steps.len() && txt.len() < max_bytes {
+            let s = jr.steps[si]
+            let is_fail = s.outcome != "success" && s.outcome != "skipped"
+            let want = if pass_idx == 0u64 { is_fail } else { !is_fail }
+            if want && !s.log.is_empty() {
+                let safe_n = mask_text_with(s.name, masks)
+                let hdr = "### [${s.outcome}] ${safe_n} (${fmt_f64_1(s.ms)} ms)\n```text\n"
+                let ftr = "\n```\n\n"
+                let masked = mask_text_with(s.log, masks)
+                let avail = if max_bytes > txt.len() + hdr.len() + ftr.len() { max_bytes - txt.len() - hdr.len() - ftr.len() } else { 0u64 }
+                if avail > 64u64 {
+                    txt.push_str(hdr)
+                    if masked.len() <= avail {
+                        txt.push_str(masked)
+                    } else {
+                        let cut = masked.floor_char_boundary(avail - 32u64)
+                        txt.push_str(str_own(masked[0u64..cut]))
+                        txt.push_str("\n... [truncated]")
+                    }
+                    txt.push_str(ftr)
+                }
+            }
+            si += 1u64
+        }
+        pass_idx += 1u64
+    }
+    (sum_s, txt.to_str() ?? "")
+}
+
+priv fn cap_check_title(s: str) -> str {
+    let t = s.replace("\r", " ").replace("\n", " ")
+    if t.len() <= 255u64 { return t }
+    let cut = t.floor_char_boundary(252u64)
+    "${t[0u64..cut]}..."
+}
+
+pub fn encode_check_annotations_json(anns: [CheckAnnotation]) -> str {
+    if anns.is_empty() { return "" }
+    let sb = std.bytes.Bytes.with_capacity(512u64)
+    sb.push_byte(91u8)
+    let ai: u64 = 0u64
+    while ai < anns.len() {
+        if ai > 0u64 { sb.push_byte(44u8) }
+        let a = anns[ai]
+        sb.push_str("{\"path\":")
+        sb.push_str(std.json.encode<str>(a.path))
+        sb.push_str(",\"start_line\":${a.start_line},\"end_line\":${a.end_line},\"annotation_level\":")
+        sb.push_str(std.json.encode<str>(a.level))
+        sb.push_str(",\"message\":")
+        sb.push_str(std.json.encode<str>(a.message))
+        if !a.title.is_empty() {
+            sb.push_str(",\"title\":")
+            sb.push_str(std.json.encode<str>(cap_check_title(a.title)))
+        }
+        sb.push_byte(125u8)
+        ai += 1u64
+    }
+    sb.push_byte(93u8)
+    sb.to_str() ?? ""
+}
+
+pub fn gh_check_run_create(
+    api_base: str,
+    token: str,
+    repo: str,
+    sha: str,
+    name: str,
+    external_id: str,
+    details_url: str,
+    masks: [str],
+) -> Option<u64> needs { std.sys.Clock, std.sys.Stdio, BrCore } {
+    if api_base.is_empty() || token.is_empty() || !is_safe_repo_slug(repo) || !is_valid_git_sha40(sha) {
+        return .None
+    }
+    let base = normalize_remote_url(api_base)
+    let url = "${base}/repos/${repo}/check-runs"
+    let started = iso8601_utc_now()
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("{\"name\":")
+    sb.push_str(std.json.encode<str>(mask_text_with(name, masks)))
+    sb.push_str(",\"head_sha\":")
+    sb.push_str(std.json.encode<str>(sha))
+    sb.push_str(",\"status\":\"in_progress\",\"started_at\":")
+    sb.push_str(std.json.encode<str>(started))
+    if !external_id.is_empty() {
+        sb.push_str(",\"external_id\":")
+        sb.push_str(std.json.encode<str>(external_id))
+    }
+    if !details_url.is_empty() && (details_url.starts_with("https://") || details_url.starts_with("http://")) {
+        sb.push_str(",\"details_url\":")
+        sb.push_str(std.json.encode<str>(details_url))
+    }
+    sb.push_byte(125u8)
+    let resp = ffi_http_req(url, "POST", make_bearer_auth(token), sb.to_str() ?? "{}", 10000)
+    if !resp.ok || (resp.status != 200 && resp.status != 201) || resp.body.is_empty() {
+        write_stderr_str("[bloodrun app] warning: POST /repos/${repo}/check-runs failed for '${name}' (status=${resp.status})")
+        return .None
+    }
+    let rb = std.bytes.of_str(resp.body)
+    let c = std.json.Cursor.new(rb.view_of())
+    let cid = c.u64_or("id", 0u64) catch { _ => 0u64 }
+    if cid == 0u64 { return .None }
+    .Some(cid)
+}
+
+pub fn gh_check_run_complete(
+    api_base: str,
+    token: str,
+    repo: str,
+    check_run_id: u64,
+    conclusion: str,
+    title: str,
+    jr: JobRunResult,
+    masks: [str],
+) -> bool needs { std.sys.Clock, std.sys.Stdio, BrCore } {
+    if api_base.is_empty() || token.is_empty() || check_run_id == 0u64 || !is_safe_repo_slug(repo) {
+        return false
+    }
+    let base = normalize_remote_url(api_base)
+    let url = "${base}/repos/${repo}/check-runs/${check_run_id}"
+    let completed = iso8601_utc_now()
+    let (summary_md, text_md) = format_check_run_output(jr, masks)
+    let anns = collect_check_annotations(jr.steps.view_of(), masks)
+
+    let sb = std.bytes.Bytes.with_capacity(2048u64)
+    sb.push_str("{\"status\":\"completed\",\"conclusion\":")
+    sb.push_str(std.json.encode<str>(conclusion))
+    sb.push_str(",\"completed_at\":")
+    sb.push_str(std.json.encode<str>(completed))
+    sb.push_str(",\"output\":{\"title\":")
+    sb.push_str(std.json.encode<str>(cap_check_title(mask_text_with(title, masks))))
+    sb.push_str(",\"summary\":")
+    sb.push_str(std.json.encode<str>(summary_md))
+    if !text_md.is_empty() {
+        sb.push_str(",\"text\":")
+        sb.push_str(std.json.encode<str>(text_md))
+    }
+    let anns_json = encode_check_annotations_json(anns.view_of())
+    if !anns_json.is_empty() {
+        sb.push_str(",\"annotations\":")
+        sb.push_str(anns_json)
+    }
+    sb.push_str("}}")
+    let resp = ffi_http_req(url, "PATCH", make_bearer_auth(token), sb.to_str() ?? "{}", 10000)
+    if !resp.ok || (resp.status != 200 && resp.status != 201) {
+        write_stderr_str("[bloodrun app] warning: PATCH /repos/${repo}/check-runs/${check_run_id} failed (status=${resp.status})")
+        return false
+    }
+    true
+}
+
+// ============================================================================
+// One-Click GitHub App Manifest Setup (`--setup-app`) + 0600 Credential Store
+// ============================================================================
+
+pub struct SavedAppCreds {
+    pub app_id: str
+    pub slug: str
+    pub private_key_pem: str
+    pub webhook_secret: str
+}
+
+pub fn gh_app_load_saved_creds(state_dir: str) -> Option<SavedAppCreds> needs { std.sys.Fs } {
+    let app_dir = std.path.join(state_dir, "app")
+    let meta_p = std.path.join(app_dir, "app.json")
+    let key_p = std.path.join(app_dir, "private-key.pem")
+    if !file_exists(meta_p) || !file_exists(key_p) { return .None }
+    let .Ok(raw_meta) = (try std.sys.Fs.read(meta_p)) else { return .None }
+    let pem_opt: Option<str> = try std.sys.Fs.read_text(key_p)
+    let .Some(pem) = pem_opt else { return .None }
+    if pem.trim().is_empty() { return .None }
+    let c = std.json.Cursor.new(raw_meta.view_of())
+    let aid = c.str_or("app_id", "") catch { _ => "" }
+    if aid.is_empty() {
+        let aid_u = c.u64_or("app_id", 0u64) catch { _ => 0u64 }
+        if aid_u > 0u64 { aid = "${aid_u}" }
+    }
+    if aid.is_empty() { return .None }
+    let slug = c.str_or("slug", "") catch { _ => "" }
+    let wh_p = std.path.join(app_dir, "webhook-secret")
+    let wh_opt: Option<str> = if file_exists(wh_p) { try std.sys.Fs.read_text(wh_p) } else { .None }
+    let wh = if wh_opt is .Some(w) { str_own(w.trim()) } else { "" }
+    .Some(SavedAppCreds { app_id: aid, slug: slug, private_key_pem: pem, webhook_secret: wh })
+}
+
+pub fn gh_app_save_creds(state_dir: str, creds: SavedAppCreds) -> bool needs { std.sys.Fs, BrCore } {
+    let app_dir = std.path.join(state_dir, "app")
+    let _ = try std.sys.Fs.make_dir_all(app_dir)
+    let _ = ffi_chmod(app_dir, 0o700u32)
+
+    let rnd = ffi_random_hex(4)
+    let meta_p = std.path.join(app_dir, "app.json")
+    let meta_tmp = "${meta_p}.${rnd}.tmp"
+    let meta_json = "{\"app_id\":${std.json.encode<str>(creds.app_id)},\"slug\":${std.json.encode<str>(creds.slug)}}\n"
+    if !ffi_write_file_private(meta_tmp, meta_json) { return false }
+    if (try std.sys.Fs.rename(meta_tmp, meta_p)).is_err() { let _ = ffi_rm_rf(meta_tmp); return false }
+
+    let key_p = std.path.join(app_dir, "private-key.pem")
+    let key_tmp = "${key_p}.${rnd}.tmp"
+    if !ffi_write_file_private(key_tmp, creds.private_key_pem) { return false }
+    if (try std.sys.Fs.rename(key_tmp, key_p)).is_err() { let _ = ffi_rm_rf(key_tmp); return false }
+
+    if !creds.webhook_secret.is_empty() {
+        let wh_p = std.path.join(app_dir, "webhook-secret")
+        let wh_tmp = "${wh_p}.${rnd}.tmp"
+        if !ffi_write_file_private(wh_tmp, creds.webhook_secret) { return false }
+        if (try std.sys.Fs.rename(wh_tmp, wh_p)).is_err() { let _ = ffi_rm_rf(wh_tmp); return false }
+    }
+    true
+}
+
+pub fn gh_app_manifest_json(base_url: str, app_name: str) -> str {
+    let clean_base = normalize_remote_url(base_url)
+    let hook_url = "${clean_base}/webhook"
+    let redir_url = "${clean_base}/setup/callback"
+    let sb = std.bytes.Bytes.with_capacity(1024u64)
+    sb.push_str("{\"name\":")
+    sb.push_str(std.json.encode<str>(app_name))
+    sb.push_str(",\"url\":")
+    sb.push_str(std.json.encode<str>(clean_base))
+    sb.push_str(",\"hook_attributes\":{\"url\":")
+    sb.push_str(std.json.encode<str>(hook_url))
+    sb.push_str(",\"active\":true},\"redirect_url\":")
+    sb.push_str(std.json.encode<str>(redir_url))
+    sb.push_str(",\"public\":false,\"default_events\":[\"push\",\"pull_request\",\"deployment_status\",\"check_run\"]")
+    sb.push_str(",\"default_permissions\":{\"checks\":\"write\",\"statuses\":\"write\",\"contents\":\"write\",\"metadata\":\"read\",\"pull_requests\":\"write\",\"issues\":\"write\",\"deployments\":\"read\"}}")
+    sb.to_str() ?? "{}"
+}
+
+pub fn gh_app_exchange_manifest_code(api_base: str, code: str) -> Result<SavedAppCreds, str> needs { BrCore } {
+    if code.is_empty() || code.len() > 128u64 { return .Err("invalid manifest code") }
+    let i: u64 = 0u64
+    while i < code.len() {
+        let c = code.byte(i)
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8) {
+            return .Err("invalid characters in manifest code")
+        }
+        i += 1u64
+    }
+    let base = normalize_remote_url(api_base)
+    let url = "${base}/app-manifests/${code}/conversions"
+    let resp = ffi_http_req(url, "POST", "", "", 15000)
+    if !resp.ok || (resp.status != 200 && resp.status != 201) || resp.body.is_empty() {
+        return .Err("GitHub manifest conversion failed (status=${resp.status})")
+    }
+    let rb = std.bytes.of_str(resp.body)
+    let c = std.json.Cursor.new(rb.view_of())
+    let id_u = c.u64_or("id", 0u64) catch { _ => 0u64 }
+    let id_s = if id_u > 0u64 { "${id_u}" } else { c.str_or("id", "") catch { _ => "" } }
+    let slug = c.str_or("slug", "") catch { _ => "" }
+    let pem = c.str_or("pem", "") catch { _ => "" }
+    let wh = c.str_or("webhook_secret", "") catch { _ => "" }
+    if id_s.is_empty() || pem.is_empty() {
+        return .Err("GitHub manifest response missing id or pem")
+    }
+    .Ok(SavedAppCreds { app_id: id_s, slug: slug, private_key_pem: pem, webhook_secret: wh })
+}
+
+pub fn render_setup_app_html(git_base: str, base_url: str, csrf_state: str, app_name: str) -> str {
+    let manifest = gh_app_manifest_json(base_url, app_name)
+    let action_url = "${normalize_remote_url(git_base)}/settings/apps/new?state=${csrf_state}"
+    let sb = std.bytes.Bytes.with_capacity(2048u64)
+    sb.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>Bloodrun GitHub App Setup</title><style>")
+    sb.push_str("body{margin:0;background:#080a0f;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:48px;max-width:680px;margin:0 auto;}")
+    sb.push_str("h1{color:#fff;}h1 span{color:#fb7185;}code{font-family:ui-monospace,monospace;color:#7dd3fc;}")
+    sb.push_str(".card{background:#0e121d;border:1px solid #1e293b;border-radius:12px;padding:24px;margin-top:20px;}")
+    sb.push_str("button{background:#e11d48;color:#fff;border:0;border-radius:10px;padding:13px 22px;font-size:15px;font-weight:700;cursor:pointer;}")
+    sb.push_str("button:hover{background:#be123c;}</style></head><body>")
+    sb.push_str("<h1><span>Bloodrun</span> v${APP_VERSION} — One-Click GitHub App Setup</h1>")
+    sb.push_str("<div class=\"card\"><p>Creates a private GitHub App with least-privilege permissions (<code>checks:write</code>, <code>statuses:write</code>, <code>contents:read</code>, <code>pull_requests:write</code>, <code>issues:write</code>) and saves the <code>0600</code> RSA private key + webhook secret directly into your server state dir.</p>")
+    sb.push_str("<form method=\"post\" action=\"${html_escape(action_url)}\">")
+    sb.push_str("<input type=\"hidden\" name=\"manifest\" value=\"${html_escape(manifest)}\" />")
+    sb.push_str("<button type=\"submit\">Create Bloodrun GitHub App</button></form></div></body></html>")
+    sb.to_str() ?? ""
+}
+
+// ============================================================================
+// Outage-Proof Durable Check/Status Outbox + Bidirectional Git Push-Back Queue
+// ============================================================================
+
+priv fn outbox_backoff_sec(attempts: u64) -> i64 {
+    if attempts == 0u64 { return 5 }
+    if attempts == 1u64 { return 10 }
+    if attempts == 2u64 { return 20 }
+    if attempts == 3u64 { return 40 }
+    if attempts == 4u64 { return 80 }
+    if attempts == 5u64 { return 160 }
+    300
+}
+
+priv fn pad12_i64(n: i64) -> str {
+    let s = if n < 0 { "0" } else { "${n}" }
+    if s.len() >= 12u64 { return s }
+    let sb = std.bytes.Bytes.with_capacity(12u64)
+    let z = 12u64 - s.len()
+    let i: u64 = 0u64
+    while i < z { sb.push_byte(48u8); i += 1u64 }
+    sb.push_str(s)
+    sb.to_str() ?? s
+}
+
+pub fn outbox_enqueue(
+    outbox_dir: str,
+    kind: str,
+    repo: str,
+    sha: str,
+    name: str,
+    conclusion: str,
+    title: str,
+    summary_md: str,
+    text_md: str,
+    details_url: str,
+    external_id: str,
+    check_run_id: u64,
+    annotations_json: str,
+    masks: [str],
+) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if outbox_dir.is_empty() || !is_safe_repo_slug(repo) || !is_valid_git_sha40(sha) { return false }
+    let _ = try std.sys.Fs.make_dir_all(outbox_dir)
+    let _ = ffi_chmod(outbox_dir, 0o700u32)
+    let now_s = std.time.wall_ns() / 1000000000
+    let now_ms = std.time.wall_ns() / 1000000
+    let rnd = ffi_random_hex(4)
+    let id = "${pad12_i64(now_ms)}-${rnd}"
+    let sb = std.bytes.Bytes.with_capacity(2048u64)
+    sb.push_str("{\"id\":${std.json.encode<str>(id)},\"kind\":${std.json.encode<str>(kind)},\"repo\":${std.json.encode<str>(repo)},\"sha\":${std.json.encode<str>(sha)}")
+    sb.push_str(",\"name\":${std.json.encode<str>(mask_text_with(name, masks))}")
+    sb.push_str(",\"conclusion\":${std.json.encode<str>(conclusion)}")
+    sb.push_str(",\"title\":${std.json.encode<str>(cap_check_title(mask_text_with(title, masks)))}")
+    sb.push_str(",\"summary\":${std.json.encode<str>(mask_text_with(summary_md, masks))}")
+    sb.push_str(",\"text\":${std.json.encode<str>(mask_text_with(text_md, masks))}")
+    sb.push_str(",\"details_url\":${std.json.encode<str>(details_url)}")
+    sb.push_str(",\"external_id\":${std.json.encode<str>(external_id)}")
+    sb.push_str(",\"check_run_id\":${check_run_id}")
+    sb.push_str(",\"annotations_json\":${std.json.encode<str>(annotations_json)}")
+    sb.push_str(",\"created_unix\":${now_s},\"attempts\":0,\"next_retry_unix\":${now_s + 2}}")
+    let dst = std.path.join(outbox_dir, "${id}.json")
+    let tmp = "${dst}.tmp"
+    if !ffi_write_file_private(tmp, sb.to_str() ?? "{}") { return false }
+    if (try std.sys.Fs.rename(tmp, dst)).is_err() {
+        let _ = ffi_rm_rf(tmp)
+        return false
+    }
+    true
+}
+
+pub fn pushback_enqueue(
+    pushback_dir: str,
+    repo: str,
+    git_ref: str,
+    sha: str,
+    clone_url: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if pushback_dir.is_empty() || !is_safe_repo_slug(repo) || !is_safe_git_ref(git_ref) || !is_valid_git_sha40(sha) {
+        return false
+    }
+    let _ = try std.sys.Fs.make_dir_all(pushback_dir)
+    let _ = ffi_chmod(pushback_dir, 0o700u32)
+    let now_s = std.time.wall_ns() / 1000000000
+    let now_ms = std.time.wall_ns() / 1000000
+    let rnd = ffi_random_hex(4)
+    let id = "${pad12_i64(now_ms)}-${rnd}"
+    let body = "{\"id\":${std.json.encode<str>(id)},\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"sha\":${std.json.encode<str>(sha)},\"clone_url\":${std.json.encode<str>(clone_url)},\"created_unix\":${now_s},\"attempts\":0,\"next_retry_unix\":${now_s}}"
+    let dst = std.path.join(pushback_dir, "${id}.json")
+    let tmp = "${dst}.tmp"
+    if !ffi_write_file_private(tmp, body) { return false }
+    if (try std.sys.Fs.rename(tmp, dst)).is_err() {
+        let _ = ffi_rm_rf(tmp)
+        return false
+    }
+    true
+}
+
+pub fn count_json_queue_dir(dir_p: str) -> u64 needs { std.sys.Fs } {
+    if !dir_exists(dir_p) { return 0u64 }
+    let entries = std.sys.Fs.list(dir_p) catch { _ => return 0u64 }
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".json") && !nm.ends_with(".tmp") { cnt += 1u64 }
+        i += 1u64
+    }
+    cnt
+}
+
+pub fn pushback_has_pending_sha(pushback_dir: str, repo: str, sha: str) -> bool needs { std.sys.Fs } {
+    if !dir_exists(pushback_dir) { return false }
+    let entries = std.sys.Fs.list(pushback_dir) catch { _ => return false }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".json") && !nm.ends_with(".tmp") {
+            let fp = std.path.join(pushback_dir, nm)
+            if (try std.sys.Fs.read(fp)) is .Ok(raw) {
+                let c = std.json.Cursor.new(raw.view_of())
+                let r = c.str_or("repo", "") catch { _ => "" }
+                let s = c.str_or("sha", "") catch { _ => "" }
+                if std.text.eq_ignore_ascii_case(r, repo) && s == sha { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn gh_check_run_replay_raw(
+    api_base: str,
+    token: str,
+    repo: str,
+    sha: str,
+    name: str,
+    conclusion: str,
+    title: str,
+    summary_md: str,
+    text_md: str,
+    details_url: str,
+    external_id: str,
+    check_run_id: u64,
+    annotations_json: str,
+) -> (bool, i64) needs { std.sys.Clock, BrCore } {
+    if api_base.is_empty() || token.is_empty() || !is_safe_repo_slug(repo) || !is_valid_git_sha40(sha) {
+        return (false, 0)
+    }
+    let base = normalize_remote_url(api_base)
+    let now_iso = iso8601_utc_now()
+    let has_anns = annotations_json.starts_with("[") && annotations_json.ends_with("]")
+    // If an original `in_progress` Check Run ID exists, PATCH it first so it never stays stuck in_progress!
+    if check_run_id > 0u64 {
+        let patch_url = "${base}/repos/${repo}/check-runs/${check_run_id}"
+        let pb = std.bytes.Bytes.with_capacity(2048u64)
+        pb.push_str("{\"status\":\"completed\",\"conclusion\":${std.json.encode<str>(conclusion)},\"completed_at\":${std.json.encode<str>(now_iso)}")
+        pb.push_str(",\"output\":{\"title\":${std.json.encode<str>(cap_check_title(title))},\"summary\":${std.json.encode<str>(summary_md)}")
+        if !text_md.is_empty() { pb.push_str(",\"text\":${std.json.encode<str>(text_md)}") }
+        if has_anns { pb.push_str(",\"annotations\":${annotations_json}") }
+        pb.push_str("}}")
+        let pr = ffi_http_req(patch_url, "PATCH", make_bearer_auth(token), pb.to_str() ?? "{}", 10000)
+        if pr.ok && (pr.status == 200 || pr.status == 201) { return (true, pr.status) }
+        if pr.status != 404 { return (false, pr.status) }
+    }
+    let url = "${base}/repos/${repo}/check-runs"
+    let sb = std.bytes.Bytes.with_capacity(2048u64)
+    sb.push_str("{\"name\":${std.json.encode<str>(name)},\"head_sha\":${std.json.encode<str>(sha)},\"status\":\"completed\",\"conclusion\":${std.json.encode<str>(conclusion)},\"completed_at\":${std.json.encode<str>(now_iso)}")
+    if !external_id.is_empty() { sb.push_str(",\"external_id\":${std.json.encode<str>(external_id)}") }
+    if !details_url.is_empty() && (details_url.starts_with("https://") || details_url.starts_with("http://")) {
+        sb.push_str(",\"details_url\":${std.json.encode<str>(details_url)}")
+    }
+    sb.push_str(",\"output\":{\"title\":${std.json.encode<str>(cap_check_title(title))},\"summary\":${std.json.encode<str>(summary_md)}")
+    if !text_md.is_empty() { sb.push_str(",\"text\":${std.json.encode<str>(text_md)}") }
+    if has_anns { sb.push_str(",\"annotations\":${annotations_json}") }
+    sb.push_str("}}")
+    let resp = ffi_http_req(url, "POST", make_bearer_auth(token), sb.to_str() ?? "{}", 10000)
+    (resp.ok && (resp.status == 200 || resp.status == 201), resp.status)
+}
+
+// ============================================================================
+// Bidirectional Smart HTTP Git Mirror Helpers (`upload-pack` / `receive-pack`)
+// ============================================================================
+
+pub fn pkt_line_str(payload: str) -> str {
+    let total = payload.len() + 4u64
+    let hex_digits = "0123456789abcdef"
+    let sb = std.bytes.Bytes.with_capacity(total)
+    sb.push_byte(hex_digits.byte((total / 4096u64) % 16u64))
+    sb.push_byte(hex_digits.byte((total / 256u64) % 16u64))
+    sb.push_byte(hex_digits.byte((total / 16u64) % 16u64))
+    sb.push_byte(hex_digits.byte(total % 16u64))
+    sb.push_str(payload)
+    sb.to_str() ?? ""
+}
+
+pub fn list_mirror_refs(mirror_dir: str) -> KvMap needs { std.sys.Process } {
+    let out = kv_new()
+    let cmd = std.sys.command("git")
+    cmd.args.push("--git-dir"); cmd.args.push(mirror_dir.clone())
+    cmd.args.push("for-each-ref")
+    cmd.args.push("--format=%(refname) %(objectname)")
+    cmd.args.push("refs/heads"); cmd.args.push("refs/tags")
+    cmd.timeout_ns = 15000000000u64
+    if (try std.sys.Process.run_status(cmd)) is .Ok(o) {
+        if o.status == (std.sys.Exit.Code { code: 0u8 }) {
+            let lines = o.stdout.lines()
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let ln = lines[i].trim()
+                if (try ln.find(" ")) is .Ok(sp) {
+                    let r = str_own(ln[0u64..sp])
+                    let s = str_own(ln[sp + 1u64..ln.len()].trim())
+                    if !r.is_empty() && is_valid_git_sha40(s) {
+                        kv_set(mut out, r, s)
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn git_smart_info_refs(mirror_dir: str, service: str) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    let sub = if service == "git-upload-pack" { "upload-pack" }
+        else if service == "git-receive-pack" { "receive-pack" }
+        else { return .None }
+    let cmd = std.sys.command("git")
+    cmd.args.push(sub)
+    cmd.args.push("--stateless-rpc")
+    cmd.args.push("--advertise-refs")
+    cmd.args.push(mirror_dir.clone())
+    cmd.timeout_ns = 30000000000u64
+    let res = try std.sys.run_bytes(cmd, 8388608u64)
+    let .Ok(bo) = res else { return .None }
+    if bo.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    let out = std.bytes.Bytes.with_capacity(bo.stdout.len() + 64u64)
+    out.push_str(pkt_line_str("# service=${service}\n"))
+    out.push_str("0000")
+    out.push_bytes(bo.stdout.view_of())
+    .Some(out)
+}
+
+pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    let sub = if service == "git-upload-pack" { "upload-pack" }
+        else if service == "git-receive-pack" { "receive-pack" }
+        else { return .None }
+    let cmd = std.sys.command("git")
+    cmd.args.push(sub)
+    cmd.args.push("--stateless-rpc")
+    cmd.args.push(mirror_dir.clone())
+    cmd.timeout_ns = 120000000000u64
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let ch_r = try std.sys.spawn_io(cmd, sopts)
+    let .Ok(child) = ch_r else { return .None }
+    // `IoChild.write_all` interleaves non-blocking drains of captured stdout so bidirectional RPC never deadlocks
+    let w_ok = (try child.write_all(req_body)).is_ok()
+    child.close_stdin()
+    if !w_ok {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let max_out: u64 = 33554432u64
+    let overflowed: bool = false
+    while true {
+        let rr = try child.read_stdout_some(mut out)
+        let .Ok(n) = rr else { break }
+        if n == 0u64 { break }
+        if out.len() > max_out {
+            overflowed = true
+            break
+        }
+    }
+    if overflowed {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    let ex_r = try child.close_exit()
+    let .Ok(ex) = ex_r else { return .None }
+    if ex != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    .Some(out)
+}
+
+test "b64url_nopad_str, permissions REST mapping & check annotation parsing" {
+    let b = b64url_nopad_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")
+    assert b == "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9"
+    assert pkt_line_str("# service=git-receive-pack\n") == "001f# service=git-receive-pack\n"
+
+    let pm = kv_new()
+    kv_set(mut pm, "pull-requests", "write")
+    kv_set(mut pm, "contents", "read")
+    kv_set(mut pm, "id-token", "write")
+    kv_set(mut pm, "issues", "none")
+    let (pj, psig) = encode_rest_permissions_json(pm)
+    assert pj == "{\"contents\":\"read\",\"pull_requests\":\"write\"}"
+    assert psig == "contents=read,pull_requests=write"
+
+    let steps: Vec<StepReport> = [
+        StepReport {
+            name: "Lint",
+            outcome: "failure",
+            ms: 120.5,
+            cached: false,
+            native_action: false,
+            log: "::error file=src/app.ts,line=42,title=NoUnused::Secret tok_123 leaked\n::warning file=src/b.ts,line=7::Check style\n::error file=../escape.ts,line=1::bad",
+        }
+    ]
+    let anns = collect_check_annotations(steps.view_of(), ["tok_123"])
+    assert anns.len() == 2u64
+    assert anns[0u64].path == "src/app.ts"
+    assert anns[0u64].start_line == 42
+    assert anns[0u64].level == "failure"
+    assert anns[0u64].title == "NoUnused"
+    assert anns[0u64].message == "Secret *** leaked"
+    assert anns[1u64].level == "warning"
+}

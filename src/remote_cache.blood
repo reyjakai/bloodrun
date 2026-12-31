@@ -327,14 +327,33 @@ pub fn recv_with_deadline(
 }
 
 pub fn send_http_resp(fd: std.os.Fd, status: i64, reason: str, ctype: str, body: str) needs { std.sys.Net, BrCore } {
-    let sb = std.bytes.Bytes.with_capacity(body.len() + 320u64)
+    let b = std.bytes.of_str(body)
+    send_http_resp_bytes(fd, status, reason, ctype, b.view_of())
+}
+
+pub fn send_http_resp_bytes(fd: std.os.Fd, status: i64, reason: str, ctype: str, body: [u8]) needs { std.sys.Net, BrCore } {
+    send_http_resp_bytes_extra(fd, status, reason, ctype, "", body)
+}
+
+pub fn send_http_resp_bytes_extra(
+    fd: std.os.Fd,
+    status: i64,
+    reason: str,
+    ctype: str,
+    extra_hdrs: str,
+    body: [u8],
+) needs { std.sys.Net, BrCore } {
+    let sb = std.bytes.Bytes.with_capacity(body.len() + extra_hdrs.len() + 320u64)
     sb.push_str("HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n")
+    if !extra_hdrs.is_empty() {
+        sb.push_str(extra_hdrs)
+    }
     if ctype.starts_with("text/html") {
         sb.push_str("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n")
     }
     sb.push_str("Connection: close\r\n\r\n")
-    sb.push_str(body)
-    let deadline_ns = std.perf.now_ns() + 15000000000u64
+    sb.push_bytes(body)
+    let deadline_ns = std.perf.now_ns() + 30000000000u64
     let off: u64 = 0u64
     let total = sb.len()
     while off < total {
@@ -354,6 +373,31 @@ pub fn send_http_resp(fd: std.os.Fd, status: i64, reason: str, ctype: str, body:
             }
         }
     }
+}
+
+pub fn send_raw_http_chunk(fd: std.os.Fd, raw: str) -> bool needs { std.sys.Net, BrCore } {
+    let sb = std.bytes.Bytes.from_vec(std.bytes.of_str(raw))
+    let deadline_ns = std.perf.now_ns() + 5000000000u64
+    let off: u64 = 0u64
+    let total = sb.len()
+    while off < total {
+        let sr = try std.sys.Net.send_from(fd, sb, off)
+        match sr {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                off += n
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    if std.perf.now_ns() >= deadline_ns { return false }
+                    let _ = BrCore.sleep_ms(5)
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
 }
 
 priv fn handle_cache_http_conn(

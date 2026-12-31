@@ -99,14 +99,18 @@ pub fn mask_text_with(text: str, masks: [str]) -> str {
     while i < masks.len() {
         let m = masks[i]
         if m.len() >= 3u64 {
-            let lines = m.lines()
-            let li: u64 = 0u64
-            while li < lines.len() {
-                let ln = lines[li].trim()
-                if ln.len() >= 3u64 {
-                    cur = cur.replace(ln, "***")
+            let is_multi = m.contains("\n") || m.contains("\r")
+            cur = cur.replace(m, "***")
+            if is_multi {
+                let lines = m.lines()
+                let li: u64 = 0u64
+                while li < lines.len() {
+                    let ln = lines[li].trim()
+                    if ln.len() >= 12u64 {
+                        cur = cur.replace(ln, "***")
+                    }
+                    li += 1u64
                 }
-                li += 1u64
             }
         }
         i += 1u64

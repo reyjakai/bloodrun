@@ -43,6 +43,8 @@ pub struct Job {
     pub defaults_workdir: str
     pub needs: Vec<str>
     pub env: KvMap
+    pub permissions: KvMap
+    pub has_permissions: bool
     pub outputs_expr: KvMap
     pub matrix_vals: KvMap
     pub services: Vec<JobService>
@@ -74,6 +76,8 @@ pub struct Workflow {
     pub dispatch_defaults: KvMap
     pub dispatch_bool_inputs: Vec<str>
     pub env: KvMap
+    pub permissions: KvMap
+    pub has_permissions: bool
     pub defaults_shell: str
     pub defaults_workdir: str
     pub jobs: Vec<Job>
@@ -637,6 +641,40 @@ pub fn workflow_matches_event(
     false
 }
 
+priv fn parse_permissions_from_yaml(doc: YamlDoc, perm_opt: Option<u64>) -> (KvMap, bool) {
+    let out = kv_new()
+    let .Some(pid) = perm_opt else { return (out, false) }
+    let kind = doc.nodes[pid].kind
+    if kind == .Scalar {
+        let s = std.text.ascii_lower_str(doc.nodes[pid].scalar.trim())
+        if s == "read-all" {
+            kv_set(mut out, "contents", "read")
+            kv_set(mut out, "issues", "read")
+            kv_set(mut out, "pull-requests", "read")
+            kv_set(mut out, "checks", "read")
+            kv_set(mut out, "statuses", "read")
+            kv_set(mut out, "deployments", "read")
+            kv_set(mut out, "metadata", "read")
+            return (out, true)
+        }
+        if s == "write-all" {
+            kv_set(mut out, "contents", "write")
+            kv_set(mut out, "issues", "write")
+            kv_set(mut out, "pull-requests", "write")
+            kv_set(mut out, "checks", "write")
+            kv_set(mut out, "statuses", "write")
+            kv_set(mut out, "deployments", "write")
+            return (out, true)
+        }
+        return (out, true)
+    }
+    if kind == .Map {
+        copy_yaml_map_to_kv(doc, .Some(pid), mut out)
+        return (out, true)
+    }
+    (out, true)
+}
+
 pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowError } {
     let doc = yaml_parse(raw) catch { YamlError { message } => fail WorkflowError { message: message } }
     if doc.nodes[doc.root].kind != .Map {
@@ -645,6 +683,7 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
     let wf_name = yaml_str(doc, doc.root, "name", path)
     let wf_env = kv_new()
     copy_yaml_map_to_kv(doc, yaml_get(doc, doc.root, "env"), mut wf_env)
+    let (wf_perms, wf_has_perms) = parse_permissions_from_yaml(doc, yaml_get(doc, doc.root, "permissions"))
 
     let def_shell: str = ""
     let def_wd: str = ""
@@ -829,6 +868,7 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
 
             let jenv = kv_new()
             copy_yaml_map_to_kv(doc, yaml_get(doc, jn, "env"), mut jenv)
+            let (jperms, jhas_perms) = parse_permissions_from_yaml(doc, yaml_get(doc, jn, "permissions"))
             let jouts = kv_new()
             copy_yaml_map_to_kv(doc, yaml_get(doc, jn, "outputs"), mut jouts)
             let services = parse_services_from_yaml(doc, yaml_get(doc, jn, "services"))
@@ -844,6 +884,8 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                 defaults_workdir: j_wd,
                 needs: needs,
                 env: jenv,
+                permissions: jperms,
+                has_permissions: jhas_perms,
                 outputs_expr: jouts,
                 matrix_vals: kv_clone(combos[ci]),
                 services: services,
@@ -867,6 +909,8 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
         dispatch_defaults: dispatch_defaults,
         dispatch_bool_inputs: dispatch_bool_inputs,
         env: wf_env,
+        permissions: wf_perms,
+        has_permissions: wf_has_perms,
         defaults_shell: def_shell,
         defaults_workdir: def_wd,
         jobs: jobs,

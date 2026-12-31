@@ -10,6 +10,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
 #else
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -211,7 +213,7 @@ static bool http_plain_request(const parsed_url *u, const char *method,
     freeaddrinfo(res);
 
     br_strbuf req; br_sb_init(&req);
-    br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: bloodrun/%s\r\nAccept: application/json\r\nConnection: close\r\n",
+    br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: bloodrun/%s\r\nAccept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n",
                      method, u->path, u->host, u->port, BR_VERSION);
     if (auth_header && *auth_header) br_sb_append_fmt(&req, "Authorization: %s\r\n", auth_header);
     if (body && body_len > 0) {
@@ -362,12 +364,13 @@ bool br_http_request(const char *url, const char *method,
     }
 
 #ifdef _WIN32
-    wchar_t whost[256], wpath[2048], wmethod[32];
+    wchar_t whost[256], wpath[2048], wmethod[32], wua[64];
     MultiByteToWideChar(CP_UTF8, 0, u.host, -1, whost, 256);
     MultiByteToWideChar(CP_UTF8, 0, u.path, -1, wpath, 2048);
     MultiByteToWideChar(CP_UTF8, 0, method, -1, wmethod, 32);
+    MultiByteToWideChar(CP_UTF8, 0, "bloodrun/" BR_VERSION, -1, wua, 64);
 
-    HINTERNET hSess = WinHttpOpen(L"bloodrun/0.9.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET hSess = WinHttpOpen(wua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) { snprintf(err, err_cap, "WinHttpOpen failed"); return false; }
     int tms = timeout_ms > 0 ? timeout_ms : 60000;
@@ -379,7 +382,7 @@ bool br_http_request(const char *url, const char *method,
     if (!hReq) { WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSess); snprintf(err, err_cap, "WinHttpOpenRequest failed"); return false; }
 
     br_strbuf hdrs; br_sb_init(&hdrs);
-    br_sb_append_str(&hdrs, "Accept: application/json\r\n");
+    br_sb_append_str(&hdrs, "Accept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
     if (body && body_len > 0) br_sb_append_str(&hdrs, "Content-Type: application/json\r\n");
     if (auth_header && *auth_header) br_sb_append_fmt(&hdrs, "Authorization: %s\r\n", auth_header);
     int wlen = MultiByteToWideChar(CP_UTF8, 0, hdrs.data, (int)hdrs.len, NULL, 0);
@@ -481,7 +484,7 @@ bool br_http_request(const char *url, const char *method,
     }
 
     br_strbuf req; br_sb_init(&req);
-    br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: bloodrun/%s\r\nAccept: application/json\r\nConnection: close\r\n",
+    br_sb_append_fmt(&req, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: bloodrun/%s\r\nAccept: application/vnd.github+json, application/json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n",
                      method, u.path, u.host, BR_VERSION);
     if (auth_header && *auth_header) br_sb_append_fmt(&req, "Authorization: %s\r\n", auth_header);
     if (body && body_len > 0) {
@@ -536,6 +539,192 @@ bool br_http_request(const char *url, const char *method,
     }
     bool ok = parse_http_response(&raw, resp, err, err_cap);
     br_sb_free(&raw);
+    return ok;
+#endif
+}
+
+/* ============================================================================
+ * Zero-Dep RS256 (RSASSA-PKCS1-v1_5 + SHA-256) PEM Signer for GitHub App JWTs
+ *   - Linux/macOS: dlopen(libcrypto.so.3 / libcrypto.so.1.1 / libcrypto.dylib)
+ *   - Windows:     CryptStringToBinaryA + CryptDecodeObjectEx + BCryptSignHash
+ *   - Supports both PKCS#1 (`BEGIN RSA PRIVATE KEY`) & PKCS#8 (`BEGIN PRIVATE KEY`)
+ * ============================================================================ */
+
+#ifndef _WIN32
+typedef struct {
+    void *libcrypto;
+    void *(*BIO_new_mem_buf)(const void *buf, int len);
+    int   (*BIO_free)(void *a);
+    void *(*PEM_read_bio_PrivateKey)(void *bp, void **x, void *cb, void *u);
+    void  (*EVP_PKEY_free)(void *pkey);
+    int   (*EVP_PKEY_get_base_id)(const void *pkey);
+    void *(*EVP_MD_CTX_new)(void);
+    void  (*EVP_MD_CTX_free)(void *ctx);
+    const void *(*EVP_sha256)(void);
+    int   (*EVP_DigestSignInit)(void *ctx, void **pctx, const void *type, void *e, void *pkey);
+    int   (*EVP_DigestSignUpdate)(void *ctx, const void *d, size_t cnt);
+    int   (*EVP_DigestSignFinal)(void *ctx, unsigned char *sigret, size_t *siglen);
+} br_crypto_api;
+
+static int br_no_pem_pass_cb(char *buf, int size, int rwflag, void *u) {
+    (void)buf; (void)size; (void)rwflag; (void)u;
+    return -1;
+}
+
+static br_crypto_api g_crypto = {0};
+static pthread_once_t g_crypto_once = PTHREAD_ONCE_INIT;
+
+static void init_crypto_linux(void) {
+    const char *names[] = { "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", "libcrypto.dylib" };
+    void *h = NULL;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        h = dlopen(names[i], RTLD_LAZY);
+        if (h) break;
+    }
+    if (!h) return;
+    g_crypto.BIO_new_mem_buf         = dlsym(h, "BIO_new_mem_buf");
+    g_crypto.BIO_free                = dlsym(h, "BIO_free");
+    g_crypto.PEM_read_bio_PrivateKey = dlsym(h, "PEM_read_bio_PrivateKey");
+    g_crypto.EVP_PKEY_free           = dlsym(h, "EVP_PKEY_free");
+    g_crypto.EVP_PKEY_get_base_id    = dlsym(h, "EVP_PKEY_get_base_id");
+    if (!g_crypto.EVP_PKEY_get_base_id) g_crypto.EVP_PKEY_get_base_id = dlsym(h, "EVP_PKEY_base_id");
+    g_crypto.EVP_MD_CTX_new          = dlsym(h, "EVP_MD_CTX_new");
+    if (!g_crypto.EVP_MD_CTX_new) g_crypto.EVP_MD_CTX_new = dlsym(h, "EVP_MD_CTX_create");
+    g_crypto.EVP_MD_CTX_free         = dlsym(h, "EVP_MD_CTX_free");
+    if (!g_crypto.EVP_MD_CTX_free) g_crypto.EVP_MD_CTX_free = dlsym(h, "EVP_MD_CTX_destroy");
+    g_crypto.EVP_sha256              = dlsym(h, "EVP_sha256");
+    g_crypto.EVP_DigestSignInit      = dlsym(h, "EVP_DigestSignInit");
+    g_crypto.EVP_DigestSignUpdate    = dlsym(h, "EVP_DigestSignUpdate");
+    if (!g_crypto.EVP_DigestSignUpdate) g_crypto.EVP_DigestSignUpdate = dlsym(h, "EVP_DigestUpdate");
+    g_crypto.EVP_DigestSignFinal     = dlsym(h, "EVP_DigestSignFinal");
+    if (!g_crypto.BIO_new_mem_buf || !g_crypto.BIO_free || !g_crypto.PEM_read_bio_PrivateKey ||
+        !g_crypto.EVP_PKEY_free || !g_crypto.EVP_PKEY_get_base_id || !g_crypto.EVP_MD_CTX_new ||
+        !g_crypto.EVP_MD_CTX_free || !g_crypto.EVP_sha256 || !g_crypto.EVP_DigestSignInit ||
+        !g_crypto.EVP_DigestSignUpdate || !g_crypto.EVP_DigestSignFinal) {
+        dlclose(h);
+        memset(&g_crypto, 0, sizeof(g_crypto));
+        return;
+    }
+    g_crypto.libcrypto = h;
+}
+
+static bool load_crypto_linux(void) {
+    pthread_once(&g_crypto_once, init_crypto_linux);
+    return g_crypto.libcrypto != NULL;
+}
+#endif
+
+bool br_rsa_sha256_sign_pem(const char *pem, size_t pem_len,
+                            const uint8_t *msg, size_t msg_len,
+                            uint8_t *sig_out, size_t *sig_len_inout) {
+    if (!pem || pem_len == 0 || pem_len > 65536 || !msg || msg_len > 1048576 ||
+        !sig_out || !sig_len_inout || *sig_len_inout == 0) return false;
+#ifdef _WIN32
+    char *pem_z = (char *)malloc(pem_len + 1);
+    if (!pem_z) return false;
+    memcpy(pem_z, pem, pem_len);
+    pem_z[pem_len] = '\0';
+    bool is_pkcs8 = (strstr(pem_z, "-----BEGIN PRIVATE KEY-----") != NULL);
+
+    DWORD der_len = 0;
+    if (!CryptStringToBinaryA(pem_z, (DWORD)pem_len, CRYPT_STRING_BASE64HEADER, NULL, &der_len, NULL, NULL) || der_len == 0) {
+        SecureZeroMemory(pem_z, pem_len + 1);
+        free(pem_z);
+        return false;
+    }
+    BYTE *der = (BYTE *)malloc(der_len);
+    if (!der) {
+        SecureZeroMemory(pem_z, pem_len + 1);
+        free(pem_z);
+        return false;
+    }
+    BOOL bin_ok = CryptStringToBinaryA(pem_z, (DWORD)pem_len, CRYPT_STRING_BASE64HEADER, der, &der_len, NULL, NULL);
+    SecureZeroMemory(pem_z, pem_len + 1);
+    free(pem_z);
+    if (!bin_ok) {
+        SecureZeroMemory(der, der_len);
+        free(der);
+        return false;
+    }
+
+    const BYTE *rsa_der = der;
+    DWORD rsa_der_len = der_len;
+    CRYPT_PRIVATE_KEY_INFO *pki = NULL;
+    DWORD pki_len = 0;
+    /* Support PKCS#8 (`-----BEGIN PRIVATE KEY-----`) by unwrapping PrivateKey OCTET STRING first */
+    if (is_pkcs8) {
+        if (!CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS_PRIVATE_KEY_INFO,
+                                 der, der_len, CRYPT_DECODE_ALLOC_FLAG, NULL, &pki, &pki_len) || !pki) {
+            SecureZeroMemory(der, der_len);
+            free(der);
+            return false;
+        }
+        rsa_der = pki->PrivateKey.pbData;
+        rsa_der_len = pki->PrivateKey.cbData;
+    }
+
+    BYTE *key_blob = NULL;
+    DWORD key_blob_len = 0;
+    BOOL dec_ok = CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS_RSA_PRIVATE_KEY,
+                                      rsa_der, rsa_der_len, CRYPT_DECODE_ALLOC_FLAG, NULL, &key_blob, &key_blob_len);
+    if (pki) { SecureZeroMemory(pki, pki_len); LocalFree(pki); }
+    SecureZeroMemory(der, der_len);
+    free(der);
+    if (!dec_ok || !key_blob || key_blob_len == 0) return false;
+
+    BCRYPT_ALG_HANDLE hHashAlg = NULL, hRsaAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    BCRYPT_KEY_HANDLE hKey = NULL;
+    BYTE digest[32];
+    bool ok = false;
+
+    if (BCryptOpenAlgorithmProvider(&hHashAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 &&
+        BCryptCreateHash(hHashAlg, &hHash, NULL, 0, NULL, 0, 0) == 0 &&
+        BCryptHashData(hHash, (PUCHAR)msg, (ULONG)msg_len, 0) == 0 &&
+        BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0 &&
+        BCryptOpenAlgorithmProvider(&hRsaAlg, BCRYPT_RSA_ALGORITHM, NULL, 0) == 0 &&
+        BCryptImportKeyPair(hRsaAlg, NULL, LEGACY_RSAPRIVATE_BLOB, &hKey, key_blob, key_blob_len, 0) == 0) {
+        BCRYPT_PKCS1_PADDING_INFO pad;
+        pad.pszAlgId = BCRYPT_SHA256_ALGORITHM;
+        ULONG out_len = 0;
+        if (BCryptSignHash(hKey, &pad, digest, sizeof(digest), sig_out, (ULONG)(*sig_len_inout), &out_len, BCRYPT_PAD_PKCS1) == 0) {
+            *sig_len_inout = (size_t)out_len;
+            ok = true;
+        }
+    }
+    SecureZeroMemory(key_blob, key_blob_len);
+    LocalFree(key_blob);
+    if (hKey) BCryptDestroyKey(hKey);
+    if (hRsaAlg) BCryptCloseAlgorithmProvider(hRsaAlg, 0);
+    if (hHash) BCryptDestroyHash(hHash);
+    if (hHashAlg) BCryptCloseAlgorithmProvider(hHashAlg, 0);
+    return ok;
+#else
+    if (!load_crypto_linux()) return false;
+    void *bio = g_crypto.BIO_new_mem_buf(pem, (int)pem_len);
+    if (!bio) return false;
+    void *pkey = g_crypto.PEM_read_bio_PrivateKey(bio, NULL, (void *)br_no_pem_pass_cb, NULL);
+    g_crypto.BIO_free(bio);
+    if (!pkey) return false;
+    /* Strictly require RSA (EVP_PKEY_RSA == 6) so EC/Ed25519 keys never emit invalid RS256 JWTs */
+    if (g_crypto.EVP_PKEY_get_base_id(pkey) != 6) {
+        g_crypto.EVP_PKEY_free(pkey);
+        return false;
+    }
+
+    void *mctx = g_crypto.EVP_MD_CTX_new();
+    if (!mctx) { g_crypto.EVP_PKEY_free(pkey); return false; }
+
+    bool ok = false;
+    size_t sig_len = *sig_len_inout;
+    if (g_crypto.EVP_DigestSignInit(mctx, NULL, g_crypto.EVP_sha256(), NULL, pkey) == 1 &&
+        g_crypto.EVP_DigestSignUpdate(mctx, msg, msg_len) == 1 &&
+        g_crypto.EVP_DigestSignFinal(mctx, sig_out, &sig_len) == 1) {
+        *sig_len_inout = sig_len;
+        ok = true;
+    }
+    g_crypto.EVP_MD_CTX_free(mctx);
+    g_crypto.EVP_PKEY_free(pkey);
     return ok;
 #endif
 }

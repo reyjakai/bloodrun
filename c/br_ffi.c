@@ -519,3 +519,35 @@ int32_t br_ffi_sleep_ms(int32_t ms) {
 #endif
     return 0;
 }
+
+uint64_t br_ffi_rsa_sha256_sign(const uint8_t *pem, size_t pem_len, const uint8_t *msg, size_t msg_len) {
+    if (!pem || pem_len == 0 || !msg) return 0;
+    uint8_t sig[1024];
+    size_t sig_len = sizeof(sig);
+    if (!br_rsa_sha256_sign_pem((const char *)pem, pem_len, msg, msg_len, sig, &sig_len) || sig_len == 0) {
+        return 0;
+    }
+    static const char b64u[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    br_strbuf out;
+    br_sb_init_cap(&out, (sig_len * 4) / 3 + 4);
+    size_t i = 0;
+    while (i + 3 <= sig_len) {
+        uint32_t v = ((uint32_t)sig[i] << 16) | ((uint32_t)sig[i + 1] << 8) | (uint32_t)sig[i + 2];
+        br_sb_append_char(&out, b64u[(v >> 18) & 63]);
+        br_sb_append_char(&out, b64u[(v >> 12) & 63]);
+        br_sb_append_char(&out, b64u[(v >> 6) & 63]);
+        br_sb_append_char(&out, b64u[v & 63]);
+        i += 3;
+    }
+    if (i + 1 == sig_len) {
+        uint32_t v = (uint32_t)sig[i] << 16;
+        br_sb_append_char(&out, b64u[(v >> 18) & 63]);
+        br_sb_append_char(&out, b64u[(v >> 12) & 63]);
+    } else if (i + 2 == sig_len) {
+        uint32_t v = ((uint32_t)sig[i] << 16) | ((uint32_t)sig[i + 1] << 8);
+        br_sb_append_char(&out, b64u[(v >> 18) & 63]);
+        br_sb_append_char(&out, b64u[(v >> 12) & 63]);
+        br_sb_append_char(&out, b64u[(v >> 6) & 63]);
+    }
+    return make_ffi_buf(&out);
+}

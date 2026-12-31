@@ -137,13 +137,13 @@ typedef struct {
 static void register_mask_lines(br_strlist *dst, const char *val, size_t len) {
     if (!dst || !val || len == 0) return;
     if (len >= 3) br_sl_push_n(dst, val, len);
-    /* Also register each non-trivial line of multiline secrets (e.g. PEM keys) */
+    /* Register substantial lines (>=12 chars) of multiline secrets (e.g. PEM keys) without false-positive masking on 4-char trailing base64 lines */
     size_t pos = 0;
     while (pos < len) {
         size_t s = pos;
         while (pos < len && val[pos] != '\n' && val[pos] != '\r') pos++;
         size_t ln = pos - s;
-        if (ln >= 3 && ln < len) br_sl_push_n(dst, val + s, ln);
+        if (ln >= 12 && ln < len) br_sl_push_n(dst, val + s, ln);
         while (pos < len && (val[pos] == '\n' || val[pos] == '\r')) pos++;
     }
 }
@@ -266,6 +266,8 @@ static bool is_stripped_host_env_key(const char *k) {
     return br_strcasecmp(k, "NODE_TEST_CONTEXT") == 0 ||
            br_strcasecmp(k, "BLOODRUN_GITHUB_TOKEN") == 0 ||
            br_strcasecmp(k, "BLOODRUN_JOB_TOKEN") == 0 ||
+           br_strcasecmp(k, "BLOODRUN_APP_PRIVATE_KEY") == 0 ||
+           br_strcasecmp(k, "BLOODRUN_APP_PRIVATE_KEY_PATH") == 0 ||
            br_strcasecmp(k, "GITHUB_TOKEN") == 0 ||
            br_strcasecmp(k, "GH_TOKEN") == 0 ||
            br_strcasecmp(k, "BLOODRUN_WEBHOOK_SECRET") == 0 ||

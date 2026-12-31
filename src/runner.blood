@@ -49,6 +49,7 @@ pub struct RunOpts {
     pub gh_api_url: str
     pub gh_event_path: str
     pub gh_token: str
+    pub job_tokens: KvMap
     pub persistent_artifacts_dir: str
     pub server_bin_dir: str
     pub server_self_exe: str
@@ -61,6 +62,9 @@ pub struct RunOpts {
 
 pub struct LiveStatusConfig {
     pub enabled: bool
+    pub use_check_runs: bool
+    pub run_id: str
+    pub outbox_dir: str
     pub api_base: str
     pub token: str
     pub repo: str
@@ -71,7 +75,7 @@ pub struct LiveStatusConfig {
 }
 
 pub fn live_status_disabled() -> LiveStatusConfig {
-    LiveStatusConfig { enabled: false, api_base: "", token: "", repo: "", sha: "", wf_name: "", target_url: "", masks: [] }
+    LiveStatusConfig { enabled: false, use_check_runs: false, run_id: "", outbox_dir: "", api_base: "", token: "", repo: "", sha: "", wf_name: "", target_url: "", masks: [] }
 }
 
 pub struct WorkflowExecReport {
@@ -144,8 +148,10 @@ priv fn cap_masked_log(raw: str, masks: [str], enabled: bool) -> str {
     if !enabled || raw.is_empty() { return "" }
     let masked = mask_text_with(raw, masks)
     if masked.len() <= 16384u64 { return masked }
-    let cut = masked.floor_char_boundary(16384u64)
-    "${masked[0u64..cut]}\n...[truncated]\n"
+    // Preserve both head (6 KiB) and tail (10 KiB) so ::error::/::warning:: near log end are never lost!
+    let head_cut = masked.floor_char_boundary(6144u64)
+    let tail_start = masked.floor_char_boundary(masked.len() - 10240u64)
+    "${masked[0u64..head_cut]}\n...[truncated]...\n${masked[tail_start..masked.len()]}"
 }
 
 priv fn job_result_empty() -> JobRunResult {
@@ -1390,7 +1396,16 @@ priv fn execute_single_job(
     if kv_get(opts.gh_event_fields, "event.pull_request.base.ref") is .Some(br) {
         if !br.is_empty() { kv_set(mut ectx.github, "base_ref", br) }
     }
-    let eff_gh_tok = if !opts.gh_token.is_empty() { opts.gh_token.clone() } else { kv_get_ci(opts.secrets, "GITHUB_TOKEN") ?? "" }
+    let eff_gh_tok = if kv_get(opts.job_tokens, job.instance_id) is .Some(jt) {
+        if jt == "__BLOODRUN_NO_TOKEN__" { "" }
+        else if !jt.is_empty() { jt }
+        else if !opts.gh_token.is_empty() { opts.gh_token.clone() }
+        else { kv_get_ci(opts.secrets, "GITHUB_TOKEN") ?? "" }
+    } else if !opts.gh_token.is_empty() {
+        opts.gh_token.clone()
+    } else {
+        kv_get_ci(opts.secrets, "GITHUB_TOKEN") ?? ""
+    }
     if !eff_gh_tok.is_empty() {
         kv_set(mut ectx.github, "token", eff_gh_tok)
     }
@@ -2809,7 +2824,8 @@ priv fn clone_workflow(wf: Workflow) -> Workflow {
             id: j.id.clone(), instance_id: j.instance_id.clone(), name: j.name.clone(),
             runs_on: j.runs_on.clone(), if_cond: j.if_cond.clone(),
             defaults_shell: j.defaults_shell.clone(), defaults_workdir: j.defaults_workdir.clone(),
-            needs: needs, env: kv_clone(j.env), outputs_expr: kv_clone(j.outputs_expr),
+            needs: needs, env: kv_clone(j.env), permissions: kv_clone(j.permissions), has_permissions: j.has_permissions,
+            outputs_expr: kv_clone(j.outputs_expr),
             matrix_vals: kv_clone(j.matrix_vals), services: svcs_c, steps: steps,
             timeout_minutes: j.timeout_minutes, continue_on_error: j.continue_on_error,
             fail_fast: j.fail_fast, max_parallel: j.max_parallel, line: j.line,
@@ -2846,7 +2862,7 @@ priv fn clone_workflow(wf: Workflow) -> Workflow {
     Workflow {
         path: wf.path.clone(), name: wf.name.clone(), events: evs, triggers: trs,
         dispatch_defaults: kv_clone(wf.dispatch_defaults), dispatch_bool_inputs: dbi,
-        env: kv_clone(wf.env),
+        env: kv_clone(wf.env), permissions: kv_clone(wf.permissions), has_permissions: wf.has_permissions,
         defaults_shell: wf.defaults_shell.clone(), defaults_workdir: wf.defaults_workdir.clone(),
         jobs: jobs,
     }
@@ -2870,6 +2886,7 @@ priv fn clone_run_opts(o: RunOpts) -> RunOpts {
         gh_run_id: o.gh_run_id.clone(), gh_run_number: o.gh_run_number.clone(),
         gh_server_url: o.gh_server_url.clone(), gh_api_url: o.gh_api_url.clone(),
         gh_event_path: o.gh_event_path.clone(), gh_token: o.gh_token.clone(),
+        job_tokens: kv_clone(o.job_tokens),
         persistent_artifacts_dir: o.persistent_artifacts_dir.clone(),
         server_bin_dir: o.server_bin_dir.clone(), server_self_exe: o.server_self_exe.clone(),
         server_real_gh: o.server_real_gh.clone(),
@@ -2986,18 +3003,33 @@ pub fn run_workflow_loaded(
         d_i += 1u64
     }
 
-    // Immediately post `pending` GitHub Commit Status for every selected UNCONDITIONAL job before running!
-    // Jobs with a job-level `if:` (e.g. `deployment_status.state == 'success'`) defer posting until `if:` evaluates true
-    // so non-matching events never flip required branch-protection checks green prematurely!
+    // Immediately post `in_progress` Check Run (GitHub App) or `pending` Commit Status (PAT) for unconditional jobs!
+    // Jobs with a job-level `if:` defer creation until they actually run so non-matching events never flip required checks green.
+    let check_run_ids: Vec<u64> = Vec.filled(wf.jobs.len(), 0u64)
     if status_cfg.enabled {
         let psi: u64 = 0u64
         while psi < wf.jobs.len() {
             if selected[psi] && wf.jobs[psi].if_cond.is_empty() {
                 let ctx_name = "${status_cfg.wf_name} / ${job_names[psi]}"
-                let _ = github_post_status(
-                    status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
-                    "pending", ctx_name, "Running on bloodrun...", status_cfg.target_url, status_cfg.masks.view_of(),
-                )
+                if status_cfg.use_check_runs {
+                    let ext_id = if !status_cfg.run_id.is_empty() { "${status_cfg.run_id}:${job_ids[psi]}" } else { job_ids[psi].clone() }
+                    if gh_check_run_create(
+                        status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                        ctx_name, ext_id, status_cfg.target_url, status_cfg.masks.view_of(),
+                    ) is .Some(cid) {
+                        check_run_ids[psi] = cid
+                    } else {
+                        let _ = github_post_status(
+                            status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                            "pending", ctx_name, "Running on bloodrun...", status_cfg.target_url, status_cfg.masks.view_of(),
+                        )
+                    }
+                } else {
+                    let _ = github_post_status(
+                        status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                        "pending", ctx_name, "Running on bloodrun...", status_cfg.target_url, status_cfg.masks.view_of(),
+                    )
+                }
             }
             psi += 1u64
         }
@@ -3046,14 +3078,15 @@ pub fn run_workflow_loaded(
                             wf, opts, jidx, repo_root, cache_dir, artifact_dir, eff_event_path, repo_idx,
                             isolate_this_run, nworkers, host_path, host_node_env, dst, dout, df, ds, w_locks,
                         )
-                        // Report live per-job status to GitHub the instant this job finishes!
-                        // Never report green `success` for a downstream job skipped due to an upstream dependency failure,
-                        // and do not post a premature status when a conditional `if:` job cleanly evaluated to skipped!
+                        // Report live per-job Check Run (GitHub App) or Commit Status (PAT) the instant this job finishes!
                         if status_cfg.enabled {
                             let conditional_skip = jres.state == .Skipped && !df && !wf.jobs[jidx].if_cond.is_empty()
                             if !conditional_skip {
                                 let gh_state = if jres.state == .Success { "success" }
                                     else if jres.state == .Skipped && !df { "success" }
+                                    else { "failure" }
+                                let gh_concl = if jres.state == .Success { "success" }
+                                    else if jres.state == .Skipped && !df { "skipped" }
                                     else { "failure" }
                                 let ctx_name = "${status_cfg.wf_name} / ${job_names[jidx]}"
                                 let desc = if jres.state == .Skipped && df {
@@ -3061,10 +3094,48 @@ pub fn run_workflow_loaded(
                                 } else {
                                     format_job_status_desc(jres)
                                 }
-                                let _ = github_post_status(
-                                    status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
-                                    gh_state, ctx_name, desc, status_cfg.target_url, status_cfg.masks.view_of(),
-                                )
+                                if status_cfg.use_check_runs {
+                                    let cid = check_run_ids[jidx]
+                                    let ext_id = if !status_cfg.run_id.is_empty() { "${status_cfg.run_id}:${job_ids[jidx]}" } else { job_ids[jidx].clone() }
+                                    if cid == 0u64 {
+                                        cid = gh_check_run_create(
+                                            status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                                            ctx_name, ext_id, status_cfg.target_url, status_cfg.masks.view_of(),
+                                        ) ?? 0u64
+                                    }
+                                    let cr_ok = if cid > 0u64 {
+                                        gh_check_run_complete(
+                                            status_cfg.api_base, status_cfg.token, status_cfg.repo,
+                                            cid, gh_concl, desc, jres, status_cfg.masks.view_of(),
+                                        )
+                                    } else { false }
+                                    if !cr_ok && !status_cfg.outbox_dir.is_empty() {
+                                        let (sum_md, txt_md) = format_check_run_output(jres, status_cfg.masks.view_of())
+                                        let anns_j = encode_check_annotations_json(collect_check_annotations(jres.steps.view_of(), status_cfg.masks.view_of()).view_of())
+                                        let _ = outbox_enqueue(
+                                            status_cfg.outbox_dir, "check_run", status_cfg.repo, status_cfg.sha,
+                                            ctx_name, gh_concl, desc, sum_md, txt_md, status_cfg.target_url, ext_id,
+                                            cid, anns_j, status_cfg.masks.view_of(),
+                                        )
+                                    } else if !cr_ok {
+                                        let _ = github_post_status(
+                                            status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                                            gh_state, ctx_name, desc, status_cfg.target_url, status_cfg.masks.view_of(),
+                                        )
+                                    }
+                                } else {
+                                    let st_ok = github_post_status(
+                                        status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                                        gh_state, ctx_name, desc, status_cfg.target_url, status_cfg.masks.view_of(),
+                                    )
+                                    if !st_ok && !status_cfg.outbox_dir.is_empty() {
+                                        let _ = outbox_enqueue(
+                                            status_cfg.outbox_dir, "status", status_cfg.repo, status_cfg.sha,
+                                            ctx_name, gh_state, desc, "", "", status_cfg.target_url, "",
+                                            0u64, "", status_cfg.masks.view_of(),
+                                        )
+                                    }
+                                }
                             }
                         }
                         let skipped_fast: Vec<u64> = []
@@ -3090,10 +3161,33 @@ pub fn run_workflow_loaded(
                             while ski < skipped_fast.len() {
                                 let sk_idx = skipped_fast[ski]
                                 let ctx_name = "${status_cfg.wf_name} / ${job_names[sk_idx]}"
-                                let _ = github_post_status(
-                                    status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
-                                    "error", ctx_name, "Cancelled (fail-fast)", status_cfg.target_url, status_cfg.masks.view_of(),
-                                )
+                                let sk_ext = if !status_cfg.run_id.is_empty() { "${status_cfg.run_id}:${job_ids[sk_idx]}" } else { job_ids[sk_idx].clone() }
+                                if status_cfg.use_check_runs && check_run_ids[sk_idx] > 0u64 {
+                                    let ok_c = gh_check_run_complete(
+                                        status_cfg.api_base, status_cfg.token, status_cfg.repo,
+                                        check_run_ids[sk_idx], "cancelled", "Cancelled (fail-fast)",
+                                        job_result_empty(), status_cfg.masks.view_of(),
+                                    )
+                                    if !ok_c && !status_cfg.outbox_dir.is_empty() {
+                                        let _ = outbox_enqueue(
+                                            status_cfg.outbox_dir, "check_run", status_cfg.repo, status_cfg.sha,
+                                            ctx_name, "cancelled", "Cancelled (fail-fast)", "Cancelled by fail-fast", "",
+                                            status_cfg.target_url, sk_ext, check_run_ids[sk_idx], "", status_cfg.masks.view_of(),
+                                        )
+                                    }
+                                } else {
+                                    let ok_s = github_post_status(
+                                        status_cfg.api_base, status_cfg.token, status_cfg.repo, status_cfg.sha,
+                                        "error", ctx_name, "Cancelled (fail-fast)", status_cfg.target_url, status_cfg.masks.view_of(),
+                                    )
+                                    if !ok_s && !status_cfg.outbox_dir.is_empty() {
+                                        let _ = outbox_enqueue(
+                                            status_cfg.outbox_dir, "status", status_cfg.repo, status_cfg.sha,
+                                            ctx_name, "error", "Cancelled (fail-fast)", "", "",
+                                            status_cfg.target_url, "", 0u64, "", status_cfg.masks.view_of(),
+                                        )
+                                    }
+                                }
                                 ski += 1u64
                             }
                         }

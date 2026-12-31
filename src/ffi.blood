@@ -13,6 +13,7 @@ pub shareable extern service BrCore {
     fn accel_tsc(req_json: [u8]) -> u64 = "br_ffi_accel_tsc"
     fn accel_node_test(req_json: [u8]) -> u64 = "br_ffi_accel_node_test"
     fn http_req(req_json: [u8]) -> u64 = "br_ffi_http_req"
+    fn rsa_sha256_sign(pem: [u8], msg: [u8]) -> u64 = "br_ffi_rsa_sha256_sign"
 
     fn copy_tree_fast(src: [u8], dst: [u8], try_hl: i32, skip_git: i32) -> i32 = "br_ffi_copy_tree_fast"
     fn copy_tree_workspace(src: [u8], dst: [u8]) -> i32 = "br_ffi_copy_tree_workspace"
@@ -115,6 +116,14 @@ pub fn ffi_accel_is_tsc(cmd: str, wd: str) -> bool needs { BrCore } {
     let cb = std.bytes.of_str(cmd)
     let wb = std.bytes.of_str(wd)
     BrCore.accel_is_tsc(cb.view_of(), wb.view_of()) != 0
+}
+
+pub fn ffi_rsa_sha256_sign_b64url(pem: str, msg: str) -> Option<str> needs { BrCore } {
+    let pb = std.bytes.of_str(pem)
+    let mb = std.bytes.of_str(msg)
+    let h = BrCore.rsa_sha256_sign(pb.view_of(), mb.view_of())
+    if h == 0u64 { return .None }
+    .Some(ffi_take_str(h))
 }
 
 pub struct ExecOutput {

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile, mkdir, readFile, readdir, symlink } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir, readFile, readdir, stat, symlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,10 +36,10 @@ async function mkWork(t) {
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.9.2');
+  assert.equal(v.stdout.trim(), '0.10.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.9\.2/);
+  assert.match(h.stdout, /bloodrun 0\.10\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -3688,4 +3688,896 @@ jobs:
   assert.equal(res.code, 0, res.stderr + '\n' + res.stdout);
   assert.match(res.stdout, /OK_SHARD_1=https:\/\/preview\.example\.test\|repo=workflow_dispatch\|feat\/a11y\|shard=1/);
   assert.match(res.stdout, /OK_SHARD_2=https:\/\/preview\.example\.test\|repo=workflow_dispatch\|feat\/a11y\|shard=2/);
+});
+
+// ============================================================================
+// v0.10.0 Tests (62-68): Native GitHub App + Checks API + Outage-Proof Mirror
+// ============================================================================
+
+function verifyRs256Jwt(authHeader, publicKeyPem, expectedIss) {
+  assert.ok(authHeader && authHeader.startsWith('Bearer '), `expected Bearer JWT, got: ${authHeader}`);
+  const token = authHeader.slice('Bearer '.length).trim();
+  const parts = token.split('.');
+  assert.equal(parts.length, 3, 'JWT must have 3 dot-separated segments');
+  const [hB64, pB64, sB64] = parts;
+  const header = JSON.parse(Buffer.from(hB64, 'base64url').toString('utf8'));
+  const payload = JSON.parse(Buffer.from(pB64, 'base64url').toString('utf8'));
+  assert.equal(header.alg, 'RS256');
+  assert.equal(header.typ, 'JWT');
+  assert.equal(String(payload.iss), String(expectedIss));
+  assert.ok(payload.exp > payload.iat && payload.exp - payload.iat <= 660, 'JWT lifetime must be <=10 min');
+  const verifier = createVerify('RSA-SHA256');
+  verifier.update(`${hB64}.${pB64}`);
+  verifier.end();
+  const sig = Buffer.from(sB64, 'base64url');
+  assert.equal(verifier.verify(publicKeyPem, sig), true, 'RS256 JWT cryptographic signature MUST verify!');
+  return payload;
+}
+
+async function initDemoBareRepo(gitBase, owner, name, workflowFiles) {
+  const bareDir = join(gitBase, owner, `${name}.git`);
+  const srcDir = join(gitBase, `_src_${name}`);
+  await mkdir(join(gitBase, owner), { recursive: true });
+  await mkdir(srcDir, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+  await execFileAsync('git', ['init', '-b', 'main', srcDir]);
+  await execFileAsync('git', ['-C', srcDir, 'config', 'user.email', 'test@bloodrun.local']);
+  await execFileAsync('git', ['-C', srcDir, 'config', 'user.name', 'Bloodrun Test']);
+  for (const [relPath, content] of Object.entries(workflowFiles)) {
+    const full = join(srcDir, relPath);
+    await mkdir(join(full, '..'), { recursive: true });
+    await writeFile(full, content);
+  }
+  await execFileAsync('git', ['-C', srcDir, 'add', '.']);
+  await execFileAsync('git', ['-C', srcDir, 'commit', '-m', 'init']);
+  const { stdout: shaOut } = await execFileAsync('git', ['-C', srcDir, 'rev-parse', 'HEAD']);
+  const sha = shaOut.trim();
+  await execFileAsync('git', ['-C', srcDir, 'push', bareDir, 'main:refs/heads/main']);
+  return { bareDir, srcDir, sha };
+}
+
+async function startHttpServer(handler) {
+  const srv = createServer(handler);
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  return { srv, port, url: `http://127.0.0.1:${port}` };
+}
+
+async function waitHealth(baseUrl, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${baseUrl}/health`);
+      if (r.ok) return await r.json();
+    } catch {}
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`server at ${baseUrl} did not become healthy`);
+}
+
+async function waitRuns(baseUrl, pred, headers = {}, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${baseUrl}/api/runs`, { headers });
+      if (r.ok) {
+        const data = await r.json();
+        last = data;
+        if (pred(data)) return data;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  throw new Error(`waitRuns timed out; last=${JSON.stringify(last)}`);
+}
+
+test('62. Native GitHub App RS256 JWT + installation token caching + live Checks API', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const keyPath = join(work, 'app.pem');
+  await writeFile(keyPath, privateKey, { mode: 0o600 });
+
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'appdemo', {
+    '.bloodrun/workflows/ci.yml': `name: AppCI
+on: push
+jobs:
+  build:
+    name: Build & Verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Say hello
+        shell: bash
+        run: echo "APP_CHECK_OK"
+`,
+  });
+
+  const events = { instLookups: 0, tokenMints: [], checkCreates: [], checkPatches: [] };
+  let nextCheckId = 500;
+  const mockGh = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const auth = req.headers['authorization'] || '';
+      if (req.method === 'GET' && req.url === '/repos/acme/appdemo/installation') {
+        verifyRs256Jwt(auth, publicKey, '9001');
+        events.instLookups += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 77 }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/app/installations/77/access_tokens') {
+        verifyRs256Jwt(auth, publicKey, '9001');
+        const body = JSON.parse(bodyStr || '{}');
+        events.tokenMints.push(body);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: `ghs_app_tok_${events.tokenMints.length}`, expires_at: '2099-01-01T00:00:00Z' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/repos/acme/appdemo/check-runs') {
+        assert.ok(auth.startsWith('Bearer ghs_app_tok_'), `check-runs POST must use installation token, got ${auth}`);
+        const body = JSON.parse(bodyStr);
+        const cid = ++nextCheckId;
+        events.checkCreates.push({ id: cid, body });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: cid }));
+        return;
+      }
+      if (req.method === 'PATCH' && req.url.startsWith('/repos/acme/appdemo/check-runs/')) {
+        assert.ok(auth.startsWith('Bearer ghs_app_tok_'), `check-runs PATCH must use installation token, got ${auth}`);
+        const cid = Number(req.url.split('/').pop());
+        const body = JSON.parse(bodyStr);
+        events.checkPatches.push({ id: cid, body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: cid }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  t.after(() => mockGh.srv.close());
+
+  const { port: srvPort } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--repo', 'acme/appdemo',
+    '--git-base', gitBase,
+    '--api-base', mockGh.url,
+    '--app-id', '9001',
+    '--app-private-key', keyPath,
+    '--webhook-secret', 'whsec-app-62',
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+    '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+
+  const health = await waitHealth(srvUrl);
+  assert.equal(health.auth, 'github-app');
+
+  const payload = JSON.stringify({
+    ref: 'refs/heads/main',
+    after: sha,
+    before: '0000000000000000000000000000000000000000',
+    repository: { full_name: 'acme/appdemo' },
+    pusher: { name: 'chase' },
+  });
+  const sig = 'sha256=' + createHmac('sha256', 'whsec-app-62').update(payload).digest('hex');
+  const wh = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-Hub-Signature-256': sig, 'X-GitHub-Delivery': 'deliv-62' },
+    body: payload,
+  });
+  assert.equal(wh.status, 202);
+
+  await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success');
+  assert.equal(events.instLookups, 1, 'should auto-discover installation ID once');
+  assert.ok(events.tokenMints.length >= 1);
+  assert.deepEqual(events.tokenMints[0].repositories, ['appdemo'], 'installation token MUST be single-repo scoped');
+  assert.equal(events.checkCreates.length, 1);
+  assert.equal(events.checkCreates[0].body.status, 'in_progress');
+  assert.equal(events.checkCreates[0].body.head_sha, sha);
+  assert.equal(events.checkPatches.length, 1);
+  assert.equal(events.checkPatches[0].id, events.checkCreates[0].id);
+  assert.equal(events.checkPatches[0].body.status, 'completed');
+  assert.equal(events.checkPatches[0].body.conclusion, 'success');
+  assert.match(events.checkPatches[0].body.output.summary, /Say hello/);
+  assert.match(events.checkPatches[0].body.output.text, /APP_CHECK_OK/);
+});
+
+test('63. Least-privilege per-job permissions: (incl. contents: none), private key stripping & fork PR isolation', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+  });
+
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'permsdemo', {
+    '.bloodrun/workflows/ci.yml': `name: PermsCI
+on: [push, pull_request]
+jobs:
+  writer:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOK: \${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - shell: bash
+        run: |
+          test -n "$GH_TOK"
+          test -z "\${BLOODRUN_APP_PRIVATE_KEY:-}"
+          echo "WRITER_TOK_LEN=\${#GH_TOK}"
+          echo "LEAK_TEST=$GH_TOK"
+  nonejob:
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      GH_TOK: \${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - shell: bash
+        run: |
+          test -z "\${GH_TOK:-}"
+          echo "NONEJOB_NO_TOK_OK"
+  explicit_none:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: none
+    env:
+      GH_TOK: \${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - shell: bash
+        run: |
+          test -z "\${GH_TOK:-}"
+          echo "EXPLICIT_NONE_NO_TOK_OK"
+`,
+  });
+
+  const mints = [];
+  const mockGh = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const auth = req.headers['authorization'] || '';
+      if (req.method === 'POST' && req.url === '/app/installations/88/access_tokens') {
+        verifyRs256Jwt(auth, publicKey, '9002');
+        const body = JSON.parse(bodyStr || '{}');
+        mints.push(body);
+        const tag = body.permissions ? Object.keys(body.permissions).sort().join('_') : 'base';
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: `ghs_scoped_${tag}_secret99`, expires_at: '2099-01-01T00:00:00Z' }));
+        return;
+      }
+      if (req.url.includes('/check-runs')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 701 }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  t.after(() => mockGh.srv.close());
+
+  const { port: srvPort } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--repo', 'acme/permsdemo',
+    '--git-base', gitBase,
+    '--api-base', mockGh.url,
+    '--app-id', '9002',
+    '--app-installation-id', '88',
+    '--webhook-secret', 'whsec-63',
+    '--allow-fork-prs',
+    '--forward-github-token',
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+    '--no-cache',
+  ], { ...process.env, BLOODRUN_APP_PRIVATE_KEY: privateKey });
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+
+  // 1) Trusted push: writer gets least-privilege token (masked), nonejob & explicit_none get NO token (never escalated!)
+  const pushBody = JSON.stringify({
+    ref: 'refs/heads/main', after: sha, before: '0000000000000000000000000000000000000000',
+    repository: { full_name: 'acme/permsdemo' }, pusher: { name: 'dev' },
+  });
+  const pushSig = 'sha256=' + createHmac('sha256', 'whsec-63').update(pushBody).digest('hex');
+  assert.equal((await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-Hub-Signature-256': pushSig, 'X-GitHub-Delivery': 'd63-1' },
+    body: pushBody,
+  })).status, 202);
+
+  const d1 = await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success');
+  const r1 = await (await fetch(`${srvUrl}/api/runs/${d1.runs[0].run_id}`)).text();
+  assert.ok(!r1.includes('ghs_scoped_'), 'scoped installation token MUST be masked in persisted run logs');
+  assert.ok(mints.some((m) => m.permissions && m.permissions.contents === 'read' && m.permissions.pull_requests === 'write'), 'writer job must mint REST snake_case permissions');
+
+  // 2) Fork PR under --allow-fork-prs: writer job MUST NOT receive any token (so test -n "$GH_TOK" fails!)
+  // Remember /api/runs is newest-first: Run #2 is d.runs[0]!
+  const prBody = JSON.stringify({
+    action: 'opened',
+    repository: { full_name: 'acme/permsdemo' },
+    pull_request: {
+      number: 5, title: 'Fork PR', html_url: 'https://example.test/pr/5', draft: false,
+      user: { login: 'outsider' },
+      head: { ref: 'evil', sha, repo: { full_name: 'outsider/permsdemo' } },
+      base: { ref: 'main', sha },
+    },
+  });
+  const prSig = 'sha256=' + createHmac('sha256', 'whsec-63').update(prBody).digest('hex');
+  assert.equal((await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'pull_request', 'X-Hub-Signature-256': prSig, 'X-GitHub-Delivery': 'd63-2' },
+    body: prBody,
+  })).status, 202);
+
+  const d2 = await waitRuns(srvUrl, (d) => d.runs.length === 2 && d.runs[0].status === 'failure');
+  const forkRunId = d2.runs[0].run_id;
+
+  // 3) Clicking GitHub "Re-run" on the fork PR's check_run MUST preserve is_fork_pr=true (never escalate to trusted push!)
+  const rrFork = JSON.stringify({
+    action: 'rerequested',
+    repository: { full_name: 'acme/permsdemo' },
+    sender: { login: 'outsider' },
+    check_run: { head_sha: sha, external_id: `${forkRunId}:writer`, check_suite: { head_branch: null } },
+  });
+  const rrForkSig = 'sha256=' + createHmac('sha256', 'whsec-63').update(rrFork).digest('hex');
+  assert.equal((await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'check_run', 'X-Hub-Signature-256': rrForkSig, 'X-GitHub-Delivery': 'd63-3' },
+    body: rrFork,
+  })).status, 202);
+  await waitRuns(srvUrl, (d) => d.runs.length === 3 && d.runs[0].status === 'failure');
+});
+
+test('64. Native GitHub Re-run button (check_run rerequested), /api/replay & /api/catchup', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'replaydemo', {
+    '.bloodrun/workflows/ci.yml': `name: ReplayCI
+on: push
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "REPLAY_OK"
+`,
+  });
+
+  const mockGh = await startHttpServer((req, res) => {
+    if (req.method === 'GET' && req.url.startsWith('/repos/acme/replaydemo/branches')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ name: 'main', commit: { sha } }]));
+      return;
+    }
+    res.writeHead(201, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  t.after(() => mockGh.srv.close());
+
+  const { port: srvPort } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--repo', 'acme/replaydemo',
+    '--git-base', gitBase,
+    '--api-base', mockGh.url,
+    '--webhook-secret', 'whsec-64',
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+    '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+
+  // 1) POST /api/catchup catches unseen commit on main
+  const cu = await fetch(`${srvUrl}/api/catchup`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  assert.equal(cu.status, 200);
+  assert.equal((await cu.json()).queued, 1);
+  const d1 = await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success');
+
+  // 2) Second /api/catchup sees same SHA -> queued: 0
+  const cu2 = await fetch(`${srvUrl}/api/catchup`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  assert.equal((await cu2.json()).queued, 0);
+
+  // 3) POST /api/replay/<run_id> (newest-first: Run #2 is d.runs[0]!)
+  const rep = await fetch(`${srvUrl}/api/replay/${d1.runs[0].run_id}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  assert.equal(rep.status, 202);
+  await waitRuns(srvUrl, (d) => d.runs.length === 2 && d.runs[0].status === 'success' && d.runs[0].run_number === 2);
+
+  // 4) Native GitHub Check Run "Re-run" button webhook (check_run rerequested)
+  const rrBody = JSON.stringify({
+    action: 'rerequested',
+    repository: { full_name: 'acme/replaydemo' },
+    sender: { login: 'chase' },
+    check_run: { head_sha: sha, external_id: `${d1.runs[0].run_id}:ping`, check_suite: { head_branch: 'main' } },
+  });
+  const rrSig = 'sha256=' + createHmac('sha256', 'whsec-64').update(rrBody).digest('hex');
+  const rr = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'check_run', 'X-Hub-Signature-256': rrSig, 'X-GitHub-Delivery': 'd64-rr' },
+    body: rrBody,
+  });
+  assert.equal(rr.status, 202);
+  assert.equal((await rr.json()).rerun, true);
+  await waitRuns(srvUrl, (d) => d.runs.length === 3 && d.runs[0].status === 'success' && d.runs[0].run_number === 3);
+
+  // 5) Unverified fork/null-branch check_run rerequested without matching run record -> 403 fail-closed!
+  const rrBad = JSON.stringify({
+    action: 'rerequested',
+    repository: { full_name: 'acme/replaydemo' },
+    sender: { login: 'evil' },
+    check_run: { head_sha: sha, external_id: '', check_suite: { head_branch: null } },
+  });
+  const rrBadSig = 'sha256=' + createHmac('sha256', 'whsec-64').update(rrBad).digest('hex');
+  const rrBadRes = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'check_run', 'X-Hub-Signature-256': rrBadSig, 'X-GitHub-Delivery': 'd64-bad' },
+    body: rrBad,
+  });
+  assert.equal(rrBadRes.status, 403);
+});
+
+test('65. One-click GitHub App Manifest setup (--setup-app), CSRF guard, 0600 persistence, lock-on-restart & auto-reload', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+
+  const mockGh = await startHttpServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/app-manifests/code-xyz-65/conversions') {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 123456,
+        slug: 'bloodrun-test-app',
+        pem: privateKey,
+        webhook_secret: 'whsec-manifest-65',
+        html_url: 'https://github.com/apps/bloodrun-test-app',
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  t.after(() => mockGh.srv.close());
+
+  const { srv: proc, port: srvPort } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--setup-app',
+    '--api-base', mockGh.url,
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+  ]);
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+
+  // 1) GET /setup renders manifest form with CSRF state
+  const setupHtml = await (await fetch(`${srvUrl}/setup`)).text();
+  assert.match(setupHtml, /Create Bloodrun GitHub App/);
+  const m = setupHtml.match(/state=([0-9a-f]+)/);
+  assert.ok(m, 'setup form must embed CSRF state');
+  const csrfState = m[1];
+
+  // 2) Bad CSRF state rejected with 403
+  const badCb = await fetch(`${srvUrl}/setup/callback?code=code-xyz-65&state=deadbeef`);
+  assert.equal(badCb.status, 403);
+
+  // 3) Valid callback exchanges code, persists 0600 files, and locks /setup with 410 Gone
+  const okCb = await fetch(`${srvUrl}/setup/callback?code=code-xyz-65&state=${csrfState}`);
+  assert.equal(okCb.status, 200);
+  assert.match(await okCb.text(), /123456/);
+
+  const locked = await fetch(`${srvUrl}/setup`);
+  assert.equal(locked.status, 410);
+  const pemPath = join(stateDir, 'app', 'private-key.pem');
+  const whPath = join(stateDir, 'app', 'webhook-secret');
+  assert.equal(existsSync(pemPath), true);
+  assert.equal(existsSync(join(stateDir, 'app', 'app.json')), true);
+  assert.equal((await stat(pemPath)).mode & 0o777, 0o600, 'private-key.pem must be 0600');
+  assert.equal((await stat(whPath)).mode & 0o777, 0o600, 'webhook-secret must be 0600');
+
+  proc.kill('SIGKILL');
+  await new Promise((r) => setTimeout(r, 150));
+
+  // 4) Restarting WITH --setup-app MUST stay locked (410 Gone — never overwrites existing creds!)
+  const { srv: procLock, port: lockPort } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--setup-app',
+    '--api-base', mockGh.url,
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+  ]);
+  assert.equal((await fetch(`http://127.0.0.1:${lockPort}/setup`)).status, 410);
+  procLock.kill('SIGKILL');
+
+  // 5) Restart server WITHOUT --app-id/--app-private-key/--webhook-secret: auto-loads saved credentials & enforces HMAC!
+  const { port: srvPort2 } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--repo', 'acme/appdemo',
+    '--api-base', mockGh.url,
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+  ]);
+  const srvUrl2 = `http://127.0.0.1:${srvPort2}`;
+  const h2 = await waitHealth(srvUrl2);
+  assert.equal(h2.auth, 'github-app', 'restarted server must auto-load saved GitHub App credentials');
+  // Verify saved webhook-secret is enforced (unsigned webhook rejected 401)
+  const unauthWh = await fetch(`${srvUrl2}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'ping', 'X-GitHub-Delivery': 'd65-ping' },
+    body: '{}',
+  });
+  assert.equal(unauthWh.status, 401, 'auto-loaded webhook-secret must reject unsigned webhooks');
+});
+
+test('66. Check Run failure sends path-confined masked ::error::/::warning:: inline annotations', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const keyPath = join(work, 'app66.pem');
+  await writeFile(keyPath, privateKey, { mode: 0o600 });
+
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'annotdemo', {
+    '.bloodrun/workflows/ci.yml': `name: AnnotCI
+on: push
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          echo "::add-mask::super-secret-66"
+          echo "::warning file=src/app.ts,line=12::Unused var"
+          echo "::error file=src/app.ts,line=42::Bad token super-secret-66"
+          echo "::error file=../escape.txt,line=1::Should be rejected"
+          echo "::error file=C:\\Windows\\win.ini,line=1::Windows path rejected"
+          exit 1
+`,
+  });
+
+  const patches = [];
+  const mockGh = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      if (req.method === 'POST' && req.url.endsWith('/access_tokens')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: 'ghs_annot_66' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/check-runs')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 660 }));
+        return;
+      }
+      if (req.method === 'PATCH' && req.url.endsWith('/check-runs/660')) {
+        patches.push(JSON.parse(bodyStr));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 660 }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  t.after(() => mockGh.srv.close());
+
+  const { port: srvPort } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--repo', 'acme/annotdemo',
+    '--git-base', gitBase,
+    '--api-base', mockGh.url,
+    '--app-id', '9066',
+    '--app-private-key', keyPath,
+    '--app-installation-id', '66',
+    '--webhook-secret', 'whsec-66',
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+    '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+
+  const body = JSON.stringify({
+    ref: 'refs/heads/main', after: sha, before: '0000000000000000000000000000000000000000',
+    repository: { full_name: 'acme/annotdemo' }, pusher: { name: 'dev' },
+  });
+  const sig = 'sha256=' + createHmac('sha256', 'whsec-66').update(body).digest('hex');
+  assert.equal((await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-Hub-Signature-256': sig, 'X-GitHub-Delivery': 'd66' },
+    body,
+  })).status, 202);
+
+  await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'failure');
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].conclusion, 'failure');
+  const annots = patches[0].output.annotations || [];
+  assert.equal(annots.length, 2, 'must keep 2 safe annotations and drop ../escape.txt & Windows paths');
+  assert.equal(annots[0].path, 'src/app.ts');
+  assert.equal(annots[0].annotation_level, 'warning');
+  assert.equal(annots[1].start_line, 42);
+  assert.equal(annots[1].annotation_level, 'failure');
+  assert.ok(!annots[1].message.includes('super-secret-66'), 'annotation message must be masked');
+});
+
+test('67. Outage-proof durable Check Run outbox PATCHes original check_run_id (never orphaned in_progress) on recovery', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const keyPath = join(work, 'app67.pem');
+  await writeFile(keyPath, privateKey, { mode: 0o600 });
+
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'outboxdemo', {
+    '.bloodrun/workflows/ci.yml': `name: OutboxCI
+on: push
+jobs:
+  ok:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "OUTBOX_WORKED"
+`,
+  });
+
+  // Simulate partial outage: POST /check-runs succeeds (id=671 in_progress), then PATCH fails 503 until recovery!
+  let patchDown = true;
+  const patched = [];
+  const mockGh = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url.endsWith('/access_tokens')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: 'ghs_recovered_67' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/check-runs')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 671 }));
+        return;
+      }
+      if (req.method === 'PATCH' && req.url.endsWith('/check-runs/671')) {
+        if (patchDown) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end('{"message":"GitHub outage during PATCH"}');
+          return;
+        }
+        patched.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 671 }));
+        return;
+      }
+      res.writeHead(200);
+      res.end('{}');
+    });
+  });
+  t.after(() => mockGh.srv.close());
+
+  const { port: srvPort } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--repo', 'acme/outboxdemo',
+    '--git-base', gitBase,
+    '--api-base', mockGh.url,
+    '--app-id', '9067',
+    '--app-private-key', keyPath,
+    '--app-installation-id', '67',
+    '--webhook-secret', 'whsec-67',
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+    '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+
+  const body = JSON.stringify({
+    ref: 'refs/heads/main', after: sha, before: '0000000000000000000000000000000000000000',
+    repository: { full_name: 'acme/outboxdemo' }, pusher: { name: 'dev' },
+  });
+  const sig = 'sha256=' + createHmac('sha256', 'whsec-67').update(body).digest('hex');
+  assert.equal((await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-Hub-Signature-256': sig, 'X-GitHub-Delivery': 'd67' },
+    body,
+  })).status, 202);
+
+  await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success');
+  const hDown = await (await fetch(`${srvUrl}/health`)).json();
+  assert.equal(hDown.outbox_pending, 1, 'failed PATCH report during outage must be durably queued');
+
+  // GitHub recovers -> reconciler PATCHes original check_run_id 671 (never leaves orphaned in_progress!)
+  patchDown = false;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const h = await (await fetch(`${srvUrl}/health`)).json();
+    if (h.outbox_pending === 0 && patched.length >= 1) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.equal(patched.length, 1, 'reconciler must PATCH original check_run_id 671 once GitHub recovers');
+  assert.equal(patched[0].status, 'completed');
+  assert.equal(patched[0].conclusion, 'success');
+});
+
+test('68. Bidirectional Smart HTTP Git mirror: offline multi-commit + >1.2 MiB chunked push -> offline CI -> auto fast-forward push-back + check replay', async (t) => {
+  if (isWin) return;
+  const work = await mkWork(t);
+  const gitBase = join(work, 'gitbase');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const devRepo = join(work, 'dev');
+  const cloneDir = join(work, 'cloned');
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  await mkdir(devRepo, { recursive: true });
+
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const keyPath = join(work, 'app68.pem');
+  await writeFile(keyPath, privateKey, { mode: 0o600 });
+
+  // Prepare local developer repo (upstream gitBase/acme/mirrorrepo.git DOES NOT EXIST YET = GitHub is DOWN!)
+  await execFileAsync('git', ['init', '-b', 'main', devRepo]);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.email', 'dev@bloodrun.local']);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.name', 'Dev']);
+  await mkdir(join(devRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(devRepo, '.bloodrun', 'workflows', 'ci.yml'), `name: OfflineMirrorCI
+on: push
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "OFFLINE_MIRROR_CI_GREEN"
+`);
+  // Add an incompressible ~1.2 MiB blob so Git triggers Transfer-Encoding: chunked + Expect: 100-continue!
+  const bigBuf = Buffer.alloc(1_250_000);
+  for (let i = 0; i < bigBuf.length; i++) bigBuf[i] = (i * 31 + (i >>> 7) * 17) & 0xff;
+  await writeFile(join(devRepo, 'payload.bin'), bigBuf);
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'commit 1 during github outage (chunked >1 MiB)']);
+  const sha1 = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+
+  let githubDown = true;
+  const replayedChecks = [];
+  const mockGh = await startHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (githubDown) {
+        res.writeHead(503);
+        res.end('{"message":"outage"}');
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/access_tokens')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: 'ghs_mirror_68' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/check-runs')) {
+        replayedChecks.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 680 + replayedChecks.length }));
+        return;
+      }
+      res.writeHead(200);
+      res.end('{}');
+    });
+  });
+  t.after(() => mockGh.srv.close());
+
+  const { port: srvPort } = await startServerAndWait(t, [
+    'server',
+    '--bind', '127.0.0.1:0',
+    '--repo', 'acme/mirrorrepo',
+    '--git-base', gitBase,
+    '--api-base', mockGh.url,
+    '--app-id', '9068',
+    '--app-private-key', keyPath,
+    '--app-installation-id', '68',
+    '--ui-token', 'mirror-secret-68',
+    '--state-dir', stateDir,
+    '--cache-dir', cacheDir,
+    '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+  const authHdr = { Authorization: 'Bearer mirror-secret-68' };
+
+  // 1) Unauthenticated Smart HTTP access rejected with 401 + WWW-Authenticate
+  const unauth = await fetch(`${srvUrl}/git/acme/mirrorrepo.git/info/refs?service=git-receive-pack`);
+  assert.equal(unauth.status, 401);
+  assert.match(unauth.headers.get('www-authenticate') || '', /Basic/);
+
+  // 2) Real `git push` (>1.2 MiB chunked!) straight to Bloodrun while GitHub is completely down!
+  const authGitUrl = `http://bloodrun:mirror-secret-68@127.0.0.1:${srvPort}/git/acme/mirrorrepo.git`;
+  await execFileAsync('git', ['-C', devRepo, '-c', 'http.postBuffer=65536', 'push', authGitUrl, 'main:refs/heads/main'], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+
+  // 3) Offline CI runs immediately from the local mirror and passes!
+  const d1 = await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success', authHdr);
+  const detail = await (await fetch(`${srvUrl}/api/runs/${d1.runs[0].run_id}`, { headers: authHdr })).text();
+  assert.match(detail, /OFFLINE_MIRROR_CI_GREEN/);
+
+  // 4) Second commit pushed during outage (verifies chronological multi-commit pushback + ancestor handling!)
+  await writeFile(join(devRepo, 'second.txt'), 'commit 2 while still offline\n');
+  await execFileAsync('git', ['-C', devRepo, 'add', 'second.txt']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'commit 2 during github outage']);
+  const sha2 = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devRepo, 'push', authGitUrl, 'main:refs/heads/main'], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  await waitRuns(srvUrl, (d) => d.runs.length === 2 && d.runs[0].status === 'success' && d.runs[0].run_number === 2, authHdr);
+
+  // 5) Both pushback AND outbox are durably queued while GitHub is down!
+  const hDown = await (await fetch(`${srvUrl}/health`, { headers: authHdr })).json();
+  assert.equal(hDown.pushback_pending, 2);
+  assert.equal(hDown.outbox_pending, 2);
+
+  // 6) Real `git clone` (no -b flag!) works straight from Bloodrun's Smart HTTP mirror (verifies HEAD symref!)
+  await execFileAsync('git', ['clone', authGitUrl, cloneDir], {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  const clonedSha = (await execFileAsync('git', ['-C', cloneDir, 'rev-parse', 'HEAD'])).stdout.trim();
+  assert.equal(clonedSha, sha2);
+
+  // 7) GitHub comes back online -> Reconciler fast-forward pushes BOTH commits upstream AND replays BOTH Check Runs!
+  const upstreamBare = join(gitBase, 'acme', 'mirrorrepo.git');
+  await execFileAsync('git', ['init', '--bare', upstreamBare]);
+  githubDown = false;
+
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const h = await (await fetch(`${srvUrl}/health`, { headers: authHdr })).json();
+    if (h.pushback_pending === 0 && h.outbox_pending === 0 && replayedChecks.length >= 2) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  const upstreamSha = (await execFileAsync('git', ['--git-dir', upstreamBare, 'rev-parse', 'refs/heads/main'])).stdout.trim();
+  assert.equal(upstreamSha, sha2, 'Reconciler MUST fast-forward push offline commits back to upstream!');
+  assert.equal(replayedChecks.length, 2, 'Reconciler MUST replay BOTH Check Runs after commits land upstream!');
+  const replayedShas = new Set(replayedChecks.map((c) => c.head_sha));
+  assert.ok(replayedShas.has(sha1) && replayedShas.has(sha2));
 });
