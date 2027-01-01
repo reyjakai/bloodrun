@@ -659,6 +659,225 @@ priv fn provision_node_toolchain(
     result_opt
 }
 
+priv fn is_safe_pbs_tarball_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 || s.contains("..") { return false }
+    if !s.starts_with("cpython-3.") || !s.ends_with("-install_only.tar.gz") { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == 45u8 || c == 95u8 || c == 46u8 || c == 43u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn detect_python_target_triple() -> Option<str> needs { std.sys.Process } {
+    if is_windows_target() {
+        let cmd = std.sys.command("cmd.exe")
+        cmd.args.push("/c")
+        cmd.args.push("echo %PROCESSOR_ARCHITECTURE%")
+        let out_r = try std.sys.Process.run_status(cmd)
+        if out_r is .Ok(out) {
+            let arch = std.text.ascii_upper_str(out.stdout.trim())
+            if arch == "ARM64" { return .None }
+        }
+        return .Some("x86_64-pc-windows-msvc")
+    }
+    if !(std.os.target() is .Linux) { return .None }
+    let cmd = std.sys.command("uname")
+    cmd.args.push("-m")
+    let out_r = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = out_r else { return .None }
+    let m = out.stdout.trim()
+    if m == "x86_64" || m == "amd64" { return .Some("x86_64-unknown-linux-gnu") }
+    if m == "aarch64" || m == "arm64" { return .Some("aarch64-unknown-linux-gnu") }
+    .None
+}
+
+// Parse requested CPython minor (3.10..3.14) eligible for python-build-standalone provisioning.
+priv fn parse_python_provision_minor(req_ver: str) -> Option<i64> {
+    let lo = std.text.ascii_lower_str(req_ver.trim())
+    if lo.is_empty() || lo.contains("pypy") || lo.contains("graal") || lo.contains("dev") ||
+       lo.contains("-") || lo.contains(",") || lo.contains("a") || lo.contains("b") || lo.contains("rc") {
+        return .None
+    }
+    let (maj, min, _, cnt) = parse_semver_triplet(lo)
+    if cnt < 2u64 || maj != 3 || min < 10 || min > 14 { return .None }
+    .Some(min)
+}
+
+priv fn python_tc_paths(cache_dir: str, minor: i64) -> (str, str, str, str) {
+    let dest = std.path.join(std.path.join(cache_dir, "toolchains"), "python-3.${minor}")
+    let ready = std.path.join(dest, ".bloodrun-tc-ready")
+    if is_windows_target() {
+        (dest.clone(), dest.clone(), std.path.join(dest, "python.exe"), ready)
+    } else {
+        let bin_dir = std.path.join(dest, "bin")
+        (dest, bin_dir.clone(), std.path.join(bin_dir, "python3"), ready)
+    }
+}
+
+// Hermetic SHA-256-verified CPython auto-provisioning via Astral python-build-standalone (Linux x64/arm64 + Windows x64).
+priv fn provision_python_toolchain(
+    minor: i64,
+    cache_dir: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if minor < 10 || minor > 14 || cache_dir.is_empty() { return .None }
+    let .Some(triple) = detect_python_target_triple() else { return .None }
+    let (dest, bin_dir, py_exe, ready) = python_tc_paths(cache_dir, minor)
+    if file_exists(ready) && file_exists(py_exe) { return .Some((bin_dir, py_exe)) }
+
+    let tc_root = std.path.join(cache_dir, "toolchains")
+    let lk_key = "py-tc:3.${minor}"
+    let claim: i64 = 1
+    while claim == 1 {
+        claim = std.sync.Shared.with_mutex(locks) { mut st =>
+            if file_exists(ready) && file_exists(py_exe) {
+                0
+            } else if st.cache_inflight.contains(lk_key) {
+                1
+            } else {
+                st.cache_inflight.push(lk_key.clone())
+                2
+            }
+        }
+        if claim == 1 { let _ = BrCore.sleep_ms(30) }
+    }
+    if claim == 0 {
+        return if file_exists(py_exe) { .Some((bin_dir, py_exe)) } else { .None }
+    }
+
+    // 20260929 is the last python-build-standalone release shipping Python 3.10; 20261215 carries 3.11..3.14.
+    let tag: str = if minor == 10 { "20260929" } else { "20261215" }
+    let sums_url = "https://github.com/astral-sh/python-build-standalone/releases/download/${tag}/SHA256SUMS"
+    let curl_bin = if is_windows_target() { "curl.exe" } else { "curl" }
+    // Use curl instead of ffi_http_req because GitHub release downloads return 302 to release-assets.githubusercontent.com.
+    let sums_cmd = std.sys.command(curl_bin.clone())
+    sums_cmd.args.push("-fsSLg")
+    sums_cmd.args.push("--proto")
+    sums_cmd.args.push("=https")
+    sums_cmd.args.push("--proto-redir")
+    sums_cmd.args.push("=https")
+    sums_cmd.args.push("--max-filesize")
+    sums_cmd.args.push("1048576")
+    sums_cmd.args.push("--max-time")
+    sums_cmd.args.push("20")
+    sums_cmd.args.push(sums_url)
+    let sums_body: str = if (try std.sys.Process.run_status(sums_cmd)) is .Ok(so) {
+        if so.status == (std.sys.Exit.Code { code: 0u8 }) && so.stdout.len() <= 1048576u64 {
+            so.stdout
+        } else { "" }
+    } else { "" }
+    let want_sha: str = ""
+    let tar_name: str = ""
+    let want_prefix = "cpython-3.${minor}."
+    let want_suffix = "+${tag}-${triple}-install_only.tar.gz"
+    if !sums_body.is_empty() {
+        let lines = sums_body.lines()
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let ln = lines[i].trim()
+            if ln.len() > 66u64 && ln.is_char_boundary(64u64) {
+                let sha_cand = str_own(ln[0u64..64u64])
+                let fn_cand = str_own(ln[64u64..ln.len()].trim())
+                if is_valid_sha256_hex(sha_cand) && is_safe_pbs_tarball_name(fn_cand) &&
+                   fn_cand.starts_with(want_prefix) && fn_cand.ends_with(want_suffix) {
+                    want_sha = sha_cand
+                    tar_name = fn_cand
+                    break
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    let result_opt: Option<(str, str)> = .None
+    if !want_sha.is_empty() && !tar_name.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(tc_root)
+        let rnd = ffi_random_hex(4)
+        let tmp_tar = std.path.join(tc_root, ".py-dl-${rnd}.tar.gz")
+        let stage = std.path.join(tc_root, ".py-stage-${rnd}")
+        let _ = ffi_rm_rf(tmp_tar)
+        let _ = ffi_rm_rf(stage)
+        let tar_url = "https://github.com/astral-sh/python-build-standalone/releases/download/${tag}/${tar_name.replace("+", "%2B")}"
+        let dl_cmd = std.sys.command(curl_bin.clone())
+        dl_cmd.args.push("-fsSLg")
+        dl_cmd.args.push("--proto")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--proto-redir")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--max-filesize")
+        dl_cmd.args.push("157286400")
+        dl_cmd.args.push("--max-time")
+        dl_cmd.args.push("120")
+        dl_cmd.args.push("-o")
+        dl_cmd.args.push(tmp_tar.clone())
+        dl_cmd.args.push(tar_url)
+        let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
+            o.status == (std.sys.Exit.Code { code: 0u8 })
+        } else { false }
+
+        if dl_ok && file_exists(tmp_tar) {
+            let sz_ok = if (try std.sys.Fs.lstat(tmp_tar)) is .Ok(meta) {
+                meta.kind == .File && meta.len > 0u64 && meta.len <= 157286400u64
+            } else { false }
+            let sha_ok: bool = if sz_ok {
+                if (try std.sys.Fs.read(tmp_tar)) is .Ok(raw) {
+                    let got_sha = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+                    std.text.eq_ignore_ascii_case(got_sha, want_sha)
+                } else { false }
+            } else { false }
+            if sha_ok {
+                let _ = try std.sys.Fs.make_dir_all(stage)
+                let tar_bin = if is_windows_target() { "tar.exe" } else { "tar" }
+                let tar_cmd = std.sys.command(tar_bin)
+                tar_cmd.args.push("-xzf")
+                tar_cmd.args.push(tmp_tar.clone())
+                if !is_windows_target() {
+                    tar_cmd.args.push("--no-same-owner")
+                    tar_cmd.args.push("--no-same-permissions")
+                }
+                tar_cmd.args.push("--strip-components=1")
+                tar_cmd.args.push("-C")
+                tar_cmd.args.push(stage.clone())
+                let ex_ok = if (try std.sys.Process.run_status(tar_cmd)) is .Ok(o) {
+                    o.status == (std.sys.Exit.Code { code: 0u8 })
+                } else { false }
+                let stage_exe = if is_windows_target() {
+                    std.path.join(stage, "python.exe")
+                } else {
+                    std.path.join(std.path.join(stage, "bin"), "python3")
+                }
+                if ex_ok && file_exists(stage_exe) {
+                    if is_windows_target() {
+                        let py3_dst = std.path.join(stage, "python3.exe")
+                        if !file_exists(py3_dst) {
+                            let _ = ffi_copy_file_fast(stage_exe, py3_dst, false)
+                        }
+                    }
+                    let one: Vec<u8> = [49u8]
+                    let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
+                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || file_exists(ready) {
+                        let _ = ffi_rm_rf(stage)
+                        result_opt = .Some((bin_dir, py_exe))
+                    } else {
+                        let _ = ffi_rm_rf(stage)
+                    }
+                } else {
+                    let _ = ffi_rm_rf(stage)
+                }
+            }
+        }
+        let _ = ffi_rm_rf(tmp_tar)
+    }
+
+    std.sync.Shared.with_mutex(locks) { mut st =>
+        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+    }
+    result_opt
+}
+
 priv fn upload_artifact_glob_walk(
     root: str,
     rel: str,
@@ -1860,12 +2079,36 @@ pub fn action_try_native_with_remote(
             }
             ci += 1u64
         }
+        if matched_dir.is_empty() && !sandbox_strict && !cache_dir.is_empty() {
+            if parse_python_provision_minor(ver) is .Some(py_min) {
+                let (_, tc_bin, tc_exe, tc_ready) = python_tc_paths(cache_dir, py_min)
+                if file_exists(tc_ready) && file_exists(tc_exe) {
+                    let actual = probe_python_version(tc_exe)
+                    if !actual.is_empty() && version_matches_spec(actual, ver) {
+                        matched_dir = tc_bin
+                        matched_exe = tc_exe
+                        matched_cname = if is_windows_target() { "python.exe" } else { "python3" }
+                        matched_ver = actual
+                    }
+                } else if !no_download {
+                    if provision_python_toolchain(py_min, cache_dir, locks) is .Some((prov_dir, prov_exe)) {
+                        let actual = probe_python_version(prov_exe)
+                        if !actual.is_empty() && version_matches_spec(actual, ver) {
+                            matched_dir = prov_dir
+                            matched_exe = prov_exe
+                            matched_cname = if is_windows_target() { "python.exe" } else { "python3" }
+                            matched_ver = actual
+                        }
+                    }
+                }
+            }
+        }
         if matched_dir.is_empty() {
             let found_s = if found_vers.is_empty() { "none" } else { std.text.join(found_vers, ", ") }
             let em = if ver.is_empty() {
                 "actions/setup-python: python executable not found on PATH"
             } else {
-                "actions/setup-python: requested Python '${ver}' not found on PATH (found: ${found_s})"
+                "actions/setup-python: requested Python '${ver}' not found on PATH (found: ${found_s}) and toolchain provisioning failed"
             }
             return ActionResult {
                 handled: true, ok: false, ms: now_ms_f64() - t0, err: em,

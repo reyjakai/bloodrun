@@ -10304,3 +10304,34 @@ jobs:
     }
   }
 });
+
+test('152. actions/setup-python resolves cached provisioned toolchain', async (t) => {
+  if (isWin) { t.skip('Linux/POSIX-only test (fake executable script)'); return; }
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const tcDir = join(cdir, 'toolchains', 'python-3.13');
+  const binDir = join(tcDir, 'bin');
+  await mkdir(binDir, { recursive: true });
+  await writeFile(join(tcDir, '.bloodrun-tc-ready'), '1');
+  const fakePy = `#!/bin/sh\necho "Python 3.13.99"\n`;
+  await writeFile(join(binDir, 'python3'), fakePy, { mode: 0o755 });
+  await writeFile(join(binDir, 'python'), fakePy, { mode: 0o755 });
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't152.yml'), `name: SetupPy152
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - shell: bash
+        run: test "$(python3 --version)" = "Python 3.13.99" && test "\${{ steps.py.outputs.python-version }}" = "3.13.99"
+`);
+  const r = await runBr(['run', '.github/workflows/t152.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.equal(JSON.parse(r.stdout).workflows[0].passed, 1);
+});
