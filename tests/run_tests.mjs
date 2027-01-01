@@ -8079,3 +8079,27 @@ jobs:
   assert.equal(j.outputs.leaked, '***', 'short line of non-PEM multiline secret must be masked in job.outputs');
   assert.equal(j.steps[0].name.includes('secret99'), false, 'short line of non-PEM multiline secret must be masked in step name');
 });
+
+test('110. Default shell on Windows prefers pwsh on PATH and falls back to powershell (KI-12)', async (t) => {
+  if (!isWin) { t.skip('Windows-only test'); return; }
+  const dir = await mkWork(t);
+  const fakebin = await mkWork(t);
+  await writeFile(join(fakebin, 'pwsh.cmd'), '@echo off\r\necho PWSH_SELECTED\r\nexit /b 0\r\n');
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: WinDefaultShell
+on: push
+jobs:
+  j:
+    runs-on: windows-latest
+    steps:
+      - run: Write-Output "FALLBACK_PS"
+`);
+  const rPwsh = await runBr(['run', wf, '-C', dir], { env: { ...process.env, PATH: `${fakebin};${process.env.PATH || ''}` } });
+  assert.equal(rPwsh.code, 0, rPwsh.stderr + rPwsh.stdout);
+  assert.match(rPwsh.stdout, /PWSH_SELECTED/, 'default shell on Windows must prefer pwsh when on PATH');
+
+  // Verify fallback to powershell when pwsh is not on PATH
+  const rFallback = await runBr(['run', wf, '-C', dir], { env: { ...process.env, PATH: process.env.PATH || '' } });
+  assert.equal(rFallback.code, 0, rFallback.stderr + rFallback.stdout);
+  assert.match(rFallback.stdout, /FALLBACK_PS|PWSH_SELECTED/, 'default shell on Windows must succeed via pwsh or powershell fallback');
+});

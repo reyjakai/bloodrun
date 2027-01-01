@@ -919,7 +919,12 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     const char *shell = req->shell;
     if (!shell || !*shell) {
 #ifdef _WIN32
-        shell = "powershell";
+        const char *win_p = NULL;
+        for (size_t i = 0; i < merged_env.len; i++) {
+            if (br_strcasecmp(merged_env.items[i].key, "PATH") == 0) { win_p = merged_env.items[i].val; break; }
+        }
+        char pwsh_probe[2048] = {0};
+        shell = find_exe_in_path_dir_first(win_p, "pwsh", pwsh_probe, sizeof(pwsh_probe)) ? "pwsh" : "powershell";
 #else
         shell = "bash";
 #endif
