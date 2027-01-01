@@ -3470,13 +3470,22 @@ pub fn action_try_native_with_remote(
     if uses_matches(uses, "actions/setup-python") {
         let sp_unsupported: bool = false
         let upd_env: bool = true
+        let allow_pre: bool = false
         let spi: u64 = 0u64
         while spi < with_map.items.len() {
             let spk = std.text.ascii_lower_str(with_map.items[spi].key)
             let spv = std.text.ascii_lower_str(with_map.items[spi].val.trim())
-            if (spk == "architecture" || spk == "check-latest" || spk == "allow-prereleases" || spk == "freethreaded") && !spv.is_empty() && spv != "false" {
+            if (spk == "architecture" || spk == "check-latest" || spk == "freethreaded") && !spv.is_empty() && spv != "false" {
                 sp_unsupported = true
                 break
+            }
+            if spk == "allow-prereleases" {
+                if spv == "true" {
+                    allow_pre = true
+                } else if !spv.is_empty() && spv != "false" {
+                    sp_unsupported = true
+                    break
+                }
             }
             if spk == "update-environment" {
                 if spv == "false" {
@@ -3508,6 +3517,15 @@ pub fn action_try_native_with_remote(
                 }
             }
         }
+        // Only handle allow-prereleases: true natively for stable 3.10..3.15 specs (no prerelease/range tokens);
+        // prerelease specs like 3.15-dev/3.16-dev and ranges fall back to the real JS action.
+        if allow_pre && parse_python_provision_minor(ver).is_none() {
+            return ActionResult {
+                handled: false, ok: false, ms: 0.0, err: "",
+                out_env: kv_new(), out_path: [], out_outputs: kv_new(),
+                out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+            }
+        }
         let ver_lo = std.text.ascii_lower_str(ver.trim())
         if ver_lo.contains("pypy") || ver_lo.contains("graal") || (ver_lo.len() >= 2u64 && ver_lo.ends_with("t") && is_ascii_digit(ver_lo.byte(ver_lo.len() - 2u64))) {
             return ActionResult {
@@ -3519,7 +3537,7 @@ pub fn action_try_native_with_remote(
         }
         let path_env = host_path.clone()
         let ph = sha256_hex_str(path_env)[0u64..16u64]
-        let mkey = "py2:${ver}:${ph}:${cache_dir}:${if sandbox_strict { "s" } else { "n" }}:${if upd_env { "u" } else { "n" }}"
+        let mkey = "py2:${ver}:${ph}:${cache_dir}:${if sandbox_strict { "s" } else { "n" }}:${if upd_env { "u" } else { "n" }}:${if allow_pre { "p" } else { "f" }}"
         let memo_hit: Option<str> = std.sync.Shared.with_mutex(locks) { st =>
             if st.tool_memo.lookup(mkey) is .Some(v) { Option<str>.Some(v.clone()) } else { Option<str>.None }
         }

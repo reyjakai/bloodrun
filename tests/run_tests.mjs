@@ -12072,3 +12072,51 @@ jobs:
   assert.equal(r2.code, 0, r2.stderr + r2.stdout);
   assert.equal(JSON.parse(r2.stdout).workflows[0].jobs[0].steps[0].native, true);
 });
+
+test('182. actions/setup-python allow-prereleases:true handles stable 3.10..3.15 specs natively and falls back on dev/invalid specs', async (t) => {
+  const pyBin = isWin ? 'python' : 'python3';
+  const hostPyVer = await execFileAsync(pyBin, ['-c', 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")'])
+    .then((r) => r.stdout.trim(), () => '');
+  assert.match(hostPyVer, /^3\.(1[0-5])$/, `expected host python 3.10..3.15, got '${hostPyVer}'`);
+
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't182.yml'), `name: T182
+on: push
+jobs:
+  stable_pre:
+    runs-on: ${RUNS_ON}
+    steps:
+      - id: py
+        uses: actions/setup-python@0000000000000000000000000000000000000000
+        with:
+          python-version: '${hostPyVer}'
+          allow-prereleases: true
+  dev_pre:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-python@0000000000000000000000000000000000000000
+        with:
+          python-version: '3.16-dev'
+          allow-prereleases: true
+  bad_pre:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-python@0000000000000000000000000000000000000000
+        with:
+          python-version: '${hostPyVer}'
+          allow-prereleases: maybe
+`);
+  const rOk = await runBr(['run', '.github/workflows/t182.yml', '-C', work, '-j', 'stable_pre', '--cache-dir', cdir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  assert.equal(JSON.parse(rOk.stdout).workflows[0].jobs[0].steps[0].native, true);
+
+  for (const jid of ['dev_pre', 'bad_pre']) {
+    const rBad = await runBr(['run', '.github/workflows/t182.yml', '-C', work, '-j', jid, '--cache-dir', cdir, '--json']);
+    assert.notEqual(rBad.code, 0, `${jid} must fall back to real action`);
+    assert.equal(JSON.parse(rBad.stdout).workflows[0].jobs[0].steps[0].native, false, `${jid} must not run natively`);
+  }
+});
