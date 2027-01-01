@@ -3404,6 +3404,10 @@ priv fn execute_single_job(
     let tainted_ws: bool = false
     let has_live_services: bool = !job.services.is_empty()
     let ws_state_sig: str = ""
+    let last_nm_sig: Option<str> = .None
+    let last_nm_ws: str = ""
+    let last_nm_step: u64 = 0u64
+    let last_nm_valid: bool = false
     let job_timed_out: bool = false
 
     if !opts.dry_run {
@@ -4706,7 +4710,7 @@ priv fn execute_single_job(
                         }
 
                         if step_ok && !npm_sf_restored {
-                            let take_art_snap = eff_use_cache && !is_npm_ci && (isolate_this_run || nworkers <= 1u64)
+                            let take_art_snap = eff_use_cache && !tainted_ws && !is_npm_ci && !is_dc_up && !is_dc_down && !is_ext_fx && (isolate_this_run || nworkers <= 1u64)
                             let pre_snap: Vec<SnapFile> = []
                             let pre_inc: bool = true
                             if take_art_snap {
@@ -4714,7 +4718,14 @@ priv fn execute_single_job(
                                 pre_snap = ps_v
                                 pre_inc = ps_i
                             }
-                            let nm_pre_sig: Option<str> = if take_art_snap { node_modules_sig_checked(workspace) } else { .Some("") }
+                            let nm_pre_sig: Option<str> = if take_art_snap {
+                                if last_nm_valid && !has_live_services && last_nm_ws == workspace && si == last_nm_step + 1u64 {
+                                    if last_nm_sig is .Some(cs) { .Some(cs.clone()) } else { node_modules_sig_checked(workspace) }
+                                } else {
+                                    node_modules_sig_checked(workspace)
+                                }
+                            } else { .Some("") }
+                            last_nm_valid = false
                             let git_pre_sig: Option<str> = if take_art_snap { git_meta_sig(workspace) } else { .Some("") }
                             let masks_before = masks.len()
                             let raw_tms2: i64 = effective_step_timeout_ms(step_tmo_min, job_tmo_min, opts.default_timeout_min)
@@ -5988,6 +5999,12 @@ priv fn execute_single_job(
                                     }
                                     if eff_use_cache && !tainted_ws && !is_npm_ci && !is_dc_up && !is_dc_down {
                                         let nm_post_sig: Option<str> = if take_art_snap { node_modules_sig_checked(workspace) } else { .Some("") }
+                                        if take_art_snap && !has_live_services && nm_post_sig is .Some(ns) {
+                                            last_nm_sig = .Some(ns.clone())
+                                            last_nm_ws = workspace.clone()
+                                            last_nm_step = si
+                                            last_nm_valid = true
+                                        }
                                         let nm_changed = take_art_snap && match (nm_pre_sig, nm_post_sig) {
                                             (.Some(a), .Some(b)) => a != b
                                             _ => true

@@ -11468,3 +11468,37 @@ jobs:
   const rC = await runBr(['run', '.github/workflows/t173c.yml', '-C', work, '--cache-dir', cdir, '--json']);
   assert.equal(rC.code, 0, rC.stderr + rC.stdout);
 });
+
+test('174. Reusing node_modules_sig across consecutive clean steps still detects in-place node_modules mutations', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const nmPkg = join(work, 'node_modules', 'demo');
+  await mkdir(nmPkg, { recursive: true });
+  await writeFile(join(nmPkg, 'val.txt'), 'v1');
+  await writeFile(join(work, '.gitignore'), 'node_modules/\n');
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't174.yml'), `name: T174
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "clean"` : `echo clean`}
+      - shell: ${SHELL}
+        run: ${isWin ? `Set-Content -NoNewline -Path node_modules/demo/val.txt -Value v2` : `printf v2 > node_modules/demo/val.txt`}
+      - shell: ${SHELL}
+        run: ${isWin ? `if ((Get-Content -Raw node_modules/demo/val.txt) -ne 'v2') { exit 1 }` : `test "$(cat node_modules/demo/val.txt)" = "v2"`}
+`);
+  const r1 = await runBr(['run', '.github/workflows/t174.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  // Step 1 (index 0) caches cleanly; step 2 (index 1) mutates node_modules and must taint step 3 (index 2).
+  await writeFile(join(nmPkg, 'val.txt'), 'v1');
+  const r2 = await runBr(['run', '.github/workflows/t174.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.steps[0].cached, true, `step 0 should cache-hit: ${JSON.stringify(j2.steps)}`);
+  assert.equal(j2.steps[2].cached, false, `step 2 must NOT serve stale cache after node_modules mutation: ${JSON.stringify(j2.steps)}`);
+});
