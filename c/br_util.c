@@ -457,7 +457,7 @@ char *br_read_file(const char *path, size_t *out_len) {
 }
 
 #ifdef _WIN32
-static bool br_win_handle_owned_by_current_user(HANDLE h) {
+bool br_win_handle_owned_by_current_user(HANDLE h) {
     HANDLE tok = NULL;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
     DWORD u_need = 0;

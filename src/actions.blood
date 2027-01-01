@@ -635,7 +635,7 @@ priv fn provision_node_toolchain(
         if claim == 1 { let _ = BrCore.sleep_ms(30) }
     }
     if claim == 0 {
-        return if file_exists(node_bin) { .Some((bin_dir, node_bin)) } else { .None }
+        return if is_trusted_tc_ready(dest, ready, node_bin) { .Some((bin_dir, node_bin)) } else { .None }
     }
 
     let curl_bin = if is_windows_target() { "curl.exe" } else { "curl" }
@@ -750,7 +750,7 @@ priv fn provision_node_toolchain(
                     // Atomic rename only (never copy-overwrite a live toolchain dir!)
                     let one: Vec<u8> = [49u8]
                     let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
-                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || file_exists(ready) {
+                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, node_bin) {
                         let _ = ffi_rm_rf(stage)
                         result_opt = .Some((bin_dir, node_bin))
                     } else {
@@ -856,7 +856,7 @@ priv fn provision_python_toolchain(
         if claim == 1 { let _ = BrCore.sleep_ms(30) }
     }
     if claim == 0 {
-        return if file_exists(py_exe) { .Some((bin_dir, py_exe)) } else { .None }
+        return if is_trusted_tc_ready(dest, ready, py_exe) { .Some((bin_dir, py_exe)) } else { .None }
     }
 
     // 20260929 is the last python-build-standalone release shipping Python 3.10; 20261215 carries 3.11..3.15.
@@ -976,7 +976,7 @@ priv fn provision_python_toolchain(
                     }
                     let one: Vec<u8> = [49u8]
                     let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
-                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || file_exists(ready) {
+                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, py_exe) {
                         let _ = ffi_rm_rf(stage)
                         result_opt = .Some((bin_dir, py_exe))
                     } else {
@@ -1045,7 +1045,7 @@ priv fn provision_maven_toolchain(
         if claim == 1 { let _ = BrCore.sleep_ms(30) }
     }
     if claim == 0 {
-        return if file_exists(mvn_exe) { .Some(bin_dir) } else { .None }
+        return if is_trusted_tc_ready(dest, ready, mvn_exe) { .Some(bin_dir) } else { .None }
     }
 
     let want_sha = "80ffca22aed9e8b9713a232f3394fd81d7f20322df75efdb2b047dbd3e3a23bb"
@@ -1105,7 +1105,7 @@ priv fn provision_maven_toolchain(
                 if ex_ok && file_exists(stage_mvn) {
                     let one: Vec<u8> = [49u8]
                     let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
-                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || file_exists(ready) {
+                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, mvn_exe) {
                         let _ = ffi_rm_rf(stage)
                         result_opt = .Some(bin_dir)
                     } else {
@@ -1198,7 +1198,7 @@ priv fn provision_uv_toolchain(
         if claim == 1 { let _ = BrCore.sleep_ms(30) }
     }
     if claim == 0 {
-        return if file_exists(uv_exe) { .Some((dest, uv_exe)) } else { .None }
+        return if is_trusted_tc_ready(dest, ready, uv_exe) { .Some((dest, uv_exe)) } else { .None }
     }
 
     let result_opt: Option<(str, str)> = .None
@@ -1262,7 +1262,7 @@ priv fn provision_uv_toolchain(
                     if ex_ok && file_exists(stage_uv) {
                         let one: Vec<u8> = [49u8]
                         let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
-                        if (try std.sys.Fs.rename(stage, dest)).is_ok() || file_exists(ready) {
+                        if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, uv_exe) {
                             let _ = ffi_rm_rf(stage)
                             result_opt = .Some((dest, uv_exe))
                         } else {
@@ -1491,7 +1491,8 @@ priv fn is_bloodrun_internal_temp_sub(sub_t: str) -> bool {
         if !s.is_empty() && s != "." {
             return s.starts_with("br-u") || s.starts_with("br-art-") || s.starts_with("br-ws-") ||
                    s.starts_with("br-svc-env-") || s.starts_with("br-acc-") || s.starts_with("br-dfc-") ||
-                   s.starts_with("br-step-") || s.starts_with("bloodrun-")
+                   s.starts_with("br-step-") || s.starts_with("br-agent-") || s.starts_with("br-tacc-") ||
+                   s.starts_with("bloodrun-")
         }
         i += 1u64
     }
@@ -1523,16 +1524,18 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
     if p.is_empty() { return .None }
     let home = ffi_home_dir()
     let tmp_base = ffi_temp_dir()
+    let used_external: bool = true
     let resolved: str = if p == "~" || p.starts_with("~/") || p.starts_with("~\\") {
         // Security: in --sandbox or sandbox_strict, NEVER allow parent-process actions/cache to read/write host $HOME!
         if sandbox || sandbox_strict { return .None }
         if home.is_empty() { return .None }
         let sub = if p.len() > 2u64 { str_own(p[2u64..p.len()]) } else { "" }
+        if has_dotdot_segment(sub) { return .None }
         let .Some(rh) = ffi_resolve_confined(home, sub) else { return .None }
         rh
     } else {
         match resolve_workdir_confined(workspace, p) {
-            .Some(rw) => rw
+            .Some(rw) => { used_external = false; rw }
             .None => {
                 // Outside --sandbox, GHA actions/cache allows clean expanded absolute subdirs under $HOME/ or $RUNNER_TEMP/tmpdir (e.g. ~/.local/share/..., /tmp/baipp-uv_cache_dir).
                 // Security: reject `..` segments and paths lexically inside workspace/repo_root (prevents symlink/traversal escapes).
@@ -1555,6 +1558,21 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
                 let p_cmp = norm_cmp_path(p)
                 let h_cmp = if !home.is_empty() { norm_cmp_path(home) } else { "" }
                 let t_cmp = if !tmp_base.is_empty() { norm_cmp_path(tmp_base) } else { "" }
+                let t_lex = if !tmp_base.is_empty() { norm_lex_cmp_path(tmp_base) } else { "" }
+                // Validate raw un-canonicalized path segments under tmp_base BEFORE trusting realpath(p)
+                // (blocks /tmp/shared/link -> /tmp/user_dir where `shared` or `link` is foreign-owned or a symlink).
+                if !t_lex.is_empty() && p_lex.starts_with("${t_lex}/") {
+                    let raw_sub_t = str_own(p_lex[(t_lex.len() + 1u64)..p_lex.len()])
+                    if raw_sub_t.is_empty() || is_bloodrun_internal_temp_sub(raw_sub_t) || !verify_tmp_cache_ancestors_no_symlink(tmp_base, raw_sub_t) {
+                        return .None
+                    }
+                }
+                if !t_cmp.is_empty() && p_lex.starts_with("${t_cmp}/") {
+                    let raw_sub_t2 = str_own(p_lex[(t_cmp.len() + 1u64)..p_lex.len()])
+                    if raw_sub_t2.is_empty() || is_bloodrun_internal_temp_sub(raw_sub_t2) || !verify_tmp_cache_ancestors_no_symlink(tmp_base, raw_sub_t2) {
+                        return .None
+                    }
+                }
                 // Check tmp_base BEFORE home (on Windows %TEMP% is under %USERPROFILE%), so internal br-* prefixes
                 // and ancestor symlink/ownership checks are ALWAYS enforced for temp paths!
                 if !t_cmp.is_empty() && p_cmp.starts_with("${t_cmp}/") {
@@ -1591,6 +1609,14 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
     // Never allow target equal to, ancestor of (e.g. `~/.cache` containing `~/.cache/bloodrun`), or descendant of `cache_dir`!
     if !cache_dir.is_empty() && path_overlaps_dir(r_norm, norm_cmp_path(cache_dir)) {
         return .None
+    }
+    // Enforce tmp_base internal-prefix and ancestor symlink/ownership checks even when reached via `~/` / `~\`!
+    // Skip for paths resolved strictly inside the job's own workspace (which itself lives under tmpdir in tests/isolated runs).
+    if used_external && !(sandbox || sandbox_strict) && !t_norm.is_empty() && r_norm.starts_with("${t_norm}/") {
+        let sub_rt = str_own(r_norm[(t_norm.len() + 1u64)..r_norm.len()])
+        if sub_rt.is_empty() || is_bloodrun_internal_temp_sub(sub_rt) || !verify_tmp_cache_ancestors_no_symlink(tmp_base, sub_rt) {
+            return .None
+        }
     }
     .Some(resolved)
 }
@@ -3096,13 +3122,24 @@ pub fn action_try_native_with_remote(
                     kv_set(mut out_outputs, "uv-path", uv_exe)
                     let uvx_exe = std.path.join(uv_dir, uvx_name)
                     if file_exists(uvx_exe) { kv_set(mut out_outputs, "uvx-path", uvx_exe) }
-                    if !(sandbox || sandbox_strict) && !cache_dir.is_empty() {
-                        let uv_cdir = std.path.join(std.path.join(cache_dir, "tool-caches"), "uv")
+                    let en_cache = std.text.ascii_lower_str((kv_get_ci(with_map, "enable-cache") ?? "").trim())
+                    if en_cache != "false" && !(sandbox || sandbox_strict) && !cache_dir.is_empty() {
+                        let tc_parent = std.path.join(cache_dir, "tool-caches")
+                        let uv_root = std.path.join(tc_parent, "uv")
+                        let repo_scope = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "local/repo").trim())
+                        let uv_scope = str_own(sha256_hex_str("uv:${repo_scope}")[0u64..16u64])
+                        let uv_cdir = std.path.join(uv_root, uv_scope)
                         let had_cache = dir_exists(uv_cdir)
-                        let _ = try std.sys.Fs.make_dir_all(uv_cdir)
-                        if ffi_path_owned_no_symlink(uv_cdir, true, true) {
-                            kv_set(mut out_env, "UV_CACHE_DIR", uv_cdir)
-                            kv_set(mut out_outputs, "cache-hit", if had_cache { "true" } else { "false" })
+                        let _ = try std.sys.Fs.make_dir_all(tc_parent)
+                        if ffi_path_owned_no_symlink(tc_parent, true, true) {
+                            let _ = try std.sys.Fs.make_dir_all(uv_root)
+                            if ffi_path_owned_no_symlink(uv_root, true, true) {
+                                let _ = try std.sys.Fs.make_dir_all(uv_cdir)
+                                if ffi_path_owned_no_symlink(uv_cdir, true, true) {
+                                    kv_set(mut out_env, "UV_CACHE_DIR", uv_cdir)
+                                    kv_set(mut out_outputs, "cache-hit", if had_cache { "true" } else { "false" })
+                                }
+                            }
                         }
                     }
                     log.push_str("[bloodrun/setup-uv] resolved uv ${uv_ver} at ${uv_dir}\n")
@@ -5119,7 +5156,11 @@ pub fn cmd_ignores_scripts_strict(cmd: str) -> bool {
     while i < toks.len() {
         let tk = std.text.ascii_lower_str(toks[i].trim())
         if tk == "--" { break }
-        if tk == "--prefix" {
+        if tk == "--prefix" || tk == "-c" || tk == "--workspace" || tk == "-w" ||
+           tk == "--cache" || tk == "--omit" || tk == "--include" || tk == "--loglevel" ||
+           tk == "--script-shell" || tk == "--registry" || tk == "--tag" || tk == "--before" ||
+           tk == "--userconfig" || tk == "--globalconfig" ||
+           (tk.starts_with("--fetch-") && !tk.contains("=")) {
             i += 1u64
             while i < toks.len() && toks[i].trim().is_empty() { i += 1u64 }
             i += 1u64

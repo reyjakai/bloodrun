@@ -10742,3 +10742,113 @@ jobs:
   assert.equal(r.code, 0, r.stderr + r.stdout);
   assert.equal(JSON.parse(r.stdout).workflows[0].passed, 1);
 });
+
+test('161. Security Critic 3: ~/ tmpdir br-* rejection, br-agent-* prefix, UV_CACHE_DIR enable-cache/scope, and npm ci -C --ignore-scripts', async (t) => {
+  // (a) `br-agent-*` and `br-tacc-*` tmpdir prefixes must be rejected by actions/cache.
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const agTmp = join(tmpdir(), `br-agent-ws-t161-${Date.now()}`);
+  t.after(async () => { await rm(agTmp, { recursive: true, force: true }); });
+  await mkdir(agTmp, { recursive: true });
+  await writeFile(join(agTmp, 's.txt'), 'nope');
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't161a.yml'), `name: T161A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(agTmp)}
+          key: t161a
+`);
+  const rA = await runBr(['run', '.github/workflows/t161a.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rA.code, 0, `br-agent-* path must be rejected: ${rA.stdout}`);
+
+  // (b) `~/` path resolving under tmp_base to `br-art-*` must also be rejected.
+  const homeRoot = process.env.HOME || process.env.USERPROFILE;
+  const tmpNorm = tmpdir().replace(/\\/g, '/').replace(/\/+$/, '');
+  const homeNorm = (homeRoot || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (homeNorm && tmpNorm.toLowerCase().startsWith(homeNorm.toLowerCase() + '/')) {
+    const relTmp = tmpNorm.slice(homeNorm.length + 1);
+    const brArt = join(tmpdir(), `br-art-t161-${Date.now()}`);
+    t.after(async () => { await rm(brArt, { recursive: true, force: true }); });
+    await mkdir(brArt, { recursive: true });
+    await writeFile(join(brArt, 'event.json'), '{}');
+    const tildePath = `~/${relTmp}/${brArt.split(/[\\/]/).pop()}`;
+    await writeFile(join(work, '.github', 'workflows', 't161b.yml'), `name: T161B
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(tildePath)}
+          key: t161b
+`);
+    const rB = await runBr(['run', '.github/workflows/t161b.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+    assert.notEqual(rB.code, 0, `~/ tmpdir br-art-* path must be rejected: ${rB.stdout}`);
+  }
+
+  // (c) `astral-sh/setup-uv` with `enable-cache: false` must NOT export UV_CACHE_DIR.
+  const wUv = await mkWork(t);
+  const cUv = join(wUv, 'cache');
+  const hasHostUv = await execFileAsync(isWin ? 'where' : 'which', ['uv']).then(() => true, () => false);
+  if (hasHostUv || !isWin) {
+    if (!hasHostUv && !isWin) {
+      const tcUv = join(cUv, 'toolchains', 'uv-0.14.0');
+      await mkdir(tcUv, { recursive: true });
+      await writeFile(join(tcUv, '.bloodrun-tc-ready'), '1');
+      await writeFile(join(tcUv, 'uv'), '#!/bin/sh\necho "uv 0.14.0"\n', { mode: 0o755 });
+    }
+    await writeFile(join(wUv, 'seed.txt'), 'ok\n');
+    await initGitRepo(wUv);
+    await mkdir(join(wUv, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(wUv, '.github', 'workflows', 't161c.yml'), `name: T161C
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: astral-sh/setup-uv@v9
+        with:
+          enable-cache: false
+      - shell: ${SHELL}
+        run: ${isWin ? `if (-not [string]::IsNullOrEmpty($env:UV_CACHE_DIR)) { exit 1 }` : `test -z "$UV_CACHE_DIR"`}
+`);
+    const rUv = await runBr(['run', '.github/workflows/t161c.yml', '-C', wUv, '--cache-dir', cUv, '--json']);
+    assert.equal(rUv.code, 0, rUv.stderr + rUv.stdout);
+  }
+
+  // (d) `npm ci -C --ignore-scripts` must NOT misread `--ignore-scripts` as disabling lifecycle-script checks.
+  const wN = await mkWork(t);
+  const cN = join(wN, 'cache');
+  const bN = await mkWork(t);
+  await writeFile(join(wN, 'package.json'), '{"name":"t161d","version":"1.0.0","scripts":{"postinstall":"echo hi"}}\n');
+  await writeFile(join(wN, 'package-lock.json'), '{"name":"t161d","lockfileVersion":3,"packages":{}}\n');
+  if (isWin) {
+    await writeFile(join(bN, 'npm.cmd'), '@echo off\r\nif not exist node_modules\\ok mkdir node_modules\\ok\r\n');
+  } else {
+    await writeFile(join(bN, 'npm'), '#!/bin/sh\nmkdir -p node_modules/ok\n', { mode: 0o755 });
+  }
+  await initGitRepo(wN);
+  await mkdir(join(wN, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wN, '.github', 'workflows', 't161d.yml'), `name: T161D
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_PATH -Value ${JSON.stringify(bN)}` : `echo ${JSON.stringify(bN)} >> "$GITHUB_PATH"`}
+      - shell: ${SHELL}
+        run: npm ci -C --ignore-scripts
+`);
+  const rN = await runBr(['run', '.github/workflows/t161d.yml', '-C', wN, '--cache', '--cache-dir', cN, '--json']);
+  assert.equal(rN.code, 0, rN.stderr + rN.stdout);
+  assert.equal(existsSync(join(cN, 'npm-ci-v2')), false, 'npm ci -C --ignore-scripts must NOT cache lifecycle-script package');
+});

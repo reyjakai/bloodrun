@@ -498,16 +498,29 @@ int32_t br_ffi_chmod(const uint8_t *path, size_t plen, uint32_t mode) {
     return ok ? 1 : 0;
 }
 
+#ifdef _WIN32
+extern bool br_win_handle_owned_by_current_user(HANDLE h);
+#endif
+
 int32_t br_ffi_path_owned_no_symlink(const uint8_t *path, size_t plen, int32_t want_dir, int32_t chmod_0700) {
     char *p = dup_slice(path, plen);
     if (!p) return 0;
 #ifdef _WIN32
     (void)chmod_0700;
-    DWORD attr = GetFileAttributesA(p);
-    bool ok = (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_REPARSE_POINT);
-    if (ok) {
-        bool is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        ok = (want_dir != 0) ? is_dir : !is_dir;
+    HANDLE h = CreateFileA(p, READ_CONTROL | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    bool ok = false;
+    if (h != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info;
+        if (GetFileInformationByHandle(h, &info) != 0 &&
+            !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            bool is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            bool kind_ok = (want_dir != 0) ? is_dir : !is_dir;
+            if (kind_ok) ok = br_win_handle_owned_by_current_user(h);
+        }
+        CloseHandle(h);
     }
 #else
     int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (want_dir ? O_DIRECTORY : 0);
@@ -518,7 +531,11 @@ int32_t br_ffi_path_owned_no_symlink(const uint8_t *path, size_t plen, int32_t w
         if (fstat(fd, &st) == 0 && st.st_uid == getuid()) {
             bool kind_ok = want_dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
             if (kind_ok) {
-                ok = (chmod_0700 != 0) ? (fchmod(fd, 0700) == 0) : true;
+                if (chmod_0700 != 0) {
+                    ok = (fchmod(fd, 0700) == 0);
+                } else {
+                    ok = !(want_dir && (st.st_mode & S_IWOTH) != 0);
+                }
             }
         }
         close(fd);
