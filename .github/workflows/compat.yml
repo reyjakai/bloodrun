@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       subset:
-        description: 'Optional comma-separated subset (langs or ids)'
+        description: 'Optional comma-separated subset (langs or ids; blank = full corpus)'
         required: false
         default: ''
       timeout:
@@ -13,6 +13,9 @@ on:
         default: '180'
   schedule:
     - cron: '0 8 * * *'
+  push:
+    branches: [loop/conformance-gate]
+    paths: ['.github/workflows/compat.yml']
 
 concurrency:
   group: compat-${{ github.ref }}
@@ -34,9 +37,14 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
-          ARGS=(--timeout "${{ inputs.timeout || '180' }}")
-          if [ -n "${{ inputs.subset }}" ]; then
-            ARGS+=(--subset "${{ inputs.subset }}")
+          TIMEOUT="${{ inputs.timeout || '180' }}"
+          SUBSET="${{ inputs.subset }}"
+          if [ "${{ github.event_name }}" = "push" ] && [ -z "$SUBSET" ]; then
+            SUBSET="expressjs-express,chalk-chalk,burntsushi-walkdir"
+          fi
+          ARGS=(--timeout "$TIMEOUT")
+          if [ -n "$SUBSET" ]; then
+            ARGS+=(--subset "$SUBSET")
           fi
           set +e
           timeout 85m node conformance/real/run.mjs "${ARGS[@]}" 2>&1 | tee compat.log
