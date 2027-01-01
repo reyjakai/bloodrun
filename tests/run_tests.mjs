@@ -8371,3 +8371,73 @@ jobs:
   assert.match(r.stdout, /NEXT530=\*\*\*/);
   assert.match(r.stdout, /BIGOUT=\*\*\*/);
 });
+
+test('118. Server pull_request exposes refs/pull/<N>/merge and <N>/merge while matching base branch (KI-32)', async (t) => {
+  const workSrv = await mkWork(t);
+  const gitBase = join(workSrv, 'gitbase');
+  const bareRepo = join(gitBase, 'acme', 'prrefs.git');
+  const devRepo = join(workSrv, 'dev');
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  await mkdir(devRepo, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareRepo]);
+  await execFileAsync('git', ['init', '-b', 'main', devRepo]);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.email', 't@bloodrun.local']);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.name', 'Test']);
+  await mkdir(join(devRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(devRepo, '.bloodrun', 'workflows', 'pr.yml'), `name: PrRef
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  check:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo "REF=\${{ github.ref }} NAME=\${{ github.ref_name }}"
+`);
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'base']);
+  const baseSha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devRepo, 'push', bareRepo, 'main:refs/heads/main']);
+  await execFileAsync('git', ['-C', devRepo, 'checkout', '-b', 'feat-42']);
+  await writeFile(join(devRepo, 'f.txt'), 'pr\n');
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'pr']);
+  const headSha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devRepo, 'push', bareRepo, 'HEAD:refs/pull/42/head']);
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/prrefs',
+    '--git-base', gitBase, '--webhook-secret', 'WH_PR_118',
+    '--state-dir', join(workSrv, 'state'), '--cache-dir', join(workSrv, 'cache'), '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${port}`;
+  const prPayload = JSON.stringify({
+    action: 'opened',
+    number: 42,
+    repository: { full_name: 'acme/prrefs' },
+    pull_request: {
+      number: 42,
+      title: 'PR 42',
+      head: { sha: headSha, ref: 'feat-42', repo: { full_name: 'acme/prrefs' } },
+      base: { sha: baseSha, ref: 'main', repo: { full_name: 'acme/prrefs' } },
+      user: { login: 'dev' },
+    },
+  });
+  const sig = 'sha256=' + createHmac('sha256', 'WH_PR_118').update(prPayload).digest('hex');
+  const whRes = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-GitHub-Event': 'pull_request',
+      'X-GitHub-Delivery': 'del-pr-118',
+      'X-Hub-Signature-256': sig,
+    },
+    body: prPayload,
+  });
+  assert.equal(whRes.status, 202);
+  const runsDone = await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success');
+  assert.equal(runsDone.runs[0].passed_jobs, 1, 'pull_request branches:[main] must still match base ref main');
+  const detail = await (await fetch(`${srvUrl}/api/runs/${runsDone.runs[0].run_id}`)).text();
+  assert.match(detail, /REF=refs\/pull\/42\/merge NAME=42\/merge/, `expected merge ref & ref_name, got: ${detail}`);
+});

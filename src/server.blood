@@ -1720,6 +1720,18 @@ priv fn short_sha8(sha: str) -> str {
     }
 }
 
+priv fn trigger_gh_refs(trig: ServerTrigger) -> (str, str) {
+    if trig.event == "pull_request" {
+        let pns = kv_get(trig.event_fields, "event.pull_request.number") ?? ""
+        let pn_opt: Option<u64> = try std.num.parse_u64(pns.trim())
+        let pn: u64 = pn_opt ?? 0u64
+        if pn > 0u64 {
+            return ("refs/pull/${pn}/merge", "${pn}/merge")
+        }
+    }
+    (trig.git_ref.clone(), trig.ref_name.clone())
+}
+
 priv fn execute_server_trigger(
     move trig: ServerTrigger,
     opts: ServerOpts,
@@ -2078,8 +2090,9 @@ priv fn execute_server_trigger(
                 kv_set(mut cctx.github, "server_url", c_srv_url)
                 kv_set(mut cctx.github, "api_url", c_api_url)
                 kv_set(mut cctx.github, "graphql_url", "${c_api_url}/graphql")
-                kv_set(mut cctx.github, "ref", trig.git_ref)
-                kv_set(mut cctx.github, "ref_name", trig.ref_name)
+                let (c_gh_ref, c_gh_ref_name) = trigger_gh_refs(trig)
+                kv_set(mut cctx.github, "ref", c_gh_ref)
+                kv_set(mut cctx.github, "ref_name", c_gh_ref_name)
                 kv_set(mut cctx.github, "sha", trig.sha)
                 kv_set(mut cctx.github, "event_name", trig.event)
                 kv_set(mut cctx.github, "actor", trig.actor)
@@ -2394,6 +2407,7 @@ priv fn execute_server_trigger(
             let repo_slug = safe_repo_dir_slug(trig.repo)
             let eff_art_store = if trig.is_fork_pr { "" } else { std.path.join(std.path.join(opts.state_dir, "artifacts"), repo_slug) }
             let eff_bin_dir = if trig.is_fork_pr { "" } else { server_bin_dir.clone() }
+            let (eff_gh_ref, eff_gh_ref_name) = trigger_gh_refs(trig)
             let ro = RunOpts {
                 workflow_path: wp,
                 repo_root: work_dir.clone(),
@@ -2420,8 +2434,8 @@ priv fn execute_server_trigger(
                 vars: kv_clone(opts.vars),
                 inputs: kv_clone(trig.inputs),
                 gh_repo: trig.repo.clone(),
-                gh_ref: trig.git_ref.clone(),
-                gh_ref_name: trig.ref_name.clone(),
+                gh_ref: eff_gh_ref,
+                gh_ref_name: eff_gh_ref_name,
                 gh_sha: trig.sha.clone(),
                 gh_actor: trig.actor.clone(),
                 gh_run_id: "${trig.run_number}",
