@@ -10954,11 +10954,13 @@ test('165. Native actions/setup-dotnet resolves multi-version cached SDKs and ex
   const work = await mkWork(t);
   const cdir = join(work, 'cache');
   const tc = join(cdir, 'toolchains', 'dotnet');
+  await mkdir(join(tc, 'sdk', '9.0.321'), { recursive: true });
   await mkdir(join(tc, 'sdk', '10.0.405'), { recursive: true });
   await mkdir(join(tc, 'sdk', '11.0.101'), { recursive: true });
+  await writeFile(join(tc, '.bloodrun-tc-ready-9'), '1');
   await writeFile(join(tc, '.bloodrun-tc-ready-10'), '1');
   await writeFile(join(tc, '.bloodrun-tc-ready-11'), '1');
-  const fakeDn = '#!/bin/sh\nif [ "$1" = "--list-sdks" ]; then\n  echo "10.0.405 [./sdk]"\n  echo "11.0.101 [./sdk]"\n  exit 0\nfi\necho "dotnet-stub"\n';
+  const fakeDn = '#!/bin/sh\nif [ "$1" = "--list-sdks" ]; then\n  echo "9.0.321 [./sdk]"\n  echo "10.0.405 [./sdk]"\n  echo "11.0.101 [./sdk]"\n  exit 0\nfi\necho "dotnet-stub"\n';
   await writeFile(join(tc, 'dotnet'), fakeDn, { mode: 0o755 });
   await writeFile(join(work, 'seed.txt'), 'ok\n');
   await initGitRepo(work);
@@ -10973,6 +10975,7 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
+            9.0.x
             10.0.x
             11.0.x
       - shell: bash

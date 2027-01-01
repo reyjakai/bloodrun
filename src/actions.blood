@@ -1917,6 +1917,9 @@ priv fn dotnet_channel_spec(spec: str, rid: str) -> Option<(str, str, str, str)>
     if lo == "8" || lo == "8.x" || lo == "8.*" || lo == "8.0" || lo == "8.0.x" || lo == "8.0.*" || lo == "8.0.428" {
         maj = "8"
         exact = "8.0.428"
+    } else if lo == "9" || lo == "9.x" || lo == "9.*" || lo == "9.0" || lo == "9.0.x" || lo == "9.0.*" || lo == "9.0.321" {
+        maj = "9"
+        exact = "9.0.321"
     } else if lo == "10" || lo == "10.x" || lo == "10.*" || lo == "10.0" || lo == "10.0.x" || lo == "10.0.*" || lo == "10.0.405" {
         maj = "10"
         exact = "10.0.405"
@@ -1932,6 +1935,11 @@ priv fn dotnet_channel_spec(spec: str, rid: str) -> Option<(str, str, str, str)>
         if rid == "linux-x64" { "33212bb99a2bf003973d41106c7e8fe94208a12958ff601d4a476be379403c85a7dc9183a6ec64dfb44ded7102965be09f35add1758e68e9251bae7891d7b7bf" }
         else if rid == "linux-arm64" { "bcc10091e404baaec01d538be8bd7125a33a8338594a6a795b1036128ace747a450d3f1482f16210b6a7ee937b911488676109156ec2c905ce31030badb1b0f2" }
         else if rid == "win-x64" { "cce1dc5cfb2c5b73ddd9d3658f6009deb85be3a58dbec44a6dfe3910bb32b044ad2fc6bb28c77aded70c73270a204d207fe790dcb82ffca6c7b42c1335b51c21" }
+        else { return .None }
+    } else if exact == "9.0.321" {
+        if rid == "linux-x64" { "612bae8e90be6e69b65b904647b88a28d0d8c4d79ed4b208d9fdfa61ab34be57e6fd018ab46c3897dc08aad203380130e6af3e748f742a09aa11f8f189cab7e8" }
+        else if rid == "linux-arm64" { "5b47e5f85c5841d1d189a264e133860d74307f48537232a03ac3bd39d2ba41413a87bf27d7a74579e175d7456932c0841718103d69e1ebcf6539cf463c0f14ef" }
+        else if rid == "win-x64" { "bad4818927b80cf836c3b5865e5e9cbc77c2bbee68cfcf51307a2dde644546719e88a77ebf9664bbcb1848a0d606d8626982af117b157344b6c5da93369f1cf3" }
         else { return .None }
     } else if exact == "10.0.405" {
         if rid == "linux-x64" { "04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5" }
@@ -2041,7 +2049,7 @@ priv fn verify_file_sha512(file_path: str, max_bytes: u64, want_sha512: str) -> 
     got.len() == 128u64 && std.text.eq_ignore_ascii_case(got, want_sha512)
 }
 
-// Hermetic SHA-512-verified .NET SDK provisioning (8.0.428 / 10.0.405 / 11.0.101)
+// Hermetic SHA-512-verified .NET SDK provisioning (8.0.428 / 9.0.321 / 10.0.405 / 11.0.101)
 // into shared <cache_dir>/toolchains/dotnet with per-channel ready markers.
 priv fn provision_dotnet_sdks(
     specs: [str],
