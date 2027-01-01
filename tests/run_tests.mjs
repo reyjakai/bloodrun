@@ -11808,3 +11808,94 @@ jobs:
   assert.notEqual(rT.code, 0, `prune-cache:true must fall through: ${rT.stderr + rT.stdout}`);
   assert.equal(JSON.parse(rT.stdout).workflows[0].jobs[0].steps[0].native, false);
 });
+
+test('178. Go steps with workspace-local GOPATH receive scoped persistent GOMODCACHE unless PR/private/explicit/referenced', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(work, 'go.mod'), 'module example.com/demo\n\ngo 1.24\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  const gmOut1 = join(cdir, 'gm1.txt');
+  const gmOut2 = join(cdir, 'gm2.txt');
+  const writeGmTo = (outP) => isWin
+    ? `# go test ./...\n          $gmKey = 'GOMOD' + 'CACHE'\n          $gmVal = [Environment]::GetEnvironmentVariable($gmKey)\n          if ([string]::IsNullOrEmpty($gmVal) -or (-not ($gmVal -like '*\\tool-caches\\go-mod\\*' -or $gmVal -like '*/tool-caches/go-mod/*'))) { exit 1 }\n          Set-Content -NoNewline -Path '${outP.replace(/'/g, "''")}' -Value $gmVal`
+    : `# go test ./...\n          gm_key="GOMOD""CACHE"\n          gm_val="$(printenv "$gm_key" || true)"\n          test -n "$gm_val" && case "$gm_val" in */tool-caches/go-mod/*) ;; *) exit 1 ;; esac\n          printf '%s' "$gm_val" > ${JSON.stringify(outP)}`;
+  const checkEmpty = isWin
+    ? `$gmKey = 'GOMOD' + 'CACHE'\n          if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($gmKey))) { exit 1 }`
+    : `gm_key="GOMOD""CACHE"\n          test -z "$(printenv "$gm_key" || true)"`;
+  await writeFile(join(work, '.github', 'workflows', 't178_wf1.yml'), `name: G1
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: \${{ github.workspace }}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${writeGmTo(gmOut1)}
+`);
+  await writeFile(join(work, '.github', 'workflows', 't178_wf2.yml'), `name: G1
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: \${{ github.workspace }}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${writeGmTo(gmOut2)}
+`);
+  const r1 = await runBr(['run', '.github/workflows/t178_wf1.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const r1b = await runBr(['run', '.github/workflows/t178_wf1.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1b.code, 0, r1b.stderr + r1b.stdout);
+  assert.equal(JSON.parse(r1b.stdout).workflows[0].jobs[0].steps[0].cached, false, 'go step with injected GOMODCACHE must not be step-cached');
+  const gm1 = (await readFile(gmOut1, 'utf8')).trim();
+  const r2 = await runBr(['run', '.github/workflows/t178_wf2.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const gm2 = (await readFile(gmOut2, 'utf8')).trim();
+  assert.notEqual(gm1, gm2, 'distinct workflows with same job id must not share GOMODCACHE');
+
+  // Skip when GOPRIVATE is set, on pull_request, when pkg/mod is referenced, or when GOPATH is outside workspace.
+  const extGp = join(cdir, 'ext-gopath');
+  await writeFile(join(work, '.github', 'workflows', 't178_skip.yml'), `name: GS
+on: push
+jobs:
+  j_priv:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: \${{ github.workspace }}
+      GOPRIVATE: example.com/*
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # go test
+          ${checkEmpty}
+  j_ref:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: \${{ github.workspace }}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # go test
+          ${checkEmpty}
+      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "pkg/mod"` : `echo "pkg/mod"`}
+  j_ext:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: ${JSON.stringify(extGp)}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # go test
+          ${checkEmpty}
+`);
+  const rs = await runBr(['run', '.github/workflows/t178_skip.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rs.code, 0, rs.stderr + rs.stdout);
+  const rpr = await runBr(['run', '.github/workflows/t178_wf1.yml', '-C', work, '--event', 'pull_request', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rpr.code, 0, 'pull_request must suppress GOMODCACHE injection');
+});

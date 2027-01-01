@@ -498,6 +498,32 @@ priv fn str_invokes_cargo(s: str) -> bool {
     false
 }
 
+priv fn str_invokes_go(s: str) -> bool {
+    let lo = std.text.ascii_lower_str(s)
+    let n = lo.len()
+    if n < 2u64 { return false }
+    let i: u64 = 0u64
+    while i + 2u64 <= n {
+        if lo.byte(i) == 103u8 && lo.byte(i + 1u64) == 111u8 {
+            let prev_ok = if i == 0u64 { true } else { !is_cg_ident_byte(lo.byte(i - 1u64)) }
+            let next_ok = if i + 2u64 == n { true } else { !is_cg_ident_byte(lo.byte(i + 2u64)) }
+            if prev_ok && next_ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn gopath_inside_workspace(gp: str, workspace: str, repo_root: str) -> bool needs { std.sys.Fs, BrCore } {
+    let gn = norm_cmp_path(gp)
+    if gn.is_empty() { return false }
+    let wn = norm_cmp_path(workspace)
+    if !wn.is_empty() && (gn == wn || gn.starts_with("${wn}/")) { return true }
+    let rn = norm_cmp_path(repo_root)
+    if !rn.is_empty() && (gn == rn || gn.starts_with("${rn}/")) { return true }
+    false
+}
+
 priv fn str_refs_cargo_target(s: str) -> bool {
     let lo = std.text.ascii_lower_str(s)
     if lo.contains("--target-dir") { return true }
@@ -6096,14 +6122,65 @@ priv fn execute_single_job(
                                         }
                                     }
                                     let npmg_applied = !npmg_pfx.is_empty()
-                                    let er = if cp_applied || cargo_env_applied || npmg_applied {
+                                    let gomod_applied: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !cg_is_pr &&
+                                       !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() && !repo_root.is_empty() &&
+                                       str_invokes_go(cmd_str) &&
+                                       kv_get_ci(step_env, "GOMODCACHE").is_none() &&
+                                       kv_get_ci(step_env, "GOPRIVATE").is_none() &&
+                                       kv_get_ci(step_env, "GONOSUMDB").is_none() &&
+                                       kv_get_ci(step_env, "GONOPROXY").is_none() &&
+                                       kv_get_ci(step_env, "GOAUTH").is_none() &&
+                                       kv_get_ci(step_env, "GOPROXY").is_none() {
+                                        if kv_get_ci(step_env, "GOPATH") is .Some(gp_val) {
+                                            if gopath_inside_workspace(gp_val, workspace, repo_root) {
+                                                let job_refs_gomod: bool = false
+                                                let gti: u64 = 0u64
+                                                while gti < job.steps.len() {
+                                                    let glo = std.text.ascii_lower_str(job.steps[gti].run)
+                                                    if glo.contains("gomodcache") || glo.contains("pkg/mod") || glo.contains("pkg\\mod") || glo.contains("-modcache") {
+                                                        job_refs_gomod = true
+                                                        break
+                                                    }
+                                                    gti += 1u64
+                                                }
+                                                if !job_refs_gomod {
+                                                    let raw_go_repo = std.text.ascii_lower_str((kv_get(ectx.github, "repository") ?? "").trim())
+                                                    let gh = std.crypto.Sha256.new()
+                                                    sha_update_len(mut gh, "gomodcache-v1")
+                                                    sha_update_len(mut gh, repo_root)
+                                                    sha_update_len(mut gh, raw_go_repo)
+                                                    sha_update_len(mut gh, wf.path)
+                                                    sha_update_len(mut gh, cg_ref)
+                                                    sha_update_len(mut gh, job.instance_id)
+                                                    let gm_scope32 = str_own(std.enc.hex_32(gh.finish())[0u64..32u64])
+                                                    let tc_parent = std.path.join(cache_dir, "tool-caches")
+                                                    let _ = try std.sys.Fs.make_dir_all(tc_parent)
+                                                    if ffi_path_owned_no_symlink(tc_parent, true, true) {
+                                                        let gm_root = std.path.join(tc_parent, "go-mod")
+                                                        let _ = try std.sys.Fs.make_dir_all(gm_root)
+                                                        if ffi_path_owned_no_symlink(gm_root, true, true) {
+                                                            let gm_dir = std.path.join(gm_root, gm_scope32)
+                                                            let _ = try std.sys.Fs.make_dir_all(gm_dir)
+                                                            if ffi_path_owned_no_symlink(gm_dir, true, true) {
+                                                                kv_copy(mut exec_env, step_env)
+                                                                kv_set(mut exec_env, "GOMODCACHE", gm_dir)
+                                                                gomod_applied = true
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied {
                                         ffi_exec_run_ws_ev(exec_cmd, shell, workdir, workspace, eff_event_path, exec_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     } else {
                                         ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
-                                    // External CARGO_TARGET_DIR or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if cargo_env_applied || npmg_applied { tainted_ws = true }
+                                    // External CARGO_TARGET_DIR, GOMODCACHE, or ephemeral per-job npm-global prefix must never be step-cached.
+                                    if cargo_env_applied || npmg_applied || gomod_applied { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
