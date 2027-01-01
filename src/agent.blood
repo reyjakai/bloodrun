@@ -428,7 +428,7 @@ priv fn run_agent_pre_pass(
         let p_tmo: i64 = if rem_p <= 0.0 { 1 } else { rem_p.to_i64() + 1 }
         let pr = action_run_node_pre(
             cur_p, p_uses, p_with, p_step_env, p_own_env, ectx, extra_path.view_of(), masks.view_of(),
-            job_ws, p_tmo, sandbox, false, "", !json_out, "[agent] ", mut agent_posts, mut pre_node_states,
+            job_ws, p_tmo, sandbox, sandbox, "", !json_out, "[agent] ", mut agent_posts, mut pre_node_states,
         )
         if pr.handled {
             any_ran = true
@@ -670,6 +670,8 @@ priv fn execute_acquired_job(
             elapsed_ms: now_ms_f64() - jt0,
         }
     }
+    // Under --sandbox, disable cross-job host step cache so untrusted broker jobs cannot read/poison shared cache entries.
+    let eff_use_cache = use_cache && !sandbox
     kv_set(mut ectx.env, "GITHUB_WORKSPACE", job_ws)
     kv_set(mut ectx.env, "GITHUB_JOB", job_name)
     if !gh_repo.is_empty() { kv_set(mut ectx.env, "GITHUB_REPOSITORY", gh_repo) }
@@ -1157,7 +1159,7 @@ priv fn execute_acquired_job(
                         is_br_srv: is_br_srv_agent,
                         fallback_tok: fallback_co_tok,
                     }
-                    let nr = action_try_native_with_remote(suses, with_m, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, false, stms, "", host_path, locks, agent_rco, masks.view_of(), !json_out, "[agent] ")
+                    let nr = action_try_native_with_remote(suses, with_m, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, sandbox, stms, "", host_path, locks, agent_rco, masks.view_of(), !json_out, "[agent] ")
                     if nr.handled {
                         step_ok = nr.ok
                         if !nr.ok && str_contains_ci(nr.err, "timed out") { step_timed_out_self = true }
@@ -1217,7 +1219,7 @@ priv fn execute_acquired_job(
                         } else {
                             action_run_external_with_remote(
                                 suses, with_m, step_env, step_own_env, step_ectx, extra_path.view_of(), masks.view_of(),
-                                "", job_ws, cache_dir, art_dir, "", stms, 0, use_cache, true, sandbox, false, "", !json_out, "[agent] ", host_path, "", locks, mut agent_posts, mut agent_post_caches, agent_rco, st_pre_mode, st_pre_state,
+                                "", job_ws, cache_dir, art_dir, "", stms, 0, eff_use_cache, true, sandbox, sandbox, "", !json_out, "[agent] ", host_path, "", locks, mut agent_posts, mut agent_post_caches, agent_rco, st_pre_mode, st_pre_state,
                             )
                         }
                         if st_pre_post_idx >= 0 && st_pre_post_idx.to_u64() < agent_posts.len() {
@@ -1277,7 +1279,7 @@ priv fn execute_acquired_job(
                         (!raw_job_name.is_empty() && is_deploy_named(raw_job_name, raw_job_name, sname))
                     let is_side_eff = is_external_api_side_effect_cmd(cmd) || is_dep_job
                     let cache_job_key = if job_disp_eff != job_id_eff { "${job_id_eff}::${job_disp_eff}" } else { job_id_eff.clone() }
-                    if !tainted_ws && use_cache && wd_exists_for_cache && !cache_dir.is_empty() && !tree_h.is_empty() && !is_side_eff {
+                    if !tainted_ws && eff_use_cache && wd_exists_for_cache && !cache_dir.is_empty() && !tree_h.is_empty() && !is_side_eff {
                         ckey = cache_compute_key(plat, cache_job_key, sname, cmd, eff_shell, logical_wd, step_env, extra_path.view_of(), false, eff_tree_h)
                         ce = cache_lookup_in_ws(cache_dir, ckey, job_ws)
                     }
@@ -1316,7 +1318,7 @@ priv fn execute_acquired_job(
                         let pre_inc: bool = true
                         let nm_pre: Option<str> = .Some("")
                         let git_pre: Option<str> = .Some("")
-                        if !tainted_ws && use_cache && !ckey.is_empty() {
+                        if !tainted_ws && eff_use_cache && !ckey.is_empty() {
                             let (ps_v, ps_i) = take_dir_snap_checked(job_ws)
                             pre_s = ps_v
                             pre_inc = ps_i
@@ -1324,7 +1326,7 @@ priv fn execute_acquired_job(
                             git_pre = git_meta_sig(job_ws)
                         }
                         let masks_before = masks.len()
-                        let er = ffi_exec_run_ws(cmd, eff_shell, step_wd, job_ws, step_env, extra_path.view_of(), masks.view_of(), stms, sandbox, false, !json_out, "[agent] ", "")
+                        let er = ffi_exec_run_ws(cmd, eff_shell, step_wd, job_ws, step_env, extra_path.view_of(), masks.view_of(), stms, sandbox, sandbox, !json_out, "[agent] ", "")
                         if er.timed_out { step_timed_out_self = true }
                         if !er.ran || er.exit_code != 0 { step_ok = false }
                         kv_copy(mut out_env, er.out_env)
@@ -1340,7 +1342,7 @@ priv fn execute_acquired_job(
                         }
                         if !step_ok || is_side_eff {
                             tainted_ws = true
-                        } else if !tainted_ws && use_cache && !ckey.is_empty() {
+                        } else if !tainted_ws && eff_use_cache && !ckey.is_empty() {
                             let nm_chg = match (nm_pre, node_modules_sig_checked(job_ws)) {
                                 (.Some(a), .Some(b)) => a != b
                                 _ => true
@@ -1447,7 +1449,7 @@ priv fn execute_acquired_job(
         let pn = agent_posts[pi_post]
         if pn.is_cache_save {
             if !job_timed_out && all_ok {
-                let cr = action_try_native("actions/cache/save@v4", pn.inputs, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, false, 30000, "", host_path, locks)
+                let cr = action_try_native("actions/cache/save@v4", pn.inputs, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, sandbox, 30000, "", host_path, locks)
                 if !cr.out_log.is_empty() { all_logs.push_str(mask_text_with(cr.out_log, masks.view_of())) }
                 if !cr.ok && !cr.err.is_empty() { all_logs.push_str(mask_text_with("::warning::${cr.err}\n", masks.view_of())) }
             }
@@ -1460,7 +1462,7 @@ priv fn execute_acquired_job(
             let rem_ms_p: i64 = if rem_p <= 0.0 { 1 } else { rem_p.to_i64() + 1 }
             if pn.timeout_ms > 0 && pn.timeout_ms < rem_ms_p { pn.timeout_ms } else { rem_ms_p }
         }
-        let pr = run_deferred_node_post(pn, ectx, extra_path.view_of(), job_timed_out, job_ws, masks.view_of(), sandbox, false, "", !json_out, "[agent] ")
+        let pr = run_deferred_node_post(pn, ectx, extra_path.view_of(), job_timed_out, job_ws, masks.view_of(), sandbox, sandbox, "", !json_out, "[agent] ")
         let pmi: u64 = 0u64
         while pmi < pr.out_masks.len() { masks.push(pr.out_masks[pmi].clone()); pmi += 1u64 }
         kv_copy(mut ectx.env, pr.out_env)

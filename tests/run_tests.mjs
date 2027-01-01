@@ -9613,3 +9613,81 @@ jobs:
   const m = (await readFile(marker, 'utf8')).trim();
   assert.equal(m, 'FAIL_RAN', `expected only if: failure() to run, got: ${m}`);
 });
+
+test('141. Agent --sandbox enforces sandbox_strict (cache_dir masking & /tmp isolation) (KI-146)', { skip: isWin ? 'linux only' : false, timeout: 60000 }, async (t) => {
+  const dir = await mkWork(t);
+  const cfgPath = join(dir, 'agent.json');
+  const extCache = await mkdtemp(join(process.env.HOME || tmpdir(), '.br-t141-cache-'));
+  const peerCanary = join(tmpdir(), `br-t141-peer-${process.pid}-${Date.now()}.txt`);
+  t.after(async () => {
+    await rm(extCache, { recursive: true, force: true }).catch(() => {});
+    await rm(peerCanary, { force: true }).catch(() => {});
+  });
+  const cacheCanary = join(extCache, 'secret-canary.txt');
+  await writeFile(cacheCanary, 'LEAKED_CACHE_141\n');
+  await writeFile(peerCanary, 'LEAKED_TMP_141\n');
+
+  let baseUrl = '';
+  const pendingJobs = ['sbx-job-1'];
+  const completed = [];
+  const uploadedLogs = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', d => chunks.push(d));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const body = bodyStr ? JSON.parse(bodyStr) : {};
+      const u = new URL(req.url, baseUrl);
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'POST' && u.pathname === '/actions/runner-registration') {
+        res.end(JSON.stringify({ url: baseUrl, broker_url: baseUrl, run_service_url: baseUrl, token: 'SBX_TOK_141', agent_id: 'a141' }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/sessions') { res.end(JSON.stringify({ sessionId: body.sessionId })); return; }
+      if (req.method === 'DELETE' && u.pathname.startsWith('/sessions/')) { res.end('{"closed":true}'); return; }
+      if (req.method === 'GET' && u.pathname === '/message') {
+        const next = pendingJobs.shift();
+        if (!next) { res.statusCode = 204; res.end(); return; }
+        res.end(JSON.stringify({ jobMessageId: next }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/acquirejob') {
+        const id = body.jobMessageId;
+        res.end(JSON.stringify({
+          plan: { planId: 'p141', jobId: id },
+          job_name: id,
+          timeline_url: `${baseUrl}/timeline/${id}`,
+          logs_url: `${baseUrl}/logs/${id}`,
+          outputs: {
+            cache_read: '${{ steps.probe.outputs.CACHE_READ }}',
+            tmp_read: '${{ steps.probe.outputs.TMP_READ }}',
+          },
+          steps: [{
+            id: 'probe',
+            name: 'Probe sandbox isolation',
+            shell: 'sh',
+            run: `CR=$(cat ${JSON.stringify(cacheCanary)} 2>/dev/null || echo BLOCKED); TR=$(cat ${JSON.stringify(peerCanary)} 2>/dev/null || echo BLOCKED); echo "CACHE_READ=$CR" >> "$GITHUB_OUTPUT"; echo "TMP_READ=$TR" >> "$GITHUB_OUTPUT"`,
+          }],
+        }));
+        return;
+      }
+      if (req.method === 'PATCH' && u.pathname.startsWith('/timeline/')) { res.end('{}'); return; }
+      if (req.method === 'POST' && u.pathname.startsWith('/logs/')) { uploadedLogs.push(body.log || ''); res.end('{}'); return; }
+      if (req.method === 'POST' && u.pathname === '/completejob') { completed.push(body); res.end('{"ok":true}'); return; }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const cfgRes = await runBr(['agent', 'config', '--url', 'https://github.com/acme/sbx', '--token', 'REG_141', '--api-url', baseUrl, '--config', cfgPath]);
+  assert.equal(cfgRes.code, 0, cfgRes.stderr + cfgRes.stdout);
+  const runRes = await runBr(['agent', 'run', '--slots', '1', '--once', '--sandbox', '--cache', '--cache-dir', extCache, '--config', cfgPath, '--json']);
+  assert.equal(runRes.code, 0, runRes.stderr + runRes.stdout + uploadedLogs.join('\n'));
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0].conclusion, 'success', uploadedLogs.join('\n'));
+  assert.equal(completed[0].outputs.cache_read, 'BLOCKED', `expected cache_dir masked under agent --sandbox, got: ${JSON.stringify(completed[0].outputs)}`);
+  assert.equal(completed[0].outputs.tmp_read, 'BLOCKED', `expected /tmp isolated under agent --sandbox, got: ${JSON.stringify(completed[0].outputs)}`);
+});
