@@ -9387,3 +9387,39 @@ jobs:
   assert.equal(dMain.status, 'success', `push on feat135 must NOT cancel main when group uses github.event.ref: ${JSON.stringify(dMain)}`);
   assert.equal(dFeat.status, 'success', `feat135 run must succeed: ${JSON.stringify(dFeat)}`);
 });
+
+test('136. Cache refuses to store blobs containing non-ASCII UTF-8 or tab secrets (KI-117)', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const secUtf8 = 'caf\u00e9-secret-136';
+  const secTab = 'tab\tsecret\t136';
+  await writeFile(join(work, 'README.md'), 'init\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, 'leak.js'), `
+const fs = require('fs');
+fs.writeFileSync('utf8_leak.txt', ${JSON.stringify(secUtf8)});
+fs.writeFileSync('tab_leak.txt', ${JSON.stringify(secTab)});
+`);
+  await writeFile(join(work, '.github', 'workflows', 'c136.yml'), `name: CacheSecret136
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node leak.js
+`);
+  const r = await runBr([
+    'run', '.github/workflows/c136.yml', '-C', work, '--cache', '--cache-dir', cdir,
+    '-s', `UTF8_SEC=${secUtf8}`, '-s', `TAB_SEC=${secTab}`,
+  ]);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const blobsDir = join(cdir, 'blobs');
+  const blobs = existsSync(blobsDir) ? await readdir(blobsDir) : [];
+  for (const b of blobs) {
+    const raw = await readFile(join(blobsDir, b), 'utf8');
+    assert.equal(raw.includes(secUtf8), false, `cache blob ${b} leaked UTF-8 secret`);
+    assert.equal(raw.includes(secTab), false, `cache blob ${b} leaked tab secret`);
+  }
+});

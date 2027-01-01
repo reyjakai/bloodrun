@@ -436,16 +436,28 @@ pub fn cache_stats(cache_dir: str) -> CacheStats needs { std.sys.Fs } {
     stats
 }
 
-pub fn blob_contains_secret(raw: [u8], masks: [str]) -> bool {
-    if masks.is_empty() || raw.is_empty() { return false }
-    let sb = std.bytes.Bytes.with_capacity(raw.len())
+priv fn bytes_contains_slice(hay: [u8], needle: [u8]) -> bool {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0u64 || nlen > hlen { return false }
+    let first = needle[0u64]
+    let limit = hlen - nlen
     let i: u64 = 0u64
-    while i < raw.len() {
-        let b = raw[i]
-        sb.push_byte(if b >= 32u8 && b < 127u8 { b } else { 10u8 })
+    while i <= limit {
+        if hay[i] == first {
+            let j: u64 = 1u64
+            while j < nlen && hay[i + j] == needle[j] {
+                j += 1u64
+            }
+            if j == nlen { return true }
+        }
         i += 1u64
     }
-    let txt = sb.to_str() ?? ""
+    false
+}
+
+pub fn blob_contains_secret(raw: [u8], masks: [str]) -> bool {
+    if masks.is_empty() || raw.is_empty() { return false }
     let mi: u64 = 0u64
     while mi < masks.len() {
         let m = masks[mi]
@@ -455,12 +467,15 @@ pub fn blob_contains_secret(raw: [u8], masks: [str]) -> bool {
             while li < lines.len() {
                 let ln = lines[li].trim()
                 if ln.len() >= 3u64 {
-                    if txt.contains(ln) { return true }
+                    let lnb = std.bytes.of_str(ln)
+                    if bytes_contains_slice(raw, lnb.view_of()) { return true }
                     if ln.len() >= 6u64 {
-                        let lnb = std.bytes.of_str(ln)
                         let b64 = std.enc.base64_str(lnb.view_of(), std.enc.Base64.Standard)
                         let b64_core = if b64.len() > 4u64 { str_own(b64[0u64..b64.len() - 2u64]) } else { b64 }
-                        if b64_core.len() >= 6u64 && txt.contains(b64_core) { return true }
+                        if b64_core.len() >= 6u64 {
+                            let b64b = std.bytes.of_str(b64_core)
+                            if bytes_contains_slice(raw, b64b.view_of()) { return true }
+                        }
                     }
                 }
                 li += 1u64
