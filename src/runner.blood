@@ -2260,7 +2260,7 @@ priv fn peek_downstream_all_cached(
                 let .Some(cw) = ffi_resolve_confined(repo_root, d_logical_wd) else { return false }
                 cw
             } else { repo_root.clone() }
-            if npm_ci_compute_key(dcmd_str, check_wd, d_step_env, sim_path.view_of(), host_node_env) is .Some(nk) {
+            if npm_install_pre_clean(dcmd_str, check_wd) && npm_ci_compute_key(dcmd_str, check_wd, d_step_env, sim_path.view_of(), host_node_env) is .Some(nk) {
                 let has_local_npm = npm_ci_has_slot(cache_dir, nk.key)
                 if !has_local_npm && (opts.remote_cache.is_empty() || k + 1u64 >= job.steps.len()) { return false }
                 let full_rel = if d_logical_wd != "." {
@@ -4084,8 +4084,12 @@ priv fn execute_single_job(
                 }
                 let npm_opt: Option<NpmCiKey> = if npm_pre_mat_ok && eff_use_cache && !tainted_ws {
                     let base_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
-                    let check_wd = if logical_wd != "." { ffi_resolve_confined(base_ws, logical_wd) ?? base_ws.clone() } else { base_ws.clone() }
-                    npm_ci_compute_key(cmd_str, check_wd, step_env, extra_path.view_of(), host_node_env)
+                    let check_wd_opt: Option<str> = if logical_wd != "." { ffi_resolve_confined(base_ws, logical_wd) } else { .Some(base_ws.clone()) }
+                    if check_wd_opt is .Some(check_wd) {
+                        if npm_install_pre_clean(cmd_str, check_wd) {
+                            npm_ci_compute_key(cmd_str, check_wd, step_env, extra_path.view_of(), host_node_env)
+                        } else { .None }
+                    } else { .None }
                 } else { .None }
                 let is_npm_ci = npm_opt.is_some()
                 let npm_pkg_rel: str = if npm_opt is .Some(nk) { nk.pkg_rel.clone() } else { "" }
@@ -5491,14 +5495,9 @@ priv fn execute_single_job(
 
                                 if step_ok && is_npm_ci && eff_use_cache && !npm_key.is_empty() {
                                     // For `npm install`, verify lockfile/manifest/.npmrc did not mutate during install before caching.
-                                    let npm_post_same = if cmd_str.trim().starts_with("npm install") {
-                                        let base_ws_p = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
-                                        let check_wd_p = if logical_wd != "." { ffi_resolve_confined(base_ws_p, logical_wd) ?? base_ws_p.clone() } else { base_ws_p.clone() }
-                                        match npm_ci_compute_key(cmd_str, check_wd_p, step_env, extra_path.view_of(), host_node_env) {
-                                            .Some(nk_post) => nk_post.key == npm_key
-                                            .None => false
-                                        }
-                                    } else { true }
+                                    let base_ws_p = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                                    let check_wd_opt_p: Option<str> = if logical_wd != "." { ffi_resolve_confined(base_ws_p, logical_wd) } else { .Some(base_ws_p.clone()) }
+                                    let npm_post_same = npm_post_key_matches(cmd_str, check_wd_opt_p, step_env, extra_path.view_of(), host_node_env, npm_key)
                                     if npm_post_same {
                                         npm_ci_save(cmd_str, workdir, cache_dir, npm_key, locks)
                                         ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${npm_full_norm}:${npm_key}")

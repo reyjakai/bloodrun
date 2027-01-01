@@ -10151,3 +10151,156 @@ jobs:
   const linesMut = (await readFile(countMut, 'utf8')).trim().split(/\r?\n/).filter(Boolean);
   assert.equal(linesMut.length, 2, `expected mutating npm install to run twice, ran ${linesMut.length} times`);
 });
+
+test('151. Security Critic 1: npm install cache pre-clean/allowlist/composite rehash and cache_path workspace symlink rejection', async (t) => {
+  // (a) Pre-existing node_modules must disable npm install lockfile caching (prevents poisoning).
+  const wPre = await mkWork(t);
+  const cPre = join(wPre, 'cache');
+  const bPre = await mkWork(t);
+  const logPre = join(bPre, 'runs.log');
+  await writeFile(join(wPre, 'package.json'), '{"name":"t151a","version":"1.0.0"}\n');
+  await writeFile(join(wPre, 'package-lock.json'), '{"name":"t151a","lockfileVersion":3,"packages":{}}\n');
+  await mkdir(join(wPre, 'node_modules', 'poison'), { recursive: true });
+  await writeFile(join(wPre, 'node_modules', 'poison', 'index.js'), 'module.exports=99;\n');
+  if (isWin) {
+    await writeFile(join(bPre, 'npm.cmd'), `@echo off\r\necho RUN>>"${logPre}"\r\n`);
+  } else {
+    await writeFile(join(bPre, 'npm'), `#!/bin/sh\necho RUN >> "${logPre}"\n`);
+    await chmod(join(bPre, 'npm'), 0o755);
+  }
+  await initGitRepo(wPre);
+  await mkdir(join(wPre, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wPre, '.github', 'workflows', 't151a.yml'), `name: T151A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_PATH -Value ${JSON.stringify(bPre)}` : `echo ${JSON.stringify(bPre)} >> "$GITHUB_PATH"`}
+      - shell: ${SHELL}
+        run: npm install --ignore-scripts
+`);
+  const ra1 = await runBr(['run', '.github/workflows/t151a.yml', '-C', wPre, '--cache', '--cache-dir', cPre, '--json']);
+  assert.equal(ra1.code, 0, ra1.stderr + ra1.stdout);
+  assert.equal(existsSync(join(cPre, 'npm-ci-v2')), false, 'pre-existing node_modules must not populate npm-ci-v2 cache');
+
+  // (b) Unsafe npm install flags (--package-lock=false, --location=global, --global=true, --dry-run=true, -gf) must not cache.
+  for (const flag of ['--package-lock=false', '--location=global', '--global=true', '--dry-run=true', '-gf']) {
+    const wF = await mkWork(t);
+    const cF = join(wF, 'cache');
+    const bF = await mkWork(t);
+    const logF = join(bF, 'runs.log');
+    await writeFile(join(wF, 'package.json'), '{"name":"t151b","version":"1.0.0"}\n');
+    await writeFile(join(wF, 'package-lock.json'), '{"name":"t151b","lockfileVersion":3,"packages":{}}\n');
+    if (isWin) {
+      await writeFile(join(bF, 'npm.cmd'), `@echo off\r\necho RUN>>"${logF}"\r\nif not exist node_modules\\ok mkdir node_modules\\ok\r\n`);
+    } else {
+      await writeFile(join(bF, 'npm'), `#!/bin/sh\necho RUN >> "${logF}"\nmkdir -p node_modules/ok\n`);
+      await chmod(join(bF, 'npm'), 0o755);
+    }
+    await initGitRepo(wF);
+    await mkdir(join(wF, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(wF, '.github', 'workflows', 't151b.yml'), `name: T151B
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_PATH -Value ${JSON.stringify(bF)}` : `echo ${JSON.stringify(bF)} >> "$GITHUB_PATH"`}
+      - shell: ${SHELL}
+        run: npm install ${flag}
+`);
+    const rf1 = await runBr(['run', '.github/workflows/t151b.yml', '-C', wF, '--cache', '--cache-dir', cF, '--json']);
+    assert.equal(rf1.code, 0, `${flag}: ${rf1.stderr}${rf1.stdout}`);
+    assert.equal(existsSync(join(cF, 'npm-ci-v2')), false, `flag ${flag} must not populate npm-ci-v2 cache`);
+  }
+
+  // (c) Composite action npm install mutating package-lock.json must skip npm_ci_save.
+  const wC = await mkWork(t);
+  const cC = join(wC, 'cache');
+  const bC = await mkWork(t);
+  const logC = join(bC, 'runs.log');
+  await writeFile(join(wC, 'package.json'), '{"name":"t151c","version":"1.0.0"}\n');
+  await writeFile(join(wC, 'package-lock.json'), '{"name":"t151c","lockfileVersion":3,"packages":{}}\n');
+  if (isWin) {
+    await writeFile(join(bC, 'npm.cmd'), `@echo off\r\necho RUN>>"${logC}"\r\necho {"name":"t151c","lockfileVersion":3,"packages":{"mut":{}}}>package-lock.json\r\nif not exist node_modules\\ok mkdir node_modules\\ok\r\n`);
+  } else {
+    await writeFile(join(bC, 'npm'), `#!/bin/sh\necho RUN >> "${logC}"\necho '{"name":"t151c","lockfileVersion":3,"packages":{"mut":{}}}' > package-lock.json\nmkdir -p node_modules/ok\n`);
+    await chmod(join(bC, 'npm'), 0o755);
+  }
+  await mkdir(join(wC, '.github', 'actions', 'inst'), { recursive: true });
+  await writeFile(join(wC, '.github', 'actions', 'inst', 'action.yml'), `name: inst
+runs:
+  using: composite
+  steps:
+    - shell: ${SHELL}
+      run: npm install --ignore-scripts
+`);
+  await initGitRepo(wC);
+  await mkdir(join(wC, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wC, '.github', 'workflows', 't151c.yml'), `name: T151C
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_PATH -Value ${JSON.stringify(bC)}` : `echo ${JSON.stringify(bC)} >> "$GITHUB_PATH"`}
+      - uses: ./.github/actions/inst
+`);
+  const rc1 = await runBr(['run', '.github/workflows/t151c.yml', '-C', wC, '--cache', '--cache-dir', cC, '--json']);
+  assert.equal(rc1.code, 0, rc1.stderr + rc1.stdout);
+  assert.equal(existsSync(join(cC, 'npm-ci-v2')), false, 'composite mutating npm install must not populate npm-ci-v2 cache');
+
+  // (d) actions/cache must reject workspace-prefixed paths with `..` or symlink into $HOME.
+  const homeRoot = process.env.HOME || process.env.USERPROFILE;
+  if (homeRoot) {
+    const wH = await mkdtemp(join(homeRoot, '.br-t151-'));
+    const outsideTarget = join(homeRoot, `.br-t151-out-${Date.now()}`);
+    t.after(async () => {
+      await rm(wH, { recursive: true, force: true });
+      await rm(outsideTarget, { recursive: true, force: true });
+    });
+    await mkdir(outsideTarget, { recursive: true });
+    await writeFile(join(outsideTarget, 'secret.txt'), 'nope\n');
+    const cH = join(wH, 'cache');
+    await writeFile(join(wH, 'seed.txt'), 'ok\n');
+    await initGitRepo(wH);
+    await mkdir(join(wH, '.github', 'workflows'), { recursive: true });
+    const outBase = outsideTarget.split(/[\\/]/).pop();
+    const escDotDot = `${wH}/../${outBase}`;
+    await writeFile(join(wH, '.github', 'workflows', 't151d1.yml'), `name: T151D1
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(escDotDot)}
+          key: t151d1
+`);
+    const rd1 = await runBr(['run', '.github/workflows/t151d1.yml', '-C', wH, '--cache', '--cache-dir', cH, '--json']);
+    assert.notEqual(rd1.code, 0, `expected workspace/.. into $HOME to be rejected: ${rd1.stdout}\n${rd1.stderr}`);
+
+    if (!isWin) {
+      await symlink(outsideTarget, join(wH, 'sym-out'));
+      const symPath = `${wH}/./sym-out`;
+      await writeFile(join(wH, '.github', 'workflows', 't151d2.yml'), `name: T151D2
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(symPath)}
+          key: t151d2
+`);
+      const rd2 = await runBr(['run', '.github/workflows/t151d2.yml', '-C', wH, '--cache', '--cache-dir', cH, '--json']);
+      assert.notEqual(rd2.code, 0, `expected workspace/./symlink into $HOME to be rejected: ${rd2.stdout}\n${rd2.stderr}`);
+    }
+  }
+});

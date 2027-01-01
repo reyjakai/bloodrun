@@ -800,6 +800,36 @@ pub fn resolve_workdir_confined(base_dir: str, raw_wd: str) -> Option<str> needs
     ffi_resolve_confined(base_dir, rel)
 }
 
+priv fn has_dotdot_segment(p: str) -> bool {
+    let norm = normalize_slashes(p)
+    let segs = norm.split("/")
+    let i: u64 = 0u64
+    while i < segs.len() {
+        if segs[i] == ".." { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn norm_lex_cmp_path(p: str) -> str {
+    let norm = normalize_slashes(p)
+    let is_unc = norm.starts_with("//")
+    let is_root = !is_unc && norm.starts_with("/")
+    let segs = norm.split("/")
+    let kept: Vec<str> = []
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if !seg.is_empty() && seg != "." {
+            kept.push(seg.clone())
+        }
+        i += 1u64
+    }
+    let joined = std.text.join(kept, "/")
+    let s = if is_unc { "//${joined}" } else if is_root { "/${joined}" } else { joined }
+    if is_windows_target() { std.text.ascii_lower_str(s) } else { s }
+}
+
 priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p: str, sandbox: bool, sandbox_strict: bool) -> Option<str> needs { std.sys.Fs, BrCore } {
     let p = raw_p.trim()
     if p.is_empty() { return .None }
@@ -815,11 +845,23 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
         match resolve_workdir_confined(workspace, p) {
             .Some(rw) => rw
             .None => {
-                // Outside --sandbox, GHA actions/cache allows expanded absolute paths under $HOME/ (e.g. ~/.local/share/...).
+                // Outside --sandbox, GHA actions/cache allows clean expanded absolute paths under $HOME/ (e.g. ~/.local/share/...).
+                // Security: reject `..` segments and paths lexically inside workspace/repo_root (prevents symlink/traversal escapes into $HOME).
                 if sandbox || sandbox_strict || home.is_empty() { return .None }
                 let p_is_abs = p.starts_with("/") ||
                     (p.len() >= 3u64 && p.byte(1u64) == 58u8 && (p.byte(2u64) == 47u8 || p.byte(2u64) == 92u8))
-                if !p_is_abs { return .None }
+                if !p_is_abs || has_dotdot_segment(p) { return .None }
+                let p_lex = norm_lex_cmp_path(p)
+                let ws_lex = norm_lex_cmp_path(workspace)
+                let ws_cmp = norm_cmp_path(workspace)
+                let rr_lex = norm_lex_cmp_path(repo_root)
+                let rr_cmp = norm_cmp_path(repo_root)
+                if (!ws_lex.is_empty() && (p_lex == ws_lex || p_lex.starts_with("${ws_lex}/"))) ||
+                   (!ws_cmp.is_empty() && (p_lex == ws_cmp || p_lex.starts_with("${ws_cmp}/"))) ||
+                   (!rr_lex.is_empty() && (p_lex == rr_lex || p_lex.starts_with("${rr_lex}/"))) ||
+                   (!rr_cmp.is_empty() && (p_lex == rr_cmp || p_lex.starts_with("${rr_cmp}/"))) {
+                    return .None
+                }
                 let h_cmp = norm_cmp_path(home)
                 let p_cmp = norm_cmp_path(p)
                 if h_cmp.is_empty() || !p_cmp.starts_with("${h_cmp}/") { return .None }
@@ -3809,15 +3851,19 @@ pub fn action_run_external_with_remote(
                                 let comp_npm_key: str = ""
                                 let comp_npm_rel: str = "."
                                 if use_cache && !sandbox_strict && !cache_dir.is_empty() {
-                                    if npm_ci_compute_key(cmd_str, workdir, senv, cur_path.view_of(), host_node_env) is .Some(nk) {
-                                        comp_npm_key = nk.key.clone()
-                                        comp_npm_rel = nk.pkg_rel.clone()
-                                        comp_npm_leader = npm_ci_begin(cache_dir, comp_npm_key, locks)
-                                        if !comp_npm_leader {
-                                            let dst_pkg = if comp_npm_rel == "." { workdir.clone() } else { ffi_resolve_confined(workdir, comp_npm_rel) ?? workdir.clone() }
-                                            let is_iso = !repo_root.is_empty() && workspace != repo_root
-                                            if npm_ci_restore_slot(cache_dir, comp_npm_key, dst_pkg, is_iso) is .Some(_) {
-                                                comp_npm_restored = true
+                                    if npm_install_pre_clean(cmd_str, workdir) {
+                                        if npm_ci_compute_key(cmd_str, workdir, senv, cur_path.view_of(), host_node_env) is .Some(nk) {
+                                            comp_npm_key = nk.key.clone()
+                                            comp_npm_rel = nk.pkg_rel.clone()
+                                            comp_npm_leader = npm_ci_begin(cache_dir, comp_npm_key, locks)
+                                            if !comp_npm_leader {
+                                                let dst_pkg_opt: Option<str> = if comp_npm_rel == "." { .Some(workdir.clone()) } else { ffi_resolve_confined(workdir, comp_npm_rel) }
+                                                if dst_pkg_opt is .Some(dst_pkg) {
+                                                    let is_iso = !repo_root.is_empty() && workspace != repo_root
+                                                    if npm_ci_restore_slot(cache_dir, comp_npm_key, dst_pkg, is_iso) is .Some(_) {
+                                                        comp_npm_restored = true
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -3831,7 +3877,11 @@ pub fn action_run_external_with_remote(
                                         step_ok = false
                                         last_err = if !er.err.is_empty() { er.err } else { "composite step exited with code ${er.exit_code}" }
                                     } else if !comp_npm_key.is_empty() && !sandbox_strict && !cache_dir.is_empty() {
-                                        npm_ci_save(cmd_str, workdir, cache_dir, comp_npm_key, locks)
+                                        if npm_post_key_matches(cmd_str, .Some(workdir.clone()), senv, cur_path.view_of(), host_node_env, comp_npm_key) {
+                                            npm_ci_save(cmd_str, workdir, cache_dir, comp_npm_key, locks)
+                                        } else {
+                                            any_sub_tainted = true
+                                        }
                                     }
                                     if comp_npm_leader {
                                         npm_ci_end(comp_npm_key, locks)
@@ -4217,6 +4267,44 @@ pub fn cmd_ignores_scripts_strict(cmd: str) -> bool {
     ignored
 }
 
+pub fn is_npm_install_cmd(cmd: str) -> bool {
+    let s = cmd.trim()
+    s.starts_with("npm install") && (s.len() == 11u64 || is_ws_byte(s.byte(11u64)))
+}
+
+pub fn npm_install_pre_clean(cmd: str, workdir: str) -> bool needs { std.sys.Fs, BrCore } {
+    if !is_npm_install_cmd(cmd) { return true }
+    let .Some(tgt) = parse_npm_ci_target(cmd, workdir) else { return false }
+    let nm = std.path.join(tgt.pkg_dir, "node_modules")
+    if (try std.sys.Fs.lstat(nm)) is .Ok(_) { return false }
+    true
+}
+
+pub fn npm_post_key_matches(cmd: str, workdir_opt: Option<str>, env: KvMap, extra_path: [str], host_node_env: str, want_key: str) -> bool needs { std.sys.Fs, BrCore } {
+    if !is_npm_install_cmd(cmd) { return true }
+    let .Some(wd) = workdir_opt else { return false }
+    match npm_ci_compute_key(cmd, wd, env, extra_path, host_node_env) {
+        .Some(nk_post) => nk_post.key == want_key
+        .None => false
+    }
+}
+
+priv fn is_safe_npm_install_flag(tlow: str) -> bool {
+    tlow == "--silent" || tlow == "--quiet" ||
+    tlow == "--no-audit" || tlow == "--audit=false" ||
+    tlow == "--no-fund" || tlow == "--fund=false" ||
+    tlow == "--ignore-scripts" ||
+    tlow == "--prefer-offline" || tlow == "--offline" ||
+    tlow == "--legacy-peer-deps" ||
+    tlow == "--no-progress" || tlow == "--progress=false" ||
+    tlow == "--no-color" || tlow == "--color=false" || tlow == "--color=always" ||
+    tlow == "--include=dev" || tlow == "--include=prod" || tlow == "--include=optional" || tlow == "--include=peer" ||
+    tlow == "--omit=dev" || tlow == "--omit=optional" || tlow == "--omit=peer" ||
+    tlow == "--loglevel=silent" || tlow == "--loglevel=error" || tlow == "--loglevel=warn" ||
+    tlow == "--loglevel=notice" || tlow == "--loglevel=http" || tlow == "--loglevel=info" ||
+    tlow == "--loglevel=verbose" || tlow == "--loglevel=silly"
+}
+
 pub fn parse_npm_ci_target(cmd: str, workdir: str) -> Option<NpmCiTarget> needs { BrCore } {
     let s = cmd.trim()
     let i: u64 = 0u64
@@ -4229,7 +4317,7 @@ pub fn parse_npm_ci_target(cmd: str, workdir: str) -> Option<NpmCiTarget> needs 
         i += 1u64
     }
     let is_ci = s.starts_with("npm ci") && (s.len() == 6u64 || is_ws_byte(s.byte(6u64)))
-    let is_inst = s.starts_with("npm install") && (s.len() == 11u64 || is_ws_byte(s.byte(11u64)))
+    let is_inst = is_npm_install_cmd(s)
     if !is_ci && !is_inst { return .None }
     let cmd_len: u64 = if is_ci { 6u64 } else { 11u64 }
 
@@ -4244,15 +4332,6 @@ pub fn parse_npm_ci_target(cmd: str, workdir: str) -> Option<NpmCiTarget> needs 
         if tok == "--" || tlow == "--userconfig" || tlow.starts_with("--userconfig=") || tlow == "--globalconfig" || tlow.starts_with("--globalconfig=") {
             return .None
         }
-        if is_inst {
-            if tlow == "-g" || tlow == "--global" || tlow == "-f" || tlow == "--force" ||
-               tlow == "-w" || tlow == "--workspace" || tlow.starts_with("--workspace=") || tlow.starts_with("--workspaces") ||
-               tlow == "-d" || tlow == "-s" || tlow == "-p" || tlow == "-o" || tlow == "-e" ||
-               tlow == "--no-save" || tlow.starts_with("--save") ||
-               tlow == "--dry-run" || tlow == "--package-lock-only" || tlow == "--no-package-lock" {
-                return .None
-            }
-        }
         if tok == "--prefix" {
             ti += 1u64
             while ti < toks.len() && toks[ti].trim().is_empty() { ti += 1u64 }
@@ -4260,6 +4339,8 @@ pub fn parse_npm_ci_target(cmd: str, workdir: str) -> Option<NpmCiTarget> needs 
             prefix = str_own(toks[ti].trim())
         } else if tok.starts_with("--prefix=") {
             prefix = str_own(tok[9u64..tok.len()])
+        } else if is_inst {
+            if !is_safe_npm_install_flag(tlow) { return .None }
         } else if !tok.starts_with("-") {
             return .None
         }
