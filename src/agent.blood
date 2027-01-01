@@ -1164,7 +1164,7 @@ priv fn execute_acquired_job(
                         is_br_srv: is_br_srv_agent,
                         fallback_tok: fallback_co_tok,
                     }
-                    let nr = action_try_native_with_remote(suses, with_m, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, sandbox, stms, "", host_path, locks, agent_rco, masks.view_of(), !json_out, "[agent] ")
+                    let nr = action_try_native_with_remote(suses, with_m, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, sandbox, stms, "", host_path, locks, agent_rco, masks.view_of(), !json_out, "[agent] ", job_rt_dir)
                     if nr.handled {
                         step_ok = nr.ok
                         if !nr.ok && str_contains_ci(nr.err, "timed out") { step_timed_out_self = true }
@@ -1454,7 +1454,7 @@ priv fn execute_acquired_job(
         let pn = agent_posts[pi_post]
         if pn.is_cache_save {
             if !job_timed_out && all_ok {
-                let cr = action_try_native("actions/cache/save@v4", pn.inputs, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, sandbox, 30000, "", host_path, locks)
+                let cr = action_try_native_with_remote("actions/cache/save@v4", pn.inputs, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, sandbox, 30000, "", host_path, locks, remote_checkout_cfg_none(), masks.view_of(), !json_out, "[agent] ", job_rt_dir)
                 if !cr.out_log.is_empty() { all_logs.push_str(mask_text_with(cr.out_log, masks.view_of())) }
                 if !cr.ok && !cr.err.is_empty() { all_logs.push_str(mask_text_with("::warning::${cr.err}\n", masks.view_of())) }
             }

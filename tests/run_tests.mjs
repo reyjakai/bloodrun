@@ -11992,3 +11992,51 @@ jobs:
   const rIc = await runBr(['run', '.github/workflows/t179b.yml', '-C', wB, '--cache', '--event', 'issue_comment', '-j', 'j_nocache', '--cache-dir', cB, '--json']);
   assert.equal(rIc.code, 0, rIc.stderr + rIc.stdout);
 });
+
+test('180. actions/cache allows safe subdirs of the current job RUNNER_TEMP (br-step-rt-*) while rejecting root/internal/foreign temp dirs', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't180.yml'), `name: T180
+on: push
+jobs:
+  ok_sub:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\\staticcheck" | Out-Null; Set-Content -NoNewline "$env:RUNNER_TEMP\\staticcheck\\entry.txt" "cached-180"` : `mkdir -p "$RUNNER_TEMP/staticcheck" && printf "cached-180" > "$RUNNER_TEMP/staticcheck/entry.txt"`}
+      - uses: actions/cache@v4
+        with:
+          path: \${{ runner.temp }}/staticcheck
+          key: t180-staticcheck
+  bad_root:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: \${{ runner.temp }}
+          key: t180-root
+  bad_npmg:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: \${{ runner.temp }}/npm-global
+          key: t180-npmg
+  bad_other:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(join(tmpdir(), 'br-step-rt-0000000000000000', 'staticcheck'))}
+          key: t180-other
+`);
+  const rOk = await runBr(['run', '.github/workflows/t180.yml', '-C', work, '-j', 'ok_sub', '--cache-dir', cdir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  for (const jid of ['bad_root', 'bad_npmg', 'bad_other']) {
+    const rBad = await runBr(['run', '.github/workflows/t180.yml', '-C', work, '-j', jid, '--cache-dir', cdir, '--json']);
+    assert.notEqual(rBad.code, 0, `${jid} must reject unsafe runner.temp cache path: ${rBad.stderr + rBad.stdout}`);
+  }
+});

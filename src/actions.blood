@@ -2452,7 +2452,34 @@ priv fn verify_tmp_cache_ancestors_no_symlink(tmp_base: str, sub_t: str) -> bool
     true
 }
 
-priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p: str, sandbox: bool, sandbox_strict: bool) -> Option<str> needs { std.sys.Fs, BrCore } {
+priv fn is_allowed_runner_temp_cache_sub(tmp_base: str, runner_temp: str, cand_sub: str) -> bool needs { std.sys.Fs, BrCore } {
+    if runner_temp.is_empty() || tmp_base.is_empty() || has_dotdot_segment(runner_temp) { return false }
+    let t_cmp = norm_cmp_path(tmp_base)
+    let rt_cmp = norm_cmp_path(runner_temp)
+    if t_cmp.is_empty() || rt_cmp.is_empty() || !rt_cmp.starts_with("${t_cmp}/br-step-rt-") { return false }
+    let rt_rel = str_own(rt_cmp[(t_cmp.len() + 1u64)..rt_cmp.len()])
+    if rt_rel.is_empty() || rt_rel.contains("/") { return false }
+    let c_norm = normalize_slashes(cand_sub)
+    if !c_norm.starts_with("${rt_rel}/") { return false }
+    let inner = str_own(c_norm[(rt_rel.len() + 1u64)..c_norm.len()])
+    if inner.is_empty() { return false }
+    let segs = inner.split("/")
+    let first: str = ""
+    let si: u64 = 0u64
+    while si < segs.len() {
+        let s = std.text.ascii_lower_str(segs[si].trim())
+        if !s.is_empty() && s != "." { first = s; break }
+        si += 1u64
+    }
+    if first.is_empty() || first.starts_with("br-") || first.starts_with("bloodrun-") ||
+       first.starts_with("cp-shims-") || first == "npm-global" ||
+       first == "env" || first == "path" || first == "output" || first == "state" || first == "summary" {
+        return false
+    }
+    ffi_path_owned_no_symlink(runner_temp, true, true)
+}
+
+priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, runner_temp: str, raw_p: str, sandbox: bool, sandbox_strict: bool) -> Option<str> needs { std.sys.Fs, BrCore } {
     let p = raw_p.trim()
     if p.is_empty() { return .None }
     let home = ffi_home_dir()
@@ -2496,13 +2523,13 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
                 // (blocks /tmp/shared/link -> /tmp/user_dir where `shared` or `link` is foreign-owned or a symlink).
                 if !t_lex.is_empty() && p_lex.starts_with("${t_lex}/") {
                     let raw_sub_t = str_own(p_lex[(t_lex.len() + 1u64)..p_lex.len()])
-                    if raw_sub_t.is_empty() || is_bloodrun_internal_temp_sub(raw_sub_t) || !verify_tmp_cache_ancestors_no_symlink(tmp_base, raw_sub_t) {
+                    if raw_sub_t.is_empty() || (is_bloodrun_internal_temp_sub(raw_sub_t) && !is_allowed_runner_temp_cache_sub(tmp_base, runner_temp, raw_sub_t)) || !verify_tmp_cache_ancestors_no_symlink(tmp_base, raw_sub_t) {
                         return .None
                     }
                 }
                 if !t_cmp.is_empty() && p_lex.starts_with("${t_cmp}/") {
                     let raw_sub_t2 = str_own(p_lex[(t_cmp.len() + 1u64)..p_lex.len()])
-                    if raw_sub_t2.is_empty() || is_bloodrun_internal_temp_sub(raw_sub_t2) || !verify_tmp_cache_ancestors_no_symlink(tmp_base, raw_sub_t2) {
+                    if raw_sub_t2.is_empty() || (is_bloodrun_internal_temp_sub(raw_sub_t2) && !is_allowed_runner_temp_cache_sub(tmp_base, runner_temp, raw_sub_t2)) || !verify_tmp_cache_ancestors_no_symlink(tmp_base, raw_sub_t2) {
                         return .None
                     }
                 }
@@ -2510,7 +2537,7 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
                 // and ancestor symlink/ownership checks are ALWAYS enforced for temp paths!
                 if !t_cmp.is_empty() && p_cmp.starts_with("${t_cmp}/") {
                     let sub_t = str_own(p_cmp[(t_cmp.len() + 1u64)..p_cmp.len()])
-                    if sub_t.is_empty() || is_bloodrun_internal_temp_sub(sub_t) { return .None }
+                    if sub_t.is_empty() || (is_bloodrun_internal_temp_sub(sub_t) && !is_allowed_runner_temp_cache_sub(tmp_base, runner_temp, sub_t)) { return .None }
                     if !verify_tmp_cache_ancestors_no_symlink(tmp_base, sub_t) { return .None }
                     let .Some(rt) = ffi_resolve_confined(tmp_base, sub_t) else { return .None }
                     rt
@@ -2547,7 +2574,7 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
     // Skip for paths resolved strictly inside the job's own workspace (which itself lives under tmpdir in tests/isolated runs).
     if used_external && !(sandbox || sandbox_strict) && !t_norm.is_empty() && r_norm.starts_with("${t_norm}/") {
         let sub_rt = str_own(r_norm[(t_norm.len() + 1u64)..r_norm.len()])
-        if sub_rt.is_empty() || is_bloodrun_internal_temp_sub(sub_rt) || !verify_tmp_cache_ancestors_no_symlink(tmp_base, sub_rt) {
+        if sub_rt.is_empty() || (is_bloodrun_internal_temp_sub(sub_rt) && !is_allowed_runner_temp_cache_sub(tmp_base, runner_temp, sub_rt)) || !verify_tmp_cache_ancestors_no_symlink(tmp_base, sub_rt) {
             return .None
         }
     }
@@ -2782,7 +2809,7 @@ pub fn action_try_native(
     action_try_native_with_remote(
         uses, with_map, gh_ctx, repo_root, workspace, cache_dir, artifact_dir,
         allow_native, no_download, sandbox, sandbox_strict, timeout_ms, cancel_file,
-        host_path, locks, remote_checkout_cfg_none(), [], false, "",
+        host_path, locks, remote_checkout_cfg_none(), [], false, "", "",
     )
 }
 
@@ -2806,6 +2833,7 @@ pub fn action_try_native_with_remote(
     extra_masks: [str],
     stream_live: bool,
     log_prefix: str,
+    runner_temp: str,
 ) -> ActionResult needs { std.sys.Fs, std.sys.Process, BrCore } {
     if !allow_native || uses.is_empty() { return action_result_unhandled("") }
     let t0 = now_ms_f64()
@@ -3138,7 +3166,7 @@ pub fn action_try_native_with_remote(
                         out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
                     }
                 }
-                let .Some(resolved) = resolve_cache_path(repo_root, workspace, cache_dir, cand, sandbox, sandbox_strict) else {
+                let .Some(resolved) = resolve_cache_path(repo_root, workspace, cache_dir, runner_temp, cand, sandbox, sandbox_strict) else {
                     return ActionResult {
                         handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/cache: unsafe cache path (escapes workspace, targets root/$$HOME, overlaps cache_dir, or '~/' in --sandbox): '${cand}'",
                         out_env: out_env, out_path: out_path, out_outputs: out_outputs,
@@ -3773,7 +3801,7 @@ pub fn action_try_native_with_remote(
                     } else { "" }
                     if !base_cand.is_empty() && !rel_cand.is_empty() &&
                        norm_cmp_path(base_cand).starts_with("${t_cmp_u}/") {
-                        if resolve_cache_path(repo_root, workspace, cache_dir, base_cand, sandbox, sandbox_strict) is .Some(safe_b) {
+                        if resolve_cache_path(repo_root, workspace, cache_dir, "", base_cand, sandbox, sandbox_strict) is .Some(safe_b) {
                             eff_base = safe_b
                             rel_inc = rel_cand
                             u_ok = true
@@ -5715,7 +5743,7 @@ pub fn action_run_external_with_remote(
                             si += 1u64
                             continue
                         }
-                        let nr = action_try_native_with_remote(suses, swith, act_ctx.github, repo_root, workspace, cache_dir, artifact_dir, allow_native, false, sandbox, sandbox_strict, stms, sub_cancel, host_path, locks, remote_co, cur_masks.view_of(), stream_live, log_prefix)
+                        let nr = action_try_native_with_remote(suses, swith, act_ctx.github, repo_root, workspace, cache_dir, artifact_dir, allow_native, false, sandbox, sandbox_strict, stms, sub_cancel, host_path, locks, remote_co, cur_masks.view_of(), stream_live, log_prefix, kv_get(act_ctx.runner, "temp") ?? "")
                         if nr.handled {
                             step_ok = nr.ok
                             if !nr.ok && nr.err.contains("timed out") { sub_er_timed_out = true }

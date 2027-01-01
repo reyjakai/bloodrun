@@ -4254,7 +4254,7 @@ priv fn execute_single_job(
                 tainted_ws = true
                 nr_gcl
             } else {
-                action_try_native(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks)
+                action_try_native_with_remote(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks, remote_checkout_cfg_none(), masks.view_of(), !opts.quiet && !opts.json_out, "[${job.instance_id}] ", if job_rt_created { job_rt_dir } else { "" })
             }
             if nr.handled {
                 step_native = true
@@ -6407,7 +6407,7 @@ priv fn execute_single_job(
             let pn = job_post_nodes[pni]
             if pn.is_cache_save {
                 if !job_cancelled && !job_timed_out && job_ok {
-                    let cr = action_try_native("actions/cache/save@v4", pn.inputs, ectx.github, repo_root, post_ws, cache_dir, artifact_dir, true, false, opts.sandbox, opts.sandbox_strict, 0, "", host_path, locks)
+                    let cr = action_try_native_with_remote("actions/cache/save@v4", pn.inputs, ectx.github, repo_root, post_ws, cache_dir, artifact_dir, true, false, opts.sandbox, opts.sandbox_strict, 0, "", host_path, locks, remote_checkout_cfg_none(), masks.view_of(), !opts.quiet && !opts.json_out, "[${job.instance_id}] ", if job_rt_created { job_rt_dir } else { "" })
                     let clog = if !cr.ok && !cr.err.is_empty() {
                         if cr.out_log.is_empty() { "::warning::${cr.err}\n" } else { "${cr.out_log}\n::warning::${cr.err}\n" }
                     } else {
