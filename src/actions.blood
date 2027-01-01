@@ -812,8 +812,23 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
         let .Some(rh) = ffi_resolve_confined(home, sub) else { return .None }
         rh
     } else {
-        let .Some(rw) = resolve_workdir_confined(workspace, p) else { return .None }
-        rw
+        match resolve_workdir_confined(workspace, p) {
+            .Some(rw) => rw
+            .None => {
+                // Outside --sandbox, GHA actions/cache allows expanded absolute paths under $HOME/ (e.g. ~/.local/share/...).
+                if sandbox || sandbox_strict || home.is_empty() { return .None }
+                let p_is_abs = p.starts_with("/") ||
+                    (p.len() >= 3u64 && p.byte(1u64) == 58u8 && (p.byte(2u64) == 47u8 || p.byte(2u64) == 92u8))
+                if !p_is_abs { return .None }
+                let h_cmp = norm_cmp_path(home)
+                let p_cmp = norm_cmp_path(p)
+                if h_cmp.is_empty() || !p_cmp.starts_with("${h_cmp}/") { return .None }
+                let sub_h = str_own(p_cmp[(h_cmp.len() + 1u64)..p_cmp.len()])
+                if sub_h.is_empty() { return .None }
+                let .Some(rh) = ffi_resolve_confined(home, sub_h) else { return .None }
+                rh
+            }
+        }
     }
     let r_norm = norm_cmp_path(resolved)
     let w_norm = norm_cmp_path(workspace)

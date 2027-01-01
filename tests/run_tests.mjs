@@ -10029,3 +10029,45 @@ jobs:
   assert.equal(rr.code, 0, rr.stderr + rr.stdout);
   assert.equal(JSON.parse(rr.stdout).workflows[0].jobs[0].status, 'success');
 });
+
+test('149. actions/cache allows expanded absolute paths under $HOME outside --sandbox and rejects relative ../ escapes', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = join(dir, 'cache');
+  const home = process.env.HOME || process.env.USERPROFILE;
+  const subDir = await mkdtemp(join(home, '.br-t149-'));
+  t.after(() => rm(subDir, { recursive: true, force: true }).catch(() => {}));
+  await writeFile(join(subDir, 'item.txt'), 'CACHE_HOME_OK_149\n');
+
+  const wfOk = join(dir, 'ok.yml');
+  await writeFile(wfOk, `name: CacheHome149
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(subDir)}
+          key: home-149-v1
+      - shell: ${SHELL}
+        run: echo OK
+`);
+  const rOk = await runBr(['run', wfOk, '-C', dir, '--cache-dir', cdir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  assert.equal(JSON.parse(rOk.stdout).workflows[0].jobs[0].status, 'success');
+
+  const wfEsc = join(dir, 'esc.yml');
+  await writeFile(wfEsc, `name: CacheEsc149
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ../br-escape-149
+          key: esc-149-v1
+`);
+  const rEsc = await runBr(['run', wfEsc, '-C', dir, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rEsc.code, 0, `relative ../ escape must remain rejected: ${rEsc.stdout}\n${rEsc.stderr}`);
+});
