@@ -8337,3 +8337,37 @@ jobs:
   assert.equal(jobs.after.status, 'success');
   assert.equal(jobs.after.outputs.res, 'cancelled', 'needs.slow.result must be cancelled');
 });
+
+test('117. Secret masking handles >128 runtime masks, >512 total masks, and >4096-byte secrets (KI-31)', async (t) => {
+  const dir = await mkWork(t);
+  const bigSecret = 'BIGSEC_' + 'Z'.repeat(5000) + '_TAILEND';
+  const gen = join(dir, 'gen_masks.mjs');
+  await writeFile(gen, `for (let i = 1; i <= 530; i++) console.log('::add-mask::RTSEC_' + i + '_VAL');
+console.log('LEAK530=RTSEC_530_VAL');
+console.log('LEAK130=RTSEC_130_VAL');
+`);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: MaskCaps
+on: push
+jobs:
+  m:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        env:
+          BIG: \${{ secrets.BIG }}
+        run: |
+          node "${gen}"
+          ${isWin ? 'Write-Output "BIGOUT=$env:BIG"' : 'echo "BIGOUT=$BIG"'}
+      - shell: ${SHELL}
+        run: echo "NEXT530=RTSEC_530_VAL"
+`);
+  const r = await runBr(['run', wf, '-C', dir, '-s', `BIG=${bigSecret}`]);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.doesNotMatch(r.stdout, /RTSEC_130_VAL/, 'runtime mask #130 must be masked');
+  assert.doesNotMatch(r.stdout, /RTSEC_530_VAL/, 'runtime mask #530 (>512 total) must be masked');
+  assert.doesNotMatch(r.stdout, /TAILEND/, 'tail of >4096-byte secret must be masked');
+  assert.match(r.stdout, /LEAK530=\*\*\*/);
+  assert.match(r.stdout, /NEXT530=\*\*\*/);
+  assert.match(r.stdout, /BIGOUT=\*\*\*/);
+});

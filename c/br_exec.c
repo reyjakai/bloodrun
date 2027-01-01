@@ -35,8 +35,8 @@ static char g_sandbox_cache_dir[4096] = {0};
 
 #define BR_MAX_LOG_BYTES (16U * 1024U * 1024U)
 #define BR_MAX_LINE_BYTES (1024U * 1024U)
-#define BR_MAX_ACTIVE_MASKS 512U
-#define BR_MAX_MASK_LEN 4096U
+#define BR_MAX_ACTIVE_MASKS 16384U
+#define BR_MAX_MASK_LEN (1024U * 1024U)
 #define BR_MAX_CMD_FILE_BYTES (4U * 1024U * 1024U)
 
 void br_exec_set_sandbox_mask_dir(const char *dir) {
@@ -142,9 +142,25 @@ void br_mask_string(const char *in, size_t in_len, const br_strlist *masks, br_s
         return;
     }
     size_t mc = masks->len < BR_MAX_ACTIVE_MASKS ? masks->len : BR_MAX_ACTIVE_MASKS;
-    size_t mlens[BR_MAX_ACTIVE_MASKS];
+    const char *stack_pats[64];
+    size_t stack_lens[64];
+    const char **mpats = stack_pats;
+    size_t *mlens = stack_lens;
+    bool heap_masks = false;
+    if (mc > 64) {
+        const char **hp = (const char **)malloc(mc * sizeof(const char *));
+        size_t *hl = (size_t *)malloc(mc * sizeof(size_t));
+        if (hp && hl) {
+            mpats = hp;
+            mlens = hl;
+            heap_masks = true;
+        } else {
+            free(hp);
+            free(hl);
+            mc = 64;
+        }
+    }
     size_t active_mc = 0;
-    const char *mpats[BR_MAX_ACTIVE_MASKS];
     uint8_t first_hit[256];
     memset(first_hit, 0, sizeof(first_hit));
     for (size_t m = 0; m < mc; m++) {
@@ -159,6 +175,7 @@ void br_mask_string(const char *in, size_t in_len, const br_strlist *masks, br_s
         }
     }
     if (active_mc == 0) {
+        if (heap_masks) { free(mpats); free(mlens); }
         br_sb_append(out, in, in_len);
         return;
     }
@@ -183,6 +200,7 @@ void br_mask_string(const char *in, size_t in_len, const br_strlist *masks, br_s
             br_sb_append_char(out, in[i++]);
         }
     }
+    if (heap_masks) { free(mpats); free(mlens); }
 }
 
 /* Normalize UTF-8 BOM and UTF-16LE BOM (PowerShell 5.1 `>>`) to UTF-8. Takes ownership of `raw`. */
@@ -496,7 +514,7 @@ static void lp_process_line(log_processor *lp, const char *line, size_t len) {
                 return;
             }
             if (hlen == 8 && br_strncasecmp(hdr, "add-mask", 8) == 0) {
-                if (vlen > 0 && lp->runtime_masks_added < 128U) {
+                if (vlen > 0 && lp->runtime_masks_added < BR_MAX_ACTIVE_MASKS) {
                     size_t ulen = 0;
                     char *uval = unescape_wf_cmd_data(val, vlen, &ulen);
                     if (uval && ulen > 0) {
