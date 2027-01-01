@@ -8605,3 +8605,35 @@ jobs:
   const j = JSON.parse(r.stdout).workflows[0].jobs[0];
   assert.match(j.error, /\*\*\*/);
 });
+
+test('123. actions/cache single-path dir containing __file__ does not collide or wipe target dir (KI-69)', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(dir, 'README.md'), 'init\n');
+  await initGitRepo(dir);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: CacheDirDunderFile
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? 'New-Item -ItemType Directory -Force cache-dir | Out-Null; Set-Content -Path cache-dir/a.txt -Value A -NoNewline; Set-Content -Path cache-dir/__file__ -Value B -NoNewline' : 'mkdir -p cache-dir && printf A > cache-dir/a.txt && printf B > cache-dir/__file__'}
+      - uses: actions/cache/save@v4
+        with:
+          path: cache-dir
+          key: dir-dunder-v1
+      - shell: ${SHELL}
+        run: ${isWin ? 'Remove-Item -Recurse -Force cache-dir; New-Item -ItemType Directory -Force cache-dir | Out-Null; Set-Content -Path cache-dir/preexisting.txt -Value KEEP -NoNewline' : 'rm -rf cache-dir && mkdir -p cache-dir && printf KEEP > cache-dir/preexisting.txt'}
+      - uses: actions/cache/restore@v4
+        with:
+          path: cache-dir
+          key: dir-dunder-v1
+      - shell: ${SHELL}
+        run: ${isWin ? 'if (-not (Test-Path -PathType Container cache-dir)) { exit 1 }; if ((Get-Content cache-dir/a.txt -Raw) -ne "A") { exit 2 }; if ((Get-Content cache-dir/__file__ -Raw) -ne "B") { exit 3 }; if ((Get-Content cache-dir/preexisting.txt -Raw) -ne "KEEP") { exit 4 }; Write-Output "CACHE_DIR_OK"' : 'test -d cache-dir && test "$(cat cache-dir/a.txt)" = "A" && test "$(cat cache-dir/__file__)" = "B" && test "$(cat cache-dir/preexisting.txt)" = "KEEP" && echo "CACHE_DIR_OK"'}
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--cache-dir', cdir]);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, /CACHE_DIR_OK/);
+});

@@ -794,6 +794,25 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
     .Some(resolved)
 }
 
+priv fn slot_is_legacy_single_file(slot_dir: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(slot_dir) catch { _ => return false }
+    let has_file: bool = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." || nm == ".bloodrun-cache-key" || nm == ".bloodrun-cache-scope" || nm == ".bloodrun-cache-ro" {
+            i += 1u64
+            continue
+        }
+        if nm == "__file__" {
+            let st = std.sys.Fs.lstat(std.path.join(slot_dir, nm)) catch { _ => return false }
+            if st.kind == .File { has_file = true; i += 1u64; continue }
+        }
+        return false
+    }
+    has_file
+}
+
 priv fn atomic_save_cache_slot_multi(
     targets: [str],
     raw_key: str,
@@ -812,10 +831,12 @@ priv fn atomic_save_cache_slot_multi(
             // Never chmod 0444 cached slots (copies are never hardlinked into workspaces; RO modes break patch-package/prisma!)
             let _ = make_ro_hl
             ok = ffi_copy_tree_fast(target, stage, false, false)
+            if ok { let _ = ffi_write_file_private(std.path.join(stage, ".bloodrun-cache-dir"), "1") }
         } else if file_exists(target) {
             if (try std.sys.Fs.make_dir_all(stage)) is .Ok(_) {
                 let dstf = std.path.join(stage, "__file__")
                 ok = ffi_copy_file_fast(target, dstf, false)
+                if ok { let _ = ffi_write_file_private(std.path.join(stage, ".bloodrun-cache-file"), "1") }
             }
         }
     } else {
@@ -828,10 +849,12 @@ priv fn atomic_save_cache_slot_multi(
                 let sub = std.path.join(stage, "__multi_${ti}__")
                 if dir_exists(t) {
                     if !ffi_copy_tree_fast(t, sub, false, false) { ok = false; break }
+                    let _ = ffi_write_file_private(std.path.join(sub, ".bloodrun-cache-dir"), "1")
                     saved_any = true
                 } else if file_exists(t) {
                     if (try std.sys.Fs.make_dir_all(sub)).is_err() { ok = false; break }
                     if !ffi_copy_file_fast(t, std.path.join(sub, "__file__"), false) { ok = false; break }
+                    let _ = ffi_write_file_private(std.path.join(sub, ".bloodrun-cache-file"), "1")
                     saved_any = true
                 }
                 ti += 1u64
@@ -876,13 +899,16 @@ priv fn restore_cache_slot_multi(
             let t = targets[ti]
             if dir_exists(sub) {
                 let sf = std.path.join(sub, "__file__")
-                if file_exists(sf) {
+                let sub_is_file = file_exists(std.path.join(sub, ".bloodrun-cache-file")) ||
+                    (!file_exists(std.path.join(sub, ".bloodrun-cache-dir")) && slot_is_legacy_single_file(sub))
+                if sub_is_file {
                     if (try std.path.parent(t)) is .Ok(par) {
                         if !par.is_empty() { let _ = try std.sys.Fs.make_dir_all(par) }
                     }
                     if !ffi_copy_file_fast(sf, t, false) { return false }
                 } else {
                     if !ffi_copy_tree_fast(sub, t, false, false) { return false }
+                    let _ = ffi_rm_rf(std.path.join(t, ".bloodrun-cache-dir"))
                 }
             }
             ti += 1u64
@@ -892,19 +918,23 @@ priv fn restore_cache_slot_multi(
     let target = targets[0u64]
     let single_file = std.path.join(slot_dir, "__file__")
     let is_ro_slot = file_exists(std.path.join(slot_dir, ".bloodrun-cache-ro"))
-    let rest_ok: bool = if file_exists(single_file) {
+    let is_single_file = file_exists(std.path.join(slot_dir, ".bloodrun-cache-file")) ||
+        (!file_exists(std.path.join(slot_dir, ".bloodrun-cache-dir")) && slot_is_legacy_single_file(slot_dir))
+    let rest_ok: bool = if is_single_file {
         if (try std.path.parent(target)) is .Ok(par) {
             if !par.is_empty() { let _ = try std.sys.Fs.make_dir_all(par) }
         }
         ffi_copy_file_fast(single_file, target, false)
     } else {
         // Never hardlink shared cache inodes into mutable job workspaces (prevents same-UID chmod u+w cache poisoning!)
-        let _ = ffi_rm_rf(target)
+        // Merge into existing target directory (matching GHA tar extract) instead of wiping unrelated files.
+        if file_exists(target) && !dir_exists(target) { let _ = ffi_rm_rf(target) }
         let ok_cp = ffi_copy_tree_fast(slot_dir, target, false, false)
         if ok_cp {
             let _ = ffi_rm_rf(std.path.join(target, ".bloodrun-cache-ro"))
             let _ = ffi_rm_rf(std.path.join(target, ".bloodrun-cache-key"))
             let _ = ffi_rm_rf(std.path.join(target, ".bloodrun-cache-scope"))
+            let _ = ffi_rm_rf(std.path.join(target, ".bloodrun-cache-dir"))
         }
         ok_cp
     }
