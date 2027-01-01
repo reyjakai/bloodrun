@@ -1,0 +1,26 @@
+name: if-conditions
+on: push
+jobs:
+  cond:
+    runs-on: self-hosted
+    steps:
+      - name: true condition
+        if: ${{ 1 == 1 }}
+        run: node -e "console.log('if-true-ran')"
+      - name: false condition
+        if: ${{ 1 == 2 }}
+        run: node -e "console.log('if-false-ran')"
+      - name: bare expression false
+        if: false
+        run: node -e "console.log('bare-false-ran')"
+      - name: success after skip
+        if: success()
+        run: node -e "console.log('success-after-skip-ran')"
+      - name: failure without failure
+        if: failure()
+        run: node -e "console.log('failure-without-failure-ran')"
+  skipped-job:
+    runs-on: self-hosted
+    if: false
+    steps:
+      - run: node -e "console.log('skipped-job-ran')"

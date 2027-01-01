@@ -1,0 +1,14 @@
+{
+  "exitCode": 0,
+  "jobs": {
+    "produce": {
+      "status": "success"
+    },
+    "consume": {
+      "status": "success"
+    }
+  },
+  "logContains": [
+    "restored=artifact-payload-42"
+  ]
+}

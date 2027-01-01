@@ -1,0 +1,14 @@
+{
+  "exitCode": 0,
+  "jobs": {
+    "show": {
+      "status": "success"
+    }
+  },
+  "logContains": [
+    "wf=wf-value job=job-value",
+    "step=step-wf-value",
+    "fn=true true a+b",
+    "event=push"
+  ]
+}

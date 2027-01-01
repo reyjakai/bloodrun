@@ -1,0 +1,15 @@
+{
+  "exitCode": 0,
+  "jobs": {
+    "greet": {
+      "status": "success",
+      "outputs": {
+        "greeting": "hi-adam"
+      }
+    }
+  },
+  "logContains": [
+    "hi adam",
+    "composite-msg=hi-adam"
+  ]
+}

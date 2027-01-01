@@ -1,0 +1,24 @@
+name: failure-handling
+on: push
+jobs:
+  fails:
+    runs-on: self-hosted
+    steps:
+      - run: node -e "console.log('about-to-fail'); process.exit(2)"
+      - if: failure()
+        run: node -e "console.log('failure-handler-ran')"
+      - if: success()
+        run: node -e "console.log('success-handler-ran')"
+      - if: always()
+        run: node -e "console.log('always-handler-ran')"
+  downstream:
+    runs-on: self-hosted
+    needs: fails
+    steps:
+      - run: node -e "console.log('downstream-ran')"
+  downstream-always:
+    runs-on: self-hosted
+    needs: fails
+    if: always()
+    steps:
+      - run: node -e "console.log('downstream-always-ran result=${{ needs.fails.result }}')"

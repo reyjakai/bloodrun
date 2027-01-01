@@ -1,0 +1,20 @@
+{
+  "exitCode": 0,
+  "jobs": {
+    "producer": {
+      "status": "success"
+    },
+    "consumer": {
+      "status": "success"
+    },
+    "after-failure": {
+      "status": "skipped"
+    }
+  },
+  "logContains": [
+    "got=produced-42 result=success"
+  ],
+  "logNotContains": [
+    "after-failure-ran"
+  ]
+}

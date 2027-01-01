@@ -1,0 +1,18 @@
+name: matrix
+on: push
+jobs:
+  test:
+    runs-on: self-hosted
+    strategy:
+      matrix:
+        os: [linux, windows]
+        ver: [20, 22]
+        exclude:
+          - os: windows
+            ver: 20
+        include:
+          - os: linux
+            ver: 22
+            extra: fast
+    steps:
+      - run: node -e "console.log('leg ${{ matrix.os }}-${{ matrix.ver }}-${{ matrix.extra }}')"

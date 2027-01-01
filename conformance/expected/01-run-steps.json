@@ -1,0 +1,22 @@
+{
+  "exitCode": 1,
+  "jobs": {
+    "build": {
+      "status": "failure",
+      "steps": {
+        "first": "success",
+        "second": "success",
+        "fails": "failure",
+        "after-failure": "skipped"
+      }
+    }
+  },
+  "logContains": [
+    "step-one",
+    "step-two",
+    "step-three"
+  ],
+  "logNotContains": [
+    "should-not-run"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "exitCode": 1,
+  "jobs": {
+    "fails": {
+      "status": "failure"
+    },
+    "downstream": {
+      "status": "skipped"
+    },
+    "downstream-always": {
+      "status": "success"
+    }
+  },
+  "logContains": [
+    "about-to-fail",
+    "failure-handler-ran",
+    "always-handler-ran",
+    "downstream-always-ran result=failure"
+  ],
+  "logNotContains": [
+    "success-handler-ran",
+    "downstream-ran"
+  ]
+}

@@ -1,0 +1,139 @@
+{
+  "os": "windows",
+  "started": "2027-01-01T02:14:09.152Z",
+  "commit": "3172ea2",
+  "blood": null,
+  "build": "skipped (binary up to date or --no-build)",
+  "tests": {
+    "total": 107,
+    "pass": 54,
+    "fail": 0,
+    "skipped": 53,
+    "exitCode": 0,
+    "failedNames": []
+  },
+  "conformance": [
+    {
+      "name": "01-run-steps",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 1,
+      "jobs": {
+        "build": "failure"
+      }
+    },
+    {
+      "name": "02-env-expressions",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "show": "success"
+      }
+    },
+    {
+      "name": "03-if-conditions",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "cond": "success",
+        "skipped-job": "skipped"
+      }
+    },
+    {
+      "name": "04-matrix",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "test[linux,20]": "success",
+        "test[linux,22,fast]": "success",
+        "test[windows,22]": "success"
+      }
+    },
+    {
+      "name": "05-needs-outputs",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "producer": "success",
+        "consumer": "success",
+        "after-failure": "skipped"
+      }
+    },
+    {
+      "name": "06-composite",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "greet": "success"
+      }
+    },
+    {
+      "name": "07-checkout",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "co": "success"
+      }
+    },
+    {
+      "name": "08-cache",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "c": "success"
+      }
+    },
+    {
+      "name": "09-artifacts",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "produce": "success",
+        "consume": "success"
+      }
+    },
+    {
+      "name": "10-secrets-masking",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "s": "success"
+      }
+    },
+    {
+      "name": "11-continue-on-error",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 0,
+      "jobs": {
+        "coe": "success"
+      }
+    },
+    {
+      "name": "12-failure-handling",
+      "status": "pass",
+      "problems": [],
+      "exitCode": 1,
+      "jobs": {
+        "fails": "failure",
+        "downstream": "skipped",
+        "downstream-always": "success"
+      }
+    },
+    {
+      "name": "13-services-linux",
+      "status": "skipped",
+      "problems": [],
+      "reason": "linux only"
+    }
+  ]
+}

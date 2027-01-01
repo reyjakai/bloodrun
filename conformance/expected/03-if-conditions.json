@@ -1,0 +1,28 @@
+{
+  "exitCode": 0,
+  "jobs": {
+    "cond": {
+      "status": "success",
+      "steps": {
+        "true condition": "success",
+        "false condition": "skipped",
+        "bare expression false": "skipped",
+        "success after skip": "success",
+        "failure without failure": "skipped"
+      }
+    },
+    "skipped-job": {
+      "status": "skipped"
+    }
+  },
+  "logContains": [
+    "if-true-ran",
+    "success-after-skip-ran"
+  ],
+  "logNotContains": [
+    "if-false-ran",
+    "bare-false-ran",
+    "failure-without-failure-ran",
+    "skipped-job-ran"
+  ]
+}

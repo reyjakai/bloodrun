@@ -1,0 +1,23 @@
+{
+  "exitCode": 0,
+  "jobCount": 3,
+  "jobs": {
+    "test[linux,20]": {
+      "status": "success"
+    },
+    "test[linux,22,fast]": {
+      "status": "success"
+    },
+    "test[windows,22]": {
+      "status": "success"
+    }
+  },
+  "logContains": [
+    "leg linux-20-",
+    "leg linux-22-fast",
+    "leg windows-22-"
+  ],
+  "logNotContains": [
+    "leg windows-20"
+  ]
+}

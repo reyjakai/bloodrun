@@ -1,0 +1,20 @@
+{
+  "exitCode": 0,
+  "jobs": {
+    "coe": {
+      "status": "success",
+      "steps": {
+        "allowed failure": "failure",
+        "next step": "success",
+        "failure check": "skipped"
+      }
+    }
+  },
+  "logContains": [
+    "coe-failing-step",
+    "after-coe outcome=failure"
+  ],
+  "logNotContains": [
+    "failure-ran-after-coe"
+  ]
+}

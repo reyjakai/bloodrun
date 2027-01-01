@@ -1,0 +1,14 @@
+name: run-steps
+on: push
+jobs:
+  build:
+    runs-on: self-hosted
+    steps:
+      - name: first
+        run: node -e "console.log('step-one')"
+      - name: second
+        run: node -e "console.log('step-two')"
+      - name: fails
+        run: node -e "console.log('step-three'); process.exit(3)"
+      - name: after-failure
+        run: node -e "console.log('should-not-run')"

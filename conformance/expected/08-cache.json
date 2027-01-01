@@ -1,0 +1,18 @@
+{
+  "runs": [
+    {},
+    {}
+  ],
+  "exitCode": 0,
+  "jobs": {
+    "c": {
+      "status": "success",
+      "outputs": {
+        "hit": "true"
+      }
+    }
+  },
+  "logContains": [
+    "cache-hit=true data=cached-content"
+  ]
+}

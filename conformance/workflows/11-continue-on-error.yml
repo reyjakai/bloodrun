@@ -1,0 +1,15 @@
+name: continue-on-error
+on: push
+jobs:
+  coe:
+    runs-on: self-hosted
+    steps:
+      - name: allowed failure
+        id: allowed
+        continue-on-error: true
+        run: node -e "console.log('coe-failing-step'); process.exit(4)"
+      - name: next step
+        run: node -e "console.log('after-coe outcome=${{ steps.allowed.outcome }}')"
+      - name: failure check
+        if: failure()
+        run: node -e "console.log('failure-ran-after-coe')"

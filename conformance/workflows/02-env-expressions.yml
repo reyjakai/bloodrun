@@ -1,0 +1,20 @@
+name: env-expressions
+on: push
+env:
+  WF_ENV: wf-value
+jobs:
+  show:
+    runs-on: self-hosted
+    env:
+      JOB_ENV: job-value
+    steps:
+      - name: workflow and job env
+        run: node -e "console.log('wf=' + process.env.WF_ENV + ' job=' + process.env.JOB_ENV)"
+      - name: step env with expression
+        env:
+          STEP_ENV: ${{ format('{0}-{1}', 'step', env.WF_ENV) }}
+        run: node -e "console.log('step=' + process.env.STEP_ENV)"
+      - name: functions
+        run: "node -e \"console.log('fn=${{ contains(env.WF_ENV, 'value') }} ${{ startsWith(github.workflow, 'env') }} ${{ join(fromJSON('[\"a\",\"b\"]'), '+') }}')\""
+      - name: github context
+        run: node -e "console.log('event=${{ github.event_name }}')"

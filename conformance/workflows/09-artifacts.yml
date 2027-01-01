@@ -1,0 +1,20 @@
+name: artifacts
+on: push
+jobs:
+  produce:
+    runs-on: self-hosted
+    steps:
+      - run: node -e "require('fs').mkdirSync('dist',{recursive:true});require('fs').writeFileSync('dist/hello.txt','artifact-payload-42')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-out
+          path: dist
+  consume:
+    needs: produce
+    runs-on: self-hosted
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-out
+          path: restored
+      - run: node -e "console.log('restored=' + require('fs').readFileSync('restored/hello.txt','utf8').trim())"

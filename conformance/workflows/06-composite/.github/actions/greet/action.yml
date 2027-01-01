@@ -1,0 +1,13 @@
+name: greet
+inputs:
+  who:
+    default: world
+outputs:
+  msg:
+    value: ${{ steps.gen.outputs.line }}
+runs:
+  using: composite
+  steps:
+    - id: gen
+      shell: bash
+      run: echo "hi ${{ inputs.who }}"; echo "line=hi-${{ inputs.who }}" >> "$GITHUB_OUTPUT"

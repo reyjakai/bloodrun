@@ -1,0 +1,11 @@
+{
+  "exitCode": 0,
+  "jobs": {
+    "co": {
+      "status": "success"
+    }
+  },
+  "logContains": [
+    "fixture=checkout-fixture"
+  ]
+}

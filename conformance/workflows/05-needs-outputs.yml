@@ -1,0 +1,22 @@
+name: needs-outputs
+on: push
+jobs:
+  producer:
+    runs-on: self-hosted
+    outputs:
+      val: ${{ steps.s.outputs.val }}
+    steps:
+      - id: s
+        shell: bash
+        run: echo "val=produced-42" >> "$GITHUB_OUTPUT"
+  consumer:
+    runs-on: self-hosted
+    needs: producer
+    steps:
+      - run: node -e "console.log('got=${{ needs.producer.outputs.val }} result=${{ needs.producer.result }}')"
+  after-failure:
+    runs-on: self-hosted
+    needs: consumer
+    if: failure()
+    steps:
+      - run: node -e "console.log('after-failure-ran')"

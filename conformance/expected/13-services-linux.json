@@ -1,0 +1,13 @@
+{
+  "linuxOnly": true,
+  "needsDocker": true,
+  "exitCode": 0,
+  "jobs": {
+    "svc": {
+      "status": "success"
+    }
+  },
+  "logContains": [
+    "redis-port-open"
+  ]
+}

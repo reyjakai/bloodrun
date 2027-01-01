@@ -1,0 +1,13 @@
+name: composite
+on: push
+jobs:
+  greet:
+    runs-on: self-hosted
+    outputs:
+      greeting: ${{ steps.g.outputs.msg }}
+    steps:
+      - id: g
+        uses: ./.github/actions/greet
+        with:
+          who: adam
+      - run: node -e "console.log('composite-msg=${{ steps.g.outputs.msg }}')"
