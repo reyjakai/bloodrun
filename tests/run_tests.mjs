@@ -10335,3 +10335,45 @@ jobs:
   assert.equal(r.code, 0, r.stderr + r.stdout);
   assert.equal(JSON.parse(r.stdout).workflows[0].passed, 1);
 });
+
+test('153. actions/setup-java provisions cached Apache Maven toolchain when mvn is missing from PATH', async (t) => {
+  const hasMvn = await execFileAsync(isWin ? 'where' : 'which', ['mvn']).then(() => true, () => false);
+  if (hasMvn) { t.skip('mvn already installed on host PATH'); return; }
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  // Seed a local fake actions/setup-java@v4 action in the cache so the test runs offline.
+  const actHash = createHash('sha256').update('actions/setup-java@v4').digest('hex');
+  const actDir = join(cdir, 'actions', actHash);
+  await mkdir(actDir, { recursive: true });
+  await writeFile(join(actDir, '.bloodrun-ready'), '1');
+  await writeFile(join(actDir, 'action.yml'), 'name: setup-java-fake\nruns:\n  using: node20\n  main: index.js\n');
+  await writeFile(join(actDir, 'index.js'), 'process.exit(0);\n');
+  // Seed cached Maven 3.9.16 toolchain dir.
+  const mvnDir = join(cdir, 'toolchains', 'maven-3.9.16');
+  const mvnBin = join(mvnDir, 'bin');
+  await mkdir(mvnBin, { recursive: true });
+  await writeFile(join(mvnDir, '.bloodrun-tc-ready'), '1');
+  if (isWin) {
+    await writeFile(join(mvnBin, 'mvn.cmd'), '@echo off\r\necho Apache Maven 3.9.16-fake\r\n');
+  } else {
+    await writeFile(join(mvnBin, 'mvn'), '#!/bin/sh\necho "Apache Maven 3.9.16-fake"\n', { mode: 0o755 });
+  }
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't153.yml'), `name: SetupJavaMvn153
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - shell: ${SHELL}
+        run: ${isWin ? `if (-not ((mvn --version) -match '3\\.9\\.16-fake')) { exit 1 }` : `mvn --version | grep -q '3\\.9\\.16-fake'`}
+`);
+  const r = await runBr(['run', '.github/workflows/t153.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.equal(JSON.parse(r.stdout).workflows[0].passed, 1);
+});
