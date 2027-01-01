@@ -10984,3 +10984,124 @@ jobs:
   assert.equal(j.steps[0].native, true, `expected native setup-dotnet, got: ${JSON.stringify(j.steps[0])}`);
   assert.equal(j.steps[0].outcome, 'success');
 });
+
+test('166. astral-sh/setup-uv falls through on activate-environment/working-directory and omits cache-hit when enable-cache is off', async (t) => {
+  const hasHostUv = await execFileAsync(isWin ? 'where' : 'which', ['uv']).then(() => true, () => false);
+  const setupFakeUv = async (cdir) => {
+    if (!isWin && !hasHostUv) {
+      const tcUv = join(cdir, 'toolchains', 'uv-0.14.0');
+      await mkdir(tcUv, { recursive: true });
+      await writeFile(join(tcUv, '.bloodrun-tc-ready'), '1');
+      await writeFile(join(tcUv, 'uv'), '#!/bin/sh\necho "uv 0.14.0"\n', { mode: 0o755 });
+    }
+  };
+  // (a) activate-environment: true must NOT be swallowed by the native fast path.
+  const wA = await mkWork(t);
+  const cA = await mkWork(t);
+  await setupFakeUv(cA);
+  await writeFile(join(wA, 'seed.txt'), 'ok\n');
+  await initGitRepo(wA);
+  await mkdir(join(wA, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wA, '.github', 'workflows', 't166a.yml'), `name: T166A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: astral-sh/setup-uv@0000000000000000000000000000000000000000
+        with:
+          activate-environment: true
+`);
+  const rA = await runBr(['run', '.github/workflows/t166a.yml', '-C', wA, '--cache-dir', cA, '--json']);
+  assert.notEqual(rA.code, 0, `activate-environment: true must fall through to real action: ${rA.stdout}`);
+  const jA = JSON.parse(rA.stdout).workflows[0].jobs[0];
+  assert.equal(jA.steps[0].native, false, `expected native:false fallthrough for activate-environment:true: ${JSON.stringify(jA.steps[0])}`);
+
+  // (b) working-directory: sub must NOT be swallowed by the native fast path.
+  await writeFile(join(wA, '.github', 'workflows', 't166b.yml'), `name: T166B
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: astral-sh/setup-uv@0000000000000000000000000000000000000000
+        with:
+          working-directory: sub
+`);
+  const rB = await runBr(['run', '.github/workflows/t166b.yml', '-C', wA, '--cache-dir', cA, '--json']);
+  assert.notEqual(rB.code, 0, `working-directory must fall through to real action: ${rB.stdout}`);
+  assert.equal(JSON.parse(rB.stdout).workflows[0].jobs[0].steps[0].native, false);
+
+  // (c) enable-cache: false must NOT set cache-hit output or UV_CACHE_DIR.
+  await writeFile(join(wA, '.github', 'workflows', 't166c.yml'), `name: T166C
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - id: uv
+        uses: astral-sh/setup-uv@v9
+        with:
+          enable-cache: false
+      - shell: ${SHELL}
+        run: ${isWin ? `if (-not [string]::IsNullOrEmpty($env:UV_CACHE_DIR) -or -not [string]::IsNullOrEmpty('\${{ steps.uv.outputs.cache-hit }}')) { exit 1 }` : `test -z "$UV_CACHE_DIR" && test -z "\${{ steps.uv.outputs.cache-hit }}"`}
+`);
+  const rC = await runBr(['run', '.github/workflows/t166c.yml', '-C', wA, '--cache-dir', cA, '--json']);
+  assert.equal(rC.code, 0, rC.stderr + rC.stdout);
+  assert.equal(JSON.parse(rC.stdout).workflows[0].jobs[0].steps[0].native, true);
+});
+
+test('167. astral-sh/setup-uv falls through when uv.toml or pyproject.toml sets required-version', async (t) => {
+  const hasHostUv = await execFileAsync(isWin ? 'where' : 'which', ['uv']).then(() => true, () => false);
+  const setupFakeUv = async (cdir) => {
+    if (!isWin && !hasHostUv) {
+      const tcUv = join(cdir, 'toolchains', 'uv-0.14.0');
+      await mkdir(tcUv, { recursive: true });
+      await writeFile(join(tcUv, '.bloodrun-tc-ready'), '1');
+      await writeFile(join(tcUv, 'uv'), '#!/bin/sh\necho "uv 0.14.0"\n', { mode: 0o755 });
+    }
+  };
+  const wfText = `name: T167
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: astral-sh/setup-uv@0000000000000000000000000000000000000000
+`;
+  // (a) uv.toml with required-version must fall through.
+  const wU = await mkWork(t);
+  const cU = await mkWork(t);
+  await setupFakeUv(cU);
+  await writeFile(join(wU, 'uv.toml'), 'required-version = ">=0.6.0"\n');
+  await initGitRepo(wU);
+  await mkdir(join(wU, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wU, '.github', 'workflows', 't167.yml'), wfText);
+  const rU = await runBr(['run', '.github/workflows/t167.yml', '-C', wU, '--cache-dir', cU, '--json']);
+  assert.notEqual(rU.code, 0, `uv.toml required-version must fall through: ${rU.stdout}`);
+  assert.equal(JSON.parse(rU.stdout).workflows[0].jobs[0].steps[0].native, false);
+
+  // (b) pyproject.toml [tool.uv] with required-version must fall through.
+  const wP = await mkWork(t);
+  const cP = await mkWork(t);
+  await setupFakeUv(cP);
+  await writeFile(join(wP, 'pyproject.toml'), '[project]\nname = "demo"\n\n[tool.uv]\nrequired-version = "==0.5.9"\n');
+  await initGitRepo(wP);
+  await mkdir(join(wP, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wP, '.github', 'workflows', 't167.yml'), wfText);
+  const rP = await runBr(['run', '.github/workflows/t167.yml', '-C', wP, '--cache-dir', cP, '--json']);
+  assert.notEqual(rP.code, 0, `pyproject.toml [tool.uv] required-version must fall through: ${rP.stdout}`);
+  assert.equal(JSON.parse(rP.stdout).workflows[0].jobs[0].steps[0].native, false);
+
+  // (c) pyproject.toml [tool.other] with required-version must still use native setup-uv.
+  const wO = await mkWork(t);
+  const cO = await mkWork(t);
+  await setupFakeUv(cO);
+  await writeFile(join(wO, 'pyproject.toml'), '[project]\nname = "demo"\n\n[tool.uv]\npackage = false\n\n[tool.other]\nrequired-version = ">=99"\n');
+  await initGitRepo(wO);
+  await mkdir(join(wO, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wO, '.github', 'workflows', 't167.yml'), wfText);
+  const rO = await runBr(['run', '.github/workflows/t167.yml', '-C', wO, '--cache-dir', cO, '--json']);
+  assert.equal(rO.code, 0, rO.stderr + rO.stdout);
+  assert.equal(JSON.parse(rO.stdout).workflows[0].jobs[0].steps[0].native, true);
+});

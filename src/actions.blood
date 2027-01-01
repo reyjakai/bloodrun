@@ -1128,6 +1128,52 @@ priv fn provision_maven_toolchain(
     result_opt
 }
 
+priv fn toml_line_is_required_version(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("#") { return false }
+    if (try t.find("=")) is .Ok(eq) {
+        let lhs = t[0u64..eq].trim()
+        return std.text.eq_ignore_ascii_case(lhs, "required-version")
+    }
+    false
+}
+
+priv fn workspace_has_uv_required_version(workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if workspace.is_empty() { return false }
+    let uv_files: Vec<str> = ["uv.toml", ".uv/uv.toml"]
+    let fi: u64 = 0u64
+    while fi < uv_files.len() {
+        let rel = uv_files[fi]
+        if file_exists(std.path.join(workspace, rel)) {
+            let .Some(txt) = read_confined_regular_text(workspace, rel, 1048576u64) else { return true }
+            let lines = txt.lines()
+            let li: u64 = 0u64
+            while li < lines.len() {
+                if toml_line_is_required_version(lines[li]) { return true }
+                li += 1u64
+            }
+        }
+        fi += 1u64
+    }
+    if file_exists(std.path.join(workspace, "pyproject.toml")) {
+        let .Some(txt) = read_confined_regular_text(workspace, "pyproject.toml", 1048576u64) else { return true }
+        let lines = txt.lines()
+        let in_tool_uv: bool = false
+        let li: u64 = 0u64
+        while li < lines.len() {
+            let t = lines[li].trim()
+            if t.starts_with("[") {
+                let no_cmt = if (try t.find("#")) is .Ok(ci) { t[0u64..ci].trim() } else { t }
+                in_tool_uv = std.text.eq_ignore_ascii_case(no_cmt, "[tool.uv]")
+            } else if in_tool_uv && toml_line_is_required_version(t) {
+                return true
+            }
+            li += 1u64
+        }
+    }
+    false
+}
+
 priv fn probe_uv_version(exe_path: str) -> str needs { std.sys.Process } {
     let cmd = std.sys.command(exe_path)
     cmd.args.push("--version")
@@ -3831,7 +3877,12 @@ pub fn action_try_native_with_remote(
         let ver_file = (kv_get_ci(with_map, "version-file") ?? "").trim()
         let py_ver = (kv_get_ci(with_map, "python-version") ?? "").trim()
         let cache_local = (kv_get_ci(with_map, "cache-local-path") ?? "").trim()
-        if (req_ver.is_empty() || req_ver == "latest") && ver_file.is_empty() && py_ver.is_empty() && cache_local.is_empty() {
+        let act_env = std.text.ascii_lower_str((kv_get_ci(with_map, "activate-environment") ?? "").trim())
+        let wd_uv = (kv_get_ci(with_map, "working-directory") ?? "").trim()
+        let en_cache = std.text.ascii_lower_str((kv_get_ci(with_map, "enable-cache") ?? "").trim())
+        let act_env_off = act_env.is_empty() || act_env == "false"
+        let wd_root = wd_uv.is_empty() || wd_uv == "."
+        if (req_ver.is_empty() || req_ver == "latest") && ver_file.is_empty() && py_ver.is_empty() && cache_local.is_empty() && act_env_off && wd_root && !workspace_has_uv_required_version(workspace) {
             let uv_name = if is_windows_target() { "uv.exe" } else { "uv" }
             let uvx_name = if is_windows_target() { "uvx.exe" } else { "uvx" }
             let uv_dir: str = ""
@@ -3865,8 +3916,8 @@ pub fn action_try_native_with_remote(
                     kv_set(mut out_outputs, "uv-path", uv_exe)
                     let uvx_exe = std.path.join(uv_dir, uvx_name)
                     if file_exists(uvx_exe) { kv_set(mut out_outputs, "uvx-path", uvx_exe) }
-                    let en_cache = std.text.ascii_lower_str((kv_get_ci(with_map, "enable-cache") ?? "").trim())
-                    if en_cache != "false" && !(sandbox || sandbox_strict) && !cache_dir.is_empty() {
+                    let cache_on = en_cache.is_empty() || en_cache == "true" || en_cache == "auto"
+                    if cache_on && !(sandbox || sandbox_strict) && !cache_dir.is_empty() {
                         let tc_parent = std.path.join(cache_dir, "tool-caches")
                         let uv_root = std.path.join(tc_parent, "uv")
                         let repo_scope = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "local/repo").trim())
