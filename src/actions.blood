@@ -1180,6 +1180,7 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
     let p = raw_p.trim()
     if p.is_empty() { return .None }
     let home = ffi_home_dir()
+    let tmp_base = ffi_temp_dir()
     let resolved: str = if p == "~" || p.starts_with("~/") || p.starts_with("~\\") {
         // Security: in --sandbox or sandbox_strict, NEVER allow parent-process actions/cache to read/write host $HOME!
         if sandbox || sandbox_strict { return .None }
@@ -1191,9 +1192,9 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
         match resolve_workdir_confined(workspace, p) {
             .Some(rw) => rw
             .None => {
-                // Outside --sandbox, GHA actions/cache allows clean expanded absolute paths under $HOME/ (e.g. ~/.local/share/...).
-                // Security: reject `..` segments and paths lexically inside workspace/repo_root (prevents symlink/traversal escapes into $HOME).
-                if sandbox || sandbox_strict || home.is_empty() { return .None }
+                // Outside --sandbox, GHA actions/cache allows clean expanded absolute subdirs under $HOME/ or $RUNNER_TEMP/tmpdir (e.g. ~/.local/share/..., /tmp/baipp-uv_cache_dir).
+                // Security: reject `..` segments and paths lexically inside workspace/repo_root (prevents symlink/traversal escapes).
+                if sandbox || sandbox_strict { return .None }
                 let p_is_abs = p.starts_with("/") ||
                     (p.len() >= 3u64 && p.byte(1u64) == 58u8 && (p.byte(2u64) == 47u8 || p.byte(2u64) == 92u8))
                 if !p_is_abs || has_dotdot_segment(p) { return .None }
@@ -1208,13 +1209,22 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
                    (!rr_cmp.is_empty() && (p_lex == rr_cmp || p_lex.starts_with("${rr_cmp}/"))) {
                     return .None
                 }
-                let h_cmp = norm_cmp_path(home)
                 let p_cmp = norm_cmp_path(p)
-                if h_cmp.is_empty() || !p_cmp.starts_with("${h_cmp}/") { return .None }
-                let sub_h = str_own(p_cmp[(h_cmp.len() + 1u64)..p_cmp.len()])
-                if sub_h.is_empty() { return .None }
-                let .Some(rh) = ffi_resolve_confined(home, sub_h) else { return .None }
-                rh
+                let h_cmp = if !home.is_empty() { norm_cmp_path(home) } else { "" }
+                let t_cmp = if !tmp_base.is_empty() { norm_cmp_path(tmp_base) } else { "" }
+                if !h_cmp.is_empty() && p_cmp.starts_with("${h_cmp}/") {
+                    let sub_h = str_own(p_cmp[(h_cmp.len() + 1u64)..p_cmp.len()])
+                    if sub_h.is_empty() { return .None }
+                    let .Some(rh) = ffi_resolve_confined(home, sub_h) else { return .None }
+                    rh
+                } else if !t_cmp.is_empty() && p_cmp.starts_with("${t_cmp}/") {
+                    let sub_t = str_own(p_cmp[(t_cmp.len() + 1u64)..p_cmp.len()])
+                    if sub_t.is_empty() { return .None }
+                    let .Some(rt) = ffi_resolve_confined(tmp_base, sub_t) else { return .None }
+                    rt
+                } else {
+                    return .None
+                }
             }
         }
     }
@@ -1222,8 +1232,10 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
     let w_norm = norm_cmp_path(workspace)
     let rr_norm = norm_cmp_path(repo_root)
     let h_norm = if !home.is_empty() { norm_cmp_path(home) } else { "" }
-    // Never allow caching $HOME (or any ancestor of $HOME), workspace root (or any ancestor), or repo_root (or any ancestor, e.g. `~/repos` containing `~/repos/app`)!
+    let t_norm = if !tmp_base.is_empty() { norm_cmp_path(tmp_base) } else { "" }
+    // Never allow caching $HOME, tmpdir (or ancestors), workspace root (or ancestors), or repo_root (or ancestors)!
     if !h_norm.is_empty() && (r_norm == h_norm || h_norm.starts_with("${r_norm}/")) { return .None }
+    if !t_norm.is_empty() && (r_norm == t_norm || t_norm.starts_with("${r_norm}/")) { return .None }
     if !w_norm.is_empty() && (r_norm == w_norm || w_norm.starts_with("${r_norm}/")) { return .None }
     if !rr_norm.is_empty() && (r_norm == rr_norm || rr_norm.starts_with("${r_norm}/")) { return .None }
     // Under --isolate-jobs (workspace != repo_root), NEVER allow `~/` paths to read/overwrite live host `repo_root`!

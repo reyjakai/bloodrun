@@ -10377,3 +10377,58 @@ jobs:
   assert.equal(r.code, 0, r.stderr + r.stdout);
   assert.equal(JSON.parse(r.stdout).workflows[0].passed, 1);
 });
+
+test('154. actions/cache allows clean tmpdir subdir outside sandbox and rejects tmpdir root or traversal', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const tmpSub = await mkdtemp(join(tmpdir(), 'br-t154-sub-'));
+  t.after(async () => { await rm(tmpSub, { recursive: true, force: true }); });
+  await writeFile(join(tmpSub, 'item.txt'), 'hello-tmp\n');
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't154.yml'), `name: TmpCache154
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(tmpSub)}
+          key: t154-tmp
+`);
+  const rOk = await runBr(['run', '.github/workflows/t154.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+
+  // tmpdir root itself must remain rejected.
+  await writeFile(join(work, '.github', 'workflows', 't154root.yml'), `name: TmpCache154Root
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(tmpdir())}
+          key: t154-root
+`);
+  const rRoot = await runBr(['run', '.github/workflows/t154root.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rRoot.code, 0, `tmpdir root must remain rejected: ${rRoot.stdout}`);
+
+  // Traversal via `..` out of tmpdir must remain rejected.
+  const esc = `${tmpSub}/../br-t154-nope`;
+  await writeFile(join(work, '.github', 'workflows', 't154esc.yml'), `name: TmpCache154Esc
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(esc)}
+          key: t154-esc
+`);
+  const rEsc = await runBr(['run', '.github/workflows/t154esc.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rEsc.code, 0, `tmpdir traversal must remain rejected: ${rEsc.stdout}`);
+});
