@@ -21,7 +21,7 @@ on:
     - cron: '0 8 * * *'
 
 concurrency:
-  group: compat-${github.ref}
+  group: compat-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -39,9 +39,9 @@ jobs:
         id: run
         shell: bash
         env:
-          SUBSET: ${inputs.subset}
-          TIMEOUT: ${inputs.timeout || '300'}
-          RESUME: ${inputs.resume || 'auto'}
+          SUBSET: ${{ inputs.subset }}
+          TIMEOUT: ${{ inputs.timeout || '300' }}
+          RESUME: ${{ inputs.resume || 'auto' }}
           BLOODRUN_CAP_CPUS: '4-7'
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
@@ -66,8 +66,8 @@ jobs:
         if: always() && steps.run.outputs.state != ''
         shell: bash
         env:
-          STATE: ${steps.run.outputs.state}
-          SUBSET: ${inputs.subset}
+          STATE: ${{ steps.run.outputs.state }}
+          SUBSET: ${{ inputs.subset }}
         run: |
           if [ -z "$SUBSET" ]; then MODE=full; else MODE=subset; fi
           node conformance/real/report.mjs "$STATE" "$MODE"
@@ -76,6 +76,6 @@ jobs:
         if: always() && steps.report.outputs.file != ''
         uses: actions/upload-artifact@v4
         with:
-          name: compat-results-linux-${github.sha}-${github.run_id}
-          path: ${steps.report.outputs.file}
+          name: compat-results-linux-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ steps.report.outputs.file }}
           if-no-files-found: warn
