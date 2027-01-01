@@ -813,7 +813,7 @@ priv fn parse_python_provision_minor(req_ver: str) -> Option<i64> {
         return .None
     }
     let (maj, min, _, cnt) = parse_semver_triplet(lo)
-    if cnt < 2u64 || maj != 3 || min < 10 || min > 14 { return .None }
+    if cnt < 2u64 || maj != 3 || min < 10 || min > 15 { return .None }
     .Some(min)
 }
 
@@ -834,7 +834,7 @@ priv fn provision_python_toolchain(
     cache_dir: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
 ) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process, BrCore } {
-    if minor < 10 || minor > 14 || cache_dir.is_empty() { return .None }
+    if minor < 10 || minor > 15 || cache_dir.is_empty() { return .None }
     let .Some(triple) = detect_python_target_triple() else { return .None }
     let (dest, bin_dir, py_exe, ready) = python_tc_paths(cache_dir, minor)
     if is_trusted_tc_ready(dest, ready, py_exe) { return .Some((bin_dir, py_exe)) }
@@ -859,7 +859,7 @@ priv fn provision_python_toolchain(
         return if file_exists(py_exe) { .Some((bin_dir, py_exe)) } else { .None }
     }
 
-    // 20260929 is the last python-build-standalone release shipping Python 3.10; 20261215 carries 3.11..3.14.
+    // 20260929 is the last python-build-standalone release shipping Python 3.10; 20261215 carries 3.11..3.15.
     let tag: str = if minor == 10 { "20260929" } else { "20261215" }
     let sums_url = "https://github.com/astral-sh/python-build-standalone/releases/download/${tag}/SHA256SUMS"
     let curl_bin = if is_windows_target() { "curl.exe" } else { "curl" }

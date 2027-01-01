@@ -10711,3 +10711,34 @@ jobs:
   assert.equal(j.steps[0].native, true, `expected native setup-uv handler, got: ${JSON.stringify(j.steps[0])}`);
   assert.equal(j.steps[0].outcome, 'success');
 });
+
+test('160. actions/setup-python resolves cached Python 3.15 toolchain', async (t) => {
+  if (isWin) { t.skip('Linux/POSIX-only test (fake executable script)'); return; }
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const tcBin = join(cdir, 'toolchains', 'python-3.15', 'bin');
+  await mkdir(tcBin, { recursive: true });
+  await writeFile(join(cdir, 'toolchains', 'python-3.15', '.bloodrun-tc-ready'), '1');
+  const fakePy = '#!/bin/sh\necho "Python 3.15.3"\n';
+  await writeFile(join(tcBin, 'python3'), fakePy, { mode: 0o755 });
+  await writeFile(join(tcBin, 'python'), fakePy, { mode: 0o755 });
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't160.yml'), `name: SetupPy315
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.15'
+      - shell: bash
+        run: test "$(python3 --version)" = "Python 3.15.3" && test "\${{ steps.py.outputs.python-version }}" = "3.15.3"
+`);
+  const r = await runBr(['run', '.github/workflows/t160.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.equal(JSON.parse(r.stdout).workflows[0].passed, 1);
+});
