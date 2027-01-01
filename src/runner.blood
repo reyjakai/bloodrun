@@ -6841,6 +6841,12 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
                 continue
             }
         }
+        if std.text.eq_ignore_ascii_case(opts_eff.event.trim(), "workflow_call") {
+            write_stderr_str("bloodrun: reusable workflow trigger 'on: workflow_call' is not supported by bloodrun\n")
+            overall_exit = 1u8
+            wi += 1u64
+            continue
+        }
         let vres = try dag_validate(wf)
         if vres is .Err(WorkflowError { message }) {
             write_stderr_str("bloodrun: ${message}")

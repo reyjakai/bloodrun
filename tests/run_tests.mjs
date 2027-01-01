@@ -8149,23 +8149,32 @@ jobs:
   assert.equal(j.outputs.u16, 'val16', 'UTF-16LE BOM must be decoded from GITHUB_OUTPUT');
 });
 
-test('112. on: workflow_call fails closed in validate and run (KI-14)', async (t) => {
+test('112. on: workflow_call fails closed only when sole trigger or event=workflow_call (KI-14 / reusable_workflow_trigger)', async (t) => {
   const dir = await mkWork(t);
-  const cases = [
+  const failCases = [
     ['scalar.yml', 'name: WcScalar\non: workflow_call\njobs:\n  j:\n    runs-on: ' + RUNS_ON + '\n    steps:\n      - run: echo hi\n'],
-    ['seq.yml', 'name: WcSeq\non: [push, workflow_call]\njobs:\n  j:\n    runs-on: ' + RUNS_ON + '\n    steps:\n      - run: echo hi\n'],
     ['map.yml', 'name: WcMap\non:\n  workflow_call:\n    inputs:\n      env:\n        type: string\njobs:\n  j:\n    runs-on: ' + RUNS_ON + '\n    steps:\n      - run: echo hi\n'],
   ];
-  for (const [fn, content] of cases) {
+  for (const [fn, content] of failCases) {
     const wf = join(dir, fn);
     await writeFile(wf, content);
     const rv = await runBr(['validate', wf]);
-    assert.notEqual(rv.code, 0, `${fn}: validate must fail closed on workflow_call`);
+    assert.notEqual(rv.code, 0, `${fn}: validate must fail closed on workflow_call-only`);
     assert.match(rv.stderr + rv.stdout, /workflow_call/i);
     const rr = await runBr(['run', wf, '-C', dir]);
-    assert.notEqual(rr.code, 0, `${fn}: run must fail closed on workflow_call`);
+    assert.notEqual(rr.code, 0, `${fn}: run must fail closed on workflow_call-only`);
     assert.match(rr.stderr + rr.stdout, /workflow_call/i);
   }
+  const seqWf = join(dir, 'seq.yml');
+  await writeFile(seqWf, `name: WcSeq\non: [push, workflow_call]\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - shell: ${SHELL}\n        run: echo WC_PUSH_OK\n`);
+  const rvSeq = await runBr(['validate', seqWf]);
+  assert.equal(rvSeq.code, 0, `seq.yml: validate must accept [push, workflow_call]: ${rvSeq.stderr + rvSeq.stdout}`);
+  const rrPush = await runBr(['run', seqWf, '-C', dir, '--event', 'push']);
+  assert.equal(rrPush.code, 0, `seq.yml: run on push must succeed: ${rrPush.stderr + rrPush.stdout}`);
+  assert.match(rrPush.stdout, /WC_PUSH_OK/);
+  const rrWc = await runBr(['run', seqWf, '-C', dir, '--event', 'workflow_call']);
+  assert.notEqual(rrWc.code, 0, 'seq.yml: run with --event workflow_call must fail closed');
+  assert.match(rrWc.stderr + rrWc.stdout, /workflow_call/i);
 });
 
 test('113. Empty or whitespace if: skips jobs, steps, and composite steps (KI-16)', async (t) => {

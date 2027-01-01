@@ -1647,13 +1647,21 @@ pub fn workflow_validate_expressions(wf: Workflow) needs { std.sys.Fs, BrCore } 
 }
 
 pub fn dag_validate(wf: Workflow) fails { WorkflowError } {
-    // 0. Fail closed on unsupported reusable workflow trigger `on: workflow_call`
+    // 0. Fail closed on reusable-only `on: workflow_call` workflows; workflows that also declare push/PR/etc. run normally on those events (GHA semantics).
+    let has_wc: bool = false
+    let has_non_wc: bool = false
     let evi: u64 = 0u64
     while evi < wf.events.len() {
-        if std.text.eq_ignore_ascii_case(wf.events[evi].trim(), "workflow_call") {
-            fail WorkflowError { message: "reusable workflow trigger 'on: workflow_call' is not supported by bloodrun" }
+        let ev_t = wf.events[evi].trim()
+        if std.text.eq_ignore_ascii_case(ev_t, "workflow_call") {
+            has_wc = true
+        } else if !ev_t.is_empty() {
+            has_non_wc = true
         }
         evi += 1u64
+    }
+    if has_wc && !has_non_wc {
+        fail WorkflowError { message: "reusable workflow trigger 'on: workflow_call' is not supported by bloodrun" }
     }
 
     let n = wf.jobs.len()
