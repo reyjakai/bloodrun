@@ -9509,3 +9509,55 @@ jobs:
   const m = (await readFile(marker, 'utf8')).trim();
   assert.equal(m, 'CANCEL_RAN', `expected only if: cancelled() to run, got: ${m}`);
 });
+
+test('139. Speculative eslint+prettier pair reports cancelled (not failure) on job timeout-minutes (KI-120)', { timeout: 120000 }, async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const marker = join(work, 'pair_marker.txt');
+  const binDir = join(work, 'node_modules', '.bin');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(join(work, 'node_modules', 'eslint'), { recursive: true });
+  await mkdir(join(work, 'node_modules', 'prettier'), { recursive: true });
+  await mkdir(join(work, 'src'), { recursive: true });
+  await writeFile(join(work, 'src', 'a.js'), 'export const a = 1;\n');
+  await writeFile(join(work, 'package.json'), '{"name":"t139"}\n');
+  await writeFile(join(work, 'node_modules', 'eslint', 'package.json'), '{"name":"eslint","version":"9.0.0"}\n');
+  await writeFile(join(work, 'node_modules', 'prettier', 'package.json'), '{"name":"prettier","version":"3.0.0"}\n');
+  await writeFile(join(work, 'eslint.config.js'), 'export default [];\n');
+  if (isWin) {
+    await writeFile(join(binDir, 'eslint.cmd'), '@echo off\r\nnode -e "setTimeout(()=>{}, 120000)"\r\n');
+    await writeFile(join(binDir, 'prettier.cmd'), '@echo off\r\nexit /b 0\r\n');
+  } else {
+    await writeFile(join(binDir, 'eslint'), '#!/bin/sh\nsleep 120\n');
+    await chmod(join(binDir, 'eslint'), 0o755);
+    await writeFile(join(binDir, 'prettier'), '#!/bin/sh\nexit 0\n');
+    await chmod(join(binDir, 'prettier'), 0o755);
+  }
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't139.yml'), `name: PairTmo139
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    timeout-minutes: 1
+    steps:
+      - shell: ${SHELL}
+        run: eslint src
+      - shell: ${SHELL}
+        run: prettier --check src
+      - if: failure()
+        shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path ${JSON.stringify(marker)} -Value "BAD_FAIL"` : `echo BAD_FAIL >> ${JSON.stringify(marker)}`}
+      - if: cancelled()
+        shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path ${JSON.stringify(marker)} -Value "CANCEL_RAN"` : `echo CANCEL_RAN >> ${JSON.stringify(marker)}`}
+`);
+  const r = await runBr(['run', '.github/workflows/t139.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json'], { timeout: 110000 });
+  assert.notEqual(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.status, 'cancelled', `expected cancelled job on speculative pair timeout, got: ${JSON.stringify(j)}`);
+  assert.equal(j.steps[0].outcome, 'cancelled', `expected cancelled eslint step, got: ${JSON.stringify(j.steps)}`);
+  const m = (await readFile(marker, 'utf8')).trim();
+  assert.equal(m, 'CANCEL_RAN', `expected only if: cancelled() to run, got: ${m}`);
+});

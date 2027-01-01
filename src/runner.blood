@@ -4629,8 +4629,10 @@ priv fn execute_single_job(
                                                         }
                                                     }
 
-                                                    // Record step si outcome (check cancellation first so cancelled steps never report "failure")
-                                                    let pair1_cancelled = (!step_ok || !n_ok) && !job_cancelled && any_cancel_path_hit(step_cancel_file)
+                                                    // Record step si outcome (check cancellation & job timeout first so cancelled steps never report "failure")
+                                                    let pair1_ext_c = any_cancel_path_hit(step_cancel_file)
+                                                    let pair1_tmo = (!step_ok || !n_ok) && !job_cancelled && !pair1_ext_c && ((br.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))) || job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                                    let pair1_cancelled = (!step_ok || !n_ok) && !job_cancelled && (pair1_ext_c || pair1_tmo)
                                                     kv_copy(mut ectx.env, out_env)
                                                     let oc_p1_si = if step_ok { "success" } else if pair1_cancelled { "cancelled" } else { "failure" }
                                                     if !st.id.is_empty() {
@@ -4645,12 +4647,17 @@ priv fn execute_single_job(
                                                     step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: oc_p1_si, ms: step_ms, cached: false, native_action: false, log: cap_masked_log(br.out_log, masks.view_of(), opts.capture_logs), summary: mask_text_with(br.out_summary, masks.view_of()) })
 
                                                     if pair1_cancelled {
-                                                        job_cancelled = true
+                                                        if pair1_tmo {
+                                                            job_timed_out = true
+                                                            job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)"
+                                                        } else {
+                                                            job_cancelled = true
+                                                            job_err = "run cancelled"
+                                                        }
                                                         job_ok = false
                                                         ectx.job_cancelled = true
                                                         ectx.job_failed = false
                                                         kv_set(mut ectx.job, "status", "cancelled")
-                                                        job_err = "run cancelled"
                                                         if step_ok {
                                                             let nmi_c: u64 = 0u64
                                                             while nmi_c < n_out_masks.len() { masks.push(n_out_masks[nmi_c].clone()); nmi_c += 1u64 }
@@ -4762,7 +4769,9 @@ priv fn execute_single_job(
                                                                 n_summary = ner2.out_summary
                                                             }
                                                         }
-                                                        let p1_re_cancelled = !n_ok && !job_cancelled && any_cancel_path_hit(step_cancel_file)
+                                                        let p1_re_ext_c = any_cancel_path_hit(step_cancel_file)
+                                                        let p1_re_tmo = !n_ok && !job_cancelled && !p1_re_ext_c && (job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                                        let p1_re_cancelled = !n_ok && !job_cancelled && (p1_re_ext_c || p1_re_tmo)
                                                         let nmi: u64 = 0u64
                                                         while nmi < n_out_masks.len() { masks.push(n_out_masks[nmi].clone()); nmi += 1u64 }
                                                         if stream_live && !n_log.is_empty() { write_stdout_str(mask_text_with(n_log, masks.view_of())) }
@@ -4795,12 +4804,17 @@ priv fn execute_single_job(
                                                                 safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, n_ckey_post, workspace, masks.view_of(), n_out_env, n_out_path.view_of(), n_out_outputs, [], n_log)
                                                             }
                                                         } else if p1_re_cancelled {
-                                                            job_cancelled = true
+                                                            if p1_re_tmo {
+                                                                job_timed_out = true
+                                                                job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)"
+                                                            } else {
+                                                                job_cancelled = true
+                                                                job_err = "run cancelled"
+                                                            }
                                                             job_ok = false
                                                             ectx.job_cancelled = true
                                                             ectx.job_failed = false
                                                             kv_set(mut ectx.job, "status", "cancelled")
-                                                            job_err = "run cancelled"
                                                         } else {
                                                             tainted_ws = true
                                                             job_ok = false
@@ -4918,7 +4932,9 @@ priv fn execute_single_job(
                                             remote_push_marker(cache_dir, dc_ok_sig, opts.remote_cache, opts.remote_token)
                                         }
                                     }
-                                    let pair_a_cancelled = (!step_ok || !(xr2.handled && xr2.ok)) && !job_cancelled && any_cancel_path_hit(step_cancel_file)
+                                    let pair_a_ext_c = any_cancel_path_hit(step_cancel_file)
+                                    let pair_a_tmo = (!step_ok || !(xr2.handled && xr2.ok)) && !job_cancelled && !pair_a_ext_c && ((dcr.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))) || job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                    let pair_a_cancelled = (!step_ok || !(xr2.handled && xr2.ok)) && !job_cancelled && (pair_a_ext_c || pair_a_tmo)
                                     let oc_a1 = if step_ok { "success" } else if pair_a_cancelled { "cancelled" } else { "failure" }
                                     step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: oc_a1, ms: step_ms, cached: false, native_action: false, log: cap_masked_log(dcr.out_log, masks.view_of(), opts.capture_logs), summary: mask_text_with(dcr.out_summary, masks.view_of()) })
 
@@ -4928,12 +4944,17 @@ priv fn execute_single_job(
                                     }
                                     if pair_a_cancelled {
                                         tainted_ws = true
-                                        job_cancelled = true
+                                        if pair_a_tmo {
+                                            job_timed_out = true
+                                            job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)"
+                                        } else {
+                                            job_cancelled = true
+                                            job_err = "run cancelled"
+                                        }
                                         job_ok = false
                                         ectx.job_cancelled = true
                                         ectx.job_failed = false
                                         kv_set(mut ectx.job, "status", "cancelled")
-                                        job_err = "run cancelled"
                                         if step_ok {
                                             let nmi_ac: u64 = 0u64
                                             while nmi_ac < xr2.out_masks.len() { masks.push(xr2.out_masks[nmi_ac].clone()); nmi_ac += 1u64 }
@@ -5010,7 +5031,9 @@ priv fn execute_single_job(
                                         if stream_live && !xr2.out_log.is_empty() { write_stdout_str(mask_text_with(xr2.out_log, masks.view_of())) }
                                         if !xr2.out_summary.is_empty() { job_summary.push_str(mask_text_with(xr2.out_summary, masks.view_of())); job_summary.push_byte(10u8) }
                                         let n_ok2 = xr2.handled && xr2.ok
-                                        let pa_re_cancelled = !n_ok2 && !job_cancelled && any_cancel_path_hit(step_cancel_file)
+                                        let pa_re_ext_c = any_cancel_path_hit(step_cancel_file)
+                                        let pa_re_tmo = !n_ok2 && !job_cancelled && !pa_re_ext_c && (job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                        let pa_re_cancelled = !n_ok2 && !job_cancelled && (pa_re_ext_c || pa_re_tmo)
                                         kv_copy(mut ectx.env, xr2.out_env)
                                         let npi2: u64 = 0u64
                                         while npi2 < xr2.out_path.len() { extra_path_push(mut extra_path, xr2.out_path[npi2], opts.server_bin_dir); npi2 += 1u64 }
@@ -5025,12 +5048,17 @@ priv fn execute_single_job(
                                             kv_set(mut ectx.steps, "${nst.id}.conclusion", oc2)
                                         }
                                         if pa_re_cancelled {
-                                            job_cancelled = true
+                                            if pa_re_tmo {
+                                                job_timed_out = true
+                                                job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)"
+                                            } else {
+                                                job_cancelled = true
+                                                job_err = "run cancelled"
+                                            }
                                             job_ok = false
                                             ectx.job_cancelled = true
                                             ectx.job_failed = false
                                             kv_set(mut ectx.job, "status", "cancelled")
-                                            job_err = "run cancelled"
                                         } else if !n_ok2 {
                                             tainted_ws = true
                                             job_ok = false
@@ -5149,7 +5177,7 @@ priv fn execute_single_job(
                                                             pr_out_env = ar_pr.out_env; pr_out_outputs = ar_pr.out_outputs; pr_out_path = ar_pr.out_path; pr_out_masks = ar_pr.out_masks
                                                         } else {
                                                             let fx2 = ffi_exec_run_ws_ev(ncmd_str, nshell, nwd_abs, workspace, eff_event_path, n_step_env, extra_path.view_of(), masks.view_of(), ntms3, opts.sandbox, opts.sandbox_strict, false, log_pfx, step_cancel_file)
-                                                            pr_ok = fx2.ran && fx2.exit_code == 0; pr_ms = fx2.elapsed_ms; pr_err = fx2.err; pr_log = fx2.out_log; pr_summary = fx2.out_summary
+                                                            pr_ok = fx2.ran && fx2.exit_code == 0; pr_ms = fx2.elapsed_ms; pr_err = if pr_ok { "" } else if fx2.timed_out { "prettier timed out" } else if !fx2.err.is_empty() { fx2.err } else { "prettier exited with code ${fx2.exit_code}" }; pr_log = fx2.out_log; pr_summary = fx2.out_summary
                                                             pr_out_env = fx2.out_env; pr_out_outputs = fx2.out_outputs; pr_out_path = fx2.out_path; pr_out_masks = fx2.out_masks
                                                         }
                                                     }
@@ -5183,7 +5211,9 @@ priv fn execute_single_job(
                                                     } else { true }
                                                 } else { true }
                                                 if es_mutated_ws { tainted_ws = true }
-                                                let pair_b_cancelled = (!step_ok || !pr_ok) && !job_cancelled && any_cancel_path_hit(step_cancel_file)
+                                                let pair_b_ext_c = any_cancel_path_hit(step_cancel_file)
+                                                let pair_b_tmo = (!step_ok || !pr_ok) && !job_cancelled && !pair_b_ext_c && ((esr.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))) || job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                                let pair_b_cancelled = (!step_ok || !pr_ok) && !job_cancelled && (pair_b_ext_c || pair_b_tmo)
                                                 let oc_e = if step_ok { "success" } else if pair_b_cancelled { "cancelled" } else { "failure" }
                                                 if !st.id.is_empty() {
                                                     let oi_e: u64 = 0u64
@@ -5207,12 +5237,17 @@ priv fn execute_single_job(
 
                                                 if pair_b_cancelled {
                                                     tainted_ws = true
-                                                    job_cancelled = true
+                                                    if pair_b_tmo {
+                                                        job_timed_out = true
+                                                        job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)"
+                                                    } else {
+                                                        job_cancelled = true
+                                                        job_err = "run cancelled"
+                                                    }
                                                     job_ok = false
                                                     ectx.job_cancelled = true
                                                     ectx.job_failed = false
                                                     kv_set(mut ectx.job, "status", "cancelled")
-                                                    job_err = "run cancelled"
                                                     if step_ok {
                                                         let pmi_c: u64 = 0u64
                                                         while pmi_c < pr_out_masks.len() { masks.push(pr_out_masks[pmi_c].clone()); pmi_c += 1u64 }
@@ -5306,11 +5341,13 @@ priv fn execute_single_job(
                                                             let n_step_env_re3 = build_step_env(ectx, nst, workspace, wf.name, job.id, repo_hash, event_name, opts.sandbox || opts.sandbox_strict)
                                                             let ntms_re3: i64 = clamp_timeout_to_deadline(effective_step_timeout_ms(nst.timeout_minutes, job_tmo_min, opts.default_timeout_min), job_deadline_ms, job_cancelled)
                                                             let fx3 = ffi_exec_run_ws_ev(ncmd_str, nshell, nwd_abs, workspace, eff_event_path, n_step_env_re3, extra_path.view_of(), masks.view_of(), ntms_re3, opts.sandbox, opts.sandbox_strict, false, log_pfx, step_cancel_file)
-                                                            pr_ok = fx3.ran && fx3.exit_code == 0; pr_ms = fx3.elapsed_ms; pr_err = fx3.err; pr_log = fx3.out_log; pr_summary = fx3.out_summary
+                                                            pr_ok = fx3.ran && fx3.exit_code == 0; pr_ms = fx3.elapsed_ms; pr_err = if pr_ok { "" } else if fx3.timed_out { "prettier timed out" } else if !fx3.err.is_empty() { fx3.err } else { "prettier exited with code ${fx3.exit_code}" }; pr_log = fx3.out_log; pr_summary = fx3.out_summary
                                                             pr_out_env = fx3.out_env; pr_out_outputs = fx3.out_outputs; pr_out_path = fx3.out_path; pr_out_masks = fx3.out_masks
                                                         }
                                                     }
-                                                    let pb_re_cancelled = !pr_ok && !job_cancelled && any_cancel_path_hit(step_cancel_file)
+                                                    let pb_re_ext_c = any_cancel_path_hit(step_cancel_file)
+                                                    let pb_re_tmo = !pr_ok && !job_cancelled && !pb_re_ext_c && (job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                                    let pb_re_cancelled = !pr_ok && !job_cancelled && (pb_re_ext_c || pb_re_tmo)
                                                     let pmi: u64 = 0u64
                                                     while pmi < pr_out_masks.len() { masks.push(pr_out_masks[pmi].clone()); pmi += 1u64 }
                                                     let pp_i: u64 = 0u64
@@ -5340,12 +5377,17 @@ priv fn execute_single_job(
                                                             safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, n_ckey, workspace, masks.view_of(), pr_out_env, pr_out_path.view_of(), pr_out_outputs, [], pr_log)
                                                         }
                                                     } else if pb_re_cancelled {
-                                                        job_cancelled = true
+                                                        if pb_re_tmo {
+                                                            job_timed_out = true
+                                                            job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)"
+                                                        } else {
+                                                            job_cancelled = true
+                                                            job_err = "run cancelled"
+                                                        }
                                                         job_ok = false
                                                         ectx.job_cancelled = true
                                                         ectx.job_failed = false
                                                         kv_set(mut ectx.job, "status", "cancelled")
-                                                        job_err = "run cancelled"
                                                     } else {
                                                         tainted_ws = true
                                                         job_ok = false
