@@ -48,6 +48,46 @@ pub struct DeferredNodePost {
     pub state_env: KvMap
     pub path: Vec<str>
     pub timeout_ms: i64
+    pub is_cache_save: bool
+}
+
+pub struct PreNodeState {
+    pub step_idx: u64
+    pub state_env: KvMap
+    pub pre_ran: bool
+    pub pre_ok: bool
+    pub pre_post_idx: i64
+}
+
+pub fn push_post_cache_save(mut post_hooks: Vec<DeferredNodePost>, cp: str, ck: str) {
+    if post_hooks.len() >= 64u64 { return }
+    let inp = kv_new()
+    kv_set(mut inp, "path", cp)
+    kv_set(mut inp, "key", ck)
+    post_hooks.push(DeferredNodePost {
+        uses: "actions/cache/save@v4",
+        action_dir: "",
+        script_rel: "",
+        post_if: "success()",
+        inputs: inp,
+        env: kv_new(),
+        state_env: kv_new(),
+        path: [],
+        timeout_ms: 0,
+        is_cache_save: true,
+    })
+}
+
+priv fn yaml_if_strict(doc: YamlDoc, map_id: u64, key: str, default_if: str) -> str {
+    if yaml_get(doc, map_id, key) is .Some(nid) {
+        if doc.nodes[nid].kind == .Scalar {
+            let raw = doc.nodes[nid].scalar.trim()
+            if raw.is_empty() { return "false" }
+            return str_own(raw)
+        }
+        return "false"
+    }
+    default_if.clone()
 }
 
 pub struct ActionResult {
@@ -2921,8 +2961,228 @@ pub fn action_run_external(
         repo_root, workspace, cache_dir, artifact_dir, persistent_artifacts_dir,
         timeout_ms, depth, use_cache, allow_native, sandbox, sandbox_strict,
         cancel_file, stream_live, log_prefix, host_path, host_node_env, locks,
-        mut post_hooks, mut job_post_caches, remote_checkout_cfg_none(),
+        mut post_hooks, mut job_post_caches, remote_checkout_cfg_none(), 0, kv_new(),
     )
+}
+
+pub fn action_run_external_with_pre(
+    uses: str,
+    with_map: KvMap,
+    step_env: KvMap,
+    step_own_env: KvMap,
+    parent_ctx: ExprCtx,
+    extra_path: [str],
+    masks: [str],
+    repo_root: str,
+    workspace: str,
+    cache_dir: str,
+    artifact_dir: str,
+    persistent_artifacts_dir: str,
+    timeout_ms: i64,
+    depth: i64,
+    use_cache: bool,
+    allow_native: bool,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cancel_file: str,
+    stream_live: bool,
+    log_prefix: str,
+    host_path: str,
+    host_node_env: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+    mut post_hooks: Vec<DeferredNodePost>,
+    mut job_post_caches: Vec<PostCacheSave>,
+    pre_mode: i64,
+    pre_state: KvMap,
+) -> ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, BrCore } {
+    action_run_external_with_remote(
+        uses, with_map, step_env, step_own_env, parent_ctx, extra_path, masks,
+        repo_root, workspace, cache_dir, artifact_dir, persistent_artifacts_dir,
+        timeout_ms, depth, use_cache, allow_native, sandbox, sandbox_strict,
+        cancel_file, stream_live, log_prefix, host_path, host_node_env, locks,
+        mut post_hooks, mut job_post_caches, remote_checkout_cfg_none(), pre_mode, pre_state,
+    )
+}
+
+pub fn local_node_action_has_pre(uses: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if uses.len() < 2u64 || (uses.byte(0u64) != 46u8 && uses.byte(0u64) != 36u8) || (uses.byte(1u64) != 47u8 && uses.byte(1u64) != 92u8) {
+        return false
+    }
+    let rel = if uses.byte(0u64) == 36u8 { str_own(uses[2u64..uses.len()]) } else { uses.clone() }
+    let .Some(action_dir) = ffi_resolve_confined(workspace, rel) else { return false }
+    let manifest_opt: Option<str> = match ffi_resolve_confined(action_dir, "action.yml") {
+        .Some(p) => if file_exists(p) { .Some(p) } else {
+            match ffi_resolve_confined(action_dir, "action.yaml") {
+                .Some(p2) => if file_exists(p2) { .Some(p2) } else { .None }
+                .None => .None
+            }
+        }
+        .None => match ffi_resolve_confined(action_dir, "action.yaml") {
+            .Some(p2) => if file_exists(p2) { .Some(p2) } else { .None }
+            .None => .None
+        }
+    }
+    let .Some(manifest) = manifest_opt else { return false }
+    let .Some(mraw) = read_safe_regular_text_capped(manifest, 4194304u64) else { return false }
+    let doc = yaml_parse(mraw) catch { YamlError { message } => return false }
+    if doc.nodes[doc.root].kind != .Map { return false }
+    let .Some(runs_id) = yaml_get(doc, doc.root, "runs") else { return false }
+    let using_rt = yaml_str(doc, runs_id, "using", "")
+    if !starts_with_ascii_ci(using_rt, "node") { return false }
+    !yaml_str(doc, runs_id, "pre", "").is_empty()
+}
+
+pub fn action_run_node_pre(
+    step_idx: u64,
+    uses: str,
+    with_map: KvMap,
+    step_env: KvMap,
+    step_own_env: KvMap,
+    parent_ctx: ExprCtx,
+    extra_path: [str],
+    masks: [str],
+    workspace: str,
+    timeout_ms: i64,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cancel_file: str,
+    stream_live: bool,
+    log_prefix: str,
+    mut post_hooks: Vec<DeferredNodePost>,
+    mut pre_states: Vec<PreNodeState>,
+) -> ActionResult needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if uses.len() < 2u64 || (uses.byte(0u64) != 46u8 && uses.byte(0u64) != 36u8) || (uses.byte(1u64) != 47u8 && uses.byte(1u64) != 92u8) {
+        return action_result_unhandled("")
+    }
+    let rel = if uses.byte(0u64) == 36u8 { str_own(uses[2u64..uses.len()]) } else { uses.clone() }
+    let .Some(action_dir) = ffi_resolve_confined(workspace, rel) else { return action_result_unhandled("") }
+    let manifest_opt: Option<str> = match ffi_resolve_confined(action_dir, "action.yml") {
+        .Some(p) => if file_exists(p) { .Some(p) } else {
+            match ffi_resolve_confined(action_dir, "action.yaml") {
+                .Some(p2) => if file_exists(p2) { .Some(p2) } else { .None }
+                .None => .None
+            }
+        }
+        .None => match ffi_resolve_confined(action_dir, "action.yaml") {
+            .Some(p2) => if file_exists(p2) { .Some(p2) } else { .None }
+            .None => .None
+        }
+    }
+    let .Some(manifest) = manifest_opt else { return action_result_unhandled("") }
+    let .Some(mraw) = read_safe_regular_text_capped(manifest, 4194304u64) else { return action_result_unhandled("") }
+    let doc = yaml_parse(mraw) catch { YamlError { message } => return action_result_unhandled("") }
+    if doc.nodes[doc.root].kind != .Map { return action_result_unhandled("") }
+    let .Some(runs_id) = yaml_get(doc, doc.root, "runs") else { return action_result_unhandled("") }
+    let using_rt = yaml_str(doc, runs_id, "using", "")
+    if !starts_with_ascii_ci(using_rt, "node") { return action_result_unhandled("") }
+    let pre_s = yaml_str(doc, runs_id, "pre", "")
+    if pre_s.is_empty() { return action_result_unhandled("") }
+
+    let t0 = now_ms_f64()
+    let pre_if = yaml_if_strict(doc, runs_id, "pre-if", "always()")
+    let post_s = yaml_str(doc, runs_id, "post", "")
+    let post_if = yaml_if_strict(doc, runs_id, "post-if", "always()")
+
+    let run_pre_r = try expr_eval_if(pre_if, strip_ctx_secrets(parent_ctx))
+    let run_pre: bool = match run_pre_r {
+        .Ok(b) => b
+        .Err(ExprError { message }) => {
+            pre_states.push(PreNodeState { step_idx: step_idx, state_env: kv_new(), pre_ran: true, pre_ok: false, pre_post_idx: -1 })
+            return action_result_expr_err(now_ms_f64() - t0, "node action '${uses}' pre-if expression error: ${message}")
+        }
+    }
+    if !run_pre {
+        pre_states.push(PreNodeState { step_idx: step_idx, state_env: kv_new(), pre_ran: false, pre_ok: true, pre_post_idx: -1 })
+        return action_result_unhandled("")
+    }
+
+    let def_ctx = expr_ctx_clone(parent_ctx)
+    def_ctx.workspace = workspace.clone()
+    def_ctx.secrets = kv_new()
+    kv_set(mut def_ctx.github, "token", "")
+    let merged_inputs = kv_new()
+    if yaml_get(doc, doc.root, "inputs") is .Some(in_id) {
+        if doc.nodes[in_id].kind == .Map {
+            let i: u64 = 0u64
+            while i < doc.nodes[in_id].keys.len() {
+                let k = doc.nodes[in_id].keys[i]
+                let vm = doc.nodes[in_id].vals[i]
+                if doc.nodes[vm].kind == .Map {
+                    let def_v = yaml_str(doc, vm, "default", "")
+                    if !def_v.is_empty() {
+                        let dv_r = try expr_interpolate(def_v, def_ctx)
+                        let .Ok(dv) = dv_r else {
+                            let em = if dv_r is .Err(ExprError { message }) { message } else { "invalid expression" }
+                            pre_states.push(PreNodeState { step_idx: step_idx, state_env: kv_new(), pre_ran: true, pre_ok: false, pre_post_idx: -1 })
+                            return action_result_expr_err(now_ms_f64() - t0, "action '${uses}' input '${k}' default expression error: ${em}")
+                        }
+                        kv_set(mut merged_inputs, k, dv)
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    let wmi: u64 = 0u64
+    while wmi < with_map.items.len() {
+        kv_set_ci(mut merged_inputs, with_map.items[wmi].key, with_map.items[wmi].val)
+        wmi += 1u64
+    }
+
+    let cur_env = kv_clone(step_env)
+    pin_sandbox_event_path(mut cur_env, parent_ctx.github, sandbox, sandbox_strict)
+    let trusted_node_ev = kv_get(parent_ctx.github, "event_path") ?? ""
+    if any_cancel_path_hit(cancel_file) {
+        pre_states.push(PreNodeState { step_idx: step_idx, state_env: kv_new(), pre_ran: true, pre_ok: false, pre_post_idx: -1 })
+        return ActionResult {
+            handled: true, ok: false, ms: now_ms_f64() - t0, err: "run cancelled",
+            out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+            out_masks: [], out_summary: "", out_log: "",
+        }
+    }
+    let pre_tmo: i64 = if timeout_ms > 0 { timeout_ms } else { 0 }
+    let r = run_node_action(uses, action_dir, pre_s, merged_inputs, cur_env, extra_path, masks, workspace, trusted_node_ev, pre_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
+    kv_copy(mut cur_env, r.out_env)
+    pin_sandbox_event_path(mut cur_env, parent_ctx.github, sandbox, sandbox_strict)
+    let ph_path: Vec<str> = []
+    let pi0: u64 = 0u64
+    while pi0 < extra_path.len() { ph_path.push(extra_path[pi0].clone()); pi0 += 1u64 }
+    let pi1: u64 = 0u64
+    while pi1 < r.out_path.len() { ph_path.push(r.out_path[pi1].clone()); pi1 += 1u64 }
+    let post_idx: i64 = -1
+    if !post_s.is_empty() && post_hooks.len() < 64u64 {
+        let st_env = kv_clone(step_own_env)
+        let ski: u64 = 0u64
+        while ski < r.out_state.items.len() {
+            kv_set(mut st_env, "STATE_${r.out_state.items[ski].key}", r.out_state.items[ski].val)
+            ski += 1u64
+        }
+        post_idx = post_hooks.len().to_i64()
+        post_hooks.push(DeferredNodePost {
+            uses: uses.clone(),
+            action_dir: action_dir.clone(),
+            script_rel: post_s.clone(),
+            post_if: post_if.clone(),
+            inputs: kv_clone(merged_inputs),
+            env: kv_clone(cur_env),
+            state_env: st_env,
+            path: ph_path,
+            timeout_ms: timeout_ms,
+            is_cache_save: false,
+        })
+    }
+    pre_states.push(PreNodeState {
+        step_idx: step_idx,
+        state_env: kv_clone(r.out_state),
+        pre_ran: true,
+        pre_ok: r.ok,
+        pre_post_idx: post_idx,
+    })
+    ActionResult {
+        handled: true, ok: r.ok, ms: now_ms_f64() - t0, err: r.err,
+        out_env: r.out_env, out_path: r.out_path, out_outputs: r.out_outputs,
+        out_state: r.out_state, out_masks: r.out_masks, out_summary: r.out_summary, out_log: r.out_log,
+    }
 }
 
 pub fn action_run_external_with_remote(
@@ -2953,6 +3213,8 @@ pub fn action_run_external_with_remote(
     mut post_hooks: Vec<DeferredNodePost>,
     mut job_post_caches: Vec<PostCacheSave>,
     remote_co: RemoteCheckoutCfg,
+    pre_mode: i64,
+    pre_state: KvMap,
 ) -> ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, BrCore } {
     if uses.is_empty() { return action_result_unhandled("") }
     if depth >= 10 {
@@ -3454,19 +3716,19 @@ pub fn action_run_external_with_remote(
                                 }
                             }
                             let is_lo_comp = std.text.eq_ignore_ascii_case((kv_get_ci(swith, "lookup-only") ?? "").trim(), "true")
-                            if step_ok && !is_lo_comp && uses_matches(suses, "actions/cache") && !uses_matches(suses, "actions/cache/restore") && !uses_matches(suses, "actions/cache/save") && job_post_caches.len() < 32u64 {
+                            if step_ok && !is_lo_comp && uses_matches(suses, "actions/cache") && !uses_matches(suses, "actions/cache/restore") && !uses_matches(suses, "actions/cache/save") && post_hooks.len() < 64u64 {
                                 let hit = kv_get_ci(step_out, "cache-hit") ?? ""
                                 let cp = kv_get_ci(swith, "path") ?? ""
                                 let ck = kv_get_ci(swith, "key") ?? ""
                                 if hit != "true" && !cp.is_empty() && !ck.is_empty() {
-                                    job_post_caches.push(PostCacheSave { path: cp, key: ck })
+                                    push_post_cache_save(mut post_hooks, cp, ck)
                                 }
                             }
                         } else {
                             let sr = action_run_external_with_remote(
                                 suses, swith, senv, sub_own_env, step_ctx_sub, cur_path.view_of(), cur_masks.view_of(),
                                 repo_root, workspace, cache_dir, artifact_dir, persistent_artifacts_dir, stms, depth + 1,
-                                use_cache, allow_native, sandbox, sandbox_strict, sub_cancel, stream_live, log_prefix, host_path, host_node_env, locks, mut post_hooks, mut job_post_caches, remote_co,
+                                use_cache, allow_native, sandbox, sandbox_strict, sub_cancel, stream_live, log_prefix, host_path, host_node_env, locks, mut post_hooks, mut job_post_caches, remote_co, 0, kv_new(),
                             )
                             if !sr.handled || !sr.ok {
                                 step_ok = false
@@ -3655,10 +3917,10 @@ pub fn action_run_external_with_remote(
 
     if starts_with_ascii_ci(using_rt, "node") {
         let pre_s = yaml_str(doc, runs_id, "pre", "")
-        let pre_if = yaml_str(doc, runs_id, "pre-if", "always()")
+        let pre_if = yaml_if_strict(doc, runs_id, "pre-if", "always()")
         let main_s = yaml_str(doc, runs_id, "main", "")
         let post_s = yaml_str(doc, runs_id, "post", "")
-        let post_if = yaml_str(doc, runs_id, "post-if", "always()")
+        let post_if = yaml_if_strict(doc, runs_id, "post-if", "always()")
         let cur_env = kv_clone(step_env)
         pin_sandbox_event_path(mut cur_env, parent_ctx.github, sandbox, sandbox_strict)
         let trusted_node_ev = kv_get(parent_ctx.github, "event_path") ?? ""
@@ -3680,7 +3942,14 @@ pub fn action_run_external_with_remote(
         let err: str = ""
         let ran_any_node_phase: bool = false
 
-        if !pre_s.is_empty() {
+        if pre_mode == 2 {
+            kv_copy(mut total_state, pre_state)
+            let psk: u64 = 0u64
+            while psk < pre_state.items.len() {
+                kv_set(mut cur_env, "STATE_${pre_state.items[psk].key}", pre_state.items[psk].val)
+                psk += 1u64
+            }
+        } else if pre_mode == 0 && !pre_s.is_empty() {
             let run_pre_r = try expr_eval_if(pre_if, strip_ctx_secrets(parent_ctx))
             let run_pre: bool = match run_pre_r {
                 .Ok(b) => b
@@ -3762,7 +4031,7 @@ pub fn action_run_external_with_remote(
                 }
             }
         }
-        if ran_any_node_phase && !post_s.is_empty() && post_hooks.len() < 32u64 {
+        if ran_any_node_phase && pre_mode != 2 && !post_s.is_empty() && post_hooks.len() < 64u64 {
             let ph_path: Vec<str> = []
             let phi: u64 = 0u64
             while phi < cur_path.len() { ph_path.push(cur_path[phi].clone()); phi += 1u64 }
@@ -3782,6 +4051,7 @@ pub fn action_run_external_with_remote(
                 state_env: st_env,
                 path: ph_path,
                 timeout_ms: timeout_ms,
+                is_cache_save: false,
             })
         }
         return ActionResult {
@@ -4247,7 +4517,11 @@ pub fn run_deferred_node_post(
     while pi1 < p.path.len() { vec_push_unique(mut eff_path, p.path[pi1]); pi1 += 1u64 }
     let pi2: u64 = 0u64
     while pi2 < extra_path.len() { vec_push_unique(mut eff_path, extra_path[pi2]); pi2 += 1u64 }
-    let eff_tmo = if p.timeout_ms > 0 && p.timeout_ms < 30000 { p.timeout_ms } else if is_cleanup || ectx.job_cancelled { 30000 } else { p.timeout_ms }
+    let eff_tmo = if is_cleanup || ectx.job_cancelled {
+        if p.timeout_ms > 0 && p.timeout_ms < 300000 { p.timeout_ms } else { 300000 }
+    } else {
+        p.timeout_ms
+    }
     let trusted_post_ev = kv_get(ectx.github, "event_path") ?? ""
     run_node_action(p.uses, p.action_dir, p.script_rel, p.inputs, eff_env, eff_path.view_of(), masks, workspace, trusted_post_ev, eff_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
 }

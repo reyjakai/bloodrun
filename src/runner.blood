@@ -3194,6 +3194,138 @@ priv fn execute_single_job(
         }
     }
 
+    let pre_node_states: Vec<PreNodeState> = []
+    if !opts.dry_run && !(opts.sandbox && is_windows_target()) {
+        let psi: u64 = 0u64
+        while psi < job.steps.len() {
+            let pst = job.steps[psi]
+            let peek_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+            if !pst.uses.is_empty() && local_node_action_has_pre(pst.uses, peek_ws) {
+                let pre_cancel_file = if job_cancelled { "" } else { combine_cancel_files(opts.cancel_file, ff_cancel_file) }
+                if !job_cancelled && any_cancel_path_hit(pre_cancel_file) {
+                    job_cancelled = true
+                    pre_cancel_file = ""
+                    job_ok = false
+                    ectx.job_cancelled = true
+                    ectx.job_failed = false
+                    kv_set(mut ectx.job, "status", "cancelled")
+                    if job_err.is_empty() { job_err = "run cancelled" }
+                }
+                if !job_cancelled && job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
+                    job_timed_out = true
+                    job_ok = false
+                    ectx.job_cancelled = true
+                    ectx.job_failed = false
+                    kv_set(mut ectx.job, "status", "cancelled")
+                    if job_err.is_empty() { job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)" }
+                }
+                let psname = step_display_name(pst, psi, ectx)
+                let pre_with = kv_new()
+                let pre_with_ok: bool = true
+                let pwi: u64 = 0u64
+                while pwi < pst.with.items.len() {
+                    let pwv_r = try expr_interpolate(pst.with.items[pwi].val, ectx)
+                    if pwv_r is .Ok(pwv) {
+                        kv_set(mut pre_with, pst.with.items[pwi].key, pwv)
+                    } else {
+                        pre_with_ok = false
+                        let em = if pwv_r is .Err(ExprError { message }) { message } else { "invalid expression" }
+                        job_ok = false
+                        job_hard_fail = true
+                        if !job_cancelled && !job_timed_out {
+                            ectx.job_failed = true
+                            kv_set(mut ectx.job, "status", "failure")
+                        }
+                        if job_err.is_empty() { job_err = "pre '${psname}' with '${pst.with.items[pwi].key}' expression error: ${em}" }
+                        step_reports.push(StepReport { name: mask_text_with("Pre ${psname}", masks.view_of()), outcome: "failure", ms: 0.0, cached: false, native_action: false, log: "", summary: "" })
+                        pre_node_states.push(PreNodeState { step_idx: psi, state_env: kv_new(), pre_ran: true, pre_ok: false, pre_post_idx: -1 })
+                        break
+                    }
+                    pwi += 1u64
+                }
+                if pre_with_ok {
+                    if !isolated_ws.is_empty() && !isolated_materialized {
+                        let mat_pre = flush_deferred_materialize(isolated_ws, mut isolated_materialized, mut workspace_mutated, repo_root, cache_dir, artifact_dir, eff_persist_arts, job_tmo_min, opts.default_timeout_min, job_deadline_ms, job_cancelled || job_timed_out, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, pre_cancel_file, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_npm_cmd, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, mut job_post_caches, locks)
+                        if !mat_pre {
+                            job_ok = false
+                            job_hard_fail = true
+                            if !job_cancelled && !job_timed_out {
+                                ectx.job_failed = true
+                                kv_set(mut ectx.job, "status", "failure")
+                            }
+                            if job_err.is_empty() { job_err = "failed to materialize isolated workspace before pre-job action" }
+                            pre_node_states.push(PreNodeState { step_idx: psi, state_env: kv_new(), pre_ran: true, pre_ok: false, pre_post_idx: -1 })
+                            psi += 1u64
+                            continue
+                        }
+                    }
+                    let pre_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                    let pre_ectx = expr_ctx_clone(ectx)
+                    pre_ectx.workspace = pre_ws.clone()
+                    let pre_step_env = build_step_env(pre_ectx, pst, pre_ws, wf.name, job.id, repo_hash, event_name, opts.sandbox || opts.sandbox_strict)
+                    let pre_own_env = eval_step_own_env(pst, pre_ectx)
+                    let pre_tmo_raw = effective_step_timeout_ms(0, job_tmo_min, opts.default_timeout_min)
+                    let pre_tmo = clamp_timeout_to_deadline(pre_tmo_raw, job_deadline_ms, job_cancelled || job_timed_out)
+                    let pr = action_run_node_pre(
+                        psi, pst.uses, pre_with, pre_step_env, pre_own_env, pre_ectx, extra_path.view_of(), masks.view_of(),
+                        pre_ws, pre_tmo, opts.sandbox, opts.sandbox_strict, pre_cancel_file, !opts.quiet && !opts.json_out, "[${job.instance_id}] ",
+                        mut job_post_nodes, mut pre_node_states,
+                    )
+                    if pr.handled {
+                        workspace_mutated = true
+                        tainted_ws = true
+                        let pmi0: u64 = 0u64
+                        while pmi0 < pr.out_masks.len() { masks.push(pr.out_masks[pmi0].clone()); pmi0 += 1u64 }
+                        if !pr.out_summary.is_empty() {
+                            job_summary.push_str(mask_text_with(pr.out_summary, masks.view_of()))
+                            job_summary.push_byte(10u8)
+                        }
+                        kv_copy(mut ectx.env, pr.out_env)
+                        let ppi0: u64 = 0u64
+                        while ppi0 < pr.out_path.len() { extra_path_push(mut extra_path, pr.out_path[ppi0], opts.server_bin_dir); ppi0 += 1u64 }
+                        let pre_oc = if pr.ok { "success" } else if any_cancel_path_hit(pre_cancel_file) { "cancelled" } else { "failure" }
+                        if !pr.ok {
+                            if pre_oc == "cancelled" {
+                                job_cancelled = true
+                                job_ok = false
+                                ectx.job_cancelled = true
+                                ectx.job_failed = false
+                                kv_set(mut ectx.job, "status", "cancelled")
+                                if job_err.is_empty() { job_err = "run cancelled" }
+                            } else {
+                                if !job_cancelled && !job_timed_out && job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
+                                    job_timed_out = true
+                                    ectx.job_cancelled = true
+                                    ectx.job_failed = false
+                                    kv_set(mut ectx.job, "status", "cancelled")
+                                }
+                                job_ok = false
+                                if kv_get(pr.out_state, "__BLOODRUN_EXPR_ERR").is_some() { job_hard_fail = true }
+                                if !job_cancelled && !job_timed_out {
+                                    ectx.job_failed = true
+                                    kv_set(mut ectx.job, "status", "failure")
+                                }
+                                if job_err.is_empty() {
+                                    job_err = if !pr.err.is_empty() { pr.err } else { "pre hook for '${pst.uses}' failed" }
+                                }
+                            }
+                        }
+                        step_reports.push(StepReport {
+                            name: mask_text_with("Pre ${psname}", masks.view_of()),
+                            outcome: pre_oc,
+                            ms: pr.ms,
+                            cached: false,
+                            native_action: false,
+                            log: cap_masked_log(pr.out_log, masks.view_of(), opts.capture_logs),
+                            summary: mask_text_with(pr.out_summary, masks.view_of()),
+                        })
+                    }
+                }
+            }
+            psi += 1u64
+        }
+    }
+
     let si: u64 = 0u64
     while si < job.steps.len() {
         let cancel_hit_now = (!opts.cancel_file.is_empty() && file_exists(opts.cancel_file)) || (!ff_cancel_file.is_empty() && file_exists(ff_cancel_file))
@@ -3681,12 +3813,12 @@ priv fn execute_single_job(
                 }
                 // Queue top-level `actions/cache@v*` misses for automatic post-job save (unless `lookup-only: true`)!
                 let is_lookup_only = std.text.eq_ignore_ascii_case((kv_get_ci(with_res, "lookup-only") ?? "").trim(), "true")
-                if step_ok && !is_lookup_only && starts_with_ascii_ci(st.uses, "actions/cache@") && job_post_caches.len() < 32u64 {
+                if step_ok && !is_lookup_only && starts_with_ascii_ci(st.uses, "actions/cache@") && job_post_nodes.len() < 64u64 {
                     let hit = kv_get_ci(out_outputs, "cache-hit") ?? ""
                     let cp = kv_get_ci(with_res, "path") ?? ""
                     let ck = kv_get_ci(with_res, "key") ?? ""
                     if hit != "true" && !cp.is_empty() && !ck.is_empty() {
-                        job_post_caches.push(PostCacheSave { path: cp, key: ck })
+                        push_post_cache_save(mut job_post_nodes, cp, ck)
                     }
                 }
             } else {
@@ -3824,11 +3956,46 @@ priv fn execute_single_job(
                     let loc_git_pre: Option<str> = if take_loc_snap { git_meta_sig(xws) } else { .Some("") }
                     let st_own_env = eval_step_own_env(st, ectx)
                     step_ectx.workspace = xws.clone()
-                    let xr = action_run_external(
-                        st.uses, with_res, step_env, st_own_env, step_ectx, extra_path.view_of(), masks.view_of(),
-                        repo_root, xws, cache_dir, artifact_dir, eff_persist_arts, tms, 0, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file,
-                        !opts.quiet && !opts.json_out, "[${job.instance_id}] ", host_path, host_node_env, locks, mut job_post_nodes, mut job_post_caches,
-                    )
+                    let st_pre_mode: i64 = 0
+                    let st_pre_state = kv_new()
+                    let st_pre_ok: bool = true
+                    let st_pre_post_idx: i64 = -1
+                    let psi_lk: u64 = 0u64
+                    while psi_lk < pre_node_states.len() {
+                        if pre_node_states[psi_lk].step_idx == si {
+                            st_pre_mode = if pre_node_states[psi_lk].pre_ran { 2 } else { 1 }
+                            st_pre_state = kv_clone(pre_node_states[psi_lk].state_env)
+                            st_pre_ok = pre_node_states[psi_lk].pre_ok
+                            st_pre_post_idx = pre_node_states[psi_lk].pre_post_idx
+                            break
+                        }
+                        psi_lk += 1u64
+                    }
+                    let xr = if st_pre_mode == 2 && !st_pre_ok {
+                        ActionResult {
+                            handled: true, ok: false, ms: 0.0, err: "skipped because pre hook failed",
+                            out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
+                            out_masks: [], out_summary: "", out_log: "",
+                        }
+                    } else {
+                        action_run_external_with_pre(
+                            st.uses, with_res, step_env, st_own_env, step_ectx, extra_path.view_of(), masks.view_of(),
+                            repo_root, xws, cache_dir, artifact_dir, eff_persist_arts, tms, 0, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file,
+                            !opts.quiet && !opts.json_out, "[${job.instance_id}] ", host_path, host_node_env, locks, mut job_post_nodes, mut job_post_caches,
+                            st_pre_mode, st_pre_state,
+                        )
+                    }
+                    if st_pre_post_idx >= 0 && st_pre_post_idx.to_u64() < job_post_nodes.len() {
+                        let ppi_st = st_pre_post_idx.to_u64()
+                        let osk: u64 = 0u64
+                        while osk < xr.out_state.items.len() {
+                            let sk = xr.out_state.items[osk].key
+                            if !sk.starts_with("__BLOODRUN_") {
+                                kv_set(mut job_post_nodes[ppi_st].state_env, "STATE_${sk}", xr.out_state.items[osk].val)
+                            }
+                            osk += 1u64
+                        }
+                    }
                     if xr.handled {
                         workspace_mutated = true
                         if !is_local_act || local_action_has_side_effect(st.uses, repo_root) || kv_get(xr.out_state, "__BLOODRUN_TAINT_WS").is_some() { tainted_ws = true }
@@ -5415,7 +5582,7 @@ priv fn execute_single_job(
         if job_err.is_empty() { job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)" }
     }
 
-    // Execute deferred Node.js action `post:` hooks in LIFO order (GitHub Actions lifecycle parity)
+    // Execute deferred Node.js action `post:` hooks and `actions/cache` post-saves in unified LIFO order (GitHub Actions lifecycle parity)
     if !job_post_nodes.is_empty() {
         let post_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
         let post_cancel = if job_cancelled { "" } else { combine_cancel_files(opts.cancel_file, ff_cancel_file) }
@@ -5423,10 +5590,33 @@ priv fn execute_single_job(
         while pni > 0u64 {
             pni -= 1u64
             let pn = job_post_nodes[pni]
+            if pn.is_cache_save {
+                if !job_cancelled && !job_timed_out && job_ok {
+                    let cr = action_try_native("actions/cache/save@v4", pn.inputs, ectx.github, repo_root, post_ws, cache_dir, artifact_dir, true, false, opts.sandbox, opts.sandbox_strict, 0, "", host_path, locks)
+                    let clog = if !cr.ok && !cr.err.is_empty() {
+                        if cr.out_log.is_empty() { "::warning::${cr.err}\n" } else { "${cr.out_log}\n::warning::${cr.err}\n" }
+                    } else {
+                        cr.out_log.clone()
+                    }
+                    step_reports.push(StepReport {
+                        name: "Post actions/cache",
+                        outcome: if cr.ok { "success" } else { "failure" },
+                        ms: cr.ms,
+                        cached: false,
+                        native_action: true,
+                        log: cap_masked_log(clog, masks.view_of(), opts.capture_logs),
+                        summary: "",
+                    })
+                }
+                continue
+            }
             pn.timeout_ms = clamp_timeout_to_deadline(pn.timeout_ms, job_deadline_ms, job_cancelled || job_timed_out)
             let pr = run_deferred_node_post(pn, ectx, extra_path.view_of(), job_cancelled || job_timed_out, post_ws, masks.view_of(), opts.sandbox, opts.sandbox_strict, post_cancel, !opts.quiet && !opts.json_out, "[${job.instance_id}] ")
             let pmi: u64 = 0u64
             while pmi < pr.out_masks.len() { masks.push(pr.out_masks[pmi].clone()); pmi += 1u64 }
+            kv_copy(mut ectx.env, pr.out_env)
+            let ppi: u64 = 0u64
+            while ppi < pr.out_path.len() { extra_path_push(mut extra_path, pr.out_path[ppi], opts.server_bin_dir); ppi += 1u64 }
             if !pr.out_summary.is_empty() {
                 job_summary.push_str(mask_text_with(pr.out_summary, masks.view_of()))
                 job_summary.push_byte(10u8)
@@ -5469,19 +5659,6 @@ priv fn execute_single_job(
                     summary: mask_text_with(pr.out_summary, masks.view_of()),
                 })
             }
-        }
-    }
-
-    // Post-save any missed top-level or composite `actions/cache@v*` slots ONLY on real job success (never poison on failed continue-on-error!)
-    if !job_cancelled && !job_timed_out && job_ok && !job_post_caches.is_empty() {
-        let save_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
-        let pci: u64 = 0u64
-        while pci < job_post_caches.len() {
-            let sw = kv_new()
-            kv_set(mut sw, "path", job_post_caches[pci].path)
-            kv_set(mut sw, "key", job_post_caches[pci].key)
-            let _ = action_try_native("actions/cache/save@v4", sw, ectx.github, repo_root, save_ws, cache_dir, artifact_dir, true, false, opts.sandbox, opts.sandbox_strict, 0, "", host_path, locks)
-            pci += 1u64
         }
     }
 

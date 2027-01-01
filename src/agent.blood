@@ -1007,13 +1007,13 @@ priv fn execute_acquired_job(
                         } else {
                             nr.out_log.clone()
                         }
-                        if step_ok && starts_with_ascii_ci(suses, "actions/cache@") && agent_post_caches.len() < 16u64 {
+                        if step_ok && starts_with_ascii_ci(suses, "actions/cache@") && agent_posts.len() < 64u64 {
                             let hit = kv_get_ci(out_outputs, "cache-hit") ?? ""
                             let lookup_only = std.text.eq_ignore_ascii_case((kv_get_ci(with_m, "lookup-only") ?? "").trim(), "true")
                             let cp = kv_get_ci(with_m, "path") ?? ""
                             let ck = kv_get_ci(with_m, "key") ?? ""
                             if !lookup_only && hit != "true" && !cp.is_empty() && !ck.is_empty() {
-                                agent_post_caches.push(PostCacheSave { path: cp, key: ck })
+                                push_post_cache_save(mut agent_posts, cp, ck)
                             }
                         }
                         if uses_matches(suses, "actions/checkout") {
@@ -1031,7 +1031,7 @@ priv fn execute_acquired_job(
                         tainted_ws = true
                         let xr = action_run_external_with_remote(
                             suses, with_m, step_env, step_own_env, step_ectx, extra_path.view_of(), masks.view_of(),
-                            "", job_ws, cache_dir, art_dir, "", stms, 0, use_cache, true, sandbox, false, "", !json_out, "[agent] ", host_path, "", locks, mut agent_posts, mut agent_post_caches, agent_rco,
+                            "", job_ws, cache_dir, art_dir, "", stms, 0, use_cache, true, sandbox, false, "", !json_out, "[agent] ", host_path, "", locks, mut agent_posts, mut agent_post_caches, agent_rco, 0, kv_new(),
                         )
                         if xr.handled {
                             step_ok = xr.ok
@@ -1235,6 +1235,14 @@ priv fn execute_acquired_job(
             kv_set(mut ectx.job, "status", "cancelled")
         }
         let pn = agent_posts[pi_post]
+        if pn.is_cache_save {
+            if !job_timed_out && all_ok {
+                let cr = action_try_native("actions/cache/save@v4", pn.inputs, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, false, 30000, "", host_path, locks)
+                if !cr.out_log.is_empty() { all_logs.push_str(mask_text_with(cr.out_log, masks.view_of())) }
+                if !cr.ok && !cr.err.is_empty() { all_logs.push_str(mask_text_with("::warning::${cr.err}\n", masks.view_of())) }
+            }
+            continue
+        }
         pn.timeout_ms = if job_timed_out {
             if pn.timeout_ms > 0 && pn.timeout_ms < 300000 { pn.timeout_ms } else { 300000 }
         } else {
@@ -1245,6 +1253,9 @@ priv fn execute_acquired_job(
         let pr = run_deferred_node_post(pn, ectx, extra_path.view_of(), job_timed_out, job_ws, masks.view_of(), sandbox, false, "", !json_out, "[agent] ")
         let pmi: u64 = 0u64
         while pmi < pr.out_masks.len() { masks.push(pr.out_masks[pmi].clone()); pmi += 1u64 }
+        kv_copy(mut ectx.env, pr.out_env)
+        let ppi: u64 = 0u64
+        while ppi < pr.out_path.len() { extra_path.push(pr.out_path[ppi].clone()); ppi += 1u64 }
         if !pr.out_log.is_empty() { all_logs.push_str(mask_text_with(pr.out_log, masks.view_of())) }
         if !pr.ok && !pr.err.is_empty() { all_logs.push_str(mask_text_with("${pr.err}\n", masks.view_of())) }
         if !pr.ok {
@@ -1253,17 +1264,6 @@ priv fn execute_acquired_job(
                 ectx.job_failed = true
                 kv_set(mut ectx.job, "status", "failure")
             }
-        }
-    }
-
-    if all_ok && !agent_post_caches.is_empty() {
-        let pci: u64 = 0u64
-        while pci < agent_post_caches.len() {
-            let sw = kv_new()
-            kv_set(mut sw, "path", agent_post_caches[pci].path)
-            kv_set(mut sw, "key", agent_post_caches[pci].key)
-            let _ = action_try_native("actions/cache/save@v4", sw, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, false, 30000, "", host_path, locks)
-            pci += 1u64
         }
     }
 

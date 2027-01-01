@@ -8768,3 +8768,133 @@ test('126. Agent honors declared job outputs: mapping and re-masks outputs again
   assert.equal(detail.outputs.tok, undefined, 'undeclared raw step output must not leak when outputs: is declared');
   assert.equal(detail.outputs.secret_out, '***', 'output must be re-masked against later ::add-mask::');
 });
+
+test('127. JS action lifecycle: pre-job pre:, STATE_* across phases, post: env/path forwarding, LIFO cache save, empty pre-if/post-if (KI-70)', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, 'act-a'), { recursive: true });
+  await mkdir(join(work, 'act-b'), { recursive: true });
+  await mkdir(join(work, 'act-empty-if'), { recursive: true });
+  await mkdir(join(work, 'cached_dir'), { recursive: true });
+  await writeFile(join(work, 'cached_dir', 'init.txt'), 'init');
+
+  await writeFile(join(work, 'act-a', 'action.yml'), `name: ActA
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+  post: post.js
+`);
+  await writeFile(join(work, 'act-a', 'pre.js'), `
+const fs = require('fs');
+fs.appendFileSync('order.log', 'a_pre\\n');
+fs.appendFileSync(process.env.GITHUB_STATE, 'S_PRE=from_a_pre\\n');
+fs.appendFileSync(process.env.GITHUB_ENV, 'PRE_ENV=set_by_a_pre\\n');
+console.log('a_pre');
+`);
+  await writeFile(join(work, 'act-a', 'main.js'), `
+const fs = require('fs');
+fs.appendFileSync('order.log', 'a_main:' + (process.env.STATE_S_PRE || '') + '\\n');
+fs.appendFileSync(process.env.GITHUB_STATE, 'S_MAIN=from_a_main\\n');
+console.log('a_main');
+`);
+  await writeFile(join(work, 'act-a', 'post.js'), `
+const fs = require('fs');
+fs.appendFileSync('order.log', 'a_post:' + (process.env.STATE_S_PRE || '') + ':' + (process.env.STATE_S_MAIN || '') + ':' + (process.env.B_POST_ENV || '') + '\\n');
+console.log('a_post');
+`);
+
+  await writeFile(join(work, 'act-b', 'action.yml'), `name: ActB
+runs:
+  using: node20
+  main: main.js
+  post: post.js
+`);
+  await writeFile(join(work, 'act-b', 'main.js'), `
+const fs = require('fs');
+fs.appendFileSync('order.log', 'b_main\\n');
+console.log('b_main');
+`);
+  await writeFile(join(work, 'act-b', 'post.js'), `
+const fs = require('fs');
+fs.appendFileSync('order.log', 'b_post\\n');
+fs.appendFileSync(process.env.GITHUB_ENV, 'B_POST_ENV=from_b_post\\n');
+fs.mkdirSync('cached_dir', { recursive: true });
+fs.writeFileSync('cached_dir/from_b_post.txt', 'ok127');
+console.log('b_post');
+`);
+
+  await writeFile(join(work, 'act-empty-if', 'action.yml'), `name: ActEmptyIf
+runs:
+  using: node20
+  pre: pre.js
+  pre-if: ""
+  main: main.js
+  post: post.js
+  post-if: "   "
+`);
+  await writeFile(join(work, 'act-empty-if', 'pre.js'), `require('fs').appendFileSync('order.log', 'BAD_EMPTY_PRE\\n');`);
+  await writeFile(join(work, 'act-empty-if', 'main.js'), `require('fs').appendFileSync('order.log', 'empty_main\\n'); console.log('empty_main');`);
+  await writeFile(join(work, 'act-empty-if', 'post.js'), `require('fs').appendFileSync('order.log', 'BAD_EMPTY_POST\\n');`);
+
+  const step1Cmd = isWin
+    ? `Add-Content -Path order.log -Value ("step1:" + $env:PRE_ENV)`
+    : `echo "step1:$PRE_ENV" >> order.log`;
+  await writeFile(join(work, '.github', 'workflows', 'lc.yml'), `name: Lifecycle
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${step1Cmd}
+      - uses: ./act-a
+      - uses: actions/cache@v4
+        with:
+          path: cached_dir
+          key: k127
+      - uses: ./act-b
+      - uses: ./act-empty-if
+`);
+
+  const res = await runBr(['run', '.github/workflows/lc.yml', '-C', work, '--no-cache', '--cache-dir', cdir, '--json']);
+  assert.equal(res.code, 0, res.stderr + '\n' + res.stdout);
+  const out = JSON.parse(res.stdout);
+  const names = out.workflows[0].jobs[0].steps.map((s) => s.name);
+  assert.deepEqual(
+    names.filter((n) => n.startsWith('Post ')),
+    ['Post ./act-b', 'Post actions/cache', 'Post ./act-a'],
+    `expected unified LIFO post order, got: ${JSON.stringify(names)}`,
+  );
+  const order = (await readFile(join(work, 'order.log'), 'utf8')).trim().replace(/\r\n/g, '\n');
+  assert.equal(
+    order,
+    [
+      'a_pre',
+      'step1:set_by_a_pre',
+      'a_main:from_a_pre',
+      'b_main',
+      'empty_main',
+      'b_post',
+      'a_post:from_a_pre:from_a_main:from_b_post',
+    ].join('\n'),
+  );
+
+  // Restore k127 in a second job to verify b_post wrote cached_dir/from_b_post.txt BEFORE actions/cache saved it.
+  await writeFile(join(work, '.github', 'workflows', 'restore.yml'), `name: Restore
+on: push
+jobs:
+  r:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: cached_dir
+          key: k127
+`);
+  await rm(join(work, 'cached_dir'), { recursive: true, force: true });
+  const res2 = await runBr(['run', '.github/workflows/restore.yml', '-C', work, '--no-cache', '--cache-dir', cdir, '--json']);
+  assert.equal(res2.code, 0, res2.stderr + '\n' + res2.stdout);
+  assert.equal(await readFile(join(work, 'cached_dir', 'from_b_post.txt'), 'utf8'), 'ok127');
+});
