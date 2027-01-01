@@ -1628,6 +1628,15 @@ pub fn workflow_validate_expressions(wf: Workflow) needs { std.sys.Fs, BrCore } 
 }
 
 pub fn dag_validate(wf: Workflow) fails { WorkflowError } {
+    // 0. Fail closed on unsupported reusable workflow trigger `on: workflow_call`
+    let evi: u64 = 0u64
+    while evi < wf.events.len() {
+        if std.text.eq_ignore_ascii_case(wf.events[evi].trim(), "workflow_call") {
+            fail WorkflowError { message: "reusable workflow trigger 'on: workflow_call' is not supported by bloodrun" }
+        }
+        evi += 1u64
+    }
+
     let n = wf.jobs.len()
     // 1. Check all `needs` targets exist
     let i: u64 = 0u64

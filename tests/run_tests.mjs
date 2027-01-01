@@ -8148,3 +8148,22 @@ jobs:
   assert.equal(j.outputs.u8, 'val8', 'UTF-8 BOM must be stripped from GITHUB_OUTPUT');
   assert.equal(j.outputs.u16, 'val16', 'UTF-16LE BOM must be decoded from GITHUB_OUTPUT');
 });
+
+test('112. on: workflow_call fails closed in validate and run (KI-14)', async (t) => {
+  const dir = await mkWork(t);
+  const cases = [
+    ['scalar.yml', 'name: WcScalar\non: workflow_call\njobs:\n  j:\n    runs-on: ' + RUNS_ON + '\n    steps:\n      - run: echo hi\n'],
+    ['seq.yml', 'name: WcSeq\non: [push, workflow_call]\njobs:\n  j:\n    runs-on: ' + RUNS_ON + '\n    steps:\n      - run: echo hi\n'],
+    ['map.yml', 'name: WcMap\non:\n  workflow_call:\n    inputs:\n      env:\n        type: string\njobs:\n  j:\n    runs-on: ' + RUNS_ON + '\n    steps:\n      - run: echo hi\n'],
+  ];
+  for (const [fn, content] of cases) {
+    const wf = join(dir, fn);
+    await writeFile(wf, content);
+    const rv = await runBr(['validate', wf]);
+    assert.notEqual(rv.code, 0, `${fn}: validate must fail closed on workflow_call`);
+    assert.match(rv.stderr + rv.stdout, /workflow_call/i);
+    const rr = await runBr(['run', wf, '-C', dir]);
+    assert.notEqual(rr.code, 0, `${fn}: run must fail closed on workflow_call`);
+    assert.match(rr.stderr + rr.stdout, /workflow_call/i);
+  }
+});
