@@ -635,7 +635,7 @@ pub fn gh_check_run_create(
     sb.push_byte(125u8)
     let resp = ffi_http_req(url, "POST", make_bearer_auth(token), sb.to_str() ?? "{}", 10000)
     if !resp.ok || (resp.status != 200 && resp.status != 201) || resp.body.is_empty() {
-        write_stderr_str("[bloodrun app] warning: POST /repos/${repo}/check-runs failed for '${name}' (status=${resp.status})")
+        write_stderr_str("[bloodrun app] warning: POST /repos/${repo}/check-runs failed (status=${resp.status})")
         return .None
     }
     let rb = std.bytes.of_str(resp.body)

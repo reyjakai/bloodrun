@@ -2939,27 +2939,6 @@ priv fn execute_single_job(
     ectx.job_cancelled = dep_cancelled
     ectx.dep_skipped = dep_skipped
 
-    // Interpolate workflow-level `env:` expressions fail-closed (available to job `if:` and job `env:`)
-    let wfi: u64 = 0u64
-    while wfi < wf.env.items.len() {
-        let wv_r = try expr_interpolate(wf.env.items[wfi].val, ectx)
-        match wv_r {
-            .Ok(wv) => kv_set(mut ectx.env, wf.env.items[wfi].key, wv)
-            .Err(ExprError { message }) => {
-                let _ = BrCore.release_ws_slot(ws_lock_fd)
-                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "workflow env '${wf.env.items[wfi].key}' expression error: ${message}", summary: "", display_name: job.name.clone() }
-            }
-        }
-        wfi += 1u64
-    }
-
-    // Best-effort strategy.* population before job `if:` (now that needs.* and wf.env are populated!),
-    // followed by strict fail-closed validation AFTER `if:` passes so skipped jobs never false-fail.
-    let pre_ff = eval_bool_expr_or_default(job.fail_fast_expr, job.fail_fast, ectx)
-    kv_set(mut ectx.strategy, "fail-fast", if pre_ff { "true" } else { "false" })
-    let pre_mp = eval_i64_expr_or_default(job.max_parallel_expr, job.max_parallel, ectx)
-    if pre_mp > 0 { kv_set(mut ectx.strategy, "max-parallel", "${pre_mp}") }
-
     let masks: Vec<str> = []
     let mki: u64 = 0u64
     while mki < opts.secrets.items.len() {
@@ -2973,6 +2952,27 @@ priv fn execute_single_job(
         if opts.extra_masks[emi0].len() >= 3u64 { masks.push(opts.extra_masks[emi0].clone()) }
         emi0 += 1u64
     }
+
+    // Interpolate workflow-level `env:` expressions fail-closed (available to job `if:` and job `env:`)
+    let wfi: u64 = 0u64
+    while wfi < wf.env.items.len() {
+        let wv_r = try expr_interpolate(wf.env.items[wfi].val, ectx)
+        match wv_r {
+            .Ok(wv) => kv_set(mut ectx.env, wf.env.items[wfi].key, wv)
+            .Err(ExprError { message }) => {
+                let _ = BrCore.release_ws_slot(ws_lock_fd)
+                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("workflow env '${wf.env.items[wfi].key}' expression error: ${message}", masks.view_of()), summary: "", display_name: mask_text_with(job.name.clone(), masks.view_of()) }
+            }
+        }
+        wfi += 1u64
+    }
+
+    // Best-effort strategy.* population before job `if:` (now that needs.* and wf.env are populated!),
+    // followed by strict fail-closed validation AFTER `if:` passes so skipped jobs never false-fail.
+    let pre_ff = eval_bool_expr_or_default(job.fail_fast_expr, job.fail_fast, ectx)
+    kv_set(mut ectx.strategy, "fail-fast", if pre_ff { "true" } else { "false" })
+    let pre_mp = eval_i64_expr_or_default(job.max_parallel_expr, job.max_parallel, ectx)
+    if pre_mp > 0 { kv_set(mut ectx.strategy, "max-parallel", "${pre_mp}") }
 
     // Evaluate job-level `if:` before fail-closed job display-name & strategy validation so skipped jobs
     // referencing skipped/failed `needs.*.outputs` skip cleanly instead of false-failing.
@@ -3047,7 +3047,7 @@ priv fn execute_single_job(
 
     if (!opts.cancel_file.is_empty() && file_exists(opts.cancel_file)) || (!ff_cancel_file.is_empty() && file_exists(ff_cancel_file)) {
         let _ = BrCore.release_ws_slot(ws_lock_fd)
-        return JobRunResult { state: .Cancelled, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "run cancelled", summary: "", display_name: eff_job_name }
+        return JobRunResult { state: .Cancelled, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "run cancelled", summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
     }
 
     // Fail closed on unsupported job-level features (NEVER report false green!)
@@ -3057,32 +3057,32 @@ priv fn execute_single_job(
         if kv_get_ci(eff_perms, "id-token") is .Some(idv) {
             if std.text.eq_ignore_ascii_case(idv.trim(), "write") {
                 let _ = BrCore.release_ws_slot(ws_lock_fd)
-                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job '${job.id}': OIDC permissions 'id-token: write' is not supported by bloodrun", summary: "", display_name: eff_job_name }
+                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job '${job.id}': OIDC permissions 'id-token: write' is not supported by bloodrun", masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
             }
         }
         if !job.uses.is_empty() {
             let _ = BrCore.release_ws_slot(ws_lock_fd)
-            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "reusable workflow job '${job.id}' (uses: ${job.uses}) is not supported by bloodrun", summary: "", display_name: eff_job_name }
+            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("reusable workflow job '${job.id}' (uses: ${job.uses}) is not supported by bloodrun", masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
         }
         if !job.container.is_empty() {
             let _ = BrCore.release_ws_slot(ws_lock_fd)
-            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job-level container '${job.container}' is not supported on bare host", summary: "", display_name: eff_job_name }
+            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job-level container '${job.container}' is not supported on bare host", masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
         }
         if !job.environment.is_empty() && !opts.allow_unsupported {
             let _ = BrCore.release_ws_slot(ws_lock_fd)
-            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "deployment environment '${job.environment}' (protection rules & environment secrets) is not supported by bloodrun", summary: "", display_name: eff_job_name }
+            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("deployment environment '${job.environment}' (protection rules & environment secrets) is not supported by bloodrun", masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
         }
         if !job.services.is_empty() && (opts.sandbox_strict || (opts.sandbox && is_windows_target())) {
             let _ = BrCore.release_ws_slot(ws_lock_fd)
             let svc_sb_err = if is_windows_target() { "--sandbox is not supported on Windows (exit 126, fail-closed)" } else { "job-level services are blocked in strict sandbox mode" }
-            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: svc_sb_err, summary: "", display_name: eff_job_name }
+            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with(svc_sb_err, masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
         }
         if !job.runs_on.is_empty() {
             let ro_r = try expr_interpolate(job.runs_on, ectx)
             let .Ok(ro_interp) = ro_r else {
                 let em = if ro_r is .Err(ExprError { message }) { message } else { "invalid expression" }
                 let _ = BrCore.release_ws_slot(ws_lock_fd)
-                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job runs-on expression error: ${em}", summary: "", display_name: eff_job_name }
+                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job runs-on expression error: ${em}", masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
             }
             if check_runs_on_host_os(ro_interp) is .Err(os_err) {
                 let _ = BrCore.release_ws_slot(ws_lock_fd)
@@ -3169,7 +3169,7 @@ priv fn execute_single_job(
                     if !isolated_ws.is_empty() {
                         let _ = BrCore.release_ws_slot(ws_lock_fd)
                     }
-                    return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "failed to materialize isolated workspace before starting services", summary: "", display_name: eff_job_name }
+                    return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "failed to materialize isolated workspace before starting services", summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
                 }
             }
             let svc_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
@@ -3188,7 +3188,7 @@ priv fn execute_single_job(
                     if !isolated_ws.is_empty() {
                         let _ = BrCore.release_ws_slot(ws_lock_fd)
                     }
-                    return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with(se, masks.view_of()), summary: "", display_name: eff_job_name }
+                    return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with(se, masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
                 }
             }
         }
@@ -6538,8 +6538,26 @@ pub fn run_workflow_loaded(
                                     kv_set(mut sk_ctx.strategy, "fail-fast", if sk_ff { "true" } else { "false" })
                                     let sk_mp = eval_i64_expr_or_default(wf.jobs[sk_idx].max_parallel_expr, wf.jobs[sk_idx].max_parallel, sk_ctx)
                                     if sk_mp > 0 { kv_set(mut sk_ctx.strategy, "max-parallel", "${sk_mp}") }
+                                    let sk_masks: Vec<str> = []
+                                    let skmi: u64 = 0u64
+                                    while skmi < opts.secrets.items.len() {
+                                        if opts.secrets.items[skmi].val.len() >= 3u64 { sk_masks.push(opts.secrets.items[skmi].val.clone()) }
+                                        skmi += 1u64
+                                    }
+                                    if opts.remote_token.len() >= 3u64 { sk_masks.push(opts.remote_token.clone()) }
+                                    if opts.gh_token.len() >= 3u64 { sk_masks.push(opts.gh_token.clone()) }
+                                    let skem: u64 = 0u64
+                                    while skem < opts.extra_masks.len() {
+                                        if opts.extra_masks[skem].len() >= 3u64 { sk_masks.push(opts.extra_masks[skem].clone()) }
+                                        skem += 1u64
+                                    }
+                                    let sksm: u64 = 0u64
+                                    while sksm < status_cfg.masks.len() {
+                                        if status_cfg.masks[sksm].len() >= 3u64 { sk_masks.push(status_cfg.masks[sksm].clone()) }
+                                        sksm += 1u64
+                                    }
                                     let ev_sk = expr_interpolate(wf.jobs[sk_idx].name_expr, sk_ctx) catch { _ => job_names[sk_idx].clone() }
-                                    let raw_dn = if ev_sk.trim().is_empty() { job_names[sk_idx].clone() } else { ev_sk }
+                                    let raw_dn = mask_text_with(if ev_sk.trim().is_empty() { job_names[sk_idx].clone() } else { ev_sk }, sk_masks.view_of())
                                     std.sync.Shared.with_mutex(w_sched) { mut st =>
                                         st.results[sk_idx].display_name = raw_dn.clone()
                                     }
@@ -6802,11 +6820,27 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             write_stdout_str("bloodrun ${APP_VERSION} — ${rep.wf_name} (${rep.results.len()} jobs, ${fmt_f64_1(rep.elapsed_ms)} ms wall)\n")
         }
 
+        let cli_masks: Vec<str> = []
+        let cmi: u64 = 0u64
+        while cmi < opts_eff.secrets.items.len() {
+            if opts_eff.secrets.items[cmi].val.len() >= 3u64 { cli_masks.push(opts_eff.secrets.items[cmi].val.clone()) }
+            cmi += 1u64
+        }
+        if opts_eff.remote_token.len() >= 3u64 { cli_masks.push(opts_eff.remote_token.clone()) }
+        if opts_eff.gh_token.len() >= 3u64 { cli_masks.push(opts_eff.gh_token.clone()) }
+        let cem: u64 = 0u64
+        while cem < opts_eff.extra_masks.len() {
+            if opts_eff.extra_masks[cem].len() >= 3u64 { cli_masks.push(opts_eff.extra_masks[cem].clone()) }
+            cem += 1u64
+        }
+
         let first_j: bool = true
         let ji: u64 = 0u64
         while ji < rep.results.len() {
             if !rep.selected[ji] { ji += 1u64; continue }
             let jr = rep.results[ji]
+            let masked_jerr = mask_text_with(jr.error, cli_masks.view_of())
+            let masked_jsum = mask_text_with(jr.summary, cli_masks.view_of())
             let st_str = if jr.state == .Success { "success" } else if jr.state == .Skipped { "skipped" } else if jr.state == .Cancelled { "cancelled" } else { "failure" }
             if opts_in.json_out {
                 if !first_j { json_rep.push_byte(44u8) }
@@ -6814,9 +6848,9 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
                 json_rep.push_str("{\"id\":")
                 json_rep.push_str(std.json.encode<str>(rep.job_ids[ji]))
                 json_rep.push_str(",\"status\":\"${st_str}\",\"ms\":${fmt_f64_2(jr.ms)},\"error\":")
-                json_rep.push_str(std.json.encode<str>(jr.error))
+                json_rep.push_str(std.json.encode<str>(masked_jerr))
                 json_rep.push_str(",\"summary\":")
-                json_rep.push_str(std.json.encode<str>(jr.summary))
+                json_rep.push_str(std.json.encode<str>(masked_jsum))
                 json_rep.push_str(",\"outputs\":")
                 json_rep.push_str(kv_to_json(jr.outputs))
                 json_rep.push_str(",\"steps\":[")
@@ -6845,8 +6879,8 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
                     write_stdout_str("        ${sr.outcome}  ${sr.name}  ${fmt_f64_1(sr.ms)} ms${ct}${nt}\n")
                     k += 1u64
                 }
-                if !jr.error.is_empty() {
-                    write_stdout_str("        error: ${jr.error}\n")
+                if !masked_jerr.is_empty() {
+                    write_stdout_str("        error: ${masked_jerr}\n")
                 }
             }
             ji += 1u64

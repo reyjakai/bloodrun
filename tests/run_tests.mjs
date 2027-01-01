@@ -9030,3 +9030,41 @@ console.log('a_post');
   const order = (await readFile(orderFile, 'utf8')).trim().replace(/\r\n/g, '\n');
   assert.equal(order, 'a_pre\na_post:from_agent_pre', 'agent must run pre: before failing step and post: afterwards with STATE_*');
 });
+
+test('130. Secrets in early job errors (wf.env, container, environment, CLI output/JSON) are masked (KI-85)', async (t) => {
+  const work = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  const sec = 'SUPER_SECRET_LEAK_130';
+  await writeFile(join(work, '.github', 'workflows', 'container.yml'), `name: ContainerSecret
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    container: alpine-${sec}
+    steps:
+      - shell: ${SHELL}
+        run: echo ok
+`);
+  const r1 = await runBr(['run', '.github/workflows/container.yml', '-C', work, '--no-cache', '-s', `TOK=${sec}`, '--json']);
+  assert.notEqual(r1.code, 0, 'container job must fail');
+  assert.equal(r1.stdout.includes(sec), false, `CLI JSON leaked secret in container error: ${r1.stdout}`);
+  assert.equal(r1.stderr.includes(sec), false, `CLI stderr leaked secret: ${r1.stderr}`);
+  assert.match(JSON.parse(r1.stdout).workflows[0].jobs[0].error, /\*\*\*/);
+
+  await writeFile(join(work, '.github', 'workflows', 'env_early.yml'), `name: EnvEarlySecret
+on: push
+env:
+  KEY_${sec}: \${{ bad_fn() }}
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo ok
+`);
+  const r2 = await runBr(['run', '.github/workflows/env_early.yml', '-C', work, '--no-cache', '-s', `TOK=${sec}`]);
+  assert.notEqual(r2.code, 0, 'invalid wf.env expression must fail');
+  assert.equal(r2.stdout.includes(sec), false, `CLI stdout leaked secret in wf.env error: ${r2.stdout}`);
+  assert.equal(r2.stderr.includes(sec), false, `CLI stderr leaked secret: ${r2.stderr}`);
+  assert.match(r2.stdout, /\*\*\*/);
+});
