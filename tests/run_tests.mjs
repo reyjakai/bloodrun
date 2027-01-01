@@ -11105,3 +11105,70 @@ jobs:
   assert.equal(rO.code, 0, rO.stderr + rO.stdout);
   assert.equal(JSON.parse(rO.stdout).workflows[0].jobs[0].steps[0].native, true);
 });
+
+test('168. Per-job RUNNER_TEMP staging dir leaves no leftover temp dirs after setup-java and setup-node', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const recFile = join(work, 'rt-paths.txt');
+  // Fake local node actions simulating @actions/tool-cache extracting into RUNNER_TEMP and os.tmpdir()
+  // (e.g., graalvm-jdk-21.0.12+7.1 for setup-java and node dist for setup-node), on both success and failure.
+  for (const [nm, fail] of [['fake-setup-java', false], ['fake-setup-java-fail', true], ['fake-setup-node', false]]) {
+    const ad = join(work, '.github', 'actions', nm);
+    await mkdir(ad, { recursive: true });
+    await writeFile(join(ad, 'action.yml'), `name: ${nm}\nruns:\n  using: node20\n  main: index.js\n`);
+    await writeFile(join(ad, 'index.js'), `
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const rt = process.env.RUNNER_TEMP;
+const td = os.tmpdir();
+const d1 = path.join(rt, crypto.randomUUID(), '${nm.includes('java') ? 'graalvm-jdk-21.0.12+7.1' : 'node-v22.22.2'}');
+const d2 = path.join(td, crypto.randomUUID(), 'extract-stage');
+fs.mkdirSync(d1, { recursive: true });
+fs.mkdirSync(d2, { recursive: true });
+fs.writeFileSync(path.join(d1, 'payload.bin'), 'staging');
+fs.writeFileSync(path.join(d2, 'payload.bin'), 'staging');
+fs.appendFileSync(${JSON.stringify(recFile)}, rt + '\\n' + td + '\\n' + d1 + '\\n' + d2 + '\\n');
+${fail ? 'process.exit(1);' : ''}
+`);
+  }
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't168-ok.yml'), `name: T168Ok
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ./.github/actions/fake-setup-java
+      - uses: ./.github/actions/fake-setup-node
+      - uses: actions/setup-node@v4
+`);
+  await writeFile(join(work, '.github', 'workflows', 't168-fail.yml'), `name: T168Fail
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ./.github/actions/fake-setup-java-fail
+`);
+  const rOk = await runBr(['run', '.github/workflows/t168-ok.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  const rFail = await runBr(['run', '.github/workflows/t168-fail.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rFail.code, 0, 'failure fixture must exit nonzero');
+
+  const lines = (await readFile(recFile, 'utf8')).trim().split(/\r?\n/).filter(Boolean);
+  assert.equal(lines.length, 12, `expected 3 actions x 4 recorded paths, got: ${lines.join(', ')}`);
+  const sysTmpNorm = tmpdir().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  for (const p of lines) {
+    const pn = p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    assert.notEqual(pn, sysTmpNorm, `RUNNER_TEMP/tmpdir must not be raw system tmpdir: ${p}`);
+    assert.equal(existsSync(p), false, `leftover tool-download staging path must be removed: ${p}`);
+  }
+  const tcRoot = join(cdir, 'toolchains');
+  if (existsSync(tcRoot)) {
+    const leftovers = (await readdir(tcRoot)).filter((n) => n.includes('stage') || n.startsWith('.dl-') || n.includes('-dl-'));
+    assert.deepEqual(leftovers, [], `leftover toolchain staging entries: ${leftovers.join(', ')}`);
+  }
+});

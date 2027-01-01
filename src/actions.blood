@@ -4410,6 +4410,19 @@ priv fn run_node_action(
     }
     let env = kv_clone(base_env)
     kv_set(mut env, "GITHUB_ACTION_PATH", action_dir)
+    if !sandbox_strict {
+        let rt_env = (kv_get_ci(env, "RUNNER_TEMP") ?? "").trim()
+        let rt_cmp = norm_cmp_path(rt_env)
+        let base_cmp = norm_cmp_path(ffi_temp_dir())
+        if !rt_cmp.is_empty() && !base_cmp.is_empty() &&
+           rt_cmp.starts_with("${base_cmp}/br-step-rt-") &&
+           !has_dotdot_segment(rt_env) &&
+           ffi_path_owned_no_symlink(rt_env, true, true) {
+            kv_set(mut env, "TMPDIR", rt_env)
+            kv_set(mut env, "TMP", rt_env)
+            kv_set(mut env, "TEMP", rt_env)
+        }
+    }
     let i: u64 = 0u64
     while i < merged_inputs.items.len() {
         let .Some(ikey) = format_input_env_key(merged_inputs.items[i].key) else {

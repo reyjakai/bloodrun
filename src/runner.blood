@@ -3074,7 +3074,9 @@ priv fn execute_single_job(
     kv_set(mut ectx.runner, "os", r_os_s)
     kv_set(mut ectx.runner, "arch", r_arch_s)
     kv_set(mut ectx.runner, "name", "bloodrun")
-    kv_set(mut ectx.runner, "temp", ffi_temp_dir())
+    let job_rt_dir = std.path.join(ffi_temp_dir(), "br-step-rt-${ffi_random_hex(8)}")
+    let job_rt_created: bool = false
+    kv_set(mut ectx.runner, "temp", job_rt_dir)
     kv_set(mut ectx.runner, "tool_cache", cache_dir)
     kv_copy(mut ectx.vars, opts.vars)
     // Copy secrets, stripping GITHUB_TOKEN when eff_gh_tok is empty (e.g. `permissions: {}` / `contents: none` / fork PR)!
@@ -3344,6 +3346,13 @@ priv fn execute_single_job(
     let ws_state_sig: str = ""
     let job_timed_out: bool = false
 
+    if !opts.dry_run {
+        if (try std.sys.Fs.make_dir_all(job_rt_dir)).is_ok() {
+            let _ = ffi_chmod(job_rt_dir, 0o700u32)
+            job_rt_created = true
+        }
+    }
+
     // Start job-level `services:` containers (or skip via fail-closed warm peek-ahead!)
     if !opts.dry_run && !job.services.is_empty() {
         svc_sig = compute_services_sig(plat, job, ectx, repo_hash)
@@ -3366,6 +3375,7 @@ priv fn execute_single_job(
             if !isolated_ws.is_empty() && !isolated_materialized {
                 let mat_init = flush_deferred_materialize(isolated_ws, mut isolated_materialized, mut workspace_mutated, repo_root, cache_dir, artifact_dir, eff_persist_arts, job_tmo_min, opts.default_timeout_min, job_deadline_ms, job_cancelled || job_timed_out, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, combine_cancel_files(opts.cancel_file, ff_cancel_file), host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_npm_cmd, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, mut job_post_caches, locks)
                 if !mat_init {
+                    if job_rt_created { let _ = ffi_rm_rf(job_rt_dir) }
                     if !isolated_ws.is_empty() {
                         let _ = BrCore.release_ws_slot(ws_lock_fd)
                     }
@@ -3385,6 +3395,7 @@ priv fn execute_single_job(
                     kv_set(mut ectx.job, "status", "cancelled")
                     job_err = "run cancelled"
                 } else {
+                    if job_rt_created { let _ = ffi_rm_rf(job_rt_dir) }
                     if !isolated_ws.is_empty() {
                         let _ = BrCore.release_ws_slot(ws_lock_fd)
                     }
@@ -6085,6 +6096,9 @@ priv fn execute_single_job(
     if !isolated_ws.is_empty() {
         if isolated_materialized { let _ = ffi_rm_rf(isolated_ws) }
         let _ = BrCore.release_ws_slot(ws_lock_fd)
+    }
+    if job_rt_created {
+        let _ = ffi_rm_rf(job_rt_dir)
     }
 
     let final_state = if job_cancelled || job_timed_out { JobState.Cancelled }
