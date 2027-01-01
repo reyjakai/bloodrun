@@ -1856,6 +1856,7 @@ priv fn execute_server_trigger(
     let cached_steps: u64 = 0u64
     let any_wf_conc_cancelled: bool = false
     let any_wf_ran_uncancelled: bool = false
+    let any_job_cancelled_other: bool = false
 
     if sync_r is .Err(e) {
         if !is_run_cancelled(st_shared, opts.state_dir, trig.run_id) {
@@ -2503,6 +2504,7 @@ priv fn execute_server_trigger(
                 let _ = ffi_rm_rf(wf_c_fp)
             }
             if !this_wf_conc_cancelled { any_wf_ran_uncancelled = true }
+            if any_job_cancelled_wf && !this_wf_conc_cancelled { any_job_cancelled_other = true }
             passed_jobs += rep.passed
             let wf_real_fails: u64 = 0u64
             let fji: u64 = 0u64
@@ -2522,12 +2524,12 @@ priv fn execute_server_trigger(
     let _ = ffi_rm_rf(work_dir)
     let _ = ffi_rm_rf(run_priv_dir)
     let op_cancelled = is_run_cancelled(st_shared, opts.state_dir, trig.run_id)
-    let was_cancelled = op_cancelled || (any_wf_conc_cancelled && !any_wf_ran_uncancelled && failed_jobs == 0u64 && errs.is_empty())
+    let was_cancelled = op_cancelled || ((any_job_cancelled_other || (any_wf_conc_cancelled && !any_wf_ran_uncancelled)) && failed_jobs == 0u64 && errs.is_empty())
     let _ = ffi_rm_rf(q_fp)
     let _ = ffi_rm_rf(c_fp)
 
     let total_ms = now_ms_f64() - t0
-    let err_msg = if op_cancelled { "cancelled by operator" } else if was_cancelled { "cancelled by concurrency group" } else if errs.is_empty() { "" } else { std.text.join(errs, "; ") }
+    let err_msg = if op_cancelled { "cancelled by operator" } else if was_cancelled && any_job_cancelled_other { "cancelled (job cancelled or timed out)" } else if was_cancelled { "cancelled by concurrency group" } else if errs.is_empty() { "" } else { std.text.join(errs, "; ") }
     let final_status = if was_cancelled { "cancelled" } else if !err_msg.is_empty() || failed_jobs > 0u64 { "failure" } else { "success" }
     let detail_json = encode_run_detail_json(trig, final_status, total_ms, err_msg, wf_reports.view_of(), masks.view_of())
     write_run_json_atomic(runs_dir, trig.run_id, detail_json)

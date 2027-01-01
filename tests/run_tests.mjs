@@ -8526,3 +8526,60 @@ jobs:
   assert.equal(j.summary.includes('\0'), false, 'UTF-16LE GITHUB_STEP_SUMMARY must be decoded to UTF-8 without NUL bytes');
   assert.match(j.summary, /tok=\*\*\*/);
 });
+
+test('121. Server reports cancelled (not success) when a job hits timeout-minutes (KI-47)', async (t) => {
+  const workSrv = await mkWork(t);
+  const gitBase = join(workSrv, 'gitbase');
+  const bareRepo = join(gitBase, 'acme', 'srvtmo.git');
+  const devRepo = join(workSrv, 'dev');
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  await mkdir(devRepo, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareRepo]);
+  await execFileAsync('git', ['init', '-b', 'main', devRepo]);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.email', 't@bloodrun.local']);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.name', 'Test']);
+  await mkdir(join(devRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(devRepo, '.bloodrun', 'workflows', 'tmo.yml'), `name: SrvTimeout
+on: [push]
+jobs:
+  slow:
+    runs-on: ${RUNS_ON}
+    timeout-minutes: 1
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? 'Start-Sleep -Seconds 75' : 'sleep 75'}
+`);
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'init']);
+  const sha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devRepo, 'push', bareRepo, 'main:refs/heads/main']);
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/srvtmo',
+    '--git-base', gitBase, '--webhook-secret', 'WH_TMO_121',
+    '--state-dir', join(workSrv, 'state'), '--cache-dir', join(workSrv, 'cache'), '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${port}`;
+  const body = JSON.stringify({
+    ref: 'refs/heads/main', before: '0'.repeat(40), after: sha,
+    repository: { full_name: 'acme/srvtmo' }, pusher: { name: 'dev' }, commits: [],
+  });
+  const sig = 'sha256=' + createHmac('sha256', 'WH_TMO_121').update(body).digest('hex');
+  const res = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'del-tmo-121', 'X-Hub-Signature-256': sig },
+    body,
+  });
+  assert.equal(res.status, 202);
+  let done = null;
+  for (let i = 0; i < 180; i++) {
+    const r = await (await fetch(`${srvUrl}/api/runs`)).json();
+    if (r.runs.length === 1 && r.runs[0].status !== 'running' && r.runs[0].status !== 'queued') {
+      done = r;
+      break;
+    }
+    await new Promise((ok) => setTimeout(ok, 1000));
+  }
+  assert.ok(done, 'server timeout run did not finish within 180s');
+  assert.equal(done.runs[0].status, 'cancelled', `timed-out server run must be cancelled, not ${done.runs[0].status}`);
+});
