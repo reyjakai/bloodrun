@@ -1,15 +1,15 @@
 namespace bloodrun
 
 // ============================================================================
-// bloodrun v0.7.0 — Pure-Blood 0.0.28 GitHub Actions Runner & Local CI Engine
-// Single ~500 KiB zero-dependency native binary:
-//   • Pure-Blood YAML 1.2 parser, ${{ }} expression engine & matrix expander
-//   • Pure-Blood parallel DAG scheduler (LPT critical-path-first on PoolTasks)
-//   • Pure-Blood content-addressed SHA-256 step/artifact cache & git scope index
-//   • Pure-Blood native actions (checkout, cache, setup-node/python, artifacts)
-//   • Pure-Blood action.yml runtime (composite/node/docker) & npm ci cache
-//   • Pure-Blood multi-slot GitHub self-hosted runner agent (`bloodrun agent`)
-//   • Minimal C OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
+// bloodrun v0.12.0 — Blood 0.0.28 + C23 GitHub Actions Runner & Local CI Engine
+// Single compact native binary (linking only libc + libm on Linux):
+//   • Blood YAML 1.2 parser, ${{ }} expression engine & matrix expander
+//   • Blood parallel DAG scheduler (LPT critical-path-first on PoolTasks)
+//   • Blood content-addressed SHA-256 step/artifact cache & git scope index
+//   • Blood native actions (checkout, cache, setup-node/python, artifacts)
+//   • Blood action.yml runtime (composite/node/docker) & npm ci cache
+//   • Blood multi-slot distributed runner agent (`bloodrun agent`)
+//   • Slim C23 OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
 // ============================================================================
 
 const APP_VERSION: str = "0.12.0"
@@ -43,7 +43,7 @@ priv fn kv_val(s: str, eq: u64) -> str {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    write_stdout_str("bloodrun ${APP_VERSION} — Pure-Blood GitHub Actions Runner & Local CI Engine\n\n")
+    write_stdout_str("bloodrun ${APP_VERSION} — Blood + C23 GitHub Actions Runner & Local CI Engine\n\n")
     write_stdout_str("USAGE:\n")
     write_stdout_str("  bloodrun run [workflow.yml] [options]       Run workflow(s) with parallel DAG scheduler\n")
     write_stdout_str("  bloodrun server [options]                   Zero-GHA CI server (GitHub App + SSH/HTTP Git mirror + reconciler)\n")

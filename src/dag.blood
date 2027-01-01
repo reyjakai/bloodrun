@@ -2027,7 +2027,7 @@ pub fn cmd_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio, BrCore } {
 
     let yaml_us = fmt_f64_2(yaml_ms * 1000.0 / iters.to_f64())
     let expr_us = fmt_f64_2(expr_ms * 1000.0 / expr_iters.to_f64())
-    write_stdout_str("bloodrun ${APP_VERSION} micro-benchmark (Pure Blood 0.0.28):\n")
+    write_stdout_str("bloodrun ${APP_VERSION} micro-benchmark (Blood 0.0.28):\n")
     write_stdout_str("  YAML workflow parse (${iters}x):  ${fmt_f64_2(yaml_ms)} ms (${yaml_us} us/op)\n")
     write_stdout_str("  Expression eval (${expr_iters}x):     ${fmt_f64_2(expr_ms)} ms (${expr_us} us/op)\n")
     0u8

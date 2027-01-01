@@ -8,13 +8,13 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (`Don't suck.`).
 
 ## Building & Testing Locally (Linux `x86_64`)
 
-Bloodrun's core engine, standalone CI server, OpenSSH Git mirror, and 4-case reconciler are written in Pure [Blood](https://github.com/blood-lang/blood) (`0.0.28`, `76.9%` of the codebase across 15 modules) with slim C23 OS/kernel/accelerator FFI shims (linking only `libc` + `libm`).
+Bloodrun's core engine, standalone CI server, OpenSSH Git mirror, and 4-case reconciler are written in [Blood](https://github.com/blood-lang/blood) (`0.0.28`, `76.9%` of the codebase across 15 modules) with slim C23 OS/kernel/accelerator FFI shims (`23.1%`, linking only `libc` + `libm`).
 
 ```bash
-# Typecheck Pure-Blood codebase
+# Typecheck Blood codebase
 blood check
 
-# Run Pure-Blood unit tests (21/21)
+# Run Blood unit tests (21/21)
 blood test
 
 # Build release binary (--opt=3 --lto=thin -> ~3.06 MiB)
@@ -33,6 +33,6 @@ node benchmarks/compare_oss.mjs
 ## Pull Request Expectations
 
 1. **Zero new linked dependencies.** Keep `ldd ./bloodrun` strictly `libc.so.6` + `libm.so.6` on Linux.
-2. **Keep core logic in Pure Blood `0.0.28`.** Only add C FFI shims for direct OS/kernel syscalls (`unshare`, `mount`, `flock`, `prctl`, `copy_file_range`, TLS) or runtime preload instrumentation.
+2. **Keep core logic in Blood `0.0.28`.** Only add C23 FFI shims for direct OS/kernel syscalls (`unshare`, `mount`, `flock`, `prctl`, `copy_file_range`, TLS) or runtime preload instrumentation.
 3. **Zero false greens & fail-closed security.** Never silently ignore unsupported workflow features (`uses:`, `container:`, `environment:`, mismatched `runs-on:`, mismatched tool versions, cross-repo checkout). Uphold strict host-env allowlisting, Linux `--sandbox` namespace/tmpfs isolation, forced-command OpenSSH, lock-free non-force reconciliation, HMAC-SHA256 webhooks, durable `queue/`/`pushback/` persistence, and opt-in `--cache` with deploy/publish guards.
 4. **Include tests and honest benchmarks.** Add regression coverage in `tests/run_tests.mjs` (and `blood test` unit tests in `src/`) plus reproducible before/after numbers (clearly separating cold vs. cached runs).

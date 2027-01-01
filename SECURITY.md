@@ -1,6 +1,6 @@
 # Security Policy
 
-## Security Model (`v0.11.1` — Fail-Closed Pure Blood `0.0.28`)
+## Security Model (`v0.12.0` — Fail-Closed Blood `0.0.28` + C23)
 
 Bloodrun is designed to run CI workflows safely on developer machines, trusted private self-hosted Linux servers, and standalone `bloodrun server` deployments. This document states **both** what Bloodrun isolates and the exact boundaries where host/VM-level controls are still required.
 

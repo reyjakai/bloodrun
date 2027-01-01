@@ -13,10 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Typecheck Pure Blood 0.0.28
+      - name: Typecheck Blood 0.0.28
         shell: bash
         run: blood check
-      - name: Pure-Blood Unit Tests
+      - name: Blood Unit Tests
         shell: bash
         run: blood test
   verify:

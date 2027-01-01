@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/reyjakai/bloodrun/releases/tag/v0.12.0"><img src="https://img.shields.io/badge/release-v0.12.0-e11d48?style=flat-square" alt="v0.12.0"></a>
-  <img src="https://img.shields.io/badge/Pure%20Blood-76.9%25%20(0.0.28)-dc2626?style=flat-square" alt="76.9% Pure Blood">
+  <img src="https://img.shields.io/badge/Blood-76.9%25%20%2B%20C23%2023.1%25-dc2626?style=flat-square" alt="76.9% Blood + 23.1% C23">
   <img src="https://img.shields.io/badge/binary-3.06%20MiB%20Linux%20x64-0284c7?style=flat-square" alt="Binary size">
   <img src="https://img.shields.io/badge/linked-libc%20%2B%20libm-10b981?style=flat-square" alt="libc + libm">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License"></a>
@@ -12,7 +12,7 @@
 
 **Don't let GitHub be your single point of failure.**
 
-**Bloodrun** is a compact Pure-[Blood `0.0.28`](https://github.com/blood-lang/blood) CI runner and standalone server (`76.9%` Blood, linking only `libc + libm` on Linux) that runs `.github/workflows/*.yml` on your own hardware — authenticated as a **native GitHub App**, reporting **GitHub Check Runs**, and backed by a **native OpenSSH + Smart HTTP Git mirror** with **4-case split-brain reconciliation**.
+**Bloodrun** is a compact [Blood `0.0.28`](https://github.com/blood-lang/blood) + C23 CI runner and standalone server (`76.9%` Blood, `23.1%` C23 OS/FFI shims, linking only `libc + libm` on Linux) that runs `.github/workflows/*.yml` on your own hardware — authenticated as a **native GitHub App**, reporting **GitHub Check Runs**, and backed by a **native OpenSSH + Smart HTTP Git mirror** with **4-case split-brain reconciliation**.
 
 - **Zero False Greens (Fail-Closed by Default)** — Reusable workflows (`jobs.<id>.uses:`), job-level `container:`, deployment `environment:` rules, OIDC `permissions: id-token: write`, OS-mismatched `runs-on:` legs (including `[self-hosted, windows]` on Linux), cross-repo/custom-ref `actions/checkout`, `--sandbox` on Windows (exits `126`), and missing/mismatched `actions/setup-python` or `actions/setup-node` versions all **fail closed loudly** instead of reporting silent greens. `setup-python` shims coexisting `python3.x` binaries and reports actual probed versions.
 - **Native OpenSSH + Smart HTTP Git Mirror** — `git remote add bloodrun ssh://<user>@<host>:2222/owner/repo.git` (or `ssh://git@...` when running under a dedicated `git` OS user) with real Ed25519/RSA/ECDSA/FIDO2-SK auth + per-repo & read-only ACLs (`bloodrun ssh-key add <pubkey> --user <u> [--read-only] [--repos a/b,c/d]`), forced-command zero-copy streaming `bloodrun ssh-serve` (unlimited repo size, Git Protocol v2, live key revocation), managed `--ssh-bind` (`PR_SET_PDEATHSIG`), plus `256 MiB` Smart HTTP (`--max-git-pack-mb`).
@@ -154,10 +154,10 @@ Bloodrun intentionally fails closed rather than silently returning green for fea
 ## Docs
 
 <p align="center">
-  <img src="docs/assets/architecture.png" alt="Bloodrun Pure-Blood Architecture" width="100%">
+  <img src="docs/assets/architecture.png" alt="Bloodrun Architecture" width="100%">
 </p>
 
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 15 Pure-Blood `0.0.28` modules (`34,547` lines) + 5 slim C23 FFI shims (`10,390` lines)
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 15 Blood `0.0.28` modules (`34,547` lines, `76.9%`) + 5 slim C23 FFI shims (`10,390` lines, `23.1%`)
 - **[SECURITY.md](SECURITY.md)** — Honest threat model, Linux `--sandbox` boundaries, host-env allowlist, forced-command OpenSSH, and GitHub App auth
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Building, running all `107` E2E tests (`tests/run_tests.mjs`) + `21/21` Blood unit tests, and self-CI (`.bloodrun/workflows/ci.yml`)
 - **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)** — `Don't suck.`

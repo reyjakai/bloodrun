@@ -2,7 +2,7 @@
 // Reproducible side-by-side OSS GitHub Actions runner benchmark harness.
 // Runs ONLY tools actually installed on this machine (zero hardcoded/fabricated baselines).
 // Supported tools (auto-detected on PATH or via BLOODRUN_BIN / WRKFLW_BIN / ACT_BIN):
-//   - bloodrun (Pure Blood)
+//   - bloodrun (Blood 0.0.28 + C23)
 //   - wrkflw   (Rust, emulation mode)
 //   - act      (Go, Docker container mode)
 import { execFile } from 'node:child_process';

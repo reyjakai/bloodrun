@@ -24,7 +24,7 @@
 #endif
 
 /* ============================================================================
- * Thin Thread-Safe FFI Bridge for Pure-Blood 0.0.28 bloodrun (br_ffi.c)
+ * Thin Thread-Safe FFI Bridge for Blood 0.0.28 bloodrun (br_ffi.c)
  * Exposes ONLY low-level OS primitives (process/sandbox exec, Node test/tsc
  * accelerators, HTTP/TLS transport, hardlink/reflink tree copy, flock slots)
  * via handle + len + copy_free. Zero workflow/YAML/expr/DAG/cache logic here!

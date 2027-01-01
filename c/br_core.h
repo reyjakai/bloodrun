@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BR_VERSION "0.11.1"
+#define BR_VERSION "0.12.0"
 
 /* ---- Dynamic string buffer (used by minimal C OS/accel/HTTP shims) ---- */
 typedef struct {
@@ -234,7 +234,7 @@ bool br_rsa_sha256_sign_pem(const char *pem, size_t pem_len,
                             const uint8_t *msg, size_t msg_len,
                             uint8_t *sig_out, size_t *sig_len_inout);
 
-/* ---- Thin FFI Exports for Pure Blood (`br_ffi_*` in br_ffi.c) ---- */
+/* ---- Thin FFI Exports for Blood (`br_ffi_*` in br_ffi.c) ---- */
 uint64_t br_ffi_res_len(uint64_t h);
 int32_t  br_ffi_res_copy_free(uint64_t h, uint8_t *out, size_t out_len);
 uint64_t br_ffi_exec_run(const uint8_t *req_json, size_t req_len);

@@ -1899,7 +1899,7 @@ jobs:
   assert.equal(JSON.parse(r2.stdout).workflows[0].passed, 2);
 });
 
-test('36. Pure-Blood incremental ESLint & Prettier accelerators persist content cache & clean up temp files', async (t) => {
+test('36. Blood incremental ESLint & Prettier accelerators persist content cache & clean up temp files', async (t) => {
   if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
@@ -1959,7 +1959,7 @@ jobs:
   assert.match(r2.stdout, /PRETTIER_REUSED_CACHE/);
 });
 
-test('37. Pure-Blood Vitest related runs full cold, targeted related on 1-file edit, full on config edit & fail-closed on error', async (t) => {
+test('37. Blood Vitest related runs full cold, targeted related on 1-file edit, full on config edit & fail-closed on error', async (t) => {
   if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
@@ -2022,7 +2022,7 @@ jobs:
   assert.match(r4.stdout, /VITEST_ARGV:related lib\/cn\.ts --run/);
 });
 
-test('38. Pure-Blood remote CAS server (bloodrun cache serve) hydrates Machine B from Machine A + enforces auth & SHA-256', async (t) => {
+test('38. Blood remote CAS server (bloodrun cache serve) hydrates Machine B from Machine A + enforces auth & SHA-256', async (t) => {
   const dir = await mkWork(t);
   const srvCache = await mkWork(t);
   const cacheA = await mkWork(t);
@@ -2038,7 +2038,7 @@ test('38. Pure-Blood remote CAS server (bloodrun cache serve) hydrates Machine B
   await execFileAsync('git', ['add', '.'], { cwd: dir });
   await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
 
-  // Spawn Pure-Blood `bloodrun cache serve` on ephemeral port 127.0.0.1:0 with Bearer token
+  // Spawn Blood `bloodrun cache serve` on ephemeral port 127.0.0.1:0 with Bearer token
   const srv = spawn(BIN, ['cache', 'serve', '--bind', '127.0.0.1:0', '--cache-dir', srvCache, '--token', 'SECRET_CAS_TOK'], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });

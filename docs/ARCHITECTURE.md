@@ -1,10 +1,10 @@
-# Bloodrun Architecture (`v0.11.1` — Pure Blood `0.0.28`)
+# Bloodrun Architecture (`v0.12.0` — Blood `0.0.28` + C23)
 
 <p align="center">
-  <img src="assets/architecture.png" alt="Bloodrun Pure-Blood Architecture" width="100%">
+  <img src="assets/architecture.png" alt="Bloodrun Architecture" width="100%">
 </p>
 
-Bloodrun compiles into a single compact native executable (`blood 0.0.28 --release --opt=3 --lto=thin`, linking only `libc.so.6` and `libm.so.6` on Linux) where **76.9% of the codebase (`34,547` lines across 15 modules)** is Pure Blood `0.0.28`, backed by 5 slim C23 OS/kernel/accelerator FFI shims (`10,390` lines including `br_core.h`).
+Bloodrun compiles into a single compact native executable (`blood 0.0.28 --release --opt=3 --lto=thin`, linking only `libc.so.6` and `libm.so.6` on Linux) where **76.9% of the codebase (`34,547` lines across 15 modules)** is Blood `0.0.28`, backed by 5 slim C23 OS/kernel/accelerator FFI shims (`10,390` lines including `br_core.h`, `23.1%`).
 
 ---
 
@@ -25,7 +25,7 @@ flowchart LR
 
 ---
 
-## Pure-Blood `0.0.28` Core Modules (`src/`, 34,547 lines)
+## Blood `0.0.28` Core Modules (`src/`, 34,547 lines)
 
 | Module | Responsibilities |
 | :--- | :--- |
@@ -35,15 +35,15 @@ flowchart LR
 | [`src/yaml.blood`](../src/yaml.blood) | Arena-backed YAML 1.2 parser with anchors (`&`), aliases (`*`), merge keys (`<<`), duplicate-key & tab-indentation rejection, block scalars (`|`/`>` + indent indicators), inline flow maps/lists, strict RFC 8259 numbers, and `yaml_to_json`. |
 | [`src/expr.blood`](../src/expr.blood) | Full `${{ ... }}` expression engine with `.*` object/array filter, typed matrix/JSON values, short-circuit `&&`/`||`, GHA coercion rules, `eval_if`, `interpolate`, `hashFiles()`, `fromJSON`/`toJSON`, case-insensitive property lookup, and O(N*M) DP glob matching. |
 | [`src/dag.blood`](../src/dag.blood) | Workflow/Job/Step loader (including `jobs.<id>.uses`, `container`, `environment`, `runs-on`, `services`), full `on:` trigger & POSIX cron matcher, atomic `bloodrun migrate [--copy|--dry-run]`, `.bloodrun/workflows/` discovery, `strategy.matrix` + `exclude`/`include`, 3-color DFS cycle detection, `validate`, `list`, `graph`, `cache`, and `bench`. |
-| [`src/cache.blood`](../src/cache.blood) | Pure-Blood `std.crypto.Sha256` + `std.enc.hex_32` step/artifact/lockfile cache, separate `default_cache_dir()` (`~/.cache/bloodrun`, `%LOCALAPPDATA%\bloodrun\cache`) and `default_state_dir()` (`~/.local/state/bloodrun`, `%LOCALAPPDATA%\bloodrun\state`), portable `$BLOODRUN_CACHE/toolchains/...` key normalization, `0600` `O_NOFOLLOW` private storage, and `cache stats` / `cache clear`. |
-| [`src/remote_cache.blood`](../src/remote_cache.blood) | Pure-Blood HTTP/1.1 CAS cache server (`bloodrun cache serve` on `std.sys.Net` + 32-worker `Channel<Fd>` pool, pre-body constant-time Bearer auth, `env_delta`/`path_delta` safety validation, `flock` first-writer-wins immutability, SHA-256 blob verification) + client (`--remote-cache`). |
+| [`src/cache.blood`](../src/cache.blood) | Native Blood `std.crypto.Sha256` + `std.enc.hex_32` step/artifact/lockfile cache, separate `default_cache_dir()` (`~/.cache/bloodrun`, `%LOCALAPPDATA%\bloodrun\cache`) and `default_state_dir()` (`~/.local/state/bloodrun`, `%LOCALAPPDATA%\bloodrun\state`), portable `$BLOODRUN_CACHE/toolchains/...` key normalization, `0600` `O_NOFOLLOW` private storage, and `cache stats` / `cache clear`. |
+| [`src/remote_cache.blood`](../src/remote_cache.blood) | Native Blood HTTP/1.1 CAS cache server (`bloodrun cache serve` on `std.sys.Net` + 32-worker `Channel<Fd>` pool, pre-body constant-time Bearer auth, `env_delta`/`path_delta` safety validation, `flock` first-writer-wins immutability, SHA-256 blob verification) + client (`--remote-cache`). |
 | [`src/scope.blood`](../src/scope.blood) | Zero-subprocess `.git/HEAD` reader, `git ls-tree -r -z HEAD` + `git status --porcelain=v1 -z -uall`, `lstat`/symlink hashing, `docker compose` detection, and Tier 3 subtree scope inference. |
-| [`src/accel.blood`](../src/accel.blood) | Pure-Blood fail-closed tool accelerators: **Vitest `related`**, **Incremental ESLint**, and **Incremental Prettier**. |
+| [`src/accel.blood`](../src/accel.blood) | Fail-closed Blood tool accelerators: **Vitest `related`**, **Incremental ESLint**, and **Incremental Prettier**. |
 | [`src/actions.blood`](../src/actions.blood) | Fail-closed native actions: `checkout` (rejects cross-repo/custom `ref:`, runs `submodules:` through sandboxed `br_exec_run`), per-key singleflight `actions/cache`, real-version-probing `actions/setup-node` (with SHA-256-verified auto-provisioning) and `actions/setup-python` (with semver range matching & coexisting `python3.x` shim dir), `upload`/`download-artifact`, local (`./`, `$/`) & remote `action.yml` runtime (with deferred LIFO `post:` hooks), and lockfile `npm ci` singleflight cache. |
 | [`src/runner.blood`](../src/runner.blood) | LPT parallel DAG scheduler on `std.tasks.PoolTasks`, fail-closed job checks (`uses:`, `container:`, `environment:`, `runs-on:` OS validation), token-aware deploy/publish cache denylist, automatic `docker compose down` teardown, outage-aware deferred Check Run reporting, real `GITHUB_*` + `github.event.*` injection, `jobs.<id>.services:`, peek-ahead, speculative Blood `fork` overlap, default timeout + live `cancel_file` termination, and secret-in-delta cache guard. |
 | [`src/agent.blood`](../src/agent.blood) | Multi-slot distributed Bloodrun runner agent (`config`, `status`, `remove`, `run --slots N [--cache] [--sandbox]`) on `PoolTasks` with `PR_SET_DUMPABLE=0`, config-file sandbox masking, same-origin token pinning, and `bloodrun server --agent-token` broker compatibility. |
 | [`src/ffi.blood`](../src/ffi.blood) | Typed `extern "C"` bridge with handle + `copy_free` UTF-8-safe JSON marshaling, cross-process `flock`, `current_username`, `PR_SET_DUMPABLE=0`, sandbox mount-mask registration, and `PR_SET_PDEATHSIG` `sshd` launcher. |
-| [`src/main.blood`](../src/main.blood) | Pure-Blood fail-closed CLI argument parser (`server`, `ssh-key`, `ssh-serve`, `migrate`, `run`, `agent`, `cache serve`, `artifact`, `validate`, `list`, `graph`, `bench`) and CLI entry point (`21` native Blood unit tests live across `src/` and run via `blood test`). |
+| [`src/main.blood`](../src/main.blood) | Fail-closed Blood CLI argument parser (`server`, `ssh-key`, `ssh-serve`, `migrate`, `run`, `agent`, `cache serve`, `artifact`, `validate`, `list`, `graph`, `bench`) and CLI entry point (`21` native Blood unit tests live across `src/` and run via `blood test`). |
 
 ---
 
