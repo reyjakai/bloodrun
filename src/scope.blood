@@ -17,13 +17,14 @@ pub struct RepoFile {
 
 pub struct RepoIndex {
     pub valid: bool
+    pub root: str
     pub head_sha: str
     pub full_hash: str
     pub files: Vec<RepoFile>
 }
 
 pub fn repo_index_empty() -> RepoIndex {
-    RepoIndex { valid: false, head_sha: "", full_hash: "", files: [] }
+    RepoIndex { valid: false, root: "", head_sha: "", full_hash: "", files: [] }
 }
 
 pub fn normalize_slashes(s: str) -> str {
@@ -42,6 +43,18 @@ priv fn trim_cr_lf_space(s: str) -> str {
         }
     }
     str_own(s[0u64..hi])
+}
+
+priv fn scope_is_40_hex(s: str) -> bool {
+    if s.len() < 40u64 { return false }
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+        i += 1u64
+    }
+    true
 }
 
 // Read git HEAD commit SHA directly in Pure Blood (<0.1 ms, zero subprocess! Supports worktrees)
@@ -80,7 +93,7 @@ pub fn read_git_head_sha_fast(repo_root: str) -> Option<str> needs { std.sys.Fs 
         let ref_name = str_own(head[4u64..head.len()].trim())
         let ref_path = std.path.join(common_dir, ref_name)
         let rv = trim_cr_lf_space(std.sys.Fs.read_text(ref_path) catch { _ => "" })
-        if rv.len() >= 40u64 { return .Some(str_own(rv[0u64..40u64])) }
+        if scope_is_40_hex(rv) { return .Some(str_own(rv[0u64..40u64])) }
         // Fallback: scan packed-refs
         let pr_path = std.path.join(common_dir, "packed-refs")
         let pr = std.sys.Fs.read_text(pr_path) catch { _ => return .None }
@@ -89,7 +102,7 @@ pub fn read_git_head_sha_fast(repo_root: str) -> Option<str> needs { std.sys.Fs 
         while i < lines.len() {
             let ln = trim_cr_lf_space(lines[i])
             if ln.len() == 41u64 + ref_name.len() && !ln.starts_with("#") && !ln.starts_with("^") && ln.byte(40u64) == 32u8 {
-                if ln[41u64..ln.len()] == ref_name {
+                if ln[41u64..ln.len()] == ref_name && scope_is_40_hex(ln) {
                     return .Some(str_own(ln[0u64..40u64]))
                 }
             }
@@ -97,7 +110,7 @@ pub fn read_git_head_sha_fast(repo_root: str) -> Option<str> needs { std.sys.Fs 
         }
         return .None
     }
-    if head.len() >= 40u64 {
+    if scope_is_40_hex(head) {
         return .Some(str_own(head[0u64..40u64]))
     }
     .None
@@ -119,14 +132,15 @@ priv fn run_git_bytes(repo_root: str, args: Vec<str>) -> Option<Vec<u8>> needs {
     .None
 }
 
-priv fn hash_tree_recursive(dir: str, mut h: std.crypto.Sha256, depth: i64) needs { std.sys.Fs } {
-    if depth > 64 { return }
-    let entries = std.sys.Fs.list(dir) catch { _ => return }
+priv fn hash_tree_recursive(dir: str, mut h: std.crypto.Sha256, depth: i64) -> bool needs { std.sys.Fs } {
+    if depth > 64 { return false }
+    let entries_r = try std.sys.Fs.list(dir)
+    let .Ok(entries) = entries_r else { return false }
     let names: Vec<str> = []
     let i: u64 = 0u64
     while i < entries.len() {
         let nm = entries[i].name
-        if nm != "." && nm != ".." && nm != ".git" && nm != ".bloodrun" && nm != "node_modules" {
+        if nm != "." && nm != ".." && nm != ".git" && nm != "node_modules" {
             names.push(nm.clone())
         }
         i += 1u64
@@ -136,21 +150,37 @@ priv fn hash_tree_recursive(dir: str, mut h: std.crypto.Sha256, depth: i64) need
     while ni < names.len() {
         let nm = names[ni]
         let child = std.path.join(dir, nm)
-        let st = std.sys.Fs.lstat(child) catch { _ => { ni += 1u64; continue } }
+        let st_r = try std.sys.Fs.lstat(child)
+        let .Ok(st) = st_r else { return false }
         let nb = std.bytes.of_str(nm)
         h.update(nb.view_of())
         let nul: [u8; 1] = [0u8]
         h.update(nul)
         if st.kind == .Dir {
-            hash_tree_recursive(child, mut h, depth + 1)
+            let dtag = std.bytes.of_str("D\x00")
+            h.update(dtag.view_of())
+            if !hash_tree_recursive(child, mut h, depth + 1) { return false }
+            let dend = std.bytes.of_str("E\x00")
+            h.update(dend.view_of())
+        } else if st.kind == .Symlink {
+            let ltgt_r = try std.sys.Fs.read_link(child)
+            let .Ok(ltgt) = ltgt_r else { return false }
+            let lh = sha256_hex_str("SYMLINK:${ltgt}")
+            let lhb = std.bytes.of_str("L:${lh}\x00")
+            h.update(lhb.view_of())
         } else if st.kind == .File {
-            let fbytes = std.sys.Fs.read(child) catch { _ => { ni += 1u64; continue } }
-            let fh = std.enc.hex_32(std.crypto.sha256(fbytes.view_of()))
-            let fhb = std.bytes.of_str(fh)
+            let fbytes_r = try std.sys.Fs.read(child)
+            let .Ok(fbytes) = fbytes_r else { return false }
+            let exec_bit = if (st.mode & 0x49u16) != 0u16 { "100755" } else { "100644" }
+            let fh = "${exec_bit}:${std.enc.hex_32(std.crypto.sha256(fbytes.view_of()))}"
+            let fhb = std.bytes.of_str("F:${fh}\x00")
             h.update(fhb.view_of())
+        } else {
+            return false
         }
         ni += 1u64
     }
+    true
 }
 
 priv fn cmp_repo_files(a: RepoFile, b: RepoFile) -> Ordering {
@@ -159,6 +189,9 @@ priv fn cmp_repo_files(a: RepoFile, b: RepoFile) -> Ordering {
     // Dirty overrides sort AFTER clean HEAD entries so dedup keeps dirty!
     if !a.dirty && b.dirty { return .Less }
     if a.dirty && !b.dirty { return .Greater }
+    // Live replacements (`deleted == false`, e.g. new `a.txt` after `git mv a.txt b.txt`) sort AFTER deleted entries so dedup keeps the live file!
+    if a.deleted && !b.deleted { return .Less }
+    if !a.deleted && b.deleted { return .Greater }
     .Equal
 }
 
@@ -172,8 +205,12 @@ priv fn bytes_slice_str(data: [u8], lo: u64, hi: u64) -> str {
     b.to_str() ?? ""
 }
 
+priv fn is_ephemeral_untracked_for_repo(rel: str, has_mkdocs: bool) -> bool {
+    rel == ".coverage" || (has_mkdocs && (rel == "site" || rel.starts_with("site/")))
+}
+
 priv fn is_ephemeral_untracked(rel: str) -> bool {
-    rel == ".coverage" || rel == "site" || rel.starts_with("site/")
+    rel == ".coverage"
 }
 
 pub fn build_repo_index(repo_root: str) -> RepoIndex needs { std.sys.Fs, std.sys.Process } {
@@ -203,10 +240,11 @@ pub fn build_repo_index(repo_root: str) -> RepoIndex needs { std.sys.Fs, std.sys
                     let tab = p
                     while tab < e && ls_bytes[tab] != 9u8 { tab += 1u64 }
                     if tab < e && tab - p >= 41u64 {
+                        let mode_s = bytes_slice_str(ls_bytes.view_of(), p, p + 6u64)
                         let oid = bytes_slice_str(ls_bytes.view_of(), tab - 40u64, tab)
                         let rp = normalize_slashes(bytes_slice_str(ls_bytes.view_of(), tab + 1u64, e))
                         if !rp.is_empty() {
-                            files.push(RepoFile { path: rp, hash: oid, deleted: false, dirty: false })
+                            files.push(RepoFile { path: rp, hash: "${mode_s}:${oid}", deleted: false, dirty: false })
                         }
                     }
                     p = e + 1u64
@@ -216,8 +254,7 @@ pub fn build_repo_index(repo_root: str) -> RepoIndex needs { std.sys.Fs, std.sys
 
             let has_dirty: bool = false
             if !st_bytes.is_empty() {
-                let dhdr = std.bytes.of_str("\ndirty:\n")
-                ctx.update(dhdr.view_of())
+                let wrote_dirty_hdr: bool = false
                 let sn = st_bytes.len()
                 let pos: u64 = 0u64
                 while pos < sn {
@@ -228,9 +265,16 @@ pub fn build_repo_index(repo_root: str) -> RepoIndex needs { std.sys.Fs, std.sys
                         let xy0 = st_bytes[pos]
                         let xy1 = st_bytes[pos + 1u64]
                         let rel = normalize_slashes(bytes_slice_str(st_bytes.view_of(), pos + 3u64, end))
-                        if xy0 == 63u8 && xy1 == 63u8 && is_ephemeral_untracked(rel) {
+                        while rel.len() > 1u64 && rel.ends_with("/") { rel = str_own(rel[0u64..rel.len() - 1u64]) }
+                        let has_mkdocs = std.sys.Fs.exists(std.path.join(repo_root, "mkdocs.yml")) catch { _ => false }
+                        if xy0 == 63u8 && xy1 == 63u8 && is_ephemeral_untracked_for_repo(rel, has_mkdocs) {
                             pos = end + 1u64
                             continue
+                        }
+                        if !wrote_dirty_hdr {
+                            let dhdr = std.bytes.of_str("\ndirty:\n")
+                            ctx.update(dhdr.view_of())
+                            wrote_dirty_hdr = true
                         }
                         let tok_end = if end < sn { end + 1u64 } else { end }
                         ctx.update(st_bytes.slice(pos, tok_end).view_of())
@@ -242,18 +286,58 @@ pub fn build_repo_index(repo_root: str) -> RepoIndex needs { std.sys.Fs, std.sys
                             if meta.kind == .File {
                                 let fbytes_r = try std.sys.Fs.read(full)
                                 if fbytes_r is .Ok(fb) {
-                                    fh = std.enc.hex_32(std.crypto.sha256(fb.view_of()))
+                                    let exec_bit = if (meta.mode & 0x49u16) != 0u16 { "100755" } else { "100644" }
+                                    fh = "${exec_bit}:${std.enc.hex_32(std.crypto.sha256(fb.view_of()))}"
                                     let fhb = std.bytes.of_str(fh)
                                     ctx.update(fhb.view_of())
                                     is_del = false
+                                } else {
+                                    // Unreadable existing regular file MUST invalidate repo index (never hash as "DELETED"!)
+                                    valid = false
+                                    is_del = false
                                 }
                             } else if meta.kind == .Symlink {
-                                let target = std.sys.Fs.read_link(full) catch { _ => "" }
-                                fh = sha256_hex_str("SYMLINK:${target}")
+                                let target_r = try std.sys.Fs.read_link(full)
+                                if target_r is .Ok(target) {
+                                    // Keep explicit `SYMLINK:` prefix so Tier 3 scope symlink fail-safe ALWAYS detects dirty/untracked symlinks!
+                                    fh = "SYMLINK:${sha256_hex_str(target)}"
+                                    let fhb = std.bytes.of_str(fh)
+                                    ctx.update(fhb.view_of())
+                                    is_del = false
+                                } else {
+                                    valid = false
+                                    is_del = false
+                                }
+                            } else if meta.kind == .Dir {
+                                // Dirty git submodule: hash submodule HEAD + dirty status + file contents (never `"DELETED"`!)
+                                let sm_ctx = std.crypto.Sha256.new()
+                                let sm_hdr = std.bytes.of_str("SUBMODULE:")
+                                sm_ctx.update(sm_hdr.view_of())
+                                if read_git_head_sha_fast(full) is .Some(sm_head) {
+                                    let shb = std.bytes.of_str(sm_head)
+                                    sm_ctx.update(shb.view_of())
+                                }
+                                let sm_st_args: Vec<str> = ["status", "--porcelain=v1", "-z", "-uall"]
+                                if run_git_bytes(full, sm_st_args) is .Some(sm_st) {
+                                    sm_ctx.update(sm_st.view_of())
+                                }
+                                if !hash_tree_recursive(full, mut sm_ctx, 0) {
+                                    valid = false
+                                }
+                                // Prefix dirty submodule / nested git repo with `160000:` so Tier-3 scope checks catch it just like clean submodules!
+                                fh = "160000:${std.enc.hex_32(sm_ctx.finish())}"
                                 let fhb = std.bytes.of_str(fh)
                                 ctx.update(fhb.view_of())
                                 is_del = false
+                            } else {
+                                // Special file (FIFO/socket/device) -> invalidate repo index fail-closed!
+                                valid = false
+                                is_del = false
                             }
+                        } else if xy0 != 68u8 && xy1 != 68u8 && xy0 != 82u8 && xy1 != 82u8 {
+                            // `lstat` failed (e.g. EACCES) on a non-deleted git status entry -> invalidate repo index!
+                            valid = false
+                            is_del = false
                         }
                         if is_del {
                             let db = std.bytes.of_str("DELETED")
@@ -311,10 +395,15 @@ pub fn build_repo_index(repo_root: str) -> RepoIndex needs { std.sys.Fs, std.sys
     if !used_git {
         let fh = std.bytes.of_str("fs-v2\n")
         ctx.update(fh.view_of())
-        hash_tree_recursive(repo_root, mut ctx, 0)
+        if !hash_tree_recursive(repo_root, mut ctx, 0) {
+            return RepoIndex { valid: false, root: repo_root.clone(), head_sha: head_sha, full_hash: "", files: [] }
+        }
+    }
+    if used_git && !valid {
+        return RepoIndex { valid: false, root: repo_root.clone(), head_sha: head_sha, full_hash: "", files: [] }
     }
     let full_hash = std.enc.hex_32(ctx.finish())
-    RepoIndex { valid: valid, head_sha: head_sha, full_hash: full_hash, files: files }
+    RepoIndex { valid: valid, root: repo_root.clone(), head_sha: head_sha, full_hash: full_hash, files: files }
 }
 
 // Binary search in sorted idx.files: 1 = exact file, 2 = directory prefix, 0 = not found
@@ -400,10 +489,14 @@ priv fn canonicalize_scope_bucket(path: str) -> str {
 }
 
 priv fn normalize_joined_rel(base_rel: str, rel_tok: str) -> Option<str> {
+    let rt_norm = normalize_slashes(rel_tok)
+    if rt_norm.starts_with("/") || (rt_norm.len() >= 2u64 && rt_norm.byte(1u64) == 58u8) {
+        return .None
+    }
     let comb = if !base_rel.is_empty() && base_rel != "." {
-        normalize_slashes("${base_rel}/${rel_tok}")
+        normalize_slashes("${base_rel}/${rt_norm}")
     } else {
-        normalize_slashes(rel_tok)
+        rt_norm
     }
     let parts: Vec<str> = []
     let segs = comb.split("/")
@@ -424,24 +517,33 @@ priv fn normalize_joined_rel(base_rel: str, rel_tok: str) -> Option<str> {
 }
 
 priv fn cmd_invokes_git(cmd: str) -> bool {
-    let n = cmd.len()
+    let s = std.text.ascii_lower_str(cmd.replace("\"", "").replace("'", ""))
+    let n = s.len()
     let i: u64 = 0u64
     while i + 3u64 <= n {
-        if cmd[i..i + 3u64] == "git" {
+        if s.byte(i) == 103u8 && s.byte(i + 1u64) == 105u8 && s.byte(i + 2u64) == 116u8 {
             let prev_ok: bool = if i == 0u64 { true } else {
-                let b = cmd.byte(i - 1u64)
+                let b = s.byte(i - 1u64)
                 !(is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 45u8 || b == 46u8)
             }
             let after = i + 3u64
-            if after + 4u64 <= n && std.text.eq_ignore_ascii_case(cmd[after..after + 4u64], ".exe") {
+            if after + 4u64 <= n &&
+               s.byte(after) == 46u8 && s.byte(after + 1u64) == 101u8 &&
+               s.byte(after + 2u64) == 120u8 && s.byte(after + 3u64) == 101u8 {
                 after += 4u64
             }
-            if after < n && (cmd.byte(after) == 34u8 || cmd.byte(after) == 39u8) { after += 1u64 }
-            let next_ok: bool = (after >= n) || is_flow_ws(cmd.byte(after))
+            let next_ok: bool = if after >= n { true } else {
+                let b = s.byte(after)
+                !(is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 45u8 || b == 46u8)
+            }
             if prev_ok && next_ok {
                 let a = after
-                while a < n && is_ws_byte(cmd.byte(a)) { a += 1u64 }
-                if !(a + 9u64 <= n && cmd[a..a + 9u64] == "--version") { return true }
+                while a < n && is_ws_byte(s.byte(a)) { a += 1u64 }
+                let is_ver = a + 9u64 <= n &&
+                    s.byte(a) == 45u8 && s.byte(a + 1u64) == 45u8 && s.byte(a + 2u64) == 118u8 &&
+                    s.byte(a + 3u64) == 101u8 && s.byte(a + 4u64) == 114u8 && s.byte(a + 5u64) == 115u8 &&
+                    s.byte(a + 6u64) == 105u8 && s.byte(a + 7u64) == 111u8 && s.byte(a + 8u64) == 110u8
+                if !is_ver { return true }
             }
         }
         i += 1u64
@@ -452,17 +554,21 @@ priv fn cmd_invokes_git(cmd: str) -> bool {
 priv fn is_pure_github_path_echo(cmd: str) -> bool {
     let s = cmd.trim()
     if !s.starts_with("echo ") { return false }
-    if s.contains("GITHUB_SHA") || s.contains("GITHUB_WORKSPACE") || s.contains(r"$PWD") { return false }
+    let low = std.text.ascii_lower_str(s)
+    if low.contains("github_sha") || low.contains("github_workspace") || low.contains(r"$pwd") || low.contains(r"${pwd") { return false }
     let i: u64 = 0u64
     while i < s.len() {
         let c = s.byte(i)
-        if c == 10u8 || c == 13u8 || c == 59u8 || c == 38u8 || c == 124u8 || c == 96u8 || c == 42u8 || c == 63u8 || c == 91u8 {
+        if c == 10u8 || c == 13u8 || c == 59u8 || c == 38u8 || c == 124u8 || c == 96u8 || c == 42u8 || c == 60u8 || c == 63u8 || c == 91u8 {
             return false
         }
         if c == 36u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 40u8 { return false }
         i += 1u64
     }
     let redir = s.find(">>") catch { _ => return false }
+    // Reject any earlier single `>` redirection before `>>` (e.g. `echo x > out.txt >> "$GITHUB_PATH"`)
+    let pre = s[0u64..redir]
+    if pre.contains(">") { return false }
     let t = s[redir + 2u64..s.len()].trim()
     let unq = if t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
         str_own(t[1u64..t.len() - 1u64])
@@ -480,11 +586,46 @@ priv fn is_playwright_install_step(cmd: str) -> bool {
     while i < lines.len() {
         let ln = lines[i].trim()
         if ln.is_empty() || ln.starts_with("#") { i += 1u64; continue }
-        if ln.contains("`") || ln.contains(";") || ln.contains("|") || ln.contains("&&") { return false }
-        if ln.contains("playwright install") && (ln.starts_with("npm exec") || ln.starts_with("npx ") || ln.starts_with("playwright install")) {
-            saw_install = true
-        } else if ln.starts_with("echo ") && ln.contains(">>") && ln.contains("GITHUB_ENV") && ln.contains("playwright") {
-            // ok
+        if ln.contains("`") || ln.contains(";") || ln.contains("|") || ln.contains("&") || ln.contains("<") || ln.contains(r"$(") { return false }
+        if ln.starts_with("echo ") && ln.contains(">>") && ln.contains("playwright") {
+            if ln.contains("*") || ln.contains("?") || ln.contains("[") { return false }
+            let redir = ln.find(">>") catch { _ => return false }
+            let pre = ln[0u64..redir]
+            if pre.contains(">") { return false }
+            let tgt = ln[redir + 2u64..ln.len()].trim()
+            let unq = if tgt.len() >= 2u64 && ((tgt.starts_with("\"") && tgt.ends_with("\"")) || (tgt.starts_with("'") && tgt.ends_with("'"))) {
+                str_own(tgt[1u64..tgt.len() - 1u64])
+            } else {
+                str_own(tgt)
+            }
+            if !(unq == r"$GITHUB_ENV" || unq == r"${GITHUB_ENV}") { return false }
+        } else if !ln.contains(">") && !ln.contains("$") && !ln.contains("..") {
+            let norm = ln.replace("\t", " ")
+            let raw = norm.split(" ")
+            let toks: Vec<str> = []
+            let ti: u64 = 0u64
+            while ti < raw.len() {
+                let t = raw[ti].trim()
+                if !t.is_empty() { toks.push(str_own(t)) }
+                ti += 1u64
+            }
+            let idx_t: u64 = 0u64
+            if toks.len() >= 2u64 && toks[0u64] == "npx" {
+                idx_t = 1u64
+                while idx_t < toks.len() && (toks[idx_t] == "-y" || toks[idx_t] == "--yes" || toks[idx_t] == "--no" || toks[idx_t] == "--") {
+                    idx_t += 1u64
+                }
+            } else if toks.len() >= 3u64 && toks[0u64] == "npm" && toks[1u64] == "exec" {
+                idx_t = 2u64
+                while idx_t < toks.len() && (toks[idx_t] == "-y" || toks[idx_t] == "--yes" || toks[idx_t] == "--no" || toks[idx_t] == "--") {
+                    idx_t += 1u64
+                }
+            }
+            if idx_t + 1u64 < toks.len() && toks[idx_t] == "playwright" && toks[idx_t + 1u64] == "install" {
+                saw_install = true
+            } else {
+                return false
+            }
         } else {
             return false
         }
@@ -495,7 +636,8 @@ priv fn is_playwright_install_step(cmd: str) -> bool {
 
 pub fn is_standalone_build_cmd(cmd: str) -> bool {
     let s = cmd.trim()
-    s.contains("blood build") || s.starts_with("cargo build") || s.starts_with("cargo check") ||
+    if has_shell_metachar_dc(s) { return false }
+    s.starts_with("blood build") || s.starts_with("./blood build") || s.starts_with("cargo build") || s.starts_with("cargo check") ||
     s.starts_with("go build") || s.starts_with("make ") || s == "make" || s.starts_with("cmake --build")
 }
 
@@ -536,14 +678,20 @@ priv fn docker_compose_subcmd(cmd: str) -> str {
     while idx < toks.len() {
         let tk = toks[idx]
         if tk == "-f" || tk == "--file" || tk == "-p" || tk == "--project-name" ||
-           tk == "--env-file" || tk == "--profile" || tk == "--project-directory" {
+           tk == "--env-file" || tk == "--profile" || tk == "--project-directory" ||
+           tk == "--ansi" || tk == "--progress" || tk == "--parallel" {
             if idx + 1u64 >= toks.len() { return "" }
             idx += 2u64
             continue
         }
+        if (tk.starts_with("-f") || tk.starts_with("-p")) && tk.len() > 2u64 && tk.byte(2u64) != 61u8 {
+            idx += 1u64
+            continue
+        }
         if tk.starts_with("--file=") || tk.starts_with("--project-name=") ||
            tk.starts_with("--env-file=") || tk.starts_with("--profile=") ||
-           tk.starts_with("--project-directory=") || tk == "--ansi" || tk.starts_with("--ansi=") ||
+           tk.starts_with("--project-directory=") || tk.starts_with("--ansi=") ||
+           tk.starts_with("--progress=") || tk.starts_with("--parallel=") ||
            tk == "--compatibility" {
             idx += 1u64
             continue
@@ -569,21 +717,26 @@ pub fn is_docker_compose_down(cmd: str) -> bool {
 
 priv fn is_safe_root_scoped_cmd(cmd: str) -> bool {
     let s = cmd.trim()
-    // Reject shell chaining (`&&`, `;`, `|`, newlines) on root-scoped single-command heuristics
-    // (except heredoc python `python3 - <<` which naturally spans lines)
-    let is_heredoc = s.starts_with("python3 - <<") || s.starts_with("python - <<")
-    if !is_heredoc {
-        if s.contains("\n") || s.contains("&&") || s.contains(";") || s.contains("|") { return false }
+    let is_ps_gc = is_windows_target() && s.starts_with("Get-Content ")
+    // Strictly reject shell chaining, single '&', redirections, env expansion, globs, braces, subshells, tilde, quotes, POSIX backslashes, and file-list flags
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 10u8 || c == 13u8 || c == 33u8 || c == 34u8 || c == 36u8 || c == 37u8 || c == 38u8 || c == 39u8 ||
+           c == 40u8 || c == 41u8 || c == 42u8 || c == 44u8 || c == 58u8 || c == 59u8 || c == 60u8 ||
+           c == 61u8 || c == 62u8 || c == 63u8 || c == 91u8 || (!is_ps_gc && c == 92u8) ||
+           c == 93u8 || c == 96u8 || c == 123u8 || c == 124u8 || c == 125u8 || c == 126u8 {
+            return false
+        }
+        i += 1u64
     }
-    s.starts_with("python -m pip install ") || s.starts_with("python3 -m pip install ") ||
-    s.starts_with("python -m unittest discover ") || s.starts_with("python3 -m unittest discover ") ||
-    is_heredoc ||
-    s.starts_with("node ") || s.starts_with("cat ") || s.starts_with("Get-Content ")
+    if s.contains("--f") || s.contains("--from") { return false }
+    s.starts_with("cat ") || is_ps_gc || s.starts_with("head ") || s.starts_with("tail ") || s.starts_with("wc ")
 }
 
 priv fn is_token_delim(b: u8) -> bool {
-    is_flow_ws(b) || b == 34u8 || b == 39u8 || b == 61u8 || b == 44u8 || b == 40u8 || b == 41u8 ||
-    b == 58u8 || b == 59u8 || b == 91u8 || b == 93u8
+    is_flow_ws(b) || b == 33u8 || b == 34u8 || b == 39u8 || b == 61u8 || b == 44u8 || b == 40u8 || b == 41u8 ||
+    b == 58u8 || b == 59u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
 }
 
 priv fn split_cmd_tokens(cmd: str) -> Vec<str> {
@@ -609,6 +762,296 @@ priv fn slice_contains_str(xs: [str], target: str) -> bool {
     false
 }
 
+priv fn scopes_have_symlink(idx: RepoIndex, scopes: [str]) -> bool {
+    let si: u64 = 0u64
+    while si < scopes.len() {
+        let sc = scopes[si]
+        let sc_pfx = "${sc}/"
+        let fi: u64 = 0u64
+        while fi < idx.files.len() {
+            let fp = idx.files[fi].path
+            let fp_clean = fp.clone()
+            while fp_clean.len() > 1u64 && fp_clean.ends_with("/") {
+                fp_clean = str_own(fp_clean[0u64..fp_clean.len() - 1u64])
+            }
+            if (idx.files[fi].hash.starts_with("120000:") || idx.files[fi].hash.starts_with("SYMLINK:") || idx.files[fi].hash.starts_with("160000:")) &&
+               (fp_clean == sc || fp_clean.starts_with(sc_pfx) || sc.starts_with("${fp_clean}/")) {
+                return true
+            }
+            fi += 1u64
+        }
+        si += 1u64
+    }
+    false
+}
+
+// Fail-safe static check: if any source/config file inside a scoped subdirectory references parent dirs (`..`),
+// `GITHUB_WORKSPACE`, or `pardir`, or if the subtree exceeds 512 files / contains unreadable or large files (>256 KiB),
+// fall back to full-repo hashing so interpreters/compilers/build tools can NEVER produce false-green cache HITs!
+pub fn subdir_files_may_escape_parent(repo_root: str, idx: RepoIndex, scopes: [str]) -> bool needs { std.sys.Fs } {
+    if repo_root.is_empty() || scopes.is_empty() { return false }
+    let checked: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < idx.files.len() {
+        if idx.files[fi].deleted { fi += 1u64; continue }
+        let fp = idx.files[fi].path
+        let in_scope: bool = false
+        let si: u64 = 0u64
+        while si < scopes.len() {
+            let sc = scopes[si]
+            if fp == sc || (fp.len() > sc.len() && fp.starts_with(sc) && fp.byte(sc.len()) == 47u8) {
+                in_scope = true
+                break
+            }
+            si += 1u64
+        }
+        if !in_scope { fi += 1u64; continue }
+        checked += 1u64
+        if checked > 512u64 { return true }
+        let full = std.path.join(repo_root, fp)
+        let st_r = try std.sys.Fs.lstat(full)
+        let .Ok(st) = st_r else { return true }
+        if st.kind == .Symlink || st.kind == .Dir { return true }
+        if st.kind != .File { fi += 1u64; continue }
+        if st.len > 262144u64 { return true }
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
+        let .Some(txt) = txt_opt else { return true }
+        let txt_low = std.text.ascii_lower_str(txt)
+        if txt.contains("../") || txt.contains("..\\") || txt.contains("\"..\"") || txt.contains("'..'") ||
+           txt.contains("/..") || txt.contains("\\..") || text_has_parent_dotdot(txt) ||
+           txt.contains("pardir") || txt_low.contains("github_workspace") ||
+           txt.contains("show-toplevel") || txt.contains("rev-parse") ||
+           txt_low.contains(".parent") || txt_low.contains("getparent(") || txt_low.contains("split-path") ||
+           txt.contains("parents[") || txt.contains("dirname(") ||
+           txt.contains("filepath.Dir") || txt.contains("path.Dir") || txt.contains("path.parse(") ||
+           txt.contains("os.path.split") || txt.contains("::parent(") || txt.contains("ancestors(") {
+            return true
+        }
+        fi += 1u64
+    }
+    // Check root & intermediate monorepo manifests/tool configs that can resolve sibling dirs without `..`!
+    if dir_has_sibling_escape_manifest(repo_root, idx, "") { return true }
+    let top_dirs: [str; 4] = ["packages", "apps", "crates", "services"]
+    let tdi: u64 = 0u64
+    while tdi < 4u64 {
+        if dir_has_sibling_escape_manifest(repo_root, idx, "${top_dirs[tdi]}/") { return true }
+        tdi += 1u64
+    }
+    false
+}
+
+priv fn dir_has_sibling_escape_manifest(repo_root: str, idx: RepoIndex, pfx: str) -> bool needs { std.sys.Fs } {
+    if repo_index_match_path(idx, "${pfx}go.mod") == 1 || repo_index_match_path(idx, "${pfx}go.work") == 1 ||
+       repo_index_match_path(idx, "${pfx}pnpm-workspace.yaml") == 1 ||
+       repo_index_match_path(idx, "${pfx}conftest.py") == 1 ||
+       repo_index_match_path(idx, "${pfx}settings.gradle") == 1 || repo_index_match_path(idx, "${pfx}settings.gradle.kts") == 1 ||
+       repo_index_match_path(idx, "${pfx}Directory.Build.props") == 1 || repo_index_match_path(idx, "${pfx}Directory.Build.targets") == 1 {
+        return true
+    }
+    if repo_index_match_path(idx, "${pfx}Cargo.toml") == 1 {
+        let ct = std.sys.Fs.read_text(std.path.join(repo_root, "${pfx}Cargo.toml")) catch { _ => return true }
+        if ct.contains("[workspace]") { return true }
+    }
+    if repo_index_match_path(idx, "${pfx}package.json") == 1 {
+        let pj = std.sys.Fs.read_text(std.path.join(repo_root, "${pfx}package.json")) catch { _ => return true }
+        if pj.contains("\"workspaces\"") || pj.contains("\"file:") { return true }
+    }
+    let ts_cfgs: [str; 2] = ["tsconfig.json", "tsconfig.base.json"]
+    let tsi: u64 = 0u64
+    while tsi < 2u64 {
+        let p = "${pfx}${ts_cfgs[tsi]}"
+        if repo_index_match_path(idx, p) == 1 {
+            let tj = std.sys.Fs.read_text(std.path.join(repo_root, p)) catch { _ => return true }
+            if tj.contains("\"paths\"") || tj.contains("\"references\"") { return true }
+        }
+        tsi += 1u64
+    }
+    if repo_index_match_path(idx, "${pfx}pyproject.toml") == 1 {
+        let py = std.sys.Fs.read_text(std.path.join(repo_root, "${pfx}pyproject.toml")) catch { _ => return true }
+        let pyl = std.text.ascii_lower_str(py)
+        if py.contains("[tool.uv.workspace]") || py.contains("[tool.poetry.dependencies]") ||
+           py.contains("path =") || py.contains("path=") || py.contains("packages =") ||
+           pyl.contains("pythonpath") || pyl.contains("mypy_path") || pyl.contains("extrapaths") {
+            return true
+        }
+    }
+    let py_cfgs: [str; 2] = ["pytest.ini", "setup.cfg"]
+    let pyi: u64 = 0u64
+    while pyi < 2u64 {
+        let p = "${pfx}${py_cfgs[pyi]}"
+        if repo_index_match_path(idx, p) == 1 {
+            let tx = std.sys.Fs.read_text(std.path.join(repo_root, p)) catch { _ => return true }
+            if std.text.ascii_lower_str(tx).contains("pythonpath") { return true }
+        }
+        pyi += 1u64
+    }
+    if repo_index_match_path(idx, "${pfx}mypy.ini") == 1 {
+        let tx = std.sys.Fs.read_text(std.path.join(repo_root, "${pfx}mypy.ini")) catch { _ => return true }
+        if std.text.ascii_lower_str(tx).contains("mypy_path") { return true }
+    }
+    if repo_index_match_path(idx, "${pfx}pyrightconfig.json") == 1 {
+        let tx = std.sys.Fs.read_text(std.path.join(repo_root, "${pfx}pyrightconfig.json")) catch { _ => return true }
+        if std.text.ascii_lower_str(tx).contains("extrapaths") { return true }
+    }
+    let deno_cfgs: [str; 2] = ["deno.json", "deno.jsonc"]
+    let dni: u64 = 0u64
+    while dni < 2u64 {
+        let p = "${pfx}${deno_cfgs[dni]}"
+        if repo_index_match_path(idx, p) == 1 {
+            let tx = std.sys.Fs.read_text(std.path.join(repo_root, p)) catch { _ => return true }
+            if tx.contains("\"imports\"") || tx.contains("\"workspace\"") { return true }
+        }
+        dni += 1u64
+    }
+    if repo_index_match_path(idx, "${pfx}pom.xml") == 1 {
+        let tx = std.sys.Fs.read_text(std.path.join(repo_root, "${pfx}pom.xml")) catch { _ => return true }
+        if std.text.ascii_lower_str(tx).contains("<modules>") { return true }
+    }
+    let js_cfgs: [str; 10] = [
+        "jest.config.js", "jest.config.cjs", "jest.config.mjs", "jest.config.ts",
+        "vitest.config.js", "vitest.config.mjs", "vitest.config.ts",
+        "vite.config.js", "vite.config.mjs", "vite.config.ts",
+    ]
+    let jci: u64 = 0u64
+    while jci < 10u64 {
+        let p = "${pfx}${js_cfgs[jci]}"
+        if repo_index_match_path(idx, p) == 1 {
+            let tx = std.sys.Fs.read_text(std.path.join(repo_root, p)) catch { _ => return true }
+            let tl = std.text.ascii_lower_str(tx)
+            if tl.contains("modulenamemapper") || tl.contains("alias") || tl.contains("rootdir") { return true }
+        }
+        jci += 1u64
+    }
+    false
+}
+
+priv fn text_has_parent_dotdot(txt: str) -> bool {
+    let n = txt.len()
+    let i: u64 = 0u64
+    while i + 2u64 <= n {
+        if txt.byte(i) == 46u8 && txt.byte(i + 1u64) == 46u8 {
+            let prev_ok: bool = if i == 0u64 { true } else {
+                let pb = txt.byte(i - 1u64)
+                pb != 46u8 && !is_ascii_alpha(pb) && !is_ascii_digit(pb) && pb != 95u8
+            }
+            let next_ok: bool = if i + 2u64 >= n { true } else {
+                let nb = txt.byte(i + 2u64)
+                nb != 46u8 && nb != 61u8 && !is_ascii_alpha(nb) && !is_ascii_digit(nb) && nb != 95u8
+            }
+            if prev_ok && next_ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn collapse_path_slashes_dots(s: str) -> str {
+    let out = normalize_slashes(s)
+    while out.contains("//") { out = out.replace("//", "/") }
+    while out.contains("/./") { out = out.replace("/./", "/") }
+    out
+}
+
+priv fn token_basename_lower(tok: str) -> str {
+    let n = normalize_slashes(tok)
+    let i = n.len()
+    while i > 0u64 && n.byte(i - 1u64) != 47u8 { i -= 1u64 }
+    let tail = str_own(n[i..n.len()])
+    std.text.ascii_lower_str(tail)
+}
+
+priv fn rel_path_has_inner_dotdot(tp: str) -> bool {
+    let segs = normalize_slashes(tp).split("/")
+    let saw_named: bool = false
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." { i += 1u64; continue }
+        if seg == ".." {
+            if saw_named { return true }
+        } else {
+            saw_named = true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cmd_has_abs_glob(cmd_unq: str) -> bool {
+    if !cmd_unq.contains("*") && !cmd_unq.contains("[") { return false }
+    let norm = cmd_unq.replace("&", " ").replace("|", " ").replace(";", " ").replace("(", " ").replace(")", " ").replace("{", " ").replace("}", " ").replace(">", " ").replace("<", " ").replace(",", " ").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    let parts = norm.split(" ")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() && (p.contains("*") || p.contains("[")) {
+            let is_win_drv = p.len() >= 2u64 && is_ascii_alpha(p.byte(0u64)) && p.byte(1u64) == 58u8
+            if p.starts_with("/") || is_win_drv || p.contains("=/") || p.contains(":/") {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn text_refs_prefix_outside_wd(tlow: str, rlow: str, wd_low: str) -> bool {
+    if rlow.len() < 2u64 { return false }
+    let wpref = "${rlow}/${wd_low}"
+    let pos: u64 = 0u64
+    while pos + rlow.len() <= tlow.len() {
+        let sub = tlow[pos..tlow.len()]
+        let f = try sub.find(rlow)
+        let .Ok(off) = f else { break }
+        let at = pos + off
+        let after = at + rlow.len()
+        // Only treat as a path match if followed by `/`, whitespace, quote, `:`, `;`, `,`, `)`, `]`, `}`, `&`, `>`, `<`, `|`, `*`, `[`, or end-of-string
+        let is_path_hit = after == tlow.len() || tlow.byte(after) == 47u8 || tlow.byte(after) == 32u8 ||
+            tlow.byte(after) == 9u8 || tlow.byte(after) == 10u8 || tlow.byte(after) == 13u8 ||
+            tlow.byte(after) == 34u8 || tlow.byte(after) == 39u8 || tlow.byte(after) == 58u8 || tlow.byte(after) == 59u8 ||
+            tlow.byte(after) == 44u8 || tlow.byte(after) == 41u8 || tlow.byte(after) == 93u8 || tlow.byte(after) == 125u8 ||
+            tlow.byte(after) == 38u8 || tlow.byte(after) == 60u8 || tlow.byte(after) == 62u8 || tlow.byte(after) == 124u8 ||
+            tlow.byte(after) == 42u8 || tlow.byte(after) == 91u8
+        if is_path_hit {
+            // Check whether this reference stays strictly inside `<root>/<wd_norm>`
+            let tail = tlow[at..tlow.len()]
+            let inside_wd = tail.starts_with(wpref) && (
+                tail.len() == wpref.len() || tail.byte(wpref.len()) == 47u8 ||
+                tail.byte(wpref.len()) == 32u8 || tail.byte(wpref.len()) == 9u8 ||
+                tail.byte(wpref.len()) == 10u8 || tail.byte(wpref.len()) == 13u8 ||
+                tail.byte(wpref.len()) == 34u8 || tail.byte(wpref.len()) == 39u8 ||
+                tail.byte(wpref.len()) == 58u8 || tail.byte(wpref.len()) == 59u8 ||
+                tail.byte(wpref.len()) == 44u8 || tail.byte(wpref.len()) == 41u8 ||
+                tail.byte(wpref.len()) == 93u8 || tail.byte(wpref.len()) == 125u8
+            )
+            if !inside_wd { return true }
+        }
+        pos = at + 1u64
+        while pos < tlow.len() && !tlow.is_char_boundary(pos) {
+            pos += 1u64
+        }
+    }
+    false
+}
+
+priv fn text_refs_root_outside_wd(text: str, root: str, wd_norm: str) -> bool {
+    let rn = collapse_path_slashes_dots(root)
+    while rn.len() > 1u64 && rn.ends_with("/") { rn = str_own(rn[0u64..rn.len() - 1u64]) }
+    if rn.len() < 2u64 { return false }
+    let rlow = std.text.ascii_lower_str(rn)
+    let tlow = std.text.ascii_lower_str(collapse_path_slashes_dots(text))
+    let wd_low = std.text.ascii_lower_str(wd_norm)
+    if text_refs_prefix_outside_wd(tlow, rlow, wd_low) { return true }
+    // On Windows, also catch drive-root relative `/repo/...` and MSYS2 `/c/repo/...` forms!
+    if rlow.len() >= 3u64 && is_ascii_alpha(rlow.byte(0u64)) && rlow.byte(1u64) == 58u8 && rlow.byte(2u64) == 47u8 {
+        let driveless = str_own(rlow[2u64..rlow.len()])
+        if driveless.len() >= 2u64 && text_refs_prefix_outside_wd(tlow, driveless, wd_low) { return true }
+        let msys = "/${rlow[0u64..1u64]}/${rlow[3u64..rlow.len()]}"
+        if text_refs_prefix_outside_wd(tlow, msys, wd_low) { return true }
+    }
+    false
+}
+
 pub struct ScopeDecision {
     pub scopes: Vec<str>
     pub use_full: bool
@@ -625,64 +1068,260 @@ pub fn infer_step_scope(idx: RepoIndex, cmd: str, wd_rel: str, step_env: KvMap, 
             let parts = explicit_paths.split(",")
             let i: u64 = 0u64
             while i < parts.len() {
-                let p = normalize_slashes(parts[i].trim())
+                let raw_p = normalize_slashes(parts[i].trim())
+                let is_win_abs = raw_p.len() >= 2u64 && raw_p.byte(1u64) == 58u8
+                if raw_p == "." || raw_p == "./" || raw_p.starts_with("/") || is_win_abs || raw_p.contains("*") || raw_p.contains("?") || raw_p.contains("[") {
+                    return ScopeDecision { scopes: [], use_full: true }
+                }
+                let p = raw_p.clone()
                 while p.starts_with("./") { p = str_own(p[2u64..p.len()]) }
                 while p.ends_with("/") { p = str_own(p[0u64..p.len() - 1u64]) }
-                if !p.is_empty() { vec_push_unique(mut scopes, p) }
+                if p == "." { return ScopeDecision { scopes: [], use_full: true } }
+                if !p.is_empty() {
+                    // ALWAYS normalize `/./`, `//`, and `..` segments so scope keys match normalized Git paths!
+                    let .Some(norm_p) = normalize_joined_rel("", p) else {
+                        return ScopeDecision { scopes: [], use_full: true }
+                    }
+                    if norm_p.is_empty() || norm_p == "." { return ScopeDecision { scopes: [], use_full: true } }
+                    vec_push_unique(mut scopes, norm_p)
+                }
                 i += 1u64
             }
-            return ScopeDecision { scopes: scopes, use_full: scopes.is_empty() }
-        }
-    }
-
-    if cmd.contains("GITHUB_SHA") || cmd_invokes_git(cmd) {
-        return ScopeDecision { scopes: scopes, use_full: true }
-    }
-
-    // 2. Pure `echo "..." >> "$GITHUB_PATH"` touches zero repo files
-    if is_pure_github_path_echo(cmd) {
-        return ScopeDecision { scopes: scopes, use_full: false }
-    }
-
-    let wd_norm = normalize_slashes(wd_rel)
-    if wd_norm == "." { wd_norm = "" }
-    while wd_norm.starts_with("./") { wd_norm = str_own(wd_norm[2u64..wd_norm.len()]) }
-    while wd_norm.ends_with("/") { wd_norm = str_own(wd_norm[0u64..wd_norm.len() - 1u64]) }
-
-    // 3. Lockfile-only `playwright install` step
-    if is_playwright_install_step(cmd) {
-        let lock_rel = if !wd_norm.is_empty() { "${wd_norm}/package-lock.json" } else { "package-lock.json" }
-        if repo_index_match_path(idx, lock_rel) == 1 {
-            vec_push_unique(mut scopes, lock_rel)
+            if scopes.is_empty() || scopes_have_symlink(idx, scopes.view_of()) {
+                return ScopeDecision { scopes: [], use_full: true }
+            }
             return ScopeDecision { scopes: scopes, use_full: false }
         }
     }
 
-    // 4. Subdirectory working-directory
-    if !wd_norm.is_empty() && repo_index_match_path(idx, wd_norm) > 0 {
-        if cmd.contains("GITHUB_WORKSPACE") {
+    let cmd_low_all = std.text.ascii_lower_str(cmd)
+    if cmd_low_all.contains("github_sha") || cmd_invokes_git(cmd) {
+        return ScopeDecision { scopes: scopes, use_full: true }
+    }
+
+    let wd_norm = normalize_slashes(wd_rel.trim())
+    if wd_norm.starts_with("/") || (wd_norm.len() >= 2u64 && wd_norm.byte(1u64) == 58u8) {
+        return ScopeDecision { scopes: [], use_full: true }
+    }
+    if wd_norm == "." { wd_norm = "" }
+    while wd_norm.starts_with("./") { wd_norm = str_own(wd_norm[2u64..wd_norm.len()]) }
+    while wd_norm.ends_with("/") { wd_norm = str_own(wd_norm[0u64..wd_norm.len() - 1u64]) }
+    if !wd_norm.is_empty() {
+        let .Some(norm_wd) = normalize_joined_rel("", wd_norm) else {
+            return ScopeDecision { scopes: [], use_full: true }
+        }
+        wd_norm = if norm_wd == "." { "" } else { norm_wd }
+    }
+
+    // 2. Pure `echo "..." >> "$GITHUB_PATH"` touches zero repo files (ONLY when working-directory exists or is repo root!)
+    if is_pure_github_path_echo(cmd) {
+        if !wd_norm.is_empty() && repo_index_match_path(idx, wd_norm) == 0 {
             return ScopeDecision { scopes: scopes, use_full: true }
         }
+        return ScopeDecision { scopes: scopes, use_full: false }
+    }
+
+    // 3. Lockfile-only `playwright install` step (includes lockfile + package.json + job_scopes)
+    if is_playwright_install_step(cmd) {
+        let locks: [str; 3] = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"]
+        let li: u64 = 0u64
+        while li < 3u64 {
+            let lock_rel = if !wd_norm.is_empty() { "${wd_norm}/${locks[li]}" } else { locks[li].clone() }
+            if repo_index_match_path(idx, lock_rel) == 1 {
+                vec_push_unique(mut scopes, lock_rel)
+                let pkg_rel = if !wd_norm.is_empty() { "${wd_norm}/package.json" } else { "package.json" }
+                if repo_index_match_path(idx, pkg_rel) == 1 { vec_push_unique(mut scopes, pkg_rel) }
+                let ji_pw: u64 = 0u64
+                while ji_pw < job_scopes.len() { vec_push_unique(mut scopes, job_scopes[ji_pw]); ji_pw += 1u64 }
+                if scopes_have_symlink(idx, scopes.view_of()) {
+                    return ScopeDecision { scopes: [], use_full: true }
+                }
+                return ScopeDecision { scopes: scopes, use_full: false }
+            }
+            li += 1u64
+        }
+    }
+
+    // 4. Subdirectory working-directory (fail-safe to full repo in multi-package monorepos or script/env/symlink parent access!)
+    if !wd_norm.is_empty() && repo_index_match_path(idx, wd_norm) > 0 {
+        let cmd_low = std.text.ascii_lower_str(cmd)
+        let cmd_unq = cmd.replace("\"", "").replace("'", "")
+        if cmd_low.contains("github_workspace") || cmd_low.contains(r"$pwd") || cmd_low.contains(r"${pwd") ||
+           cmd.contains("$") || cmd.contains("%") || cmd.contains("`") || cmd.contains("\\") ||
+           cmd.contains("|") || cmd.contains("<") ||
+           cmd.contains("?") || cmd.contains(".*") || cmd.contains(".[") ||
+           cmd_unq.contains(".*") || cmd_unq.contains(".[") ||
+           cmd.contains("{") || cmd.contains("(") || cmd.contains("~") ||
+           cmd_has_abs_glob(cmd_unq) ||
+           cmd.contains("/bin/") || cmd.contains("/usr/bin/") {
+            return ScopeDecision { scopes: scopes, use_full: true }
+        }
+        let ws_env_root = kv_get(step_env, "GITHUB_WORKSPACE") ?? ""
+        if (!idx.root.is_empty() && (text_refs_root_outside_wd(cmd, idx.root, wd_norm) || text_refs_root_outside_wd(cmd_unq, idx.root, wd_norm))) ||
+           (!ws_env_root.is_empty() && (text_refs_root_outside_wd(cmd, ws_env_root, wd_norm) || text_refs_root_outside_wd(cmd_unq, ws_env_root, wd_norm))) {
+            return ScopeDecision { scopes: [], use_full: true }
+        }
+        // Check if any step_env value references parent dirs (`..`) or repo/workspace paths outside `wd_norm`
+        let evi: u64 = 0u64
+        while evi < step_env.items.len() {
+            let ek = step_env.items[evi].key
+            let ev = step_env.items[evi].val
+            if ev.contains("..") {
+                return ScopeDecision { scopes: [], use_full: true }
+            }
+            if !std.text.eq_ignore_ascii_case(ek, "GITHUB_WORKSPACE") &&
+               !std.text.eq_ignore_ascii_case(ek, "RUNNER_WORKSPACE") &&
+               !std.text.eq_ignore_ascii_case(ek, "PWD") {
+                if (!idx.root.is_empty() && text_refs_root_outside_wd(ev, idx.root, wd_norm)) ||
+                   (!ws_env_root.is_empty() && text_refs_root_outside_wd(ev, ws_env_root, wd_norm)) {
+                    return ScopeDecision { scopes: [], use_full: true }
+                }
+            }
+            evi += 1u64
+        }
+        // Local shell/script/interpreter-eval invocations, quote-spliced `..`, or `cd`/`pushd` across ANY separator can read sibling files!
+        if (cmd.contains("\"") || cmd.contains("'")) && cmd_unq.contains("..") {
+            return ScopeDecision { scopes: [], use_full: true }
+        }
+        let sep_norm = cmd_unq.replace("&", " ").replace("|", " ").replace(";", " ").replace("(", " ").replace(")", " ").replace("{", " ").replace("}", " ").replace(">", " ").replace("<", " ")
+        let stoks = split_cmd_tokens(sep_norm)
+        let sti: u64 = 0u64
+        while sti < stoks.len() {
+            let tk = stoks[sti]
+            let tkl = std.text.ascii_lower_str(tk)
+            let tkb = token_basename_lower(tk)
+            let is_eval_short_cluster = tk.starts_with("-") && !tk.starts_with("--") && tk.len() >= 2u64 &&
+                (tk.contains("c") || tk.contains("e") || tk.contains("E") || tk.contains("p"))
+            if tk.starts_with("./") || tk.starts_with(".\\") ||
+               tkb == "sh" || tkb == "sh.exe" || tkb == "bash" || tkb == "bash.exe" ||
+               tkb == "zsh" || tkb == "dash" || tkb == "ash" || tkb == "ksh" || tkb == "fish" ||
+               tkb == "cmd" || tkb == "cmd.exe" ||
+               tkb == "pwsh" || tkb == "pwsh.exe" || tkb == "powershell" || tkb == "powershell.exe" ||
+               tkb == "awk" || tkb == "awk.exe" || tkb == "gawk" || tkb == "gawk.exe" || tkb == "mawk" || tkb == "nawk" ||
+               tkl == "source" || tk == "." || tkl == "cd" ||
+               tkl == "pushd" || tkl == "popd" || tkl == "chdir" || tkl == "set-location" || tkl == "sl" ||
+               tkl == "eval" || tkl == "exec" || tkl == "iex" || tkl == "invoke-expression" || tkb == "git" || tkb == "git.exe" ||
+               tkl == "/c" || tkl == "/k" ||
+               is_eval_short_cluster || tk == "--eval" || tk == "--print" ||
+               tkl == "-command" || tkl == "-encodedcommand" {
+                return ScopeDecision { scopes: [], use_full: true }
+            }
+            sti += 1u64
+        }
+        // Monorepo workspace indicators: sibling cross-package imports cannot be statically proved disjoint -> hash full repo!
+        let mono_markers: [str; 5] = ["pnpm-workspace.yaml", "go.work", "turbo.json", "nx.json", "lerna.json"]
+        let mmi: u64 = 0u64
+        while mmi < 5u64 {
+            if repo_index_match_path(idx, mono_markers[mmi]) == 1 {
+                return ScopeDecision { scopes: [], use_full: true }
+            }
+            mmi += 1u64
+        }
+        // If root package.json or Cargo.toml exists alongside packages/ or crates/ or apps/, fail safe to full repo
+        if (repo_index_match_path(idx, "package.json") == 1 || repo_index_match_path(idx, "Cargo.toml") == 1) &&
+           (wd_norm.starts_with("packages/") || wd_norm.starts_with("crates/") || wd_norm.starts_with("apps/") || wd_norm.starts_with("services/")) {
+            return ScopeDecision { scopes: [], use_full: true }
+        }
+
         let wd_bucket = canonicalize_scope_bucket(wd_norm)
         vec_push_unique(mut scopes, wd_bucket)
-        let saw_parent_ref: bool = false
-        let toks = split_cmd_tokens(cmd)
+        // Always include root configs/lockfiles if present so root dependency/compiler/linter changes invalidate subdir caches
+        let root_cfgs: [str; 81] = [
+            "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", ".npmrc", ".yarnrc.yml",
+            "tsconfig.json", "tsconfig.base.json", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml",
+            "rustfmt.toml", ".rustfmt.toml", "clippy.toml", ".clippy.toml",
+            "pyproject.toml", "requirements.txt", "poetry.lock", "uv.lock", "ruff.toml", ".ruff.toml", "pytest.ini", "conftest.py",
+            "setup.cfg", "tox.ini", "mypy.ini", ".flake8", "pyrightconfig.json",
+            "go.work", "go.work.sum", "go.mod", "go.sum", "blood.toml", "deno.json", "deno.jsonc",
+            "Makefile", "CMakeLists.txt", ".env", ".nvmrc", ".python-version", ".editorconfig",
+            "Directory.Build.props", "Directory.Build.targets", "pom.xml",
+            "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
+            "vitest.config.ts", "vitest.config.mts", "vitest.config.js",
+            "vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs",
+            "playwright.config.ts", "playwright.config.js",
+            "jest.config.js", "jest.config.ts", "jest.config.mjs", "jest.config.cjs",
+            "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts",
+            ".eslintrc.json", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.yml", ".eslintrc.yaml",
+            "biome.json", "biome.jsonc",
+            ".prettierrc", ".prettierrc.json", ".prettierrc.yml", ".prettierrc.yaml", "prettier.config.js",
+        ]
+        let rci: u64 = 0u64
+        while rci < 81u64 {
+            if repo_index_match_path(idx, root_cfgs[rci]) == 1 {
+                vec_push_unique(mut scopes, root_cfgs[rci])
+            }
+            rci += 1u64
+        }
+        // Also include babel configs if present at root
+        if repo_index_match_path(idx, "babel.config.js") == 1 { vec_push_unique(mut scopes, "babel.config.js") }
+        if repo_index_match_path(idx, "babel.config.json") == 1 { vec_push_unique(mut scopes, "babel.config.json") }
+        // Also include intermediate parent configs when wd_norm is under packages/|apps/|crates/|services/!
+        if (try wd_norm.find("/")) is .Ok(sl_p) {
+            let par_top = str_own(wd_norm[0u64..sl_p])
+            if par_top == "packages" || par_top == "apps" || par_top == "crates" || par_top == "services" {
+                let par_cfgs: [str; 32] = [
+                    "conftest.py", "pyproject.toml", "pytest.ini", "setup.cfg", "mypy.ini", "ruff.toml", ".ruff.toml", "pyrightconfig.json",
+                    "tsconfig.json", "package.json", "Cargo.toml", "rustfmt.toml", ".rustfmt.toml", "clippy.toml", ".clippy.toml",
+                    "biome.json", "biome.jsonc", ".editorconfig",
+                    ".eslintrc.json", ".eslintrc.js", ".eslintrc.cjs", "eslint.config.js", "eslint.config.mjs", "eslint.config.ts",
+                    ".prettierrc", ".prettierrc.json", ".prettierrc.yml", "prettier.config.js",
+                    "vite.config.ts", "vitest.config.ts", "Directory.Build.props", "pom.xml",
+                ]
+                let pci: u64 = 0u64
+                while pci < 32u64 {
+                    let pc_rel = "${par_top}/${par_cfgs[pci]}"
+                    if repo_index_match_path(idx, pc_rel) == 1 {
+                        vec_push_unique(mut scopes, pc_rel)
+                    }
+                    pci += 1u64
+                }
+            }
+        }
+        let dd_norm = cmd_unq.replace("&", " ").replace("|", " ").replace(";", " ").replace("(", " ").replace(")", " ").replace("{", " ").replace("}", " ").replace(">", " ").replace("<", " ").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+        let toks = dd_norm.split(" ")
         let ti: u64 = 0u64
         while ti < toks.len() {
-            let tok = toks[ti]
+            let tok = normalize_slashes(toks[ti].trim())
             if tok.contains("..") {
-                saw_parent_ref = true
                 let tp = tok.clone()
                 if tp.starts_with("-") {
                     let fpos = try tp.find("../")
-                    if fpos is .Ok(pos) { tp = str_own(tp[pos..tp.len()]) }
+                    if fpos is .Ok(pos) {
+                        // Validate stripped flag prefix strictly: only `[A-Za-z0-9_-]` with at most one trailing `=`
+                        // so multi-value prefixes like `--class-path=..:` or `-I..:` NEVER silently drop an earlier `..`!
+                        let fp_ok: bool = pos >= 2u64
+                        let fpi: u64 = 0u64
+                        while fp_ok && fpi < pos {
+                            let fb = tp.byte(fpi)
+                            let is_eq_end = (fb == 61u8 && fpi + 1u64 == pos)
+                            let is_flag_ch = is_ascii_alpha(fb) || is_ascii_digit(fb) || fb == 45u8 || fb == 95u8
+                            if !is_flag_ch && !is_eq_end { fp_ok = false }
+                            fpi += 1u64
+                        }
+                        if !fp_ok {
+                            return ScopeDecision { scopes: [], use_full: true }
+                        }
+                        tp = str_own(tp[pos..tp.len()])
+                    } else {
+                        return ScopeDecision { scopes: [], use_full: true }
+                    }
+                }
+                if tp.contains("?") || tp.contains("[") || tp.contains("]") || tp.contains("{") ||
+                   tp.contains(",") || tp.contains("=") || tp.contains(":") || tp.contains("!") ||
+                   rel_path_has_inner_dotdot(tp) {
+                    return ScopeDecision { scopes: [], use_full: true }
                 }
                 let fstar = try tp.find("*")
                 if fstar is .Ok(star) {
+                    let after_star = tp[star..tp.len()]
+                    if after_star.contains("/") || after_star.contains("..") {
+                        return ScopeDecision { scopes: [], use_full: true }
+                    }
                     let prefix = tp[0u64..star]
                     let cut = prefix.len()
                     while cut > 0u64 && prefix.byte(cut - 1u64) != 47u8 { cut -= 1u64 }
-                    tp = if cut > 0u64 { str_own(prefix[0u64..cut - 1u64]) } else { "" }
+                    if cut == 0u64 { return ScopeDecision { scopes: [], use_full: true } }
+                    tp = str_own(prefix[0u64..cut - 1u64])
                 }
                 let .Some(res) = normalize_joined_rel(wd_norm, tp) else {
                     return ScopeDecision { scopes: [], use_full: true }
@@ -694,67 +1333,73 @@ pub fn infer_step_scope(idx: RepoIndex, cmd: str, wd_rel: str, step_env: KvMap, 
             }
             ti += 1u64
         }
-        let isolated_build = !saw_parent_ref && is_standalone_build_cmd(cmd) && !slice_contains_str(job_scopes, wd_bucket)
-        if !isolated_build {
-            let ji: u64 = 0u64
-            while ji < job_scopes.len() {
-                vec_push_unique(mut scopes, job_scopes[ji])
-                ji += 1u64
-            }
+        let ji: u64 = 0u64
+        while ji < job_scopes.len() {
+            vec_push_unique(mut scopes, job_scopes[ji])
+            ji += 1u64
+        }
+        // Check EVERY collected bucket (wd_bucket, `..`-referenced buckets, job_scopes) for symlinks!
+        if scopes_have_symlink(idx, scopes.view_of()) {
+            return ScopeDecision { scopes: [], use_full: true }
         }
         return ScopeDecision { scopes: scopes, use_full: false }
     }
 
-    // 5. Root-level step: only scope recognized safe root commands
+    // Never fall through a non-empty working-directory (e.g. inside a submodule or untracked dir) into root-level Branch 5!
+    if !wd_norm.is_empty() {
+        return ScopeDecision { scopes: scopes, use_full: true }
+    }
+
+    // 5. Root-level step: only scope pure file-read commands (never interpreters/test runners)
     if !is_safe_root_scoped_cmd(cmd) {
         return ScopeDecision { scopes: scopes, use_full: true }
     }
 
     let saw_bare_dot: bool = false
+    let after_dd: bool = false
     let matched: Vec<str> = []
     let toks = split_cmd_tokens(cmd)
-    let ti: u64 = 0u64
+    // Skip token 0 (the command name itself: cat / head / tail / wc / Get-Content); EVERY non-flag arg must resolve in idx!
+    let ti: u64 = 1u64
     while ti < toks.len() {
         let tok = toks[ti]
         if tok == "." || tok == "./" { saw_bare_dot = true; ti += 1u64; continue }
-        if tok.starts_with("-") { ti += 1u64; continue }
+        if tok.contains("..") { return ScopeDecision { scopes: [], use_full: true } }
+        if !after_dd && tok == "--" { after_dd = true; ti += 1u64; continue }
+        if !after_dd && tok.starts_with("-") { ti += 1u64; continue }
         let clean = normalize_slashes(tok)
         while clean.starts_with("./") { clean = str_own(clean[2u64..clean.len()]) }
-        if clean.is_empty() || clean.contains("..") { ti += 1u64; continue }
+        if clean.is_empty() { saw_bare_dot = true; ti += 1u64; continue }
         let fstar2 = try clean.find("*")
         if fstar2 is .Ok(star) { clean = str_own(clean[0u64..star]) }
         while clean.ends_with("/") { clean = str_own(clean[0u64..clean.len() - 1u64]) }
-        if clean.is_empty() { ti += 1u64; continue }
+        if clean.is_empty() { return ScopeDecision { scopes: [], use_full: true } }
         if repo_index_match_path(idx, clean) > 0 {
             vec_push_unique(mut matched, canonicalize_scope_bucket(clean))
+        } else {
+            // Unmatched argument token (e.g. dynamic path or untracked file) -> fail safe to full repo!
+            return ScopeDecision { scopes: [], use_full: true }
         }
         ti += 1u64
     }
     if saw_bare_dot || matched.is_empty() {
         return ScopeDecision { scopes: [], use_full: true }
     }
-    // For `node <root_file>.js` / `python <root_file>.py` without a subdirectory, sibling imports
-    // at repo root could be missed if scoped to a single file -> fall back conservatively to full repo!
-    let trim_c = cmd.trim()
-    if trim_c.starts_with("node ") || trim_c.starts_with("python ") || trim_c.starts_with("python3 ") {
-        let mck: u64 = 0u64
-        while mck < matched.len() {
-            if repo_index_match_path(idx, matched[mck]) == 1 && !matched[mck].contains("/") {
-                return ScopeDecision { scopes: [], use_full: true }
-            }
-            mck += 1u64
-        }
-    }
     let mi: u64 = 0u64
     while mi < matched.len() { vec_push_unique(mut scopes, matched[mi]); mi += 1u64 }
     let ji: u64 = 0u64
     while ji < job_scopes.len() { vec_push_unique(mut scopes, job_scopes[ji]); ji += 1u64 }
+    // Fail safe to full repo if ANY matched bucket or inherited job_scope contains a symlink or submodule!
+    if scopes_have_symlink(idx, scopes.view_of()) {
+        return ScopeDecision { scopes: [], use_full: true }
+    }
     ScopeDecision { scopes: scopes, use_full: false }
 }
 
 test "scope inference isolates monorepo packages and ignores ephemeral files" {
     let idx = RepoIndex {
         valid: true,
+        root: "/repo",
         head_sha: "0123456789abcdef0123456789abcdef01234567",
         full_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         files: [
@@ -774,7 +1419,8 @@ test "scope inference isolates monorepo packages and ignores ephemeral files" {
     assert d2.scopes.contains("python")
 
     assert is_ephemeral_untracked(".coverage")
-    assert is_ephemeral_untracked("site/index.html")
+    assert is_ephemeral_untracked_for_repo("site/index.html", true)
+    assert !is_ephemeral_untracked_for_repo("site/index.html", false)
     assert !is_ephemeral_untracked("src/site.py")
     assert is_docker_compose_up("docker compose up -d")
     assert !is_docker_compose_up("docker compose up -d && ./seed.sh")

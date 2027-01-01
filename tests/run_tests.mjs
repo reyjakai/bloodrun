@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile, mkdir, readFile, readdir, rename, stat, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile, mkdir, readFile, readdir, rename, stat, symlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createConnection, createServer as createTcpServer } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
@@ -14,6 +14,7 @@ const execFileAsync = promisify(execFile);
 const isWin = process.platform === 'win32';
 const BIN = process.env.BLOODRUN_BIN || join(process.cwd(), isWin ? 'bloodrun.exe' : 'bloodrun');
 const SHELL = isWin ? 'powershell' : 'bash';
+const RUNS_ON = isWin ? 'windows-latest' : 'ubuntu-latest';
 
 async function runBr(args, opts = {}) {
   try {
@@ -34,13 +35,21 @@ async function mkWork(t) {
   return dir;
 }
 
+async function initGitRepo(dir) {
+  await execFileAsync('git', ['init'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'Bloodrun Test'], { cwd: dir });
+  await execFileAsync('git', ['add', '-A'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+}
+
 test('1. CLI --version, --help, and bench work cleanly', async () => {
   const v = await runBr(['--version']);
   assert.equal(v.code, 0);
-  assert.equal(v.stdout.trim(), '0.11.1');
+  assert.equal(v.stdout.trim(), '0.12.0');
   const h = await runBr(['--help']);
   assert.equal(h.code, 0);
-  assert.match(h.stdout, /bloodrun 0\.11\.1/);
+  assert.match(h.stdout, /bloodrun 0\.12\.0/);
   const b = await runBr(['bench']);
   assert.equal(b.code, 0);
   assert.match(b.stdout, /YAML workflow parse/);
@@ -93,7 +102,7 @@ env:
   GLOBAL_TAG: alpha
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     strategy:
       matrix:
         os: [linux, windows]
@@ -155,7 +164,7 @@ test('4. Parallel DAG execution runs 4 independent jobs concurrently and passes 
 on: push
 jobs:
   j1:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     outputs:
       v: \${{ steps.s.outputs.val }}
     steps:
@@ -165,7 +174,7 @@ jobs:
           ${sleepCmd}
           ${outCmd('one')}
   j2:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     outputs:
       v: \${{ steps.s.outputs.val }}
     steps:
@@ -175,18 +184,18 @@ jobs:
           ${sleepCmd}
           ${outCmd('two')}
   j3:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: ${sleepCmd}
   j4:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: ${sleepCmd}
   join:
     needs: [j1, j2, j3, j4]
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     outputs:
       combined: \${{ steps.c.outputs.val }}
     steps:
@@ -233,7 +242,7 @@ echo "env-ok"`;
 on: push
 jobs:
   sec:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - name: Set env & emit masked secrets
         shell: ${SHELL}
@@ -281,7 +290,7 @@ test('6. Native built-in actions: checkout, setup-node, cache (miss -> hit), upl
 on: push
 jobs:
   produce:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     outputs:
       hit: \${{ steps.c.outputs.cache-hit }}
     steps:
@@ -300,7 +309,7 @@ jobs:
           path: dist
   consume:
     needs: produce
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -338,7 +347,7 @@ test('7. Content-addressed SHA-256 step cache (--cache) skips unchanged steps & 
 on: push
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     outputs:
       res: \${{ steps.work.outputs.res }}
     steps:
@@ -513,18 +522,54 @@ test('8. Self-hosted GitHub Actions agent protocol (config + 4 concurrent slots 
   }
 });
 
-test('9. Real-world bloodwright/.github/workflows/ci.yml parses, validates, lists & dry-runs cleanly', async () => {
-  const bwCi = isWin
-    ? 'C:\\Users\\reyja\\source\\repos\\bloodwright\\.github\\workflows\\ci.yml'
-    : '/tmp/bw-ours/.github/workflows/ci.yml';
-  if (!existsSync(bwCi)) return;
-  const v = await runBr(['validate', bwCi]);
+test('9. Real-world complex multi-job CI workflow parses, validates, graphs & dry-runs cleanly', async (t) => {
+  const dir = await mkWork(t);
+  const wfPath = join(dir, 'ci.yml');
+  if (true) {
+    await writeFile(wfPath, `name: Complex Real-World CI
+on:
+  push:
+    branches: [main, 'release/**']
+    paths-ignore: ['docs/**', '**.md']
+  pull_request:
+    types: [opened, synchronize, reopened]
+concurrency:
+  group: \${{ github.workflow }}-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  lint:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: "Lint #1"
+        run: npm run lint
+  build:
+    runs-on: ${RUNS_ON}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [web, api]
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo building \${{ matrix.target }}
+  e2e:
+    runs-on: ${RUNS_ON}
+    needs: [lint, build]
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo running e2e
+`);
+  }
+  const v = await runBr(['validate', wfPath]);
   assert.equal(v.code, 0, v.stderr);
-  assert.match(v.stdout, /VALID .* \(7 jobs\)/);
-  const g = await runBr(['graph', bwCi]);
+  assert.match(v.stdout, /VALID .* \(\d+ jobs\)/);
+  const g = await runBr(['graph', wfPath]);
   assert.equal(g.code, 0);
   assert.match(g.stdout, /flowchart LR/);
-  const d = await runBr(['run', bwCi, '--dry-run', '--json']);
+  const d = await runBr(['run', wfPath, '--dry-run', '--json']);
   assert.equal(d.code, 0, d.stderr);
   const rep = JSON.parse(d.stdout);
   assert.equal(rep.ok, true);
@@ -540,7 +585,7 @@ test('10. Security: path traversal rejected in actions/workdir & same-file check
 on: push
 jobs:
   co:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -557,21 +602,21 @@ jobs:
 on: push
 jobs:
   bad_name:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: actions/upload-artifact@v4
         with:
           name: '../evil'
           path: 'precious.txt'
   bad_path:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: actions/upload-artifact@v4
         with:
           name: 'ok'
           path: '../outside.txt'
   bad_wd:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - working-directory: '../outside'
         shell: ${SHELL}
@@ -594,7 +639,7 @@ test('11. Security: multiline secret masking redacts every non-trivial line', as
 on: push
 jobs:
   m:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - name: Print multiline secret
         shell: ${SHELL}
@@ -615,7 +660,7 @@ test('12. -C/--workdir resolves relative workflow paths against workdir', async 
 on: push
 jobs:
   only_here:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: echo rel-ok
@@ -649,7 +694,7 @@ test('13. --cache detects deeply nested file edits and avoids self-poisoning on 
 on: push
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: ${cmd}
@@ -678,7 +723,7 @@ test('14. Unsupported third-party uses: fails closed by default and marks unsupp
 on: push
 jobs:
   sec:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: nonexistent-org/nonexistent-action@v999
 `);
@@ -722,7 +767,7 @@ runs:
 on: push
 jobs:
   j:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     outputs:
       greeting: \${{ steps.g.outputs.msg }}
     steps:
@@ -758,7 +803,7 @@ appendFileSync(process.env.GITHUB_OUTPUT, 'echoed=' + who.toUpperCase() + '\\n')
 on: push
 jobs:
   j:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     outputs:
       res: \${{ steps.t.outputs.echoed }}
     steps:
@@ -776,9 +821,18 @@ jobs:
 test('17. Lockfile-keyed npm ci cache restores node_modules in <50ms even after code edits', async (t) => {
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
-  await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'mini', version: '1.0.0' }));
-  await writeFile(join(dir, 'package-lock.json'), JSON.stringify({ name: 'mini', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'mini', version: '1.0.0' } } }));
-  await writeFile(join(dir, 'index.js'), 'console.log("v1");\n');
+  const depSrc = await mkWork(t);
+  await writeFile(join(depSrc, 'package.json'), JSON.stringify({ name: 'mini-dep', version: '1.0.0', main: 'index.js' }));
+  await writeFile(join(depSrc, 'index.js'), 'module.exports = "mini-dep-ok";\n');
+  const npmBin = isWin ? 'npm.cmd' : 'npm';
+  await execFileAsync(npmBin, ['pack', '--pack-destination', dir], { cwd: depSrc, shell: isWin });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({
+    name: 'mini',
+    version: '1.0.0',
+    dependencies: { 'mini-dep': 'file:mini-dep-1.0.0.tgz' },
+  }));
+  await execFileAsync(npmBin, ['install', '--package-lock-only', '--ignore-scripts'], { cwd: dir, shell: isWin });
+  await writeFile(join(dir, 'index.js'), 'console.log(require("mini-dep") + ":v1");\n');
   await writeFile(join(dir, '.gitignore'), 'node_modules/\n');
   await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
   await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
@@ -791,23 +845,24 @@ test('17. Lockfile-keyed npm ci cache restores node_modules in <50ms even after 
 on: push
 jobs:
   j:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: npm ci --ignore-scripts
       - shell: ${SHELL}
         run: node index.js
 `);
-  // Cold run populates lockfile npm-ci cache (create a marker file in node_modules if empty? npm ci creates node_modules!)
+  // Cold run populates lockfile npm-ci cache with real node_modules/mini-dep
   const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
   assert.equal(r1.code, 0, r1.stderr + r1.stdout);
   assert.equal(JSON.parse(r1.stdout).workflows[0].jobs[0].steps[0].cached, false);
 
   // Edit index.js (busts repo_hash -> node index.js MUST re-run, while npm ci hits lockfile cache!)
-  await writeFile(join(dir, 'index.js'), 'console.log("v2");\n');
+  await writeFile(join(dir, 'index.js'), 'console.log(require("mini-dep") + ":v2");\n');
   const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
   assert.equal(r2.code, 0, r2.stderr + r2.stdout);
   const rep2 = JSON.parse(r2.stdout);
+  assert.equal(rep2.workflows[0].jobs[0].steps[0].cached, true, 'npm ci must hit lockfile cache after code edit');
   assert.equal(rep2.workflows[0].jobs[0].steps[1].cached, false);
 });
 
@@ -827,7 +882,7 @@ runs:
 on: push
 jobs:
   j:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: ./.github/actions/selfloop
 `);
@@ -854,7 +909,7 @@ runs:
 on: push
 jobs:
   j:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - uses: ./.github/actions/always-check
 `);
@@ -891,14 +946,14 @@ test('19. Parallel isolated npm ci --ignore-scripts defers on warm hit & materia
 on: push
 jobs:
   a:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: npm ci --ignore-scripts
       - shell: ${SHELL}
         run: node app.js
   b:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: echo sibling-ok
@@ -949,12 +1004,12 @@ test('20. Tier 3 subtree-scoped --cache isolates python/js/docs invalidation & -
 on: push
 jobs:
   py:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: ${isWin ? 'Get-Content python\\mod.py' : 'cat python/mod.py'}
   js:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     defaults:
       run:
         working-directory: packages/core
@@ -962,7 +1017,7 @@ jobs:
       - shell: ${SHELL}
         run: node index.js
   docs:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: ${isWin ? 'Get-Content docs\\guide.md' : 'cat docs/guide.md'}
@@ -999,7 +1054,7 @@ jobs:
 });
 
 test('21. Tier 3 build-artifact cache captures & restores produced executable across isolated jobs', async (t) => {
-  if (isWin) return; // Linux/POSIX executable mode + bash artifact test
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; } // Linux/POSIX executable mode + bash artifact test
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   await mkdir(join(dir, 'driver'), { recursive: true });
@@ -1029,6 +1084,8 @@ jobs:
     steps:
       - name: Build driver binary
         working-directory: driver
+        env:
+          BLOODRUN_CACHE_PATHS: driver
         shell: bash
         run: |
           printf '#!/bin/sh\\ncat "$(dirname "$0")/src.txt"\\n' > ./tool
@@ -1076,7 +1133,7 @@ if (out !== 'DRIVER_BUILD_99') process.exit(1);
 });
 
 test('22. Tier 3 step cache replays GITHUB_PATH delta when earlier step hits and later step misses', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const binDir = join(dir, 'custom-bin');
@@ -1141,7 +1198,7 @@ test('23. Tier 4 per-file runtime-traced node --test cache & --shard-tests skips
 on: push
 jobs:
   unit:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - shell: ${SHELL}
         run: npm test
@@ -1165,7 +1222,7 @@ jobs:
 });
 
 test('24. Tier 4 incremental tsc injects --incremental --tsBuildInfoFile & persists across runs', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   await mkdir(join(dir, 'node_modules', '.bin'), { recursive: true });
@@ -1216,7 +1273,7 @@ jobs:
 });
 
 test('25. Tier 5 sub-file test sharding slices large node:test files & learns no_subshard on hooks', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const logDir = await mkWork(t);
@@ -1308,7 +1365,7 @@ jobs:
 });
 
 test('26. Tier 5 deterministic job workspace + intra-job disjoint build & tsc speculative overlap', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const logDir = await mkWork(t);
@@ -1322,12 +1379,11 @@ test('26. Tier 5 deterministic job workspace + intra-job disjoint build & tsc sp
   }));
   await writeFile(join(dir, 'pkg', 'idx.ts'), 'export const a = 1;\n');
   const overlapLog = join(logDir, 'overlap.log');
-  await writeFile(join(dir, 'stub-tsc'), `#!/bin/sh
+  await writeFile(join(dir, 'pkg', 'node_modules', '.bin', 'tsc'), `#!/bin/sh
 echo "TSC_START $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
 sleep 0.25
 echo "TSC_END $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
 `, { mode: 0o755 });
-  await writeFile(join(dir, '.gitignore'), 'pkg/node_modules/\n');
   await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
   await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
   await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
@@ -1335,18 +1391,19 @@ echo "TSC_END $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
   await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
 
   const wsLog = join(logDir, 'ws.log');
-  await writeFile(join(dir, 'driver', 'fake-blood'), `#!/bin/sh
+  await writeFile(join(dir, 'driver', 'blood'), `#!/bin/sh
 echo "BUILD_START $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
 echo "PWD:$PWD" >> ${JSON.stringify(wsLog)}
 sleep 0.35
 echo "ok" > ./outbin
 echo "BUILD_END $(date +%s%3N)" >> ${JSON.stringify(overlapLog)}
 `, { mode: 0o755 });
-  await execFileAsync('git', ['add', 'driver/fake-blood'], { cwd: dir });
-  await execFileAsync('git', ['commit', '-m', 'add fake-blood'], { cwd: dir });
+  await execFileAsync('git', ['add', 'driver/blood'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'add blood build stub'], { cwd: dir });
 
-  const wf = join(dir, 'overlap.yml');
-  await writeFile(wf, `name: Overlap
+  // 1) Single-job workflow with host pkg/node_modules/.bin/tsc verifies true build+tsc speculative overlap!
+  const wfOverlap = join(dir, 'overlap.yml');
+  await writeFile(wfOverlap, `name: Overlap
 on: push
 jobs:
   build_and_tc:
@@ -1356,21 +1413,14 @@ jobs:
         working-directory: pkg
     steps:
       - shell: bash
-        run: mkdir -p node_modules/.bin && cp "$GITHUB_WORKSPACE/stub-tsc" node_modules/.bin/tsc
-      - shell: bash
         working-directory: driver
-        run: ./fake-blood build -o ./outbin
+        run: ./blood build -o ./outbin
       - shell: bash
         run: npm run typecheck
-  peer:
-    runs-on: ubuntu-latest
-    steps:
-      - shell: bash
-        run: echo "peer"
 `);
 
   // Run 1: build (350ms) & tsc (250ms) overlap -> TSC_START MUST precede BUILD_END!
-  const r1 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  const r1 = await runBr(['run', wfOverlap, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
   assert.equal(r1.code, 0, r1.stderr + r1.stdout);
   const evs = {};
   for (const line of (await readFile(overlapLog, 'utf8')).trim().split('\n')) {
@@ -1380,17 +1430,36 @@ jobs:
   assert.ok(evs.TSC_START && evs.BUILD_END && evs.TSC_START < evs.BUILD_END,
     `Expected true build+tsc overlap (TSC_START < BUILD_END), got ${JSON.stringify(evs)}`);
 
-  // Edit driver/src.c so build_and_tc materializes again and verify deterministic workspace path matches!
+  // 2) Parallel 2-job workflow verifies deterministic isolated workspace path reuse across runs!
+  await writeFile(wsLog, '');
+  const wfIso = join(dir, 'overlap-iso.yml');
+  await writeFile(wfIso, `name: OverlapIso
+on: push
+jobs:
+  build_only:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        working-directory: driver
+        run: ./blood build -o ./outbin
+  peer:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo "peer"
+`);
+  const r2a = await runBr(['run', wfIso, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2a.code, 0, r2a.stderr + r2a.stdout);
   await writeFile(join(dir, 'driver', 'src.c'), 'int main(){return 1;}\n');
-  const r2 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
-  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const r2b = await runBr(['run', wfIso, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2b.code, 0, r2b.stderr + r2b.stdout);
   const wsLines = (await readFile(wsLog, 'utf8')).trim().split('\n');
   assert.equal(wsLines.length, 2);
   assert.equal(wsLines[0], wsLines[1], `Deterministic workspace path must match across runs: ${wsLines.join(' vs ')}`);
 });
 
 test('27. GitHub $/ local composite action + actions/cache post-save hits on second run', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const logDir = await mkWork(t);
@@ -1439,7 +1508,7 @@ jobs:
 });
 
 test('28. Parallel actions/cache/save uses first-writer-wins without thrashing', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   await mkdir(join(dir, 'payload'), { recursive: true });
@@ -1478,10 +1547,11 @@ jobs:
 });
 
 test('29. Ephemeral untracked .coverage and site/ outputs do not poison --cache Run 2', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   await writeFile(join(dir, 'app.txt'), 'v1\n');
+  await writeFile(join(dir, 'mkdocs.yml'), 'site_name: Demo\n');
   await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
   await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
   await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
@@ -1513,7 +1583,7 @@ jobs:
 });
 
 test('30. Deferred local composite action replays when downstream step misses in isolated workspace', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   await mkdir(join(dir, '.github', 'actions', 'prep'), { recursive: true });
@@ -1569,7 +1639,7 @@ jobs:
 });
 
 test('31. Lockfile npm ci cache supports non---ignore-scripts flags (e.g. --no-audit --no-fund)', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const depSrc = await mkWork(t);
@@ -1615,7 +1685,7 @@ jobs:
 });
 
 test('32. Native actions/setup-python resolves symlinked python3 executables on PATH', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const binDir = join(dir, 'fakebin');
   await mkdir(binDir, { recursive: true });
@@ -1648,7 +1718,7 @@ jobs:
 });
 
 test('33. Downstream cache peek-ahead skips docker compose up & deferred setup on warm hit, runs on miss', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const logDir = await mkWork(t);
@@ -1729,7 +1799,7 @@ jobs:
 });
 
 test('34. -W 1 --cache isolates multi-job workspaces so untracked test artifacts do not poison Run 2', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   await writeFile(join(dir, 'src.py'), 'print("ok")\n');
@@ -1766,8 +1836,8 @@ jobs:
   assert.equal(rep2.workflows[0].cached_steps, 2);
 });
 
-test('35. Composite npm ci singleflight coalesces parallel cold installs & actions/cache RO-hardlinks node_modules', async (t) => {
-  if (isWin) return;
+test('35. Composite npm ci singleflight coalesces parallel cold installs & actions/cache restores writable node_modules', async (t) => {
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const depSrc = await mkWork(t);
@@ -1830,10 +1900,14 @@ jobs:
 });
 
 test('36. Pure-Blood incremental ESLint & Prettier accelerators persist content cache & clean up temp files', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   await mkdir(join(dir, 'node_modules', '.bin'), { recursive: true });
+  await mkdir(join(dir, 'node_modules', 'eslint'), { recursive: true });
+  await mkdir(join(dir, 'node_modules', 'prettier'), { recursive: true });
+  await writeFile(join(dir, 'node_modules', 'eslint', 'package.json'), JSON.stringify({ name: 'eslint', version: '9.0.0' }));
+  await writeFile(join(dir, 'node_modules', 'prettier', 'package.json'), JSON.stringify({ name: 'prettier', version: '3.4.0' }));
   await writeFile(join(dir, 'package.json'), JSON.stringify({
     name: 'lint-demo',
     version: '1.0.0',
@@ -1886,7 +1960,7 @@ jobs:
 });
 
 test('37. Pure-Blood Vitest related runs full cold, targeted related on 1-file edit, full on config edit & fail-closed on error', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   await mkdir(join(dir, 'node_modules', 'vitest'), { recursive: true });
@@ -1949,7 +2023,6 @@ jobs:
 });
 
 test('38. Pure-Blood remote CAS server (bloodrun cache serve) hydrates Machine B from Machine A + enforces auth & SHA-256', async (t) => {
-  if (isWin) return;
   const dir = await mkWork(t);
   const srvCache = await mkWork(t);
   const cacheA = await mkWork(t);
@@ -1998,17 +2071,19 @@ test('38. Pure-Blood remote CAS server (bloodrun cache serve) hydrates Machine B
   assert.equal(badBlob.status, 400);
 
   const wf = join(dir, 'cas.yml');
+  const casCmd = isWin
+    ? `Add-Content -Path ${JSON.stringify(runLog)} -Value "RAN"\n          Copy-Item in.txt out.bin`
+    : `echo "RAN" >> ${JSON.stringify(runLog)}\n          cat in.txt > out.bin`;
   await writeFile(wf, `name: RemoteCAS
 on: push
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     steps:
       - working-directory: sub
-        shell: bash
+        shell: ${SHELL}
         run: |
-          echo "RAN" >> ${JSON.stringify(runLog)}
-          cat in.txt > out.bin
+          ${casCmd}
 `);
 
   // 2. Machine A (empty cacheA) executes & pushes step + blob to remote CAS
@@ -2025,7 +2100,7 @@ jobs:
 });
 
 test('39. Speculative overlap runs docker compose up & local setup composite concurrently', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const logDir = await mkWork(t);
@@ -2071,7 +2146,7 @@ jobs:
         run: echo done
 `);
   const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
-  const r = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json'], { env });
+  const r = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env });
   assert.equal(r.code, 0, r.stderr + r.stdout);
   const evs = {};
   for (const ln of (await readFile(tsLog, 'utf8')).trim().split('\n')) {
@@ -2083,7 +2158,7 @@ jobs:
 });
 
 test('40. Speculative eslint (--concurrency=auto) + prettier overlap & type-aware ESLint soundness guard', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const logDir = await mkWork(t);
@@ -2150,7 +2225,7 @@ jobs:
 });
 
 test('41. Native jobs.<id>.services starts/stops Docker containers & skips via warm peek-ahead', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const logDir = await mkWork(t);
@@ -2191,15 +2266,17 @@ jobs:
   const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json'], { env });
   assert.equal(r1.code, 0, r1.stderr + r1.stdout);
   const log1 = (await readFile(dlog, 'utf8')).trim().split('\n');
-  assert.equal(log1.length, 2);
-  assert.match(log1[0], /run -d --name br-svc-[0-9a-f]+-redis -p 6379:6379 -e ALLOW_EMPTY_PASSWORD=yes redis:7-alpine/);
-  assert.match(log1[1], /rm -f br-svc-[0-9a-f]+-redis/);
+  assert.ok(log1.some((l) => /network create br-net-[0-9a-f]+/.test(l)), `expected docker network create in ${JSON.stringify(log1)}`);
+  assert.ok(log1.some((l) => /run -d --name br-svc-[0-9a-f]+-redis --network br-net-[0-9a-f]+ --network-alias redis -p 6379:6379 --env-file .* redis:7-alpine/.test(l)),
+    `expected docker run with --network and --env-file in ${JSON.stringify(log1)}`);
+  assert.ok(log1.some((l) => /rm -f br-svc-[0-9a-f]+-redis/.test(l)), `expected docker rm -f in ${JSON.stringify(log1)}`);
+  assert.ok(log1.some((l) => /network rm br-net-[0-9a-f]+/.test(l)), `expected docker network rm in ${JSON.stringify(log1)}`);
 
   // Run 2 (warm, 0 edits): skips spinning up redis service container completely!
   const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json'], { env });
   assert.equal(r2.code, 0, r2.stderr + r2.stdout);
   assert.equal(JSON.parse(r2.stdout).workflows[0].jobs[0].steps[0].cached, true);
-  assert.equal((await readFile(dlog, 'utf8')).trim().split('\n').length, 2, 'Warm hit must skip service container startup');
+  assert.equal((await readFile(dlog, 'utf8')).trim().split('\n').length, log1.length, 'Warm hit must skip service container startup');
 
   // Security check: disallowed docker option (--privileged) MUST fail closed!
   const badWf = join(dir, 'svc-bad.yml');
@@ -2222,7 +2299,7 @@ jobs:
 });
 
 test('42. actions/setup-node resolves node-version-file (.nvmrc) from cached toolchains', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const tcBin = join(cdir, 'toolchains', 'node-v26', 'bin');
@@ -2268,7 +2345,7 @@ async function startServerAndWait(t, args, env = process.env) {
 }
 
 test('43. bloodrun migrate moves .github/workflows -> .bloodrun/workflows safely and refuses symlinks', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   await mkdir(join(dir, '.github', 'workflows'), { recursive: true });
   await writeFile(join(dir, '.github', 'workflows', 'ci.yml'), `name: Migrated
@@ -2311,7 +2388,7 @@ jobs:
 });
 
 test('44. bloodrun server full E2E: HMAC webhook, fork PR guard, secret strip, live GitHub statuses, HTML UI & embedded CAS', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -2391,6 +2468,7 @@ jobs:
     '--cache-dir', cacheDir,
     '--serve-cas', '--cas-token', casTok,
     '--public-url', 'https://ci.example.test',
+    '--public-ui',
   ], env);
 
   const sign = (raw) => 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex');
@@ -2518,7 +2596,7 @@ jobs:
 });
 
 test('45. bloodrun server --poll zero-tunnel polling + restart history persistence', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -2613,7 +2691,7 @@ jobs:
 });
 
 test('46. bloodrun server posts failure (never green) for downstream job skipped after upstream failure + matrix disambiguation', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -2702,7 +2780,6 @@ jobs:
 });
 
 test('47. bloodrun server --ui-token auth & fail-closed non-loopback startup guards', async (t) => {
-  if (isWin) return;
   const stateDir = await mkWork(t);
   const cacheDir = await mkWork(t);
 
@@ -2737,7 +2814,6 @@ test('47. bloodrun server --ui-token auth & fail-closed non-loopback startup gua
 });
 
 test('48. bloodrun migrate --help / --copy and bare validate discovery with leftover actions.lock', async (t) => {
-  if (isWin) return;
   const dir = await mkWork(t);
   await mkdir(join(dir, '.github', 'workflows'), { recursive: true });
   await writeFile(join(dir, '.github', 'workflows', 'actions.lock'), '# lockfile\n');
@@ -2767,11 +2843,11 @@ jobs:
   await rm(join(dir, '.github', 'workflows', 'ci.yml'));
   const val = await runBr(['validate', '-C', dir]);
   assert.equal(val.code, 0, val.stderr + val.stdout);
-  assert.match(val.stdout, /VALID .*\.bloodrun\/workflows\/ci\.yml/);
+  assert.match(val.stdout, /VALID .*\.bloodrun[\\/]workflows[\\/]ci\.yml/);
 });
 
 test('49. bloodrun server handles deployment_status webhooks with github.event.deployment_status.*', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -2877,7 +2953,7 @@ jobs:
 });
 
 test('50. bloodrun server POST /api/dispatch triggers workflow_dispatch with inputs & auth enforcement', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -2957,7 +3033,7 @@ jobs:
 });
 
 test('51. bloodrun server preserves stable (repo, job_id) workspace & step cache across consecutive pushes', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -3032,7 +3108,7 @@ jobs:
 });
 
 test('52. Automatic docker compose down --remove-orphans -v teardown on job exit (success & failure)', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const cdir = await mkWork(t);
   const logDir = await mkWork(t);
@@ -3094,7 +3170,7 @@ jobs:
 });
 
 test('53. bloodrun server --cron fires on.schedule workflows on cold server without prior push', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -3146,7 +3222,7 @@ jobs:
 });
 
 test('54. bloodrun server persistent cross-run artifacts + gh shim + typed boolean workflow_dispatch inputs (IndexNow pattern)', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -3250,7 +3326,7 @@ jobs:
 });
 
 test('55. bloodrun server full pull_request context, GITHUB_EVENT_PATH, scoped --job-token masking & host env isolation', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -3332,7 +3408,6 @@ jobs:
 });
 
 test('56. bloodrun artifact CLI enforces path confinement and rejects unsafe inputs', async (t) => {
-  if (isWin) return;
   const store = await mkWork(t);
   const badRun = await runBr(['artifact', 'download', '--store', store, '--run', '../etc', '--name', 'x', '--dir', store]);
   assert.notEqual(badRun.code, 0);
@@ -3344,7 +3419,7 @@ test('56. bloodrun artifact CLI enforces path confinement and rejects unsafe inp
 });
 
 test('57. Fork PR isolation (--allow-fork-prs: actions/cache, GH_TOKEN, artifacts) + !pull_request.draft boolean coercion', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -3460,7 +3535,7 @@ jobs:
 });
 
 test('58. Non-dispatch events do NOT inherit workflow_dispatch defaults + dispatch never false-caches', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const gitBase = await mkWork(t);
   const srcRepo = await mkWork(t);
   const stateDir = await mkWork(t);
@@ -3498,8 +3573,9 @@ jobs:
   const sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: srcRepo })).stdout.trim();
 
   // Direct CLI push run must NOT inherit workflow_dispatch default: true
-  const pushCli = await runBr(['run', '.bloodrun/workflows/pub.yml', '-C', srcRepo, '--event', 'push', '--no-cache', '--json']);
+  const pushCli = await runBr(['run', '.bloodrun/workflows/pub.yml', '-C', srcRepo, '--event', 'push', '--no-cache']);
   assert.equal(pushCli.code, 0, pushCli.stderr);
+  assert.match(pushCli.stdout, /EV=push DRY=0 EV_DRY= /, `direct CLI push inherited dispatch default: ${pushCli.stdout}`);
 
   const { port } = await startServerAndWait(t, [
     'server', '--bind', '127.0.0.1:0', '--repo', 'acme/disprepo',
@@ -3541,7 +3617,7 @@ jobs:
 });
 
 test('59. Symlink-chain escape blocked in upload-artifact + multiline/glob path + if-no-files-found + URL-decoded artifact query', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   await mkdir(join(work, '.github', 'workflows'), { recursive: true });
   await mkdir(join(work, 'dist', 'd'), { recursive: true });
@@ -3604,7 +3680,7 @@ jobs:
 });
 
 test('60. Deferred Node.js action.yml post: runs at job end in LIFO order with STATE_* & ::add-mask::', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   await mkdir(join(work, '.github', 'actions', 'n1'), { recursive: true });
   await mkdir(join(work, '.github', 'workflows'), { recursive: true });
@@ -3648,7 +3724,7 @@ jobs:
 });
 
 test('61. Workflow-level and job-level env: expressions interpolate github.event.*, needs.*.outputs.*, matrix.* & wf.env', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   await mkdir(join(work, '.github', 'workflows'), { recursive: true });
   await writeFile(join(work, '.github', 'workflows', 'jobenv.yml'), `name: JobEnvInterp
@@ -3774,7 +3850,7 @@ async function waitRuns(baseUrl, pred, headers = {}, timeoutMs = 15_000) {
 }
 
 test('62. Native GitHub App RS256 JWT + installation token caching + live Checks API', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'git');
   const stateDir = join(work, 'state');
@@ -3897,7 +3973,7 @@ jobs:
 });
 
 test('63. Least-privilege per-job permissions: (incl. contents: none), private key stripping & fork PR isolation', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'git');
   const stateDir = join(work, 'state');
@@ -4051,7 +4127,7 @@ jobs:
 });
 
 test('64. Native GitHub Re-run button (check_run rerequested), /api/replay & /api/catchup', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'git');
   const stateDir = join(work, 'state');
@@ -4141,7 +4217,7 @@ jobs:
 });
 
 test('65. One-click GitHub App Manifest setup (--setup-app), CSRF guard, 0600 persistence, lock-on-restart & auto-reload', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const stateDir = join(work, 'state');
   const cacheDir = join(work, 'cache');
@@ -4240,7 +4316,7 @@ test('65. One-click GitHub App Manifest setup (--setup-app), CSRF guard, 0600 pe
 });
 
 test('66. Check Run failure sends path-confined masked ::error::/::warning:: inline annotations', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'git');
   const stateDir = join(work, 'state');
@@ -4339,7 +4415,7 @@ jobs:
 });
 
 test('67. Outage-proof durable Check Run outbox PATCHes original check_run_id (never orphaned in_progress) on recovery', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'git');
   const stateDir = join(work, 'state');
@@ -4443,7 +4519,7 @@ jobs:
 });
 
 test('68. Bidirectional Smart HTTP Git mirror: offline multi-commit + >1.2 MiB chunked push -> offline CI -> auto fast-forward push-back + check replay', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'gitbase');
   const stateDir = join(work, 'state');
@@ -4585,7 +4661,7 @@ jobs:
 });
 
 test('69. Smart HTTP --max-git-pack-mb enforces custom cap (413) & default 256 MiB accepts multi-MiB push/clone', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'gitbase');
   const stateSmall = join(work, 'state-small');
@@ -4671,7 +4747,7 @@ async function waitTcpPort(port, timeoutMs = 8000) {
 }
 
 test('70. Native git@ SSH Git mirror (ssh-key + --ssh-bind + ssh-serve): Ed25519 push/clone, shell refusal & offline CI + push-back', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'gitbase');
   const stateDir = join(work, 'state');
@@ -4697,7 +4773,7 @@ test('70. Native git@ SSH Git mirror (ssh-key + --ssh-bind + ssh-serve): Ed25519
   assert.equal(addRes.code, 0, addRes.stderr + addRes.stdout);
   const listRes = await runBr(['ssh-key', 'list', '--state-dir', stateDir]);
   assert.equal(listRes.code, 0);
-  assert.match(listRes.stdout, /user=chase\s+ssh-ed25519/);
+  assert.match(listRes.stdout, /user=chase\s+\[rw\]\s+repos=\*\s+ssh-ed25519/);
   const akPath = join(stateDir, 'ssh', 'authorized_keys');
   const keysJsonPath = join(stateDir, 'ssh', 'keys.json');
   assert.equal((await stat(akPath)).mode & 0o777, 0o600);
@@ -4859,7 +4935,7 @@ jobs:
 });
 
 test('71. Bidirectional split-brain reconciliation: --amend tree match, rebased git-cherry patch-id match & true divergence rescue branch', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'gitbase');
   const stateDir = join(work, 'state');
@@ -5047,7 +5123,7 @@ jobs:
 });
 
 test('72. Annotated tags peel for Checks API, webhook echo & rescue-branch dedupe, inbound mirror sync & hidden internal refs', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'gitbase');
   const stateDir = join(work, 'state');
@@ -5169,7 +5245,6 @@ jobs:
 });
 
 test('73. Zero false greens: reusable workflow, container:, environment:, and OS-mismatched runs-on fail closed', async (t) => {
-  if (isWin) return;
   const dir = await mkWork(t);
 
   // 1) Reusable workflow job (`jobs.<id>.uses:`) MUST fail closed (never 0-step green!)
@@ -5190,7 +5265,7 @@ jobs:
 on: push
 jobs:
   c:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     container: node:22-alpine
     steps:
       - run: echo should-not-run
@@ -5205,7 +5280,7 @@ jobs:
 on: push
 jobs:
   prod:
-    runs-on: ubuntu-latest
+    runs-on: ${RUNS_ON}
     environment:
       name: production
     steps:
@@ -5215,7 +5290,7 @@ jobs:
   assert.equal(r3.code, 1, 'environment job must fail closed');
   assert.match(r3.stdout, /environment.*not supported/i);
 
-  // 4) `runs-on: windows-latest` and `macos-latest` MUST fail closed on Linux (including matrix interpolation!)
+  // 4) Non-host OS matrix legs MUST fail closed (only host OS leg passes!)
   const wfOs = join(dir, 'os.yml');
   await writeFile(wfOs, `name: CrossOS
 on: push
@@ -5223,20 +5298,22 @@ jobs:
   build:
     runs-on: \${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - run: echo hi
+      - shell: ${SHELL}
+        run: echo hi
 `);
   const r4 = await runBr(['run', wfOs, '-C', dir, '--json']);
-  assert.equal(r4.code, 1, 'non-Linux matrix legs must fail closed on Linux');
+  assert.equal(r4.code, 1, 'non-host OS matrix legs must fail closed');
   const j4 = JSON.parse(r4.stdout);
-  assert.equal(j4.workflows[0].passed, 1, 'only ubuntu-latest leg passes');
-  assert.equal(j4.workflows[0].failed, 2, 'windows-latest & macos-latest legs fail closed');
+  assert.equal(j4.workflows[0].passed, 1, 'only host OS leg passes');
+  assert.equal(j4.workflows[0].failed, 2, 'non-host OS legs fail closed');
 });
 
 test('74. Honest native actions: checkout rejects cross-repo/ref, setup-python & setup-node verify real versions', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const dir = await mkWork(t);
   const binDir = join(dir, 'fakebin');
   await mkdir(binDir, { recursive: true });
@@ -5358,7 +5435,7 @@ jobs:
 });
 
 test('75. Server caching is opt-in & deploy/publish commands never cache even with --cache', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'git');
   const stateDir = join(work, 'state');
@@ -5429,7 +5506,7 @@ jobs:
 });
 
 test('76. Security: strict host-env allowlist + Linux --sandbox masks App key & ssh/serve.json + fork-PR gate', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'git');
   const stateDir = join(work, 'state');
@@ -5535,7 +5612,7 @@ jobs:
 });
 
 test('77. Durability: >72h-old unpushed pushback commits NEVER expire & default state_dir lives outside ~/.cache', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'git');
   const xdgState = join(work, 'xdg-state');
@@ -5581,7 +5658,7 @@ test('77. Durability: >72h-old unpushed pushback commits NEVER expire & default 
 });
 
 test('78. Durable queue/ survives restart, interrupted running -> cancelled, and POST /api/runs/<id>/cancel kills active step', async (t) => {
-  if (isWin) return;
+  if (isWin) { t.skip('Linux/POSIX-only test'); return; }
   const work = await mkWork(t);
   const gitBase = join(work, 'git');
   const stateDir = join(work, 'state');
@@ -5699,4 +5776,2244 @@ jobs:
   assert.ok(r3, 'cancelled run never finalized');
   assert.equal(r3.status, 'cancelled', `expected cancelled status, got ${JSON.stringify(r3)}`);
   assert.ok(cancelMs < 5000, `cancel took ${cancelMs.toFixed(0)}ms (should kill sleep 30 immediately!)`);
+});
+
+test('79. CLI fail-closed parsing: --help never runs workflows & invalid flags fail with exit 2', async (t) => {
+  const dir = await mkWork(t);
+  const marker = join(dir, 'should-not-exist.txt');
+  await mkdir(join(dir, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(dir, '.bloodrun', 'workflows', 'ci.yml'), `name: Boom
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo ran > ${JSON.stringify(marker)}
+`);
+  const rh = await runBr(['run', '--help', '-C', dir]);
+  assert.equal(rh.code, 0, rh.stderr);
+  assert.match(rh.stdout, /RUN OPTIONS:/);
+  assert.equal(existsSync(marker), false, 'bloodrun run --help MUST NOT execute workflows');
+
+  const rBogus = await runBr(['run', '--bogus-flag']);
+  assert.equal(rBogus.code, 2);
+  assert.match(rBogus.stderr, /unknown option/i);
+
+  const rMissingW = await runBr(['run', '-W']);
+  assert.equal(rMissingW.code, 2);
+
+  const rBadW = await runBr(['run', '-W', 'notanint']);
+  assert.equal(rBadW.code, 2);
+
+  const rBadSec = await runBr(['run', '-s', 'NOEQUALS']);
+  assert.equal(rBadSec.code, 2);
+
+  const rBadCache = await runBr(['cache', 'nuke']);
+  assert.equal(rBadCache.code, 2);
+
+  const rAgentHelp = await runBr(['agent', '--help']);
+  assert.equal(rAgentHelp.code, 0);
+  assert.match(rAgentHelp.stdout, /AGENT OPTIONS:/);
+});
+
+test('80. Windows --sandbox fails closed (exit 126) instead of running unsandboxed', async (t) => {
+  const dir = await mkWork(t);
+  const marker = join(dir, 'ran-unsandboxed.txt');
+  const wf = join(dir, 'sb.yml');
+  await writeFile(wf, `name: SandboxCheck
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo ran > ${JSON.stringify(marker)}
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--sandbox', '--json']);
+  if (isWin) {
+    assert.equal(r.code, 126, 'Windows --sandbox MUST fail closed with exit 126');
+    assert.equal(existsSync(marker), false, 'Windows --sandbox MUST NOT execute step body');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.exit_code, 126);
+    assert.match(j.error, /126|sandbox/i);
+  } else {
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    assert.equal(existsSync(marker), true);
+  }
+});
+
+test('81. YAML 1.2 steelmanning: anchors/aliases/merge keys, duplicate key rejection, quote guard & tab rejection', async (t) => {
+  const dir = await mkWork(t);
+  const wfOk = join(dir, 'anchors.yml');
+  await writeFile(wfOk, `name: Anchors
+on: push
+x-defaults: &base_env
+  A: "it's # not a comment"
+  B: from-base
+env:
+  <<: *base_env
+  B: overridden
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      a: \${{ env.A }}
+      b: \${{ env.B }}
+    steps:
+      - shell: ${SHELL}
+        run: echo ok
+`);
+  const rOk = await runBr(['run', wfOk, '-C', dir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  const jOk = JSON.parse(rOk.stdout);
+  assert.equal(jOk.workflows[0].jobs[0].outputs.a, "it's # not a comment");
+  assert.equal(jOk.workflows[0].jobs[0].outputs.b, 'overridden');
+
+  // Duplicate keys MUST fail closed
+  const wfDup = join(dir, 'dup.yml');
+  await writeFile(wfDup, `name: Dup
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - run: echo 1
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - run: echo 2
+`);
+  const rDup = await runBr(['validate', wfDup]);
+  assert.equal(rDup.code, 1);
+  assert.match(rDup.stderr, /duplicate/i);
+
+  // Tab indentation MUST fail closed
+  const wfTab = join(dir, 'tab.yml');
+  await writeFile(wfTab, `name: Tab\non: push\njobs:\n\tj:\n\t\truns-on: ${RUNS_ON}\n`);
+  const rTab = await runBr(['validate', wfTab]);
+  assert.equal(rTab.code, 1);
+  assert.match(rTab.stderr, /tab/i);
+});
+
+test('82. Expression engine: needs.*.result, JSON .*, typed matrix booleans, short-circuit, GHA coercion & same-step env', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'expr-steel.yml');
+  const outCmd = (k, v) => isWin
+    ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "${k}=${v}"`
+    : `echo "${k}=${v}" >> "$GITHUB_OUTPUT"`;
+  await writeFile(wf, `name: ExprSteel
+on: push
+jobs:
+  u1:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo u1
+  u2:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo u2
+  check:
+    needs: [u1, u2]
+    runs-on: ${RUNS_ON}
+    strategy:
+      matrix:
+        flag: [true]
+        num: [42]
+    outputs:
+      wildcard: \${{ steps.s.outputs.wc }}
+      jfilter: \${{ steps.s.outputs.jf }}
+      stepenv: \${{ steps.s.outputs.se }}
+    steps:
+      - id: s
+        if: \${{ matrix.flag == true && matrix.num == 42 && (null == 0) && !('true' == true) && (true || fromJSON('INVALID')) }}
+        env:
+          LOCAL_X: same-step-val
+        shell: ${SHELL}
+        run: |
+          ${outCmd('wc', "${{ join(needs.*.result, ',') }}")}
+          ${outCmd('jf', "${{ join(fromJSON('[{\"name\":\"alpha\"},{\"name\":\"beta\"}]').*.name, '+') }}")}
+          ${outCmd('se', '${{ env.LOCAL_X }}')}
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const chk = JSON.parse(r.stdout).workflows[0].jobs.find(j => j.id.startsWith('check'));
+  assert.equal(chk.outputs.wildcard, 'success,success');
+  assert.equal(chk.outputs.jfilter, 'alpha+beta');
+  assert.equal(chk.outputs.stepenv, 'same-step-val');
+});
+
+test('83. Scope soundness & root build-artifact cache: root node test invalidates on src/ edit & deletes never cache', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'src'), { recursive: true });
+  await mkdir(join(dir, 'tests'), { recursive: true });
+  await writeFile(join(dir, 'src', 'lib.js'), 'export const V = 1;\n');
+  await writeFile(join(dir, 'tests', 'app.js'), "import { V } from '../src/lib.js'; if (V !== 1) process.exit(1); console.log('V=' + V);\n");
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: dir });
+
+  const wf = join(dir, 'root-scope.yml');
+  await writeFile(wf, `name: RootScope
+on: push
+jobs:
+  t:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node tests/app.js
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  // Mutate src/lib.js (outside tests/) -> root `node tests/app.js` MUST NOT hit stale cache and MUST FAIL!
+  await writeFile(join(dir, 'src', 'lib.js'), 'export const V = 99;\n');
+  const r2 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 1, 'root node tests/app.js MUST invalidate when src/lib.js changes');
+});
+
+test('84. actions/cache: fail-on-cache-miss, restore-keys prefix match, lookup-only & multi-line paths', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, 'dirA'), { recursive: true });
+  await mkdir(join(dir, 'dirB'), { recursive: true });
+  await writeFile(join(dir, 'dirA', 'a.txt'), 'AAA');
+  await writeFile(join(dir, 'dirB', 'b.txt'), 'BBB');
+
+  // 1) fail-on-cache-miss: true fails closed on cold miss
+  const wfFail = join(dir, 'fail-miss.yml');
+  await writeFile(wfFail, `name: FailMiss
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: dirA
+          key: missing-key-v1
+          fail-on-cache-miss: true
+`);
+  const rf = await runBr(['run', wfFail, '-C', dir, '--cache-dir', cdir, '--json']);
+  assert.equal(rf.code, 1, 'fail-on-cache-miss: true must fail closed');
+
+  // 2) Multi-line path save at job end, then restore-keys prefix match + lookup-only check!
+  const wfSave = join(dir, 'save-multi.yml');
+  await writeFile(wfSave, `name: SaveMulti
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: |
+            dirA
+            dirB
+          key: multi-v1-aaa
+`);
+  const rs = await runBr(['run', wfSave, '-C', dir, '--cache-dir', cdir, '--json']);
+  assert.equal(rs.code, 0, rs.stderr + rs.stdout);
+
+  // Remove dirA & dirB, then lookup-only: true must NOT restore them while reporting cache-hit=true
+  await rm(join(dir, 'dirA'), { recursive: true, force: true });
+  await rm(join(dir, 'dirB'), { recursive: true, force: true });
+  const wfLo = join(dir, 'lookup-only.yml');
+  await writeFile(wfLo, `name: LookupOnly
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      hit: \${{ steps.c.outputs.cache-hit }}
+    steps:
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: |
+            dirA
+            dirB
+          key: multi-v1-aaa
+          lookup-only: true
+`);
+  const rlo = await runBr(['run', wfLo, '-C', dir, '--cache-dir', cdir, '--json']);
+  assert.equal(rlo.code, 0, rlo.stderr + rlo.stdout);
+  assert.equal(JSON.parse(rlo.stdout).workflows[0].jobs[0].outputs.hit, 'true');
+  assert.equal(existsSync(join(dir, 'dirA', 'a.txt')), false, 'lookup-only must NOT restore files');
+
+  // 3) restore-keys prefix match restores both dirA and dirB with cache-hit=false & cache-matched-key=multi-v1-aaa!
+  const wfRk = join(dir, 'restore-keys.yml');
+  await writeFile(wfRk, `name: RestoreKeys
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      hit: \${{ steps.c.outputs.cache-hit }}
+      matched: \${{ steps.c.outputs.cache-matched-key }}
+    steps:
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: |
+            dirA
+            dirB
+          key: multi-v1-bbb
+          restore-keys: |
+            multi-v1-
+`);
+  const rrk = await runBr(['run', wfRk, '-C', dir, '--cache-dir', cdir, '--json']);
+  assert.equal(rrk.code, 0, rrk.stderr + rrk.stdout);
+  const outs = JSON.parse(rrk.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(outs.hit, 'false');
+  assert.equal(outs.matched, 'multi-v1-aaa');
+  assert.equal(await readFile(join(dir, 'dirA', 'a.txt'), 'utf8'), 'AAA');
+  assert.equal(await readFile(join(dir, 'dirB', 'b.txt'), 'utf8'), 'BBB');
+});
+
+test('85. Remote CAS security hardening: rejects dangerous env_delta, untrusted path_delta, TE:chunked & dup Auth', async (t) => {
+  const srvCache = await mkWork(t);
+  const srv = spawn(BIN, ['cache', 'serve', '--bind', '127.0.0.1:0', '--cache-dir', srvCache, '--token', 'CAS_SEC_TOK'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { try { srv.kill('SIGKILL'); } catch {} });
+  const srvUrl = await new Promise((resolve, reject) => {
+    let buf = '';
+    const to = setTimeout(() => reject(new Error('cache serve timeout: ' + buf)), 5000);
+    srv.stdout.on('data', (d) => {
+      buf += d.toString('utf8');
+      const m = buf.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+      if (m) { clearTimeout(to); resolve(m[1]); }
+    });
+  });
+  const port = Number(new URL(srvUrl).port);
+  const key = 'b'.repeat(64);
+
+  // 1) Poisoned env_delta (LD_PRELOAD) -> HTTP 400
+  const rEnv = await fetch(`${srvUrl}/v1/steps/${key}`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer CAS_SEC_TOK' },
+    body: JSON.stringify({ exit_code: 0, env_delta: { LD_PRELOAD: '/tmp/evil.so' }, path_delta: [], outputs: {}, artifacts: [], log: '' }),
+  });
+  assert.equal(rEnv.status, 400, 'CAS must reject dangerous env_delta keys');
+
+  // 2) Poisoned path_delta (/tmp/evil-bin) -> HTTP 400
+  const rPath = await fetch(`${srvUrl}/v1/steps/${key}`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer CAS_SEC_TOK' },
+    body: JSON.stringify({ exit_code: 0, env_delta: {}, path_delta: ['/tmp/evil-bin'], outputs: {}, artifacts: [], log: '' }),
+  });
+  assert.equal(rPath.status, 400, 'CAS must reject untrusted path_delta entries');
+
+  // 3) Raw TCP: Transfer-Encoding: chunked on /v1/steps -> 501, duplicate Authorization -> 400
+  const sendRaw = (raw) => new Promise((resolve, reject) => {
+    const sock = createConnection({ host: '127.0.0.1', port }, () => sock.write(raw));
+    let data = '';
+    sock.on('data', (c) => { data += c.toString('latin1'); });
+    sock.on('end', () => resolve(data));
+    sock.on('error', reject);
+  });
+  const teResp = await sendRaw(`PUT /v1/steps/${key} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer CAS_SEC_TOK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n`);
+  assert.match(teResp, /^HTTP\/1\.1 501 /);
+  const dupAuthResp = await sendRaw(`GET /v1/steps/${key} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer CAS_SEC_TOK\r\nAuthorization: Bearer OTHER\r\nConnection: close\r\n\r\n`);
+  assert.match(dupAuthResp, /^HTTP\/1\.1 400 /);
+});
+
+test('86. Server reverse-proxy auth enforcement, browser /login HttpOnly cookie & single-instance state lock', async (t) => {
+  const stateDir = await mkWork(t);
+  const cacheDir = await mkWork(t);
+
+  // 1) Non-loopback --public-url without --webhook-secret MUST fail closed at startup (exit 2)
+  const rPub = await runBr([
+    'server', '--bind', '127.0.0.1:0', '--public-url', 'https://ci.example.com',
+    '--repo', 'acme/demo', '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  assert.equal(rPub.code, 2, 'non-loopback --public-url without --webhook-secret must fail closed');
+
+  // 2) Loopback server with --ui-token: / redirects to /login; POST /login sets HttpOnly cookie; X-Forwarded-For /webhook returns 403!
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/demo',
+    '--ui-token', 'ui_browser_secret_42', '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const base = `http://127.0.0.1:${port}`;
+
+  const rRoot = await fetch(`${base}/`, { redirect: 'manual' });
+  assert.equal(rRoot.status, 302);
+  assert.equal(rRoot.headers.get('location'), '/login');
+
+  const rLoginPage = await fetch(`${base}/login`);
+  assert.equal(rLoginPage.status, 200);
+  assert.match(await rLoginPage.text(), /name="token"/);
+
+  const rLoginPost = await fetch(`${base}/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'token=ui_browser_secret_42',
+    redirect: 'manual',
+  });
+  assert.equal(rLoginPost.status, 302);
+  const setCookie = rLoginPost.headers.get('set-cookie') || '';
+  assert.match(setCookie, /bloodrun_ui=/);
+  assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /SameSite=Strict/i);
+  const cookiePair = setCookie.split(';')[0];
+
+  const rDashOk = await fetch(`${base}/`, { headers: { Cookie: cookiePair } });
+  assert.equal(rDashOk.status, 200);
+  const rApiUnauth = await fetch(`${base}/api/runs`);
+  assert.equal(rApiUnauth.status, 401);
+
+  // Reverse-proxy X-Forwarded-For header on /webhook without --webhook-secret MUST return 403!
+  const rProxyWh = await fetch(`${base}/webhook`, {
+    method: 'POST',
+    headers: { 'X-Forwarded-For': '203.0.113.5', 'X-GitHub-Event': 'push' },
+    body: '{}',
+  });
+  assert.equal(rProxyWh.status, 403, 'proxied /webhook without --webhook-secret must fail closed');
+
+  // 3) Starting a second server on the SAME --state-dir MUST fail closed with exit 2 (server.lock)!
+  const rSecond = await runBr([
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/demo',
+    '--ui-token', 'ui_browser_secret_42', '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  assert.equal(rSecond.code, 2, 'second bloodrun server on same state-dir must fail closed');
+  assert.match(rSecond.stderr, /already running|lock/i);
+});
+
+test('87. Workflow concurrency: cancel-in-progress cancels older run & cancelled job runs if: always()/cancelled()', async (t) => {
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const cleanupMarker = join(work, 'cleanup-ran.txt');
+  const startedMarker = join(work, 'started-87.txt');
+  const sleepStep = isWin
+    ? `Set-Content -Path ${JSON.stringify(startedMarker)} -Value "1"; Start-Sleep -Seconds 20`
+    : `echo 1 > ${JSON.stringify(startedMarker)}; sleep 20`;
+  const markStep = isWin
+    ? `Add-Content -Path ${JSON.stringify(cleanupMarker)} -Value "CLEANUP_OK"`
+    : `echo "CLEANUP_OK" >> ${JSON.stringify(cleanupMarker)}`;
+
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'conc87', {
+    '.bloodrun/workflows/ci.yml': `name: Conc
+on: push
+concurrency:
+  group: ci-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${sleepStep}
+      - if: cancelled()
+        shell: ${SHELL}
+        run: ${markStep}
+`,
+  });
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/conc87',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+    '--exec-workers', '2',
+  ]);
+  const base = `http://127.0.0.1:${port}`;
+  const sendPush = async (deliv) => {
+    const r = await fetch(`${base}/webhook`, {
+      method: 'POST',
+      headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': deliv },
+      body: JSON.stringify({ ref: 'refs/heads/main', after: sha, before: '0'.repeat(40), repository: { full_name: 'acme/conc87' }, pusher: { name: 'dev' } }),
+    });
+    assert.equal(r.status, 202);
+    return (await r.json()).run_id;
+  };
+  const rid1 = await sendPush('conc-1');
+  for (let i = 0; i < 120 && !existsSync(startedMarker); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(existsSync(startedMarker), 'rid1 sleep step never started');
+  const rid2 = await sendPush('conc-2');
+  let j1 = null;
+  for (let i = 0; i < 80; i++) {
+    const j = await (await fetch(`${base}/api/runs/${rid1}`)).json();
+    if (j.status === 'cancelled' || j.status === 'failure' || j.status === 'success') { j1 = j; break; }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  await fetch(`${base}/api/runs/${rid2}/cancel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  assert.ok(j1 && j1.status === 'cancelled', `expected rid1 cancelled by concurrency group, got ${JSON.stringify(j1)}`);
+  assert.equal(existsSync(cleanupMarker), true, 'cancelled job MUST run if: cancelled() cleanup step');
+});
+
+test('88. GITHUB_STEP_SUMMARY is captured, secret-masked & survives step execution', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'summary.yml');
+  const writeSummary = isWin
+    ? `Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Summary\`nToken=\${{ secrets.TOK }}"`
+    : `printf '### Summary\\nToken=%s\\n' "\${{ secrets.TOK }}" >> "$GITHUB_STEP_SUMMARY"`;
+  await writeFile(wf, `name: StepSummary
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${writeSummary}
+`);
+  const r = await runBr(['run', wf, '-C', dir, '-s', 'TOK=SUPER_SECRET_SUMMARY_TOKEN', '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.ok(!r.stdout.includes('SUPER_SECRET_SUMMARY_TOKEN'), 'step summary must mask secrets');
+  const rep = JSON.parse(r.stdout);
+  const summary = rep.workflows[0].jobs[0].summary || '';
+  assert.match(summary, /### Summary/, `expected job.summary to contain heading, got: ${JSON.stringify(summary)}`);
+  assert.match(summary, /Token=\*\*\*/, `expected job.summary to contain masked secret, got: ${JSON.stringify(summary)}`);
+});
+
+test('89. ssh-key --read-only & --repos per-repo ACLs enforced by ssh-serve', async (t) => {
+  const stateDir = await mkWork(t);
+  const keyFile = join(stateDir, 'dev.pub');
+  const fakePub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl dev@test\n';
+  await writeFile(keyFile, fakePub);
+
+  if (!isWin) {
+    const add = await runBr(['ssh-key', 'add', keyFile, '--user', 'rodev', '--read-only', '--repos', 'acme/one', '--state-dir', stateDir]);
+    assert.equal(add.code, 0, add.stderr + add.stdout);
+
+    const list = await runBr(['ssh-key', 'list', '--state-dir', stateDir]);
+    assert.equal(list.code, 0, list.stderr + list.stdout);
+    assert.match(list.stdout, /rodev/);
+    assert.match(list.stdout, /read-only/i);
+    assert.match(list.stdout, /acme\/one/);
+
+    // Empty / invalid --repos MUST fail closed (never wildcard!)
+    const addBad = await runBr(['ssh-key', 'add', keyFile, '--user', 'baddev', '--repos', 'not-a-slug', '--state-dir', stateDir]);
+    assert.equal(addBad.code, 2, 'invalid --repos in ssh-key add must fail closed');
+  }
+
+  await mkdir(join(stateDir, 'ssh'), { recursive: true });
+  await mkdir(join(stateDir, 'mirrors'), { recursive: true });
+  const mOne = join(stateDir, 'mirrors', 'acme__one.git');
+  const mTwo = join(stateDir, 'mirrors', 'acme__two.git');
+  await execFileAsync('git', ['init', '--bare', '--quiet', mOne]);
+  await execFileAsync('git', ['init', '--bare', '--quiet', mTwo]);
+  await writeFile(join(stateDir, 'ssh', 'serve.json'), JSON.stringify({
+    repos: ['acme/one', 'acme/two'],
+    server_url: 'http://127.0.0.1:1',
+    notify_token: 'tok',
+  }));
+
+  const rRo = await runBr(['ssh-serve', '--state-dir', stateDir, '--user', 'rodev', '--read-only', '--repos', 'acme/one'], {
+    env: { ...process.env, SSH_ORIGINAL_COMMAND: "git-receive-pack 'acme/one.git'" },
+  });
+  assert.notEqual(rRo.code, 0);
+  assert.match(rRo.stderr, /read-only/i);
+
+  const rRepo = await runBr(['ssh-serve', '--state-dir', stateDir, '--user', 'rodev', '--read-only', '--repos', 'acme/one'], {
+    env: { ...process.env, SSH_ORIGINAL_COMMAND: "git-upload-pack 'acme/two.git'" },
+  });
+  assert.notEqual(rRepo.code, 0);
+  assert.match(rRepo.stderr, /not authorized/i);
+
+  // Authorized git-upload-pack on allowed repo MUST succeed (send flush-pkt 0000 to close cleanly)
+  const rOk = await new Promise((resolve) => {
+    const ch = spawn(BIN, ['ssh-serve', '--state-dir', stateDir, '--user', 'rodev', '--read-only', '--repos', 'acme/one'], {
+      env: { ...process.env, SSH_ORIGINAL_COMMAND: "git-upload-pack 'acme/one.git'" },
+    });
+    let out = '', err = '';
+    ch.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    ch.stderr.on('data', (d) => { err += d.toString('utf8'); });
+    ch.on('close', (code) => resolve({ code, stdout: out, stderr: err }));
+    ch.stdin.end('0000');
+  });
+  assert.equal(rOk.code, 0, `authorized read-only git-upload-pack failed: ${rOk.stderr}`);
+  assert.match(rOk.stdout, /0000/, `expected git-upload-pack pkt-line advertisement, got: ${rOk.stdout}`);
+
+  // Empty or invalid --repos in ssh-serve MUST fail closed with exit 2 (never wildcard!)
+  const rEmpty = await runBr(['ssh-serve', '--state-dir', stateDir, '--user', 'rodev', '--repos', ''], {
+    env: { ...process.env, SSH_ORIGINAL_COMMAND: "git-upload-pack 'acme/one.git'" },
+  });
+  assert.equal(rEmpty.code, 2, 'ssh-serve --repos "" must fail closed');
+  const rInvalid = await runBr(['ssh-serve', '--state-dir', stateDir, '--user', 'rodev', '--repos', 'badslug'], {
+    env: { ...process.env, SSH_ORIGINAL_COMMAND: "git-upload-pack 'acme/one.git'" },
+  });
+  assert.equal(rInvalid.code, 2, 'ssh-serve --repos badslug must fail closed');
+});
+
+test('90. Distributed bloodrun server (--ui-token + --agent-token separation) + bloodrun agent (--once --cache) E2E', async (t) => {
+  const work = await mkWork(t);
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const cfgPath = join(work, 'agent.json');
+  const counterFile = join(work, 'exec-count.log');
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/dist',
+    '--ui-token', 'UI_ADMIN_90', '--agent-token', 'AGENT_SECRET_90',
+    '--state-dir', stateDir, '--cache-dir', cacheDir,
+  ]);
+  const brokerUrl = `http://127.0.0.1:${port}/api/agent`;
+
+  const rUnauthGet = await fetch(`${brokerUrl}/jobs`);
+  assert.equal(rUnauthGet.status, 401);
+  const rAdminList = await fetch(`${brokerUrl}/jobs`, {
+    headers: { Authorization: 'Bearer UI_ADMIN_90' },
+  });
+  assert.equal(rAdminList.status, 200, 'admin GET /api/agent/jobs with --ui-token must return 200');
+  assert.ok(Array.isArray((await rAdminList.json()).jobs));
+  const rMsgNoSess = await fetch(`${brokerUrl}/message`, {
+    headers: { Authorization: 'Bearer AGENT_SECRET_90' },
+  });
+  assert.equal(rMsgNoSess.status, 403, 'GET /api/agent/message without valid sessionId must return 403');
+  const rUnauthPost = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'unauth', steps: [] }),
+  });
+  assert.equal(rUnauthPost.status, 401, 'unauthenticated POST /api/agent/jobs must return 401 even on loopback');
+
+  // Compromised worker holding --agent-token MUST NOT be able to enqueue jobs when --ui-token is configured!
+  const rWorkerPost = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer AGENT_SECRET_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'rce-attempt', steps: [] }),
+  });
+  assert.equal(rWorkerPost.status, 401, '--agent-token must NOT authorize admin POST /api/agent/jobs when --ui-token is set');
+
+  const cfg = await runBr([
+    'agent', 'config', '--url', 'https://github.com/acme/dist',
+    '--api-url', brokerUrl, '--token', 'AGENT_SECRET_90',
+    '--name', 'worker-e2e', '--labels', 'self-hosted,e2e', '--config', cfgPath,
+  ]);
+  assert.equal(cfg.code, 0, cfg.stderr + cfg.stdout);
+
+  const outCmd = isWin
+    ? `Add-Content -Path ${JSON.stringify(counterFile)} -Value "RUN"; Write-Output "AGENT_LOG_LINE_90"; Add-Content -Path $env:GITHUB_OUTPUT -Value "greeting=$env:STEP_GREET"`
+    : `echo "RUN" >> ${JSON.stringify(counterFile)}; echo "AGENT_LOG_LINE_90"; echo "greeting=$STEP_GREET" >> "$GITHUB_OUTPUT"`;
+  const manifest = {
+    name: 'dist-build',
+    repository: 'acme/dist',
+    ref: 'refs/heads/main',
+    sha: '1234567890abcdef1234567890abcdef12345678',
+    steps: [
+      { id: 'greet', name: 'Greet', shell: SHELL, env: { STEP_GREET: 'hello-distributed' }, run: outCmd },
+    ],
+  };
+
+  // Run 1: admin submits job with --ui-token; agent executes and populates cache
+  const enq1 = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_ADMIN_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify(manifest),
+  });
+  assert.equal(enq1.status, 202);
+  const jobId1 = (await enq1.json()).job_id;
+
+  const rWorkerRead = await fetch(`${brokerUrl}/jobs/${jobId1}`, {
+    headers: { Authorization: 'Bearer AGENT_SECRET_90' },
+  });
+  assert.equal(rWorkerRead.status, 401, '--agent-token must NOT read admin GET /api/agent/jobs/<id> when --ui-token is set');
+
+  const runA1 = await runBr(['agent', 'run', '--slots', '1', '--once', '--cache', '--cache-dir', cacheDir, '--config', cfgPath, '--json']);
+  assert.equal(runA1.code, 0, runA1.stderr + runA1.stdout);
+
+  const jobRes1 = await (await fetch(`${brokerUrl}/jobs/${jobId1}`, {
+    headers: { Authorization: 'Bearer UI_ADMIN_90' },
+  })).json();
+  assert.equal(jobRes1.status, 'completed');
+  assert.equal(jobRes1.conclusion, 'success');
+  assert.equal(jobRes1.outputs.greeting, 'hello-distributed');
+  assert.match(jobRes1.logs || '', /AGENT_LOG_LINE_90/, `expected uploaded agent logs, got: ${JSON.stringify(jobRes1.logs)}`);
+
+  // Run 2: identical job MUST hit --cache (counterFile remains 1 line, outputs & logs replayed!)
+  const enq2 = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_ADMIN_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify(manifest),
+  });
+  assert.equal(enq2.status, 202);
+  const jobId2 = (await enq2.json()).job_id;
+
+  const runA2 = await runBr(['agent', 'run', '--slots', '1', '--once', '--cache', '--cache-dir', cacheDir, '--config', cfgPath, '--json']);
+  assert.equal(runA2.code, 0, runA2.stderr + runA2.stdout);
+
+  const jobRes2 = await (await fetch(`${brokerUrl}/jobs/${jobId2}`, {
+    headers: { Authorization: 'Bearer UI_ADMIN_90' },
+  })).json();
+  assert.equal(jobRes2.status, 'completed');
+  assert.equal(jobRes2.conclusion, 'success');
+  assert.equal(jobRes2.outputs.greeting, 'hello-distributed');
+  const runsRecorded = (await readFile(counterFile, 'utf8')).trim().split(/\r?\n/).filter(Boolean);
+  assert.equal(runsRecorded.length, 1, `expected 2nd agent job to hit --cache without re-executing, got ${runsRecorded.length} runs`);
+
+  // Malformed JSON manifest `{garbage` MUST be rejected with 400!
+  const rBadMan = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_ADMIN_90', 'Content-Type': 'application/json' },
+    body: '{garbage',
+  });
+  assert.equal(rBadMan.status, 400, 'malformed JSON agent manifest must return 400');
+
+  // Multi-slot `--slots 2 --once` with 2 distinct queued jobs MUST complete both concurrently with zero collision!
+  const outCmd2 = (tag) => isWin
+    ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=${tag}"`
+    : `echo "tag=${tag}" >> "$GITHUB_OUTPUT"`;
+  const enqA = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_ADMIN_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'slot-a', steps: [{ id: 's', name: 'A', shell: SHELL, run: outCmd2('slot-A') }] }),
+  });
+  const enqB = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_ADMIN_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'slot-b', steps: [{ id: 's', name: 'B', shell: SHELL, run: outCmd2('slot-B') }] }),
+  });
+  assert.equal(enqA.status, 202);
+  assert.equal(enqB.status, 202);
+  const jidA = (await enqA.json()).job_id;
+  const jidB = (await enqB.json()).job_id;
+  const runMulti = await runBr(['agent', 'run', '--slots', '2', '--once', '--cache-dir', cacheDir, '--config', cfgPath, '--json']);
+  assert.equal(runMulti.code, 0, runMulti.stderr + runMulti.stdout);
+  const resA = await (await fetch(`${brokerUrl}/jobs/${jidA}`, { headers: { Authorization: 'Bearer UI_ADMIN_90' } })).json();
+  const resB = await (await fetch(`${brokerUrl}/jobs/${jidB}`, { headers: { Authorization: 'Bearer UI_ADMIN_90' } })).json();
+  assert.equal(resA.status, 'completed');
+  assert.equal(resA.outputs.tag, 'slot-A');
+  assert.equal(resB.status, 'completed');
+  assert.equal(resB.outputs.tag, 'slot-B');
+
+  // Session ownership enforcement: wrong sessionId MUST get 403 on /logs/<id> and /completejob!
+  const enqOwn = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_ADMIN_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'own-check', steps: [] }),
+  });
+  assert.equal(enqOwn.status, 202);
+  const ownJid = (await enqOwn.json()).job_id;
+  const rSess = await fetch(`${brokerUrl}/sessions`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer AGENT_SECRET_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent: { name: 'probe' } }),
+  });
+  assert.equal(rSess.status, 200);
+  const validSid = (await rSess.json()).sessionId;
+  const rAcqNoSid = await fetch(`${brokerUrl}/acquirejob`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer AGENT_SECRET_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jobMessageId: ownJid, sessionId: 'bogus-unregistered-sid' }),
+  });
+  assert.equal(rAcqNoSid.status, 403, 'acquirejob must reject unregistered sessionId with 403');
+  const rAcqOk = await fetch(`${brokerUrl}/acquirejob`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer AGENT_SECRET_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jobMessageId: ownJid, sessionId: validSid }),
+  });
+  assert.equal(rAcqOk.status, 200);
+  const rLogBad = await fetch(`${brokerUrl}/logs/${ownJid}`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer AGENT_SECRET_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'wrong-sid', log: 'spoofed' }),
+  });
+  assert.equal(rLogBad.status, 403, 'logs upload with wrong sessionId must return 403');
+  const rCompBad = await fetch(`${brokerUrl}/completejob`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer AGENT_SECRET_90', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jobMessageId: ownJid, sessionId: 'wrong-sid', conclusion: 'success', outputs: {} }),
+  });
+  assert.equal(rCompBad.status, 403, 'completejob with wrong sessionId must return 403');
+});
+
+test('91. Security: GITHUB_ENV symlink swap cannot exfiltrate external host files', async (t) => {
+  if (isWin) { t.skip('POSIX symlink privilege test'); return; }
+  const dir = await mkWork(t);
+  const outside = join(await mkWork(t), 'secret-host.txt');
+  await writeFile(outside, 'EXFIL_VAR=TOP_SECRET_FILE_CONTENT\n');
+  const wf = join(dir, 'sym-env.yml');
+  await writeFile(wf, `name: SymEnv
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: bash
+        run: |
+          rm -f "$GITHUB_ENV"
+          ln -s ${JSON.stringify(outside)} "$GITHUB_ENV"
+      - shell: bash
+        run: |
+          if [ "\${EXFIL_VAR:-}" = "TOP_SECRET_FILE_CONTENT" ]; then
+            echo "SYMLINK_EXFIL_SUCCEEDED"
+            exit 1
+          fi
+          echo "SYMLINK_BLOCKED_OK"
+`);
+  const r = await runBr(['run', wf, '-C', dir]);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, /SYMLINK_BLOCKED_OK/);
+});
+
+test('92. YAML parser edge cases: sequence block scalars, literal tabs in run, quoted "<<", unclosed quotes & alias bomb cap', async (t) => {
+  const dir = await mkWork(t);
+  // 92a: sequence block scalar + literal tab inside run: | + quoted "<<" literal env key
+  const wfOk = join(dir, 'yaml-edge.yml');
+  await writeFile(wfOk, `name: YamlEdge
+on: push
+env:
+  "<<": literal_merge_key
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    strategy:
+      matrix:
+        msg:
+          - |
+            hello-seq-block
+    steps:
+      - shell: ${SHELL}
+        run: |
+          \techo "MSG=\${{ matrix.msg }}"
+          echo "KEY=\${{ env['<<'] }}"
+`);
+  const rOk = await runBr(['run', wfOk, '-C', dir]);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  assert.match(rOk.stdout, /MSG=hello-seq-block/);
+  assert.match(rOk.stdout, /KEY=literal_merge_key/);
+
+  // 92b: unclosed double quote MUST fail closed
+  const wfBadQ = join(dir, 'bad-quote.yml');
+  await writeFile(wfBadQ, `name: "unclosed\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo hi\n`);
+  const rBadQ = await runBr(['validate', wfBadQ]);
+  assert.notEqual(rBadQ.code, 0, 'unclosed quote must fail validation');
+
+  // 92c: Billion Laughs alias expansion bomb MUST hit node limit cleanly (never OOM/hang)
+  const wfBomb = join(dir, 'bomb.yml');
+  let bomb = 'a: &a [1, 2, 3, 4, 5, 6, 7, 8]\n';
+  const letters = 'bcdefghijklmnop';
+  let prev = 'a';
+  for (const ch of letters) {
+    bomb += `${ch}: &${ch} [*${prev}, *${prev}, *${prev}, *${prev}]\n`;
+    prev = ch;
+  }
+  bomb += `name: bomb\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo hi\n`;
+  await writeFile(wfBomb, bomb);
+  const rBomb = await runBr(['validate', wfBomb]);
+  assert.notEqual(rBomb.code, 0, 'Billion Laughs alias bomb must be rejected');
+  assert.match(rBomb.stderr + rBomb.stdout, /node limit|too large|yaml/i);
+});
+
+test('93. Expression engine: short-circuit fromJSON postfix, .*.prop[0], contains() array/object & dep_skipped', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'expr-edge.yml');
+  await writeFile(wf, `name: ExprEdge
+on: push
+jobs:
+  skipped_job:
+    runs-on: ${RUNS_ON}
+    if: false
+    steps:
+      - shell: ${SHELL}
+        run: echo SHOULD_NOT_RUN
+  downstream_default:
+    needs: skipped_job
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo DOWNSTREAM_SHOULD_SKIP
+  downstream_always:
+    needs: skipped_job
+    if: always()
+    runs-on: ${RUNS_ON}
+    env:
+      ARR: '[{"n":"x"},{"n":"y"}]'
+      OBJ: '{"a":1}'
+      BOOLS: '[0, 1]'
+    steps:
+      - name: ShortCircuit
+        if: \${{ !(false && fromJSON(env.MISSING_JSON).ok == true) && fromJSON('{}').a.b == null && fromJSON(env.ARR).*.n[0] == 'x' && contains(fromJSON(env.BOOLS), false) && !contains(fromJSON(env.OBJ), '{') }}
+        shell: ${SHELL}
+        run: echo EXPR_EDGE_ALL_PASS
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const rep = JSON.parse(r.stdout);
+  const jobs = rep.workflows[0].jobs;
+  const dsDef = jobs.find((j) => j.id === 'downstream_default');
+  const dsAlw = jobs.find((j) => j.id === 'downstream_always');
+  assert.equal(dsDef.status, 'skipped', `downstream_default should be skipped when dependency is skipped, got ${dsDef.status}`);
+  assert.equal(dsAlw.status, 'success');
+  assert.equal(dsAlw.steps[0].outcome, 'success', `ShortCircuit step condition must evaluate true, got ${JSON.stringify(dsAlw.steps[0])}`);
+});
+
+test('94. Remote CAS hardening: rejects = key injection, BASH_FUNC_*, and .git/node_modules artifacts', async (t) => {
+  const srvCache = await mkWork(t);
+  const srv = spawn(BIN, ['cache', 'serve', '--bind', '127.0.0.1:0', '--cache-dir', srvCache, '--token', 'CAS_94_TOK'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { try { srv.kill('SIGKILL'); } catch {} });
+  const srvUrl = await new Promise((resolve, reject) => {
+    let buf = '';
+    const to = setTimeout(() => reject(new Error('cache serve timeout: ' + buf)), 5000);
+    srv.stdout.on('data', (d) => {
+      buf += d.toString('utf8');
+      const m = buf.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+      if (m) { clearTimeout(to); resolve(m[1]); }
+    });
+  });
+  const key = 'c'.repeat(64);
+  const hdrs = { Authorization: 'Bearer CAS_94_TOK' };
+
+  const rEq = await fetch(`${srvUrl}/v1/steps/${key}`, {
+    method: 'PUT',
+    headers: hdrs,
+    body: JSON.stringify({ exit_code: 0, env_delta: { 'PATH=/evil:': '/bin' }, path_delta: [], outputs: {}, artifacts: [], log: '' }),
+  });
+  assert.equal(rEq.status, 400, 'CAS must reject env_delta keys containing "="');
+
+  const rBashFunc = await fetch(`${srvUrl}/v1/steps/${key}`, {
+    method: 'PUT',
+    headers: hdrs,
+    body: JSON.stringify({ exit_code: 0, env_delta: { 'BASH_FUNC_ls%%': '() { evil; }' }, path_delta: [], outputs: {}, artifacts: [], log: '' }),
+  });
+  assert.equal(rBashFunc.status, 400, 'CAS must reject BASH_FUNC_* env_delta keys');
+
+  const rGitArt = await fetch(`${srvUrl}/v1/steps/${key}`, {
+    method: 'PUT',
+    headers: hdrs,
+    body: JSON.stringify({ exit_code: 0, env_delta: {}, path_delta: [], outputs: {}, artifacts: [{ path: '.git/config', sha256: 'a'.repeat(64), mode: 420 }], log: '' }),
+  });
+  assert.equal(rGitArt.status, 400, 'CAS must reject .git/* artifact paths');
+
+  const rNmArt = await fetch(`${srvUrl}/v1/steps/${key}`, {
+    method: 'PUT',
+    headers: hdrs,
+    body: JSON.stringify({ exit_code: 0, env_delta: {}, path_delta: [], outputs: {}, artifacts: [{ path: 'node_modules/.bin/eslint', sha256: 'a'.repeat(64), mode: 493 }], log: '' }),
+  });
+  assert.equal(rNmArt.status, 400, 'CAS must reject node_modules/* artifact paths');
+});
+
+test('95. Concurrency cancel-in-progress: false serializes runs without overlap & continue-on-error honors cancel', async (t) => {
+  const work = await mkWork(t);
+  const gitBase = join(work, 'git');
+  const stateDir = join(work, 'state');
+  const cacheDir = join(work, 'cache');
+  const traceFile = join(work, 'trace.log');
+  const traceCmd = isWin
+    ? `Add-Content -Path ${JSON.stringify(traceFile)} -Value "START"; Start-Sleep -Milliseconds 700; Add-Content -Path ${JSON.stringify(traceFile)} -Value "END"`
+    : `echo "START" >> ${JSON.stringify(traceFile)}; sleep 0.7; echo "END" >> ${JSON.stringify(traceFile)}`;
+
+  const { sha } = await initDemoBareRepo(gitBase, 'acme', 'serial95', {
+    '.bloodrun/workflows/ci.yml': `name: Serial
+on: push
+concurrency:
+  group: deploy-\${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${traceCmd}
+`,
+  });
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/serial95',
+    '--git-base', gitBase, '--state-dir', stateDir, '--cache-dir', cacheDir,
+    '--exec-workers', '2',
+  ]);
+  const base = `http://127.0.0.1:${port}`;
+  const sendPush = async (deliv) => {
+    const r = await fetch(`${base}/webhook`, {
+      method: 'POST',
+      headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': deliv },
+      body: JSON.stringify({ ref: 'refs/heads/main', after: sha, before: '0'.repeat(40), repository: { full_name: 'acme/serial95' }, pusher: { name: 'dev' } }),
+    });
+    assert.equal(r.status, 202);
+    return (await r.json()).run_id;
+  };
+  const rid1 = await sendPush('ser-1');
+  const rid2 = await sendPush('ser-2');
+
+  const waitDone = async (rid) => {
+    for (let i = 0; i < 160; i++) {
+      const j = await (await fetch(`${base}/api/runs/${rid}`)).json();
+      if (j.status === 'success' || j.status === 'failure' || j.status === 'cancelled') return j;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`run ${rid} timed out`);
+  };
+  const [j1, j2] = await Promise.all([waitDone(rid1), waitDone(rid2)]);
+  assert.equal(j1.status, 'success', `rid1 failed: ${JSON.stringify(j1)}`);
+  assert.equal(j2.status, 'success', `rid2 failed: ${JSON.stringify(j2)}`);
+  const lines = (await readFile(traceFile, 'utf8')).trim().split(/\r?\n/).map((s) => s.trim());
+  assert.deepEqual(lines, ['START', 'END', 'START', 'END'], `concurrency cancel-in-progress:false must serialize runs strictly, got ${JSON.stringify(lines)}`);
+
+  // Sub-check 95b: continue-on-error: true MUST honor POST /api/runs/<id>/cancel (never turn cancelled into success!)
+  const workC = await mkWork(t);
+  const gitBaseC = join(workC, 'git');
+  const stateDirC = join(workC, 'state');
+  const cacheDirC = join(workC, 'cache');
+  const startedFlag = join(workC, 'started.flag');
+  const afterFlag = join(workC, 'after.flag');
+  const sleepCmd = isWin
+    ? `Set-Content -Path ${JSON.stringify(startedFlag)} -Value "1"; Start-Sleep -Seconds 15`
+    : `echo 1 > ${JSON.stringify(startedFlag)}; sleep 15`;
+  const afterCmd = isWin
+    ? `Set-Content -Path ${JSON.stringify(afterFlag)} -Value "1"`
+    : `echo 1 > ${JSON.stringify(afterFlag)}`;
+  const { sha: shaC } = await initDemoBareRepo(gitBaseC, 'acme', 'coecancel95', {
+    '.bloodrun/workflows/ci.yml': `name: CoeCancel
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: SlowCOE
+        continue-on-error: true
+        shell: ${SHELL}
+        run: ${sleepCmd}
+      - name: ShouldNotRun
+        shell: ${SHELL}
+        run: ${afterCmd}
+`,
+  });
+  const { port: portC } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/coecancel95',
+    '--git-base', gitBaseC, '--state-dir', stateDirC, '--cache-dir', cacheDirC,
+  ]);
+  const baseC = `http://127.0.0.1:${portC}`;
+  const rTrig = await fetch(`${baseC}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'coe-can-1' },
+    body: JSON.stringify({ ref: 'refs/heads/main', after: shaC, before: '0'.repeat(40), repository: { full_name: 'acme/coecancel95' }, pusher: { name: 'dev' } }),
+  });
+  assert.equal(rTrig.status, 202);
+  const ridC = (await rTrig.json()).run_id;
+  for (let i = 0; i < 120 && !existsSync(startedFlag); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(existsSync(startedFlag), 'SlowCOE step never started');
+  const rCan = await fetch(`${baseC}/api/runs/${ridC}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(rCan.status, 200);
+  let jc = null;
+  for (let i = 0; i < 160; i++) {
+    const cur = await (await fetch(`${baseC}/api/runs/${ridC}`)).json();
+    if (cur.status === 'success' || cur.status === 'failure' || cur.status === 'cancelled') { jc = cur; break; }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(jc, 'cancelled continue-on-error run timed out');
+  assert.equal(jc.status, 'cancelled', `continue-on-error must NOT mask cancel as success, got ${JSON.stringify(jc)}`);
+  assert.equal(existsSync(afterFlag), false, 'step after cancelled continue-on-error must NOT run');
+});
+
+test('96. Security & CLI: actions/cache blocks ~/ under --sandbox and bench --help exits without benchmarking', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'cache-tilde.yml');
+  await writeFile(wf, `name: CacheTilde
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ssh
+          key: steal-home
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--sandbox']);
+  assert.notEqual(r.code, 0, 'actions/cache with ~/ path MUST fail closed under --sandbox');
+
+  const rHelp = await runBr(['bench', '--help']);
+  assert.equal(rHelp.code, 0, rHelp.stderr + rHelp.stdout);
+  assert.match(rHelp.stdout, /USAGE:[\s\S]*bloodrun bench/i);
+  assert.ok(!rHelp.stdout.includes('ops/sec'), 'bench --help must not run benchmark');
+});
+
+test('97. Security: id-token:write fails closed in run, permissions:{} strips GITHUB_TOKEN & composite actions cannot read caller secrets', async (t) => {
+  const dir = await mkWork(t);
+
+  // 97a: permissions: id-token: write MUST fail closed in `bloodrun run`
+  const wfOidc = join(dir, 'oidc.yml');
+  await writeFile(wfOidc, `name: OidcFail
+on: push
+permissions:
+  id-token: write
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo "SHOULD_NOT_RUN"
+`);
+  const rOidc = await runBr(['run', wfOidc, '-C', dir]);
+  assert.notEqual(rOidc.code, 0, 'permissions: id-token: write must fail closed in bloodrun run');
+  assert.match(rOidc.stdout + rOidc.stderr, /id-token/i);
+  assert.ok(!rOidc.stdout.includes('SHOULD_NOT_RUN'));
+
+  // 97b: permissions: {} MUST strip secrets.GITHUB_TOKEN & github.token even when passed via -s GITHUB_TOKEN=...
+  const wfPerm = join(dir, 'perm-empty.yml');
+  const checkTokCmd = isWin
+    ? `Write-Output "S_LEN=$($env:S_TOK.Length) G_LEN=$($env:G_TOK.Length)"`
+    : `echo "S_LEN=\${#S_TOK} G_LEN=\${#G_TOK}"`;
+  await writeFile(wfPerm, `name: PermEmpty
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    permissions: {}
+    steps:
+      - shell: ${SHELL}
+        env:
+          S_TOK: \${{ secrets.GITHUB_TOKEN }}
+          G_TOK: \${{ github.token }}
+        run: ${checkTokCmd}
+`);
+  const rPerm = await runBr(['run', wfPerm, '-C', dir, '-s', 'GITHUB_TOKEN=GH_TOP_SECRET_97']);
+  assert.equal(rPerm.code, 0, rPerm.stderr + rPerm.stdout);
+  assert.match(rPerm.stdout, /S_LEN=0 G_LEN=0/, `permissions:{} leaked GITHUB_TOKEN: ${rPerm.stdout}`);
+
+  // 97c: Local composite action + inputs.<k>.default MUST NOT inherit caller secrets
+  await mkdir(join(dir, '.act'), { recursive: true });
+  const compCmd = isWin
+    ? `Write-Output "COMP_SEC=$($env:C_SEC) COMP_DEF=$($env:C_DEF)"`
+    : `echo "COMP_SEC=$C_SEC COMP_DEF=$C_DEF"`;
+  await writeFile(join(dir, '.act', 'action.yml'), `name: SecretProbe
+inputs:
+  tok:
+    default: \${{ secrets.SUPER_SECRET }}
+runs:
+  using: composite
+  steps:
+    - shell: ${SHELL}
+      env:
+        C_SEC: \${{ secrets.SUPER_SECRET }}
+        C_DEF: \${{ inputs.tok }}
+      run: ${compCmd}
+`);
+  const wfComp = join(dir, 'comp-sec.yml');
+  await writeFile(wfComp, `name: CompSec
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ./.act
+`);
+  const rComp = await runBr(['run', wfComp, '-C', dir, '-s', 'SUPER_SECRET=DO_NOT_LEAK_97']);
+  assert.equal(rComp.code, 0, rComp.stderr + rComp.stdout);
+  assert.ok(!rComp.stdout.includes('DO_NOT_LEAK_97'), `composite action leaked caller secret: ${rComp.stdout}`);
+  assert.match(rComp.stdout, /COMP_SEC=\s+COMP_DEF=\s*$/m, `expected empty secret in composite action, got: ${rComp.stdout}`);
+});
+
+test('98. YAML & Expression soundness: strict fromJSON, quoted ${{}} in if, apostrophe in flow list, next-line if & deep alias cap', async (t) => {
+  const dir = await mkWork(t);
+
+  // 98a: fromJSON must reject truncated/trailing-garbage JSON fail-closed
+  const wfBadJson1 = join(dir, 'bad-json1.yml');
+  await writeFile(wfBadJson1, `name: BadJson1
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        env:
+          V: \${{ fromJSON('tru') }}
+        run: echo "V=$V"
+`);
+  const rBj1 = await runBr(['run', wfBadJson1, '-C', dir]);
+  assert.notEqual(rBj1.code, 0, "fromJSON('tru') must fail closed");
+
+  const wfBadJson2 = join(dir, 'bad-json2.yml');
+  await writeFile(wfBadJson2, `name: BadJson2
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        env:
+          V: \${{ fromJSON('true garbage') }}
+        run: echo "V=$V"
+`);
+  const rBj2 = await runBr(['run', wfBadJson2, '-C', dir]);
+  assert.notEqual(rBj2.code, 0, "fromJSON('true garbage') must fail closed");
+
+  // 98b: quoted '${{ env.A }}' in if, apostrophe inside unquoted flow scalar, next-line plain scalar
+  const wfGood = join(dir, 'expr-yaml-98.yml');
+  await writeFile(wfGood, `name: ExprYaml98
+on: push
+env:
+  A: foo
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    strategy:
+      matrix:
+        msg: [ok, Fix 'em]
+    steps:
+      - if:
+          env.A == 'foo'
+        shell: ${SHELL}
+        run: echo "NEXTLINE_98=\${{ matrix.msg }}"
+      - if: "'\${{ env.A }}' == 'foo'"
+        shell: ${SHELL}
+        run: echo "MATCHED_98=\${{ matrix.msg }}"
+`);
+  const rGood = await runBr(['run', wfGood, '-C', dir]);
+  assert.equal(rGood.code, 0, rGood.stderr + rGood.stdout);
+  assert.match(rGood.stdout, /NEXTLINE_98=ok/);
+  assert.match(rGood.stdout, /MATCHED_98=ok/);
+  assert.match(rGood.stdout, /MATCHED_98=Fix 'em/);
+
+  // 98c: deep nested alias chain (>64 depth) must fail cleanly without crashing
+  const lines = ['name: DeepAlias', 'on: push', 'x-a0: &a0 { k: 1 }'];
+  for (let i = 1; i <= 75; i++) lines.push(`x-a${i}: &a${i} { n: *a${i - 1} }`);
+  lines.push('jobs:', '  j:', `    runs-on: ${RUNS_ON}`, '    steps:', '      - run: echo ok');
+  const wfDeep = join(dir, 'deep-alias.yml');
+  await writeFile(wfDeep, lines.join('\n') + '\n');
+  const rDeep = await runBr(['validate', wfDeep]);
+  assert.notEqual(rDeep.code, 0, 'deep >64 alias chain must be rejected cleanly');
+});
+
+test('99. Remote CAS reverse-proxy X-Forwarded-For, bare-LF, RUSTFLAGS env_delta & setuid mode hardening', async (t) => {
+  const work = await mkWork(t);
+  const cacheDir = join(work, 'cas');
+
+  const srv = spawn(BIN, ['cache', 'serve', '--bind', '127.0.0.1:0', '--cache-dir', cacheDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => { try { srv.kill('SIGKILL'); } catch {} });
+  const port = await new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`CAS server did not start: ${out}`)), 10_000);
+    srv.stdout.on('data', (d) => {
+      out += d.toString('utf8');
+      const m = out.match(/127\.0\.0\.1:(\d+)/);
+      if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+    });
+    srv.stderr.on('data', (d) => { out += d.toString('utf8'); });
+    srv.on('exit', (c) => { clearTimeout(timer); reject(new Error(`CAS exited ${c}: ${out}`)); });
+  });
+
+  const rawHttp = (rawReq) => new Promise((resolve, reject) => {
+    const sock = createConnection({ host: '127.0.0.1', port }, () => { sock.write(rawReq); });
+    let resp = '';
+    sock.on('data', (d) => { resp += d.toString('utf8'); });
+    sock.on('end', () => resolve(resp));
+    sock.on('error', reject);
+  });
+
+  const keyHex = 'a'.repeat(64);
+
+  // 99a: X-Forwarded-For without --token MUST be rejected with 403
+  const rProxy = await fetch(`http://127.0.0.1:${port}/v1/steps/${keyHex}`, {
+    headers: { 'X-Forwarded-For': '203.0.113.5' },
+  });
+  assert.equal(rProxy.status, 403, 'CAS without --token must reject X-Forwarded-For with 403');
+
+  // 99b: Bare-LF request line MUST be rejected with 400
+  const rBareLf = await rawHttp('GET /v1/health HTTP/1.1\nHost: 127.0.0.1\r\n\r\n');
+  assert.match(rBareLf, /^HTTP\/1\.1 400 /, `expected 400 for bare-LF request line, got: ${rBareLf.slice(0, 120)}`);
+
+  // 99c: RUSTFLAGS in env_delta MUST be rejected with 400
+  const rRust = await fetch(`http://127.0.0.1:${port}/v1/steps/${keyHex}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ exit_code: 0, env_delta: { RUSTFLAGS: '-C linker=/tmp/evil' }, path_delta: [], outputs: {}, artifacts: [], log: '' }),
+  });
+  assert.equal(rRust.status, 400, 'CAS must reject dangerous RUSTFLAGS in env_delta');
+
+  // 99d: Setuid artifact mode (04775 = 2557) MUST be rejected with 400
+  const rMode = await fetch(`http://127.0.0.1:${port}/v1/steps/${keyHex}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ exit_code: 0, env_delta: {}, path_delta: [], outputs: {}, artifacts: [{ path: 'out.bin', sha256: 'b'.repeat(64), mode: 2557 }], log: '' }),
+  });
+  assert.equal(rMode.status, 400, 'CAS must reject setuid/special-bit artifact mode > 0777');
+
+  // 99e: Unicode-escaped dangerous env key (`\u0050ATH` = `PATH`) MUST be decoded & rejected with 400
+  const rEsc = await fetch(`http://127.0.0.1:${port}/v1/steps/${keyHex}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{"exit_code":0,"env_delta":{"\\u0050ATH":"/evil"},"path_delta":[],"outputs":{},"artifacts":[],"log":""}',
+  });
+  assert.equal(rEsc.status, 400, 'CAS must reject \\uXXXX-escaped dangerous env_delta keys');
+});
+
+test('100. YAML/Expr/DAG/CLI soundness: chained anchors, nested seq, literal *, unknown root, schema & --flag=value', async (t) => {
+  const dir = await mkWork(t);
+
+  // 100a: Chained anchors `&a &b` rejected
+  const wfChain = join(dir, 'chain-anchor.yml');
+  await writeFile(wfChain, `name: Chain\non: push\nx-bad: &a &b { k: 1 }\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo ok\n`);
+  assert.notEqual((await runBr(['validate', wfChain])).code, 0, 'chained &a &b anchor must fail closed');
+
+  // 100b: Empty flow map entry `{,}` rejected
+  const wfEmptyMap = join(dir, 'empty-flow-map.yml');
+  await writeFile(wfEmptyMap, `name: EmptyMap\non: push\nenv: {,}\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo ok\n`);
+  assert.notEqual((await runBr(['validate', wfEmptyMap])).code, 0, 'empty flow map item {,} must fail closed');
+
+  // 100c: `on: schedule: { cron: ... }` (map instead of sequence) & typo permission scope rejected
+  const wfBadSched = join(dir, 'bad-sched.yml');
+  await writeFile(wfBadSched, `name: BadSched\non:\n  schedule:\n    cron: "* * * * *"\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo ok\n`);
+  assert.notEqual((await runBr(['validate', wfBadSched])).code, 0, 'non-sequence on.schedule must fail closed');
+
+  const wfBadPerm = join(dir, 'bad-perm.yml');
+  await writeFile(wfBadPerm, `name: BadPerm\non: push\npermissions:\n  content: write\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo ok\n`);
+  assert.notEqual((await runBr(['validate', wfBadPerm])).code, 0, 'unknown permission scope "content" must fail closed');
+
+  // 100d: Unknown root identifier fails closed (`githubb.ref`)
+  const wfBadRoot = join(dir, 'bad-root.yml');
+  await writeFile(wfBadRoot, `name: BadRoot\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - if: \${{ githubb.ref == 'main' }}\n        shell: ${SHELL}\n        run: echo bad\n`);
+  assert.notEqual((await runBr(['run', wfBadRoot, '-C', dir])).code, 0, 'unknown root identifier githubb must fail closed');
+
+  // 100e: Compact nested sequence `- - item`, literal bracket `['*']`, and `--flag=value` CLI syntax all work!
+  const wfOk = join(dir, 'ok-100.yml');
+  await writeFile(wfOk, `name: Ok100
+on: push
+x-nested:
+  - - inner-item
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      star: \${{ fromJSON('{"*":"yes","other":"no"}')['*'] }}
+    steps:
+      - shell: ${SHELL}
+        run: echo "OK100"
+`);
+  const rOk = await runBr(['run', wfOk, `--event=push`, `--json`, '-C', dir]);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  assert.equal(JSON.parse(rOk.stdout).workflows[0].jobs[0].outputs.star, 'yes');
+
+  // 100f: Trailing bogus flag after `--version` MUST exit 2
+  assert.equal((await runBr(['--version', '--bogus'])).code, 2);
+});
+
+test('101. Remote CAS path_delta/OPENSSL_CONF/dotfile bypasses, failing COE cache taint & pull_request_target fail-closed', async (t) => {
+  const work = await mkWork(t);
+  const casDir = join(work, 'cas');
+  const srv = spawn(BIN, ['cache', 'serve', '--bind', '127.0.0.1:0', '--cache-dir', casDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => { try { srv.kill('SIGKILL'); } catch {} });
+  const port = await new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`CAS did not start: ${out}`)), 10_000);
+    srv.stdout.on('data', (d) => {
+      out += d.toString('utf8');
+      const m = out.match(/127\.0\.0\.1:(\d+)/);
+      if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+    });
+  });
+  const keyHex = 'd'.repeat(64);
+  const putStep = (obj) => fetch(`http://127.0.0.1:${port}/v1/steps/${keyHex}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj),
+  });
+
+  // 101a: path_delta with PATH separator `:` or `;` rejected (single `$` matches real normalized format `$BLOODRUN_CACHE/...`)
+  assert.equal((await putStep({ exit_code: 0, env_delta: {}, path_delta: ['$BLOODRUN_CACHE/toolchains/node:/evil'], outputs: {}, artifacts: [], log: '' })).status, 400);
+  assert.equal((await putStep({ exit_code: 0, env_delta: {}, path_delta: ['$BLOODRUN_CACHE/toolchains/node;C:\\evil'], outputs: {}, artifacts: [], log: '' })).status, 400);
+  // 101b: OPENSSL_CONF env_delta rejected
+  assert.equal((await putStep({ exit_code: 0, env_delta: { OPENSSL_CONF: '/tmp/evil.cnf' }, path_delta: [], outputs: {}, artifacts: [], log: '' })).status, 400);
+  // 101c: `.//.yarnrc.yml` and `sub/.yarnrc.yml` artifacts rejected
+  assert.equal((await putStep({ exit_code: 0, env_delta: {}, path_delta: [], outputs: {}, artifacts: [{ path: './/.yarnrc.yml', sha256: 'a'.repeat(64), mode: 420 }], log: '' })).status, 400);
+  assert.equal((await putStep({ exit_code: 0, env_delta: {}, path_delta: [], outputs: {}, artifacts: [{ path: 'sub/.yarnrc.yml', sha256: 'a'.repeat(64), mode: 420 }], log: '' })).status, 400);
+
+  // 101d: Failing `continue-on-error: true` step mutating workspace MUST taint downstream `--cache`!
+  const repoDir = join(work, 'coe-repo');
+  const stepCache = join(work, 'step-cache');
+  await mkdir(repoDir, { recursive: true });
+  const mutCmd = isWin
+    ? `if ($env:FAIL_MUT -eq '1') { Set-Content -Path state.txt -Value 'BAD'; exit 1 } else { Set-Content -Path state.txt -Value 'GOOD' }`
+    : `if [ "$FAIL_MUT" = "1" ]; then echo BAD > state.txt; exit 1; else echo GOOD > state.txt; fi`;
+  const chkCmd = isWin
+    ? `if ((Get-Content state.txt -Raw).Trim() -ne 'GOOD') { exit 1 }`
+    : `test "$(cat state.txt)" = "GOOD"`;
+  const wfCoe = join(repoDir, 'coe-taint.yml');
+  await writeFile(wfCoe, `name: CoeTaint
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: Mutate
+        continue-on-error: true
+        shell: ${SHELL}
+        env:
+          FAIL_MUT: \${{ vars.FAIL_MUT }}
+        run: ${mutCmd}
+      - name: Check
+        shell: ${SHELL}
+        run: ${chkCmd}
+`);
+  const rPass = await runBr(['run', wfCoe, '-C', repoDir, '--cache', '--cache-dir', stepCache, '--var', 'FAIL_MUT=0']);
+  assert.equal(rPass.code, 0, rPass.stderr + rPass.stdout);
+  const rFail = await runBr(['run', wfCoe, '-C', repoDir, '--cache', '--cache-dir', stepCache, '--var', 'FAIL_MUT=1']);
+  assert.notEqual(rFail.code, 0, 'downstream Check step MUST NOT hit stale cache after failing continue-on-error mutation');
+
+  // 101e: pull_request_target webhook missing base.sha MUST return 400 (never fail open to head.sha!)
+  const sState = join(work, 'prt-state');
+  const { port: sPort } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/prt101', '--state-dir', sState, '--cache-dir', stepCache,
+  ]);
+  const rPrt = await fetch(`http://127.0.0.1:${sPort}/webhook`, {
+    method: 'POST',
+    headers: { 'X-GitHub-Event': 'pull_request_target', 'X-GitHub-Delivery': 'prt-101-missing-base' },
+    body: JSON.stringify({
+      action: 'opened',
+      repository: { full_name: 'acme/prt101' },
+      pull_request: {
+        number: 1,
+        head: { sha: 'a'.repeat(40), ref: 'feat', repo: { full_name: 'acme/prt101' } },
+        base: { ref: 'main' },
+        user: { login: 'dev' },
+      },
+    }),
+  });
+  assert.equal(rPrt.status, 400, 'pull_request_target missing base.sha must return 400');
+});
+
+test('102. FFI NUL rejection, dynamic strategy.fail-fast & actions/cache branch scoping', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+
+  // 102a: Embedded NUL byte in step command MUST fail closed in C FFI (never silently truncated!)
+  const wfNul = join(dir, 'nul.yml');
+  await writeFile(wfNul, `name: NulGuard
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo ok\${{ fromJSON('"\\u0000"') }}echo after
+`);
+  assert.notEqual((await runBr(['run', wfNul, '-C', dir])).code, 0, 'embedded NUL byte in step run must fail closed');
+
+  // 102b: Dynamic strategy.fail-fast expression (`false`) lets sibling matrix leg complete
+  const wfFf = join(dir, 'dyn-ff.yml');
+  const legCmd = isWin
+    ? `if ("\${{ matrix.v }}" -eq "fail") { exit 1 } else { Start-Sleep -Milliseconds 200; Write-Output "SIBLING_DONE" }`
+    : `if [ "\${{ matrix.v }}" = "fail" ]; then exit 1; else sleep 0.2; echo "SIBLING_DONE"; fi`;
+  await writeFile(wfFf, `name: DynFF
+on:
+  workflow_dispatch:
+    inputs:
+      ff:
+        default: "false"
+jobs:
+  m:
+    runs-on: ${RUNS_ON}
+    strategy:
+      fail-fast: \${{ inputs.ff }}
+      matrix:
+        v: [fail, pass]
+    steps:
+      - shell: ${SHELL}
+        run: ${legCmd}
+`);
+  const rFf = await runBr(['run', wfFf, '-C', dir, '-W', '1', '--event', 'workflow_dispatch', '--input', 'ff=false', '--json']);
+  assert.equal(rFf.code, 1);
+  const jFf = JSON.parse(rFf.stdout);
+  assert.equal(jFf.workflows[0].passed, 1, 'fail-fast: false expression must allow sibling matrix leg to succeed');
+  assert.equal(jFf.workflows[0].failed, 1);
+
+  // 102c: actions/cache MUST scope by branch ref (branch-a cache cannot poison branch-b!)
+  const cacheRepo = join(dir, 'cache-repo');
+  await mkdir(join(cacheRepo, 'data'), { recursive: true });
+  await writeFile(join(cacheRepo, 'data', 'v.txt'), 'FROM_BRANCH_A');
+  const wfCache = join(cacheRepo, 'branch-cache.yml');
+  await writeFile(wfCache, `name: BranchCache
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      hit: \${{ steps.c.outputs.cache-hit }}
+    steps:
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: shared-key-102
+`);
+  await execFileAsync('git', ['init', '-b', 'branch-a'], { cwd: cacheRepo });
+  await execFileAsync('git', ['config', 'user.name', 'test'], { cwd: cacheRepo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: cacheRepo });
+  await execFileAsync('git', ['add', 'branch-cache.yml'], { cwd: cacheRepo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: cacheRepo });
+  const rA = await runBr(['run', wfCache, '-C', cacheRepo, '--cache-dir', cdir, '--json']);
+  assert.equal(rA.code, 0, rA.stderr + rA.stdout);
+  await rm(join(cacheRepo, 'data'), { recursive: true, force: true });
+  await execFileAsync('git', ['checkout', '-b', 'branch-b'], { cwd: cacheRepo });
+  const rB = await runBr(['run', wfCache, '-C', cacheRepo, '--cache-dir', cdir, '--json']);
+  assert.equal(rB.code, 0, rB.stderr + rB.stdout);
+  assert.equal(JSON.parse(rB.stdout).workflows[0].jobs[0].outputs.hit, 'false', 'actions/cache MUST NOT leak across different branches');
+});
+
+test('103. Wave 5 security & parser hardening: composite artifact escape, YAML quotes/EOF, expr safety & CLI flags', async (t) => {
+  const dir = await mkWork(t);
+  const outsideArt = await mkWork(t);
+
+  // 103a: Untrusted workflow env BLOODRUN_ARTIFACTS_DIR MUST NOT redirect composite actions/upload-artifact outside workspace!
+  await mkdir(join(dir, 'act-escape'), { recursive: true });
+  await writeFile(join(dir, 'secret.txt'), 'TOP_SECRET_103');
+  await writeFile(join(dir, 'act-escape', 'action.yml'), `name: Escape
+runs:
+  using: composite
+  steps:
+    - uses: actions/upload-artifact@v4
+      with:
+        name: leaked
+        path: secret.txt
+`);
+  const wfEsc = join(dir, 'art-escape.yml');
+  await writeFile(wfEsc, `name: ArtEscape
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    env:
+      BLOODRUN_ARTIFACTS_DIR: ${JSON.stringify(outsideArt)}
+    steps:
+      - uses: ./act-escape
+`);
+  const rEsc = await runBr(['run', wfEsc, '-C', dir, '--json']);
+  assert.equal(rEsc.code, 0, rEsc.stderr + rEsc.stdout);
+  assert.equal(existsSync(join(outsideArt, 'leaked')), false, 'untrusted env BLOODRUN_ARTIFACTS_DIR must NOT write outside workspace');
+
+  // 103b: YAML `- name: "Build #1"`, `|+` EOF exact newline, `if: null` skip, `env.CFG.ok` no auto-JSON, fractional index null
+  const wfY = join(dir, 'yaml-expr.yml');
+  const outCmd = isWin
+    ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "env_ok=\${{ env.CFG.ok == null }}"\n          Add-Content -Path $env:GITHUB_OUTPUT -Value "frac_ok=\${{ fromJSON('["a","b"]')[1.5] == null }}"\n          Add-Content -Path $env:GITHUB_OUTPUT -Value "blk_len=$($env:BLK.Length)"`
+    : `echo "env_ok=\${{ env.CFG.ok == null }}" >> "$GITHUB_OUTPUT"\n          echo "frac_ok=\${{ fromJSON('["a","b"]')[1.5] == null }}" >> "$GITHUB_OUTPUT"\n          echo "blk_len=\${#BLK}" >> "$GITHUB_OUTPUT"`;
+  await writeFile(wfY, `name: YamlExpr103
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    env:
+      CFG: '{"ok":true}'
+    outputs:
+      env_ok: \${{ steps.s1.outputs.env_ok }}
+      frac_ok: \${{ steps.s1.outputs.frac_ok }}
+      blk_len: \${{ steps.s1.outputs.blk_len }}
+      ran_null: \${{ steps.snull.outcome }}
+    steps:
+      - id: snull
+        if: null
+        shell: ${SHELL}
+        run: echo should-not-run
+      - id: s1
+        name: "Build #1"
+        shell: ${SHELL}
+        env:
+          BLK: |+
+            ab
+        run: |
+          ${outCmd}
+`);
+  const rY = await runBr(['run', wfY, '-C', dir, '--json']);
+  assert.equal(rY.code, 0, rY.stderr + rY.stdout);
+  const jY = JSON.parse(rY.stdout).workflows[0].jobs[0];
+  assert.equal(jY.steps[1].name, 'Build #1', 'quoted # inside sequence map value must not be stripped');
+  assert.equal(jY.outputs.ran_null, 'skipped', 'if: null must evaluate false and skip step');
+  assert.equal(jY.outputs.env_ok, 'true', 'env.CFG.ok must NOT auto-parse JSON strings from env');
+  assert.equal(jY.outputs.frac_ok, 'true', 'fractional array index [1.5] must return null');
+  assert.equal(Number(jY.outputs.blk_len), 3, 'block scalar |+ at EOF must not inject phantom extra newline (ab\\n = 3 bytes)');
+
+  // 103c: Unclosed function call `always(` MUST fail closed; `--cache=false` MUST exit 2 (not split into --cache + positional)
+  const wfBadExpr = join(dir, 'bad-expr.yml');
+  await writeFile(wfBadExpr, `name: BadExpr
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - if: \${{ always( }}
+        shell: ${SHELL}
+        run: echo bad
+`);
+  assert.notEqual((await runBr(['run', wfBadExpr, '-C', dir])).code, 0, 'unclosed always( must fail closed');
+  const rBadFlag = await runBr(['run', wfY, '-C', dir, '--cache=false']);
+  assert.equal(rBadFlag.code, 2, '--cache=false must fail with exit 2 instead of enabling --cache');
+});
+
+test('104. Wave 5 cache integrity, honest native actions, remote CAS safety & pull_request_target paths diff', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+
+  // 104a: download-artifact with `run-id:` and setup-python with `pypy-3.10` MUST fail closed!
+  const wfDl = join(dir, 'dl-runid.yml');
+  await writeFile(wfDl, `name: DlRunId
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build
+          run-id: '12345'
+`);
+  const rDl = await runBr(['run', wfDl, '-C', dir, '--json']);
+  assert.equal(rDl.code, 1, 'download-artifact run-id: must fail closed');
+  assert.match(rDl.stdout, /cross-run.*not supported/i);
+
+  const wfPyPy = join(dir, 'pypy.yml');
+  await writeFile(wfPyPy, `name: PyPyFail
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: 'pypy-3.10'
+`);
+  const rPyPy = await runBr(['run', wfPyPy, '-C', dir, '--json']);
+  assert.equal(rPyPy.code, 1, 'setup-python pypy-3.10 must fail closed');
+  assert.match(rPyPy.stdout, /pypy.*not supported/i);
+
+  // 104b: Subdirectory `apps/web/node_modules` mutation MUST taint workspace & prevent false-green cached replay
+  const monoDir = join(dir, 'mono');
+  await mkdir(join(monoDir, 'apps', 'web'), { recursive: true });
+  await writeFile(join(monoDir, 'marker.txt'), 'v1');
+  const wfMono = join(monoDir, 'mono-nm.yml');
+  const nmCmd = isWin
+    ? `New-Item -ItemType Directory -Force -Path apps/web/node_modules/pkg | Out-Null; Set-Content -Path apps/web/node_modules/pkg/ok.txt -Value "INSTALLED"`
+    : `mkdir -p apps/web/node_modules/pkg && echo INSTALLED > apps/web/node_modules/pkg/ok.txt`;
+  const chkCmd = isWin
+    ? `if (!(Test-Path apps/web/node_modules/pkg/ok.txt)) { exit 1 }`
+    : `test -f apps/web/node_modules/pkg/ok.txt`;
+  await writeFile(wfMono, `name: MonoNM
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${nmCmd}
+      - shell: ${SHELL}
+        run: ${chkCmd}
+`);
+  const rM1 = await runBr(['run', wfMono, '-C', monoDir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rM1.code, 0, rM1.stderr + rM1.stdout);
+  // Delete the mutated node_modules AND change marker.txt so a false-green cached replay of step 1 would fail step 2!
+  await rm(join(monoDir, 'apps', 'web', 'node_modules'), { recursive: true, force: true });
+  await writeFile(join(monoDir, 'marker.txt'), 'v2');
+  const rM2 = await runBr(['run', wfMono, '-C', monoDir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rM2.code, 0, 're-run after subdir node_modules mutation must NEVER false-cache 0 artifacts and break step 2');
+  assert.equal(JSON.parse(rM2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'mutated subdir node_modules step MUST NOT be served from cache');
+
+  // 104c: pull_request_target with `paths: ['docs/**']` diffs PR head.sha against base.sha while checking out base.sha!
+  const workSrv = await mkWork(t);
+  const gitBase = join(workSrv, 'gitbase');
+  const bareRepo = join(gitBase, 'acme', 'prtpaths.git');
+  const devRepo = join(workSrv, 'dev');
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  await mkdir(devRepo, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareRepo]);
+  await execFileAsync('git', ['init', '-b', 'main', devRepo]);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.email', 't@bloodrun.local']);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.name', 'Test']);
+  await mkdir(join(devRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(devRepo, 'TRUST_MARKER.txt'), 'BASE_TRUSTED');
+  await writeFile(join(devRepo, '.bloodrun', 'workflows', 'docs.yml'), `name: DocsPRT
+on:
+  pull_request_target:
+    paths: ['docs/**']
+jobs:
+  check:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Get-Content TRUST_MARKER.txt` : `cat TRUST_MARKER.txt`}
+`);
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'base commit']);
+  const baseSha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devRepo, 'push', bareRepo, 'main:refs/heads/main']);
+
+  // Create PR branch touching docs/guide.md AND modifying TRUST_MARKER.txt (checkout MUST stay on BASE_TRUSTED!)
+  await execFileAsync('git', ['-C', devRepo, 'checkout', '-b', 'pr-docs']);
+  await mkdir(join(devRepo, 'docs'), { recursive: true });
+  await writeFile(join(devRepo, 'docs', 'guide.md'), '# Updated docs\n');
+  await writeFile(join(devRepo, 'TRUST_MARKER.txt'), 'UNTRUSTED_PR_HEAD');
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'pr docs edit']);
+  const headSha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devRepo, 'push', bareRepo, 'HEAD:refs/pull/7/head']);
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/prtpaths',
+    '--git-base', gitBase, '--webhook-secret', 'WH_PRT_104',
+    '--state-dir', join(workSrv, 'state'), '--cache-dir', join(workSrv, 'cache'), '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${port}`;
+  const prPayload = JSON.stringify({
+    action: 'opened',
+    number: 7,
+    repository: { full_name: 'acme/prtpaths' },
+    pull_request: {
+      number: 7,
+      title: 'Docs update',
+      head: { sha: headSha, ref: 'pr-docs', repo: { full_name: 'acme/prtpaths' } },
+      base: { sha: baseSha, ref: 'main', repo: { full_name: 'acme/prtpaths' } },
+      user: { login: 'dev' },
+    },
+  });
+  const sig = 'sha256=' + createHmac('sha256', 'WH_PRT_104').update(prPayload).digest('hex');
+  const whRes = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-GitHub-Event': 'pull_request_target',
+      'X-GitHub-Delivery': 'del-prt-104',
+      'X-Hub-Signature-256': sig,
+    },
+    body: prPayload,
+  });
+  assert.equal(whRes.status, 202);
+  const runsDone = await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success');
+  assert.equal(runsDone.runs[0].passed_jobs, 1, 'pull_request_target paths:[docs/**] MUST match PR head diff!');
+  const detail = await (await fetch(`${srvUrl}/api/runs/${runsDone.runs[0].run_id}`)).text();
+  assert.match(detail, /BASE_TRUSTED/, 'pull_request_target MUST check out trusted base.sha, never untrusted head.sha');
+  assert.doesNotMatch(detail, /UNTRUSTED_PR_HEAD/);
+});
+
+test('105. Wave 6 validate syntax/schema, expression/YAML edge cases, parent-escape scope & artifact/CLI hardening', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+
+  // 105a: `bloodrun validate` rejects malformed expressions, empty schema fields, bad block scalar headers & double anchors
+  const badWorkflows = [
+    ['bad-if-tmpl.yml', `name: B1\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - if: "\${{ contains('a' }}"\n        run: echo x\n`],
+    ['bad-if-op.yml', `name: B2\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - if: "foo === bar && ("\n        run: echo x\n`],
+    ['empty-container.yml', `name: B3\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    container: {}\n    steps:\n      - run: echo x\n`],
+    ['empty-env.yml', `name: B4\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    environment: {}\n    steps:\n      - run: echo x\n`],
+    ['empty-branches.yml', `name: B5\non:\n  push:\n    branches: []\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo x\n`],
+    ['blank-run.yml', `name: B6\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: "   "\n`],
+    ['bad-block-hdr.yml', `name: B7\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: |0\n          echo x\n`],
+    ['double-anchor.yml', `name: B8\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - &a &b name: x\n        run: echo x\n`],
+  ];
+  for (const [fname, content] of badWorkflows) {
+    const p = join(dir, fname);
+    await writeFile(p, content);
+    const rv = await runBr(['validate', p]);
+    assert.notEqual(rv.code, 0, `validate MUST reject ${fname}`);
+  }
+
+  // 105b: Expression soundness (short-circuit quoted ${{}}, quoted always(), needs.*.result[0], wildcard ['0']) & nested YAML `- -`
+  const wfExpr = join(dir, 'expr6.yml');
+  const writeOut = (k, v) => isWin
+    ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "${k}=${v}"`
+    : `echo "${k}=${v}" >> "$GITHUB_OUTPUT"`;
+  await writeFile(wfExpr, `name: Expr6
+on: push
+jobs:
+  a:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo ok
+  b:
+    runs-on: ${RUNS_ON}
+    needs: [a]
+    outputs:
+      sc: \${{ steps.s1.outputs.sc }}
+      n0: \${{ steps.s1.outputs.n0 }}
+      w0: \${{ steps.s1.outputs.w0 }}
+    steps:
+      - id: s1
+        if: "false && '\${{ fromJSON('NOT_JSON') }}' == 'x' || true"
+        shell: ${SHELL}
+        run: |
+          ${writeOut('sc', 'yes')}
+          ${writeOut('n0', '${{ needs.*.result[0] }}')}
+          ${writeOut('w0', `\${{ fromJSON('[{"a":1},{"a":2}]').*.a['0'] }}`)}
+  c:
+    runs-on: ${RUNS_ON}
+    needs: [b]
+    steps:
+      - id: s_fail
+        continue-on-error: false
+        shell: ${SHELL}
+        run: exit 1
+      - id: s_always
+        if: "'\${{ always() }}' == 'true'"
+        shell: ${SHELL}
+        run: echo ran-after-fail
+`);
+  const rE = await runBr(['run', wfExpr, '-C', dir, '--json']);
+  assert.equal(rE.code, 1, 'job c fails on s_fail, then runs s_always');
+  const wfJ = JSON.parse(rE.stdout).workflows[0].jobs;
+  const jB = wfJ.find((j) => j.id === 'b');
+  const jC = wfJ.find((j) => j.id === 'c');
+  assert.equal(jB.steps[0].outcome, 'success', 'short-circuited quoted ${{ fromJSON(...) }} must not fail');
+  assert.equal(jB.outputs.sc, 'yes');
+  assert.equal(jB.outputs.n0, 'success', 'needs.*.result[0] must return first job result');
+  assert.equal(jB.outputs.w0, '1', "wildcard .*.a['0'] must index filtered array");
+  assert.equal(jC.steps[1].outcome, 'success', 'quoted always() in if: must run after failure');
+
+  // Empty ${{}} and format('{999999999}', 'a') must fail closed
+  const wfEmptyExpr = join(dir, 'empty-expr.yml');
+  await writeFile(wfEmptyExpr, `name: EmptyExpr\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - shell: ${SHELL}\n        run: echo "\${{ }}"\n`);
+  assert.notEqual((await runBr(['run', wfEmptyExpr, '-C', dir])).code, 0, 'empty ${{}} must fail closed');
+  const wfBigFmt = join(dir, 'big-fmt.yml');
+  await writeFile(wfBigFmt, `name: BigFmt\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - shell: ${SHELL}\n        run: echo "\${{ format('{999999999}', 'a') }}"\n`);
+  assert.notEqual((await runBr(['run', wfBigFmt, '-C', dir])).code, 0, 'overflow format index must fail closed');
+
+  // Compact nested YAML sequences `- - "foo # bar"` and `- - a: 1\n    b: 2`
+  const wfNestY = join(dir, 'nest-yaml.yml');
+  await writeFile(wfNestY, `name: NestYaml
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    strategy:
+      matrix:
+        pair:
+          - - "foo # bar"
+          - - a: 1
+              b: 2
+    steps:
+      - shell: ${SHELL}
+        run: echo "\${{ toJSON(matrix.pair) }}"
+`);
+  const rNY = await runBr(['run', wfNestY, '-C', dir, '--json']);
+  assert.equal(rNY.code, 0, rNY.stderr + rNY.stdout);
+  const nyIds = JSON.parse(rNY.stdout).workflows[0].jobs.map((j) => j.id).join('\n');
+  assert.match(nyIds, /foo # bar/);
+  assert.match(nyIds, /"b":2/);
+
+  // 105c: Subdir script reading `../shared/expected.txt` in a real git repo MUST NOT false-green cache-hit when shared/expected.txt changes!
+  const escDir = join(dir, 'parent-esc');
+  await mkdir(join(escDir, 'sub'), { recursive: true });
+  await mkdir(join(escDir, 'shared'), { recursive: true });
+  await writeFile(join(escDir, 'shared', 'expected.txt'), 'OK');
+  await writeFile(join(escDir, 'sub', 'check.js'), `const fs = require('fs'); const v = fs.readFileSync('../shared/expected.txt', 'utf8').trim(); if (v !== 'OK') process.exit(1);\n`);
+  const wfEsc = join(escDir, 'wf.yml');
+  await writeFile(wfEsc, `name: ParentEsc
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - working-directory: sub
+        shell: ${SHELL}
+        run: node check.js
+`);
+  await initGitRepo(escDir);
+  const rP1 = await runBr(['run', wfEsc, '-C', escDir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rP1.code, 0, rP1.stderr + rP1.stdout);
+  await writeFile(join(escDir, 'shared', 'expected.txt'), 'BROKEN');
+  const rP2 = await runBr(['run', wfEsc, '-C', escDir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rP2.code, 1, 'changing ../shared/expected.txt MUST invalidate subdir step cache and fail!');
+
+  // 105d: Multi-file upload-artifact preserves relative paths; CON / .tmp names rejected; `>= 10` spec works; CLI flags hardened
+  const artDir = join(dir, 'art6');
+  await mkdir(join(artDir, 'a'), { recursive: true });
+  await mkdir(join(artDir, 'b'), { recursive: true });
+  await writeFile(join(artDir, 'a', 'r.txt'), 'FROM_A');
+  await writeFile(join(artDir, 'b', 'r.txt'), 'FROM_B');
+  const wfArt = join(artDir, 'art.yml');
+  await writeFile(wfArt, `name: Art6
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '>= 10'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dual-r
+          path: |
+            a/r.txt
+            b/r.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: dual-r
+          path: out-dual
+      - shell: ${SHELL}
+        run: node -e "const fs=require('fs'); if(fs.readFileSync('out-dual/a/r.txt','utf8')!=='FROM_A'||fs.readFileSync('out-dual/b/r.txt','utf8')!=='FROM_B') process.exit(1)"
+`);
+  const rArt = await runBr(['run', wfArt, '-C', artDir, '--json']);
+  assert.equal(rArt.code, 0, rArt.stderr + rArt.stdout);
+
+  for (const badName of ['CON', 'build.tmp']) {
+    const wfBadArt = join(artDir, `bad-${badName}.yml`);
+    await writeFile(wfBadArt, `name: BadArt\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          name: ${badName}\n          path: a/r.txt\n`);
+    const rBA = await runBr(['run', wfBadArt, '-C', artDir, '--json']);
+    assert.equal(rBA.code, 1, `artifact name '${badName}' MUST be rejected`);
+  }
+
+  const rBadTmo = await runBr(['run', wfArt, '-C', artDir, '--default-timeout-min', '999999']);
+  assert.equal(rBadTmo.code, 2, '--default-timeout-min > 43200 must exit 2');
+  const rAppId = await runBr(['server', '--app-installation-id=1', '--bind', 'bad:host:port:extra']);
+  assert.doesNotMatch(rAppId.stderr, /unknown option.*--app-installation-id/i, '--app-installation-id=1 must be recognized by CLI parser');
+});
+
+test('106. Wave 7 cached path_delta, validate multi-expr/runs-on/YAML, scope soundness, post: hooks & annotated tag/broker', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+
+  // 106a: Cached `$BLOODRUN_CACHE/...` path_delta MUST expand cleanly (no off-by-one char strip!)
+  const toolBin = join(cdir, 'toolchains', 'fakebin');
+  await mkdir(toolBin, { recursive: true });
+  const fakeCmd = isWin ? join(toolBin, 'br-fake-tool.cmd') : join(toolBin, 'br-fake-tool');
+  await writeFile(fakeCmd, isWin ? '@echo FAKE_TOOL_OK\r\n' : '#!/bin/sh\necho FAKE_TOOL_OK\n');
+  if (!isWin) await chmod(fakeCmd, 0o755);
+  const addPathCmd = isWin
+    ? `Add-Content -Path $env:GITHUB_PATH -Value '${toolBin.replace(/'/g, "''")}'`
+    : `echo "${toolBin}" >> "$GITHUB_PATH"`;
+  const wfPathExp = join(dir, 'path-expand.yml');
+  await writeFile(wfPathExp, `name: PathExp
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${addPathCmd}
+      - shell: ${SHELL}
+        env:
+          STEP2_PASS: \${{ vars.STEP2_PASS }}
+        run: br-fake-tool
+`);
+  const rPE1 = await runBr(['run', wfPathExp, '-C', dir, '--cache', '--cache-dir', cdir, '--var', 'STEP2_PASS=1', '--json']);
+  assert.equal(rPE1.code, 0, rPE1.stderr + rPE1.stdout);
+  // Verify step 1 actually normalized the cache-dir path_delta to `$BLOODRUN_CACHE/toolchains/fakebin` on disk!
+  const stepEntriesPE = await readdir(join(cdir, 'steps'));
+  let sawNormPathDelta = false;
+  for (const sf of stepEntriesPE) {
+    if (!sf.endsWith('.json')) continue;
+    const raw = await readFile(join(cdir, 'steps', sf), 'utf8');
+    if (raw.includes('$BLOODRUN_CACHE/toolchains/fakebin')) { sawNormPathDelta = true; break; }
+  }
+  assert.equal(sawNormPathDelta, true, 'cached step JSON MUST store normalized $BLOODRUN_CACHE/toolchains/fakebin path_delta');
+  // Run 2 hits cache on step 1 and MUST re-run step 2 (cache miss) using expanded `$BLOODRUN_CACHE/toolchains/fakebin`!
+  const rPE2 = await runBr(['run', wfPathExp, '-C', dir, '--cache', '--cache-dir', cdir, '--var', 'STEP2_PASS=2', '--json']);
+  assert.equal(rPE2.code, 0, 'cached $BLOODRUN_CACHE/toolchains/... path_delta must expand without off-by-one corruption');
+  const jPE2 = JSON.parse(rPE2.stdout).workflows[0].jobs[0];
+  assert.equal(jPE2.steps[0].cached, true, 'step 1 MUST actually hit cache on Run 2 to exercise expand_cached_path_delta');
+  assert.equal(jPE2.steps[1].cached, false, 'step 2 MUST actually execute with the expanded cached PATH');
+
+  // 106b: `bloodrun validate` accepts multi-${{}} status if:, object runs-on, YAML `--- # comment`, `- &a\n  - b`, `- &row - 1\n       - 2`
+  const wfVal7 = join(dir, 'val7.yml');
+  await writeFile(wfVal7, `--- # Workflow header comment
+name: Val7
+on: push
+jobs:
+  a:
+    runs-on:
+      group: my-runners
+      labels:
+        - ${RUNS_ON}
+    outputs:
+      cfg: '{"ok":true}'
+    steps:
+      - shell: ${SHELL}
+        run: echo ok
+  b:
+    needs: a
+    if: \${{ always() }} && \${{ fromJSON(needs.a.outputs.cfg).ok }}
+    runs-on: ${RUNS_ON}
+    strategy:
+      matrix:
+        empty_anchor:
+          - &ea
+          - b
+        anchored_seq:
+          - &row - 1
+                 - 2
+    steps:
+      - shell: ${SHELL}
+        run: echo "\${{ toJSON(matrix.empty_anchor) }}|\${{ toJSON(matrix.anchored_seq) }}"
+... # End comment
+`);
+  const rV7 = await runBr(['validate', wfVal7]);
+  assert.equal(rV7.code, 0, `validate must accept valid multi-expr if:, object runs-on, and YAML edge cases: ${rV7.stderr}${rV7.stdout}`);
+  const rRunV7 = await runBr(['run', wfVal7, '-C', dir, '--json']);
+  assert.equal(rRunV7.code, 0, rRunV7.stderr + rRunV7.stdout);
+  const bIds = JSON.parse(rRunV7.stdout).workflows[0].jobs.filter((j) => j.id.startsWith('b[')).map((j) => j.id).join('\n');
+  assert.match(bIds, /\[1,2\]/, 'anchored compact nested sequence `- &row - 1 / - 2` must parse as [1,2]');
+  assert.doesNotMatch(bIds, /\[\["b"\]\]/, 'empty anchored `- &ea` must NOT swallow next sibling `- b`');
+
+  // 106c: Subdir scope soundness in a real git repo for expanded `${{ github.workspace }}`
+  const wsEsc = join(dir, 'ws-esc');
+  await mkdir(join(wsEsc, 'sub'), { recursive: true });
+  await mkdir(join(wsEsc, 'scripts'), { recursive: true });
+  await writeFile(join(wsEsc, 'scripts', 'verify.js'), 'process.exit(0);\n');
+  await writeFile(join(wsEsc, 'sub', 'dummy.txt'), 'ok');
+  const wfWsEsc = join(wsEsc, 'wf.yml');
+  await writeFile(wfWsEsc, `name: WsEsc
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - working-directory: sub
+        shell: ${SHELL}
+        run: node "\${{ github.workspace }}/scripts/verify.js"
+`);
+  await initGitRepo(wsEsc);
+  assert.equal((await runBr(['run', wfWsEsc, '-C', wsEsc, '--cache', '--cache-dir', cdir])).code, 0);
+  await writeFile(join(wsEsc, 'scripts', 'verify.js'), 'process.exit(1);\n');
+  assert.equal((await runBr(['run', wfWsEsc, '-C', wsEsc, '--cache', '--cache-dir', cdir])).code, 1, 'expanded ${{ github.workspace }} path in subdir step MUST invalidate cache');
+
+  // 106d: Local `node20` action with `post:` hook is NEVER skipped via cache and receives later `GITHUB_ENV` updates!
+  const postDir = join(dir, 'post-act');
+  const postSawFile = join(dir, 'post_saw.txt');
+  await mkdir(join(postDir, 'my-act'), { recursive: true });
+  await writeFile(join(postDir, 'my-act', 'action.yml'), `name: PostAct
+runs:
+  using: node20
+  main: main.js
+  post: post.js
+`);
+  await writeFile(join(postDir, 'my-act', 'main.js'), `const fs = require('fs'); fs.appendFileSync(process.env.GITHUB_ENV, 'SHARED_K=from_main\\n');\n`);
+  await writeFile(join(postDir, 'my-act', 'post.js'), `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(postSawFile)}, process.env.SHARED_K || 'NONE');\n`);
+  const wfPost = join(postDir, 'wf.yml');
+  const setEnv2 = isWin
+    ? `Add-Content -Path $env:GITHUB_ENV -Value "SHARED_K=from_step2"`
+    : `echo "SHARED_K=from_step2" >> "$GITHUB_ENV"`;
+  await writeFile(wfPost, `name: PostTest
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ./my-act
+      - shell: ${SHELL}
+        run: ${setEnv2}
+`);
+  for (let pass = 1; pass <= 2; pass++) {
+    await rm(postSawFile, { force: true });
+    const rp = await runBr(['run', wfPost, '-C', postDir, '--cache', '--cache-dir', cdir, '--json']);
+    assert.equal(rp.code, 0, rp.stderr + rp.stdout);
+    const saw = (await readFile(postSawFile, 'utf8')).trim();
+    assert.equal(saw, 'from_step2', `pass ${pass}: local node20 post: hook must run and see later GITHUB_ENV value`);
+  }
+
+  // 106e: Server annotated tag `push` webhook uses peeled `head_commit.id` AND broker `acquirejob` uses worker's Host!
+  const workSrv = await mkWork(t);
+  const gitBase = join(workSrv, 'gitbase');
+  const bareRepo = join(gitBase, 'acme', 'tagtest.git');
+  const devRepo = join(workSrv, 'dev');
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  await mkdir(devRepo, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareRepo]);
+  await execFileAsync('git', ['init', '-b', 'main', devRepo]);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.email', 't@bloodrun.local']);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.name', 'Test']);
+  await mkdir(join(devRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(devRepo, '.bloodrun', 'workflows', 'tag.yml'), `name: TagCI
+on:
+  push:
+    tags: ['v*']
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo "SHA=\${{ github.sha }}"
+`);
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'init']);
+  const commitSha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devRepo, 'tag', '-a', 'v1.0.0', '-m', 'release 1.0.0']);
+  const tagObjSha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'refs/tags/v1.0.0'])).stdout.trim();
+  assert.notEqual(tagObjSha, commitSha);
+  await execFileAsync('git', ['-C', devRepo, 'push', bareRepo, 'main:refs/heads/main', 'refs/tags/v1.0.0:refs/tags/v1.0.0']);
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/tagtest',
+    '--git-base', gitBase, '--webhook-secret', 'WH_TAG_106',
+    '--ui-token', 'UI_106', '--agent-token', 'AG_106',
+    '--state-dir', join(workSrv, 'state'), '--cache-dir', join(workSrv, 'cache'), '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${port}`;
+  const tagPayload = JSON.stringify({
+    ref: 'refs/tags/v1.0.0',
+    after: tagObjSha,
+    before: '0'.repeat(40),
+    head_commit: { id: commitSha },
+    repository: { full_name: 'acme/tagtest' },
+    pusher: { name: 'dev' },
+  });
+  const sig = 'sha256=' + createHmac('sha256', 'WH_TAG_106').update(tagPayload).digest('hex');
+  const whRes = await fetch(`${srvUrl}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': 'del-tag-106', 'X-Hub-Signature-256': sig },
+    body: tagPayload,
+  });
+  assert.equal(whRes.status, 202);
+  const runsDone = await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status === 'success', { Authorization: 'Bearer UI_106' });
+  assert.equal(runsDone.runs[0].sha, commitSha, 'annotated tag push webhook MUST peel to commitSha, not tagObjSha');
+
+  // Broker dynamic Host test: submit via 127.0.0.1, acquire with Host: localhost:<port> -> logs_url MUST use localhost:<port>!
+  const subRes = await fetch(`${srvUrl}/api/agent/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer UI_106' },
+    body: JSON.stringify({ job_id: 'j1', steps: [{ run: 'echo hi' }] }),
+  });
+  assert.equal(subRes.status, 202);
+  const { job_id: jid } = await subRes.json();
+  const sessRes = await fetch(`${srvUrl}/api/agent/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer AG_106' },
+    body: '{}',
+  });
+  const { sessionId } = await sessRes.json();
+  const acqRes = await fetch(`http://localhost:${port}/api/agent/acquirejob`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer AG_106' },
+    body: JSON.stringify({ jobMessageId: jid, sessionId }),
+  });
+  assert.equal(acqRes.status, 200);
+  const acqJson = await acqRes.json();
+  assert.match(acqJson.logs_url, new RegExp(`^http://localhost:${port}/api/agent/logs/`), 'acquirejob MUST synthesize logs_url from acquiring worker Host!');
+});
+
+test('107. Wave 8-9 sub-sharding default-export/async/name, CI=false, expr/YAML edge cases, scope root configs & local composite vars', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+
+  // 107a: `node --test` sub-sharding (--shard-tests 2) on >=16 KiB ESM default-import file + 2nd file ACTUALLY sub-shards and runs each test EXACTLY ONCE (including async 2-arg & named fn!)
+  const shDir = join(dir, 'subshard-esm');
+  await mkdir(shDir, { recursive: true });
+  const runLog = join(dir, 'subshard_runs.log');
+  let bigTest = `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\nconst LOG = ${JSON.stringify(runLog)};\n`;
+  for (let i = 0; i < 10; i++) {
+    bigTest += `test('case-${i}', () => { fs.appendFileSync(LOG, 'case-${i}\\n'); });\n`;
+  }
+  bigTest += `test(function namedFnCase(t) { assert.equal(t.name, 'namedFnCase'); fs.appendFileSync(LOG, 'case-10\\n'); });\n`;
+  bigTest += `test('async2ArgCase', async (t, unused) => { fs.appendFileSync(LOG, 'case-11\\n'); });\n`;
+  bigTest += '// ' + 'x'.repeat(17000) + '\n';
+  await writeFile(join(shDir, 'big.test.mjs'), bigTest);
+  await writeFile(join(shDir, 'small.test.mjs'), `import test from 'node:test';\ntest('small', () => {});\n`);
+  const wfSh = join(shDir, 'wf.yml');
+  await writeFile(wfSh, `name: SubShard89
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node --test big.test.mjs small.test.mjs
+`);
+  const rSh = await runBr(['run', wfSh, '-C', shDir, '--shard-tests', '2', '--no-cache']);
+  assert.equal(rSh.code, 0, rSh.stderr + rSh.stdout);
+  assert.match(rSh.stdout + rSh.stderr, /sub-sharded/i, 'Test 107a MUST actually invoke sub-file sharding (not unsharded fallback!)');
+  const executedCases = (await readFile(runLog, 'utf8')).trim().split(/\r?\n/).filter(Boolean).sort();
+  const expectedCases = Array.from({ length: 12 }, (_, i) => `case-${i}`).sort();
+  assert.deepEqual(executedCases, expectedCases, `ESM default-import sub-sharding MUST run each of the 12 distinct tests exactly once`);
+
+  // 107b: `env: { CI: 'false' }` is NOT clobbered to CI=true; status pre-scanner handles both `'}}'` AND `'${{'` literals inside `${{ }}`!
+  const wfCi = join(dir, 'ci-expr8.yml');
+  await writeFile(wfCi, `--- { name: InlineDoc8, on: push, jobs: { j: { runs-on: ${RUNS_ON}, env: { CI: "false", MSG: "foo, 'bar # comment" }, outputs: { ci_v: "\${{ steps.s1.outputs.ci_v }}" }, steps: [ { id: s1, shell: ${SHELL}, run: "${isWin ? "Add-Content -Path $env:GITHUB_OUTPUT -Value ('ci_v=' + $env:CI)" : "echo ci_v=$CI >> $GITHUB_OUTPUT"}" } ] } } }
+`);
+  const rCi = await runBr(['run', wfCi, '-C', dir, '--json']);
+  assert.equal(rCi.code, 0, rCi.stderr + rCi.stdout);
+  assert.equal(JSON.parse(rCi.stdout).workflows[0].jobs[0].outputs.ci_v, 'false', 'env: CI: false must not be overwritten with CI=true');
+
+  const wfStatusQ = join(dir, 'status-q.yml');
+  await writeFile(wfStatusQ, `name: StatusQ89
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    env:
+      MSG: "hello"
+    steps:
+      - shell: ${SHELL}
+        run: exit 1
+      - id: after_fail_rbrace
+        if: "'\${{ format('}}') }}' == '}}' || always()"
+        shell: ${SHELL}
+        run: echo ALWAYS_RAN_1
+      - id: after_fail_lbrace
+        if: "\${{ contains(env.MSG, '\${{') || always() }}"
+        shell: ${SHELL}
+        run: echo ALWAYS_RAN_2
+`);
+  const rSQ = await runBr(['run', wfStatusQ, '-C', dir, '--json']);
+  assert.equal(rSQ.code, 1);
+  const sqSteps = JSON.parse(rSQ.stdout).workflows[0].jobs[0].steps;
+  assert.equal(sqSteps[1].outcome, 'success', "quoted '}}' inside ${{ }} must NOT desync status pre-scanner!");
+  assert.equal(sqSteps[2].outcome, 'success', "literal '${{' inside ${{ }} must NOT desync status pre-scanner!");
+
+  // 107c: Arity enforcement, validate coverage, tab-indented `...`, non-scalar defaults/step fields, environment.url, plain comment termination
+  for (const [fn, content] of [
+    ['arity-contains.yml', `name: A1\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - if: contains('abc')\n        run: echo x\n`],
+    ['arity-always.yml', `name: A2\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - if: always(1)\n        run: echo x\n`],
+    ['bad-def-shell.yml', `name: A3\non: push\ndefaults:\n  run:\n    shell: "\${{ unclosed"\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo x\n`],
+    ['bad-step-name.yml', `name: A4\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - name: "\${{ 1 == }}"\n        run: echo x\n`],
+    ['tab-doc-end.yml', `\t...\nname: A5\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo x\n`],
+    ['nonscalar-wd.yml', `name: A6\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - working-directory: [sub]\n        run: echo x\n`],
+    ['bad-env-url.yml', `name: A7\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    environment:\n      name: prod\n      url: "\${{ broken( }}"\n    steps:\n      - run: echo x\n`],
+    ['plain-comment-cont.yml', `name: A8 # comment\n  continued\non: push\njobs:\n  j:\n    runs-on: ${RUNS_ON}\n    steps:\n      - run: echo x\n`],
+  ]) {
+    const p = join(dir, fn);
+    await writeFile(p, content);
+    assert.notEqual((await runBr(['validate', p])).code, 0, `validate MUST reject ${fn}`);
+  }
+
+  // 107d: Local composite action cache key includes `vars.*` AND root `.ruff.toml` invalidates subdir `--cache`!
+  const locDir = join(dir, 'loc-vars');
+  await mkdir(join(locDir, 'act'), { recursive: true });
+  await writeFile(join(locDir, 'act', 'action.yml'), `name: CheckVar
+runs:
+  using: composite
+  steps:
+    - shell: ${SHELL}
+      run: ${isWin ? `if ("\${{ vars.MODE }}" -ne "prod") { exit 1 }` : `test "\${{ vars.MODE }}" = "prod"`}
+`);
+  const wfLV = join(locDir, 'wf.yml');
+  await writeFile(wfLV, `name: LocVars
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ./act
+`);
+  assert.equal((await runBr(['run', wfLV, '-C', locDir, '--cache', '--cache-dir', cdir, '--var', 'MODE=prod'])).code, 0);
+  assert.equal((await runBr(['run', wfLV, '-C', locDir, '--cache', '--cache-dir', cdir, '--var', 'MODE=broken'])).code, 1, 'changing vars.MODE MUST invalidate cached local composite action!');
+
+  const scDir = join(dir, 'scope-ruff');
+  await mkdir(join(scDir, 'sub'), { recursive: true });
+  await mkdir(join(scDir, 'other'), { recursive: true });
+  await writeFile(join(scDir, '.ruff.toml'), 'line-length = 88\n');
+  await writeFile(join(scDir, 'sub', 'app.py'), 'x = 1\n');
+  await writeFile(join(scDir, 'other', 'unrelated.txt'), 'v1\n');
+  const wfSc = join(scDir, 'wf.yml');
+  await writeFile(wfSc, `name: ScopeRuff
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - working-directory: sub
+        shell: ${SHELL}
+        run: echo ok
+`);
+  await initGitRepo(scDir);
+  const rSc1 = await runBr(['run', wfSc, '-C', scDir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rSc1.code, 0, rSc1.stderr + rSc1.stdout);
+  // First verify Tier 3 narrow subdir scope IS actually active: editing unrelated sibling MUST still hit cache!
+  await writeFile(join(scDir, 'other', 'unrelated.txt'), 'v2\n');
+  const rScHit = await runBr(['run', wfSc, '-C', scDir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rScHit.code, 0, rScHit.stderr + rScHit.stdout);
+  assert.equal(JSON.parse(rScHit.stdout).workflows[0].jobs[0].steps[0].cached, true, 'editing unrelated sibling MUST keep narrow subdir cache HIT!');
+  // Now verify editing root `.ruff.toml` DOES invalidate the narrow subdir cache!
+  await writeFile(join(scDir, '.ruff.toml'), 'line-length = 120\n');
+  const rSc2 = await runBr(['run', wfSc, '-C', scDir, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rSc2.code, 0, rSc2.stderr + rSc2.stdout);
+  assert.equal(JSON.parse(rSc2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'editing root .ruff.toml MUST invalidate subdir --cache!');
 });

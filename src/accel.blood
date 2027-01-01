@@ -38,10 +38,9 @@ priv fn split_space_tokens(s: str) -> Vec<str> {
     out
 }
 
-priv fn read_pkg_script_blood(workdir: str, script_name: str) -> Option<str> needs { std.sys.Fs } {
-    let ppath = std.path.join(workdir, "package.json")
-    if !file_exists(ppath) { return .None }
-    let raw = std.sys.Fs.read(ppath) catch { _ => return .None }
+priv fn read_pkg_script_blood(workdir: str, script_name: str) -> Option<str> needs { std.sys.Fs, BrCore } {
+    let .Some(ptxt) = read_confined_regular_text(workdir, "package.json", 1048576u64) else { return .None }
+    let raw = std.bytes.of_str(ptxt)
     let c = std.json.Cursor.new(raw.view_of())
     let rs = try c.get_field("scripts")
     let .Ok(opt_s) = rs else { return .None }
@@ -59,9 +58,10 @@ priv fn read_pkg_script_blood(workdir: str, script_name: str) -> Option<str> nee
     .Some(val)
 }
 
-priv fn read_pkg_semver_blood(pkg_json_path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+priv fn read_pkg_semver_blood(pkg_json_path: str) -> Option<(i64, i64)> needs { std.sys.Fs, BrCore } {
     if !file_exists(pkg_json_path) { return .None }
-    let raw = std.sys.Fs.read(pkg_json_path) catch { _ => return .None }
+    let .Some(ptxt) = read_safe_regular_text_capped(pkg_json_path, 1048576u64) else { return .None }
+    let raw = std.bytes.of_str(ptxt)
     let c = std.json.Cursor.new(raw.view_of())
     let v = c.str_or("version", "") catch { _ => "" }
     if v.is_empty() { return .None }
@@ -83,12 +83,48 @@ priv fn read_pkg_semver_blood(pkg_json_path: str) -> Option<(i64, i64)> needs { 
     .Some((maj, min_v))
 }
 
-priv fn sha_update_file_if_exists(mut h: std.crypto.Sha256, label: str, path: str) needs { std.sys.Fs } {
-    if !file_exists(path) { return }
-    let raw = std.sys.Fs.read(path) catch { _ => return }
-    let fh = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+// Streaming binary-safe O_NOFOLLOW + O_NONBLOCK + S_ISREG + 64 MiB bounded file hash (handles binary bun.lockb & large lockfiles!).
+// Returns true if path does not exist or hashed cleanly; returns false (fail-closed) on symlinks, unreadable files, or >64 MiB files!
+priv fn sha_update_file_if_exists_checked(mut h: std.crypto.Sha256, label: str, path: str) -> bool needs { std.sys.Fs, BrCore } {
+    let lst = try std.sys.Fs.lstat(path)
+    let .Ok(meta) = lst else { return true }
+    if meta.kind != .File { return false }
+    let dbuf = Vec.filled(32u64, 0u8)
+    let got = ffi_sha256_file_raw_bounded(path, 67108864u64, mut dbuf.items.slice_mut(0u64, 32u64))
+    if got < 0 { return false }
     sha_update_cstr(mut h, label)
-    sha_update_cstr(mut h, fh)
+    h.update(dbuf.view_of())
+    true
+}
+
+pub fn collect_parent_dirs_confined(workdir: str, workspace: str) -> Option<Vec<str>> needs { std.sys.Fs, BrCore } {
+    // Walk physical parents from canonical workdir (if existing) so in-repo symlinks like `app-link -> packages/web/app`
+    // inspect physical parent configs (`packages/web/`, `packages/`) matching eslint/prettier/docker compose!
+    let canon_wd = ffi_realpath(workdir)
+    let start_dir = if !canon_wd.is_empty() && dir_exists(canon_wd) { canon_wd } else { workdir.clone() }
+    let out: Vec<str> = [start_dir.clone()]
+    let w_norm = norm_cmp_path(start_dir)
+    let r_norm = norm_cmp_path(workspace)
+    if w_norm == r_norm { return .Some(out) }
+    if !r_norm.is_empty() && !w_norm.starts_with("${r_norm}/") {
+        // workdir is outside workspace -> fail closed!
+        return .None
+    }
+    let cur = start_dir.clone()
+    let hops: u64 = 0u64
+    while hops < 16u64 {
+        let .Ok(par) = (try std.path.parent(cur)) else { return .None }
+        if par.is_empty() || par == cur { return .None }
+        let p_norm = norm_cmp_path(par)
+        if !r_norm.is_empty() && p_norm != r_norm && !p_norm.starts_with("${r_norm}/") {
+            return .None
+        }
+        if !out.contains(par) { out.push(par.clone()) }
+        if p_norm == r_norm { return .Some(out) }
+        cur = par
+        hops += 1u64
+    }
+    .None
 }
 
 pub fn compute_blood_accel_key(
@@ -103,7 +139,7 @@ pub fn compute_blood_accel_key(
     env: KvMap,
     extra_path: [str],
     cfg_files: [str],
-) -> str needs { std.sys.Fs } {
+) -> Option<str> needs { std.sys.Fs, BrCore } {
     let h = std.crypto.Sha256.new()
     sha_update_cstr(mut h, tag)
     sha_update_cstr(mut h, plat)
@@ -112,28 +148,26 @@ pub fn compute_blood_accel_key(
     sha_update_cstr(mut h, logical_wd)
     sha_update_cstr(mut h, extra)
 
-    let locks: Vec<str> = ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"]
-    let li: u64 = 0u64
-    while li < locks.len() {
-        let lp1 = std.path.join(workdir, locks[li])
-        sha_update_file_if_exists(mut h, "W:${locks[li]}", lp1)
-        if workdir != workspace {
-            let lp2 = std.path.join(workspace, locks[li])
-            sha_update_file_if_exists(mut h, "R:${locks[li]}", lp2)
+    // Hash lockfiles & config files across workdir, ALL intermediate parent directories, and workspace root (fail closed if unreadable/symlink/escaped)!
+    let .Some(scan_dirs) = collect_parent_dirs_confined(workdir, workspace) else { return .None }
+    let locks: Vec<str> = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]
+    let sdi: u64 = 0u64
+    while sdi < scan_dirs.len() {
+        let sd = scan_dirs[sdi]
+        let li: u64 = 0u64
+        while li < locks.len() {
+            let lp = std.path.join(sd, locks[li])
+            if !sha_update_file_if_exists_checked(mut h, "D${sdi}:${locks[li]}", lp) { return .None }
+            li += 1u64
         }
-        li += 1u64
-    }
-
-    let ci: u64 = 0u64
-    while ci < cfg_files.len() {
-        let cf = cfg_files[ci]
-        let cp = std.path.join(workdir, cf)
-        sha_update_file_if_exists(mut h, "C:${cf}", cp)
-        if workdir != workspace {
-            let cp2 = std.path.join(workspace, cf)
-            sha_update_file_if_exists(mut h, "RC:${cf}", cp2)
+        let ci: u64 = 0u64
+        while ci < cfg_files.len() {
+            let cf = cfg_files[ci]
+            let cp = std.path.join(sd, cf)
+            if !sha_update_file_if_exists_checked(mut h, "C${sdi}:${cf}", cp) { return .None }
+            ci += 1u64
         }
-        ci += 1u64
+        sdi += 1u64
     }
 
     let pi: u64 = 0u64
@@ -150,7 +184,7 @@ pub fn compute_blood_accel_key(
         let ki: u64 = 0u64
         while ki < keys.len() {
             let k = keys[ki]
-            let skip_ref = tag != "vitest-base-v1"
+            let skip_ref = tag != "vitest-base-v2"
             if k == "GITHUB_WORKSPACE" || k == "RUNNER_TOOL_CACHE" || k == "RUNNER_TEMP" ||
                k == "GITHUB_SHA" || k == "GITHUB_RUN_ID" ||
                k == "GITHUB_RUN_NUMBER" || k == "GITHUB_ACTOR" || k == "GITHUB_EVENT_PATH" ||
@@ -162,14 +196,24 @@ pub fn compute_blood_accel_key(
             ki += 1u64
         }
     }
-    std.enc.hex_32(h.finish())
+    .Some(std.enc.hex_32(h.finish()))
 }
 
 // ============================================================================
 // Part 1: Incremental ESLint (`--cache --cache-location ... --cache-strategy content`)
 // ============================================================================
 
-priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.sys.Fs } {
+priv fn is_unsafe_accel_target_tok(t: str) -> bool {
+    let chk = if t.starts_with("-") {
+        if (try t.find("=")) is .Ok(eq) { str_own(t[eq + 1u64..t.len()]) } else { return false }
+    } else { t.clone() }
+    if chk.is_empty() { return false }
+    let norm = normalize_slashes(chk)
+    norm.contains("..") || norm.starts_with("/") ||
+    (norm.len() >= 2u64 && is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == 58u8)
+}
+
+priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.sys.Fs, BrCore } {
     if !is_safe_blood_accel_cmd(cmd) { return .None }
     let c = str_own(cmd.trim())
     if c.starts_with("npm run ") {
@@ -197,9 +241,11 @@ priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.s
            t == "--cache-file" || t.starts_with("--cache-file=") ||
            t == "--cache-strategy" || t.starts_with("--cache-strategy=") ||
            t == "-c" || t == "--config" || t.starts_with("--config=") ||
+           t == "--rulesdir" || t.starts_with("--rulesdir=") ||
            t == "-o" || t == "--output-file" || t.starts_with("--output-file=") ||
            t == "--ignore-path" || t.starts_with("--ignore-path=") ||
-           t == "--fix" || t == "--fix-dry-run" || t == "--stdin" || t == "--print-config" || t == "--init" {
+           t == "--fix" || t == "--fix-dry-run" || t == "--stdin" || t == "--print-config" || t == "--init" ||
+           is_unsafe_accel_target_tok(t) {
             return .None
         }
         i += 1u64
@@ -207,9 +253,18 @@ priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.s
     .Some(args)
 }
 
+priv fn is_accel_shell_compat(shell: str) -> bool {
+    let s = shell.trim()
+    if s.is_empty() { return true }
+    std.text.eq_ignore_ascii_case(s, "bash") || std.text.eq_ignore_ascii_case(s, "sh") ||
+    std.text.eq_ignore_ascii_case(s, "pwsh") || std.text.eq_ignore_ascii_case(s, "powershell") ||
+    std.text.eq_ignore_ascii_case(s, "cmd")
+}
+
 priv fn has_flat_eslint_config(workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
     let cfgs: Vec<str> = [
-        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts",
+        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs",
+        "eslint.config.ts", "eslint.config.mts", "eslint.config.cts",
     ]
     let i: u64 = 0u64
     while i < cfgs.len() {
@@ -220,23 +275,110 @@ priv fn has_flat_eslint_config(workdir: str, workspace: str) -> bool needs { std
     false
 }
 
-priv fn eslint_config_uses_cross_file_rules(workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
+priv fn has_nested_eslintrc(dir: str, depth: i64) -> bool needs { std.sys.Fs, BrCore } {
+    // Fail CLOSED when directory depth exceeds 4 (never silently miss nested flat configs!)
+    if depth > 4 { return true }
+    let entries = std.sys.Fs.list(dir) catch { _ => return true }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." || nm == ".git" || nm == "node_modules" || nm == "dist" || nm == "build" {
+            i += 1u64
+            continue
+        }
+        if depth > 0 {
+            if nm.starts_with(".eslintrc") || nm.starts_with("eslint.config.") || nm == ".gitignore" {
+                return true
+            }
+            if nm == "package.json" {
+                let .Some(ptxt) = read_confined_regular_text(dir, nm, 1048576u64) else { return true }
+                if ptxt.contains("\"eslintConfig\"") { return true }
+            }
+        }
+        if entries[i].kind == .Dir {
+            if has_nested_eslintrc(std.path.join(dir, nm), depth + 1) { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_symlinked_node_modules_pkg(dir: str) -> bool needs { std.sys.Fs } {
+    let nm = std.path.join(dir, "node_modules")
+    let nm_st_r = try std.sys.Fs.lstat(nm)
+    let .Ok(nm_st) = nm_st_r else { return false }
+    if nm_st.kind == .Symlink { return true }
+    if nm_st.kind != .Dir { return false }
+    let entries = std.sys.Fs.list(nm) catch { _ => return true }
+    if entries.len() > 2048u64 { return true }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        if name == "." || name == ".." || name == ".bin" { i += 1u64; continue }
+        let full = std.path.join(nm, name)
+        let st_r = try std.sys.Fs.lstat(full)
+        let .Ok(st) = st_r else { return true }
+        if st.kind == .Symlink { return true }
+        if st.kind == .Dir && name.starts_with("@") {
+            let subs = std.sys.Fs.list(full) catch { _ => return true }
+            if subs.len() > 256u64 { return true }
+            let si: u64 = 0u64
+            while si < subs.len() {
+                let snm = subs[si].name
+                if snm != "." && snm != ".." {
+                    let sst_r = try std.sys.Fs.lstat(std.path.join(full, snm))
+                    let .Ok(sst) = sst_r else { return true }
+                    if sst.kind == .Symlink { return true }
+                }
+                si += 1u64
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn eslint_config_uses_cross_file_rules(workdir: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if has_nested_eslintrc(workdir, 0) { return true }
+    // Collect workdir, ALL intermediate parent directories up to workspace, and workspace itself (fail closed if >16 hops or unconfined!)
+    let .Some(check_dirs) = collect_parent_dirs_confined(workdir, workspace) else { return true }
+    // Check symlinked node_modules & package.json "eslintConfig" in EVERY directory from workdir up to workspace!
+    let cdi: u64 = 0u64
+    while cdi < check_dirs.len() {
+        if has_symlinked_node_modules_pkg(check_dirs[cdi]) { return true }
+        let pj = std.path.join(check_dirs[cdi], "package.json")
+        if file_exists(pj) {
+            let .Some(ptxt) = read_confined_regular_text(check_dirs[cdi], "package.json", 1048576u64) else { return true }
+            if ptxt.contains("\"eslintConfig\"") { return true }
+        }
+        cdi += 1u64
+    }
     let cfgs: Vec<str> = [
-        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts",
+        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs",
+        "eslint.config.ts", "eslint.config.mts", "eslint.config.cts",
         ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
     ]
     let i: u64 = 0u64
     while i < cfgs.len() {
-        let paths: Vec<str> = [std.path.join(workdir, cfgs[i])]
-        if workdir != workspace { paths.push(std.path.join(workspace, cfgs[i])) }
         let pi: u64 = 0u64
-        while pi < paths.len() {
-            if file_exists(paths[pi]) {
-                let txt = std.sys.Fs.read_text(paths[pi]) catch { _ => "" }
+        while pi < check_dirs.len() {
+            let cfg_p = std.path.join(check_dirs[pi], cfgs[i])
+            if file_exists(cfg_p) {
+                let .Some(txt) = read_confined_regular_text(check_dirs[pi], cfgs[i], 1048576u64) else { return true }
                 if txt.contains("projectService") || txt.contains("project:") || txt.contains("\"project\"") ||
-                   txt.contains("TypeChecked") || txt.contains("plugin:import/") || txt.contains("import-x/") ||
+                   txt.contains("TypeChecked") || txt.contains("plugin:import/") || txt.contains("import-x") ||
+                   txt.contains("eslint-plugin-import") || txt.contains("eslint-config-next") ||
+                   txt.contains("next/core-web-vitals") || txt.contains("next/typescript") ||
                    txt.contains("import/no-unresolved") || txt.contains("import/named") ||
-                   txt.contains("import/namespace") || txt.contains("import/default") {
+                   txt.contains("import/namespace") || txt.contains("import/default") ||
+                   txt.contains("import/no-cycle") || txt.contains("eslint-plugin-n") ||
+                   txt.contains("n/no-missing") || txt.contains("eslint-plugin-boundaries") ||
+                   txt.contains("enforce-module-boundaries") ||
+                   txt.contains("from './") || txt.contains("from \"./") ||
+                   txt.contains("from '../") || txt.contains("from \"../") ||
+                   txt.contains("require('./") || txt.contains("require(\"./") ||
+                   txt.contains("require('../") || txt.contains("require(\"../") ||
+                   (txt.contains("extends") && (txt.contains("./") || txt.contains("../"))) {
                     return true
                 }
             }
@@ -247,7 +389,7 @@ priv fn eslint_config_uses_cross_file_rules(workdir: str, workspace: str) -> boo
     false
 }
 
-pub fn accel_is_eslint_cmd(cmd: str, workdir: str) -> bool needs { std.sys.Fs } {
+pub fn accel_is_eslint_cmd(cmd: str, workdir: str) -> bool needs { std.sys.Fs, BrCore } {
     if extract_eslint_args(cmd, workdir) is .None { return false }
     let bin_rel = if is_windows_target() { "node_modules\\.bin\\eslint.cmd" } else { "node_modules/.bin/eslint" }
     file_exists(std.path.join(workdir, bin_rel))
@@ -268,6 +410,9 @@ pub fn accel_try_eslint(
     masks: [str],
     timeout_ms: i64,
     sandbox: bool,
+    sandbox_strict: bool,
+    cancel_file: str,
+    event_path: str,
     stream_live: bool,
     log_prefix: str,
     nworkers: u64,
@@ -277,49 +422,56 @@ pub fn accel_try_eslint(
         out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
         out_masks: [], out_summary: "", out_log: "",
     }
-    if cache_dir.is_empty() { return unhandled }
+    if cache_dir.is_empty() || sandbox_strict || !is_accel_shell_compat(shell) { return unhandled }
     let .Some(args) = extract_eslint_args(cmd, workdir) else { return unhandled }
 
     let bin_rel = if is_windows_target() { "node_modules\\.bin\\eslint.cmd" } else { "node_modules/.bin/eslint" }
     let bin_abs = std.path.join(workdir, bin_rel)
     if !file_exists(bin_abs) { return unhandled }
 
-    // Ensure ESLint >= 8.15.0 for `--cache-strategy content`; enable `--concurrency=auto` only on flat-config ESLint >= 9.33 / 10.x!
+    // Ensure ESLint >= 8.15.0 for `--cache-strategy content`; fail closed if local package.json is absent!
     let epkg = std.path.join(workdir, "node_modules/eslint/package.json")
+    if !file_exists(epkg) { return unhandled }
     let supports_conc: bool = false
-    if file_exists(epkg) {
-        let .Some((maj, min_v)) = read_pkg_semver_blood(epkg) else { return unhandled }
-        if maj < 8 || (maj == 8 && min_v < 15) { return unhandled }
-        let flat_disabled = (kv_get(env, "ESLINT_USE_FLAT_CONFIG") ?? "") == "false"
-        if !flat_disabled && has_flat_eslint_config(workdir, workspace) && (maj >= 10 || (maj == 9 && min_v >= 33)) {
-            supports_conc = true
-        }
+    let .Some((maj, min_v)) = read_pkg_semver_blood(epkg) else { return unhandled }
+    if maj < 8 || (maj == 8 && min_v < 15) { return unhandled }
+    let flat_disabled = (kv_get(env, "ESLINT_USE_FLAT_CONFIG") ?? "") == "false"
+    if !flat_disabled && has_flat_eslint_config(workdir, workspace) && (maj >= 10 || (maj == 9 && min_v >= 33)) {
+        supports_conc = true
     }
     let has_conc_arg = args.contains("--concurrency")
     let use_eslint_cache = !eslint_config_uses_cross_file_rules(workdir, workspace)
     if !use_eslint_cache && (!supports_conc || has_conc_arg) { return unhandled }
 
     let cfgs: Vec<str> = [
-        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts",
+        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs",
+        "eslint.config.ts", "eslint.config.mts", "eslint.config.cts",
         ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
-        ".eslintignore", "tsconfig.json", "node_modules/eslint/package.json",
+        ".eslintignore", ".gitignore", "tsconfig.json", "node_modules/eslint/package.json",
     ]
-    let ws_slot = std.path.file_name(workspace) catch { _ => "" }
-    let ekey = compute_blood_accel_key("eslint-v1", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of())
+    let ws_slot = path_basename_any(workspace)
+    let .Some(ekey) = compute_blood_accel_key("eslint-v2", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of()) else { return unhandled }
 
     let edir = std.path.join(cache_dir, "eslint")
-    let tmp_dir = std.path.join(cache_dir, "tmp")
-    let _ = try std.sys.Fs.make_dir_all(tmp_dir)
-    let _ = ffi_chmod(tmp_dir, 0o700u32)
     let cached_file = std.path.join(edir, "${ekey}.eslintcache")
-    let rnd = ffi_random_hex(4)
-    let local_file = std.path.join(tmp_dir, ".bloodrun.${rnd}.eslintcache")
+    let rnd = ffi_random_hex(8)
+    let local_dir: str = ""
+    let local_file: str = ""
     if use_eslint_cache {
-        let _ = ffi_rm_rf(local_file)
+        local_dir = std.path.join(ffi_temp_dir(), "br-acc-${rnd}")
+        if (try std.sys.Fs.create_dir(local_dir)).is_err() { return unhandled }
+        let _ = ffi_chmod(local_dir, 0o700u32)
+        local_file = std.path.join(local_dir, ".bloodrun.${rnd}.eslintcache")
         if file_exists(cached_file) {
             let _ = ffi_copy_file_fast(cached_file, local_file, false)
         }
     }
+
+    let eff_path: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < extra_path.len() { eff_path.push(extra_path[pi].clone()); pi += 1u64 }
+    let nm_bin = std.path.join(workdir, if is_windows_target() { "node_modules\\.bin" } else { "node_modules/.bin" })
+    if dir_exists(nm_bin) { eff_path.push(nm_bin) }
 
     let exe_cmd = if is_windows_target() {
         let win_bash = std.text.eq_ignore_ascii_case(shell, "bash") || std.text.eq_ignore_ascii_case(shell, "sh")
@@ -330,7 +482,10 @@ pub fn accel_try_eslint(
     let sb_cmd = std.bytes.Bytes.new()
     sb_cmd.push_str(exe_cmd)
     if use_eslint_cache {
-        let .Some(q_loc) = shell_quote_arg(local_file) else { return unhandled }
+        let .Some(q_loc) = shell_quote_arg_for_shell(local_file, shell) else {
+            let _ = ffi_rm_rf(local_dir)
+            return unhandled
+        }
         sb_cmd.push_str(" --cache --cache-location ${q_loc} --cache-strategy content")
     }
     if supports_conc && !has_conc_arg {
@@ -350,7 +505,7 @@ pub fn accel_try_eslint(
     }
     let full_cmd = sb_cmd.to_str() ?? exe_cmd
 
-    let er = ffi_exec_run(full_cmd, shell, workdir, env, extra_path, masks, timeout_ms, sandbox, stream_live, log_prefix)
+    let er = ffi_exec_run_ws_rw_ev(full_cmd, shell, workdir, workspace, local_dir, event_path, env, eff_path.view_of(), masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
     let ok = er.ran && er.exit_code == 0
     if use_eslint_cache {
         if ok && file_exists(local_file) {
@@ -366,7 +521,7 @@ pub fn accel_try_eslint(
                 }
             }
         }
-        let _ = ffi_rm_rf(local_file)
+        let _ = ffi_rm_rf(local_dir)
     }
 
     let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "eslint exited with code ${er.exit_code}" }
@@ -381,7 +536,7 @@ pub fn accel_try_eslint(
 // Part 2: Incremental Prettier (`--cache --cache-location ... --cache-strategy content`)
 // ============================================================================
 
-priv fn extract_prettier_args(cmd: str, workdir: str) -> Option<str> needs { std.sys.Fs } {
+priv fn extract_prettier_args(cmd: str, workdir: str) -> Option<str> needs { std.sys.Fs, BrCore } {
     if !is_safe_blood_accel_cmd(cmd) { return .None }
     let c = str_own(cmd.trim())
     if c.starts_with("npm run ") {
@@ -409,7 +564,8 @@ priv fn extract_prettier_args(cmd: str, workdir: str) -> Option<str> needs { std
                   t == "--cache-location" || t.starts_with("--cache-location=") ||
                   t == "--cache-strategy" || t.starts_with("--cache-strategy=") ||
                   t == "--config" || t.starts_with("--config=") || t == "--ignore-path" || t.starts_with("--ignore-path=") ||
-                  t == "--stdin-filepath" || t.starts_with("--stdin-filepath=") {
+                  t == "--stdin-filepath" || t.starts_with("--stdin-filepath=") ||
+                  is_unsafe_accel_target_tok(t) {
             return .None
         }
         i += 1u64
@@ -418,10 +574,80 @@ priv fn extract_prettier_args(cmd: str, workdir: str) -> Option<str> needs { std
     .Some(args)
 }
 
-pub fn accel_is_prettier_cmd(cmd: str, workdir: str) -> bool needs { std.sys.Fs } {
+pub fn accel_is_prettier_cmd(cmd: str, workdir: str) -> bool needs { std.sys.Fs, BrCore } {
     if extract_prettier_args(cmd, workdir) is .None { return false }
     let bin_rel = if is_windows_target() { "node_modules\\.bin\\prettier.cmd" } else { "node_modules/.bin/prettier" }
     file_exists(std.path.join(workdir, bin_rel))
+}
+
+priv fn pkg_json_has_unsafe_prettier(txt: str) -> bool {
+    if txt.contains("prettier-plugin-") { return true }
+    if !txt.contains("\"prettier\"") { return false }
+    if txt.contains("\"plugins\"") { return true }
+    let raw = std.bytes.of_str(txt)
+    let c = std.json.Cursor.new(raw.view_of())
+    let rf = try c.get_field("prettier")
+    let .Ok(opt) = rf else { return true }
+    let .Some(pc) = opt else { return false }
+    if (try pc.as_str()) is .Ok(_) { return true }
+    false
+}
+
+priv fn prettier_cfg_is_unsafe(nm: str, txt: str) -> bool {
+    if txt.contains("prettier-plugin-") || txt.contains("\"plugins\"") || txt.contains("plugins:") || txt.contains("plugins =") ||
+       txt.contains("require(") || txt.contains("import(") || txt.contains(" from ") || txt.contains("./") || txt.contains("../") {
+        return true
+    }
+    // Prettier data configs (`.prettierrc`, `.json`, `.json5`, `.yml`, `.yaml`) allow bare-string shared configs
+    // like `"@acme/prettier-config"` or `@acme/prettier-config` which can bundle plugins/external rules!
+    let is_data_cfg = nm == ".prettierrc" || nm == ".prettierrc.json" || nm == ".prettierrc.json5" ||
+                      nm == ".prettierrc.yml" || nm == ".prettierrc.yaml"
+    if is_data_cfg {
+        let lines = txt.lines()
+        let first_nb: str = ""
+        let has_colon: bool = false
+        let li: u64 = 0u64
+        while li < lines.len() {
+            let ln = lines[li].trim()
+            if ln.is_empty() || ln.starts_with("#") || ln.starts_with("//") { li += 1u64; continue }
+            if first_nb.is_empty() { first_nb = str_own(ln) }
+            if ln.contains(":") { has_colon = true }
+            li += 1u64
+        }
+        if !first_nb.is_empty() {
+            if first_nb.starts_with("\"") || first_nb.starts_with("'") || (!first_nb.starts_with("{") && !has_colon) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_nested_prettier_cfg(dir: str, depth: i64) -> bool needs { std.sys.Fs, BrCore } {
+    if depth > 4 { return true }
+    let entries = std.sys.Fs.list(dir) catch { _ => return true }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." || nm == ".git" || nm == "node_modules" || nm == "dist" || nm == "build" || nm == "target" {
+            i += 1u64; continue
+        }
+        let cp = std.path.join(dir, nm)
+        if depth > 0 && (nm == ".prettierrc" || nm.starts_with(".prettierrc.") || nm.starts_with("prettier.config.") || nm == "package.json") {
+            let .Some(txt) = read_confined_regular_text(dir, nm, 1048576u64) else { return true }
+            if txt.contains("prettier-plugin-") || (nm != "package.json" && prettier_cfg_is_unsafe(nm, txt)) {
+                return true
+            }
+            if nm == "package.json" && pkg_json_has_unsafe_prettier(txt) {
+                return true
+            }
+        }
+        if entries[i].kind == .Dir {
+            if has_nested_prettier_cfg(cp, depth + 1) { return true }
+        }
+        i += 1u64
+    }
+    false
 }
 
 pub fn accel_try_prettier(
@@ -439,6 +665,9 @@ pub fn accel_try_prettier(
     masks: [str],
     timeout_ms: i64,
     sandbox: bool,
+    sandbox_strict: bool,
+    cancel_file: str,
+    event_path: str,
     stream_live: bool,
     log_prefix: str,
 ) -> AccelOutput needs { std.sys.Fs, BrCore } {
@@ -447,40 +676,78 @@ pub fn accel_try_prettier(
         out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
         out_masks: [], out_summary: "", out_log: "",
     }
-    if cache_dir.is_empty() { return unhandled }
+    if cache_dir.is_empty() || sandbox_strict || !is_accel_shell_compat(shell) { return unhandled }
     let .Some(args) = extract_prettier_args(cmd, workdir) else { return unhandled }
 
     let bin_rel = if is_windows_target() { "node_modules\\.bin\\prettier.cmd" } else { "node_modules/.bin/prettier" }
     let bin_abs = std.path.join(workdir, bin_rel)
     if !file_exists(bin_abs) { return unhandled }
 
-    // Prettier >= 3 supports --cache-strategy content natively
+    // Prettier >= 3 supports --cache-strategy content natively; fail closed if local package.json is absent!
     let ppkg = std.path.join(workdir, "node_modules/prettier/package.json")
-    if file_exists(ppkg) {
-        let .Some((maj, _)) = read_pkg_semver_blood(ppkg) else { return unhandled }
-        if maj < 3 { return unhandled }
-    }
+    if !file_exists(ppkg) { return unhandled }
+    let .Some((maj, _)) = read_pkg_semver_blood(ppkg) else { return unhandled }
+    if maj < 3 { return unhandled }
 
     let cfgs: Vec<str> = [
-        ".prettierrc", ".prettierrc.json", ".prettierrc.yml", ".prettierrc.yaml",
+        ".prettierrc", ".prettierrc.json", ".prettierrc.json5", ".prettierrc.toml",
+        ".prettierrc.yml", ".prettierrc.yaml",
         ".prettierrc.js", ".prettierrc.cjs", ".prettierrc.mjs",
+        ".prettierrc.ts", ".prettierrc.mts", ".prettierrc.cts",
         "prettier.config.js", "prettier.config.cjs", "prettier.config.mjs",
+        "prettier.config.ts", "prettier.config.mts", "prettier.config.cts",
         ".prettierignore", ".editorconfig", "node_modules/prettier/package.json",
     ]
-    let ws_slot = std.path.file_name(workspace) catch { _ => "" }
-    let pkey = compute_blood_accel_key("prettier-v1", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of())
+    // Fail closed when Prettier plugins, symlinked node_modules (in workdir/parents/workspace), or external/local configs are used,
+    // because Prettier's --cache-strategy content does NOT hash plugin code or imported/referenced config files!
+    if args.contains("--plugin") { return unhandled }
+    let .Some(p_dirs) = collect_parent_dirs_confined(workdir, workspace) else { return unhandled }
+    let p_sym_i: u64 = 0u64
+    while p_sym_i < p_dirs.len() {
+        if has_symlinked_node_modules_pkg(p_dirs[p_sym_i]) { return unhandled }
+        p_sym_i += 1u64
+    }
+    let p_check_files: Vec<str> = ["package.json"]
+    let pfi: u64 = 0u64
+    while pfi < 18u64 { p_check_files.push(cfgs[pfi].clone()); pfi += 1u64 }
+    let pfi2: u64 = 0u64
+    while pfi2 < p_check_files.len() {
+        let pdi: u64 = 0u64
+        while pdi < p_dirs.len() {
+            let pcp = std.path.join(p_dirs[pdi], p_check_files[pfi2])
+            if file_exists(pcp) {
+                let .Some(ptxt) = read_confined_regular_text(p_dirs[pdi], p_check_files[pfi2], 1048576u64) else { return unhandled }
+                if ptxt.contains("prettier-plugin-") || (pfi2 > 0u64 && prettier_cfg_is_unsafe(p_check_files[pfi2], ptxt)) {
+                    return unhandled
+                }
+                if pfi2 == 0u64 && pkg_json_has_unsafe_prettier(ptxt) {
+                    return unhandled
+                }
+            }
+            pdi += 1u64
+        }
+        pfi2 += 1u64
+    }
+    if has_nested_prettier_cfg(workdir, 0) { return unhandled }
+    let ws_slot = path_basename_any(workspace)
+    let .Some(pkey) = compute_blood_accel_key("prettier-v2", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of()) else { return unhandled }
 
     let pdir = std.path.join(cache_dir, "prettier")
-    let tmp_dir = std.path.join(cache_dir, "tmp")
-    let _ = try std.sys.Fs.make_dir_all(tmp_dir)
-    let _ = ffi_chmod(tmp_dir, 0o700u32)
     let cached_file = std.path.join(pdir, "${pkey}.prettiercache")
-    let rnd = ffi_random_hex(4)
-    let local_file = std.path.join(tmp_dir, ".bloodrun.${rnd}.prettiercache")
-    let _ = ffi_rm_rf(local_file)
+    let rnd = ffi_random_hex(8)
+    let local_dir = std.path.join(ffi_temp_dir(), "br-acc-${rnd}")
+    if (try std.sys.Fs.create_dir(local_dir)).is_err() { return unhandled }
+    let _ = ffi_chmod(local_dir, 0o700u32)
+    let local_file = std.path.join(local_dir, ".bloodrun.${rnd}.prettiercache")
     if file_exists(cached_file) {
         let _ = ffi_copy_file_fast(cached_file, local_file, false)
     }
+
+    let eff_path: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < extra_path.len() { eff_path.push(extra_path[pi].clone()); pi += 1u64 }
+    let nm_bin = std.path.join(workdir, if is_windows_target() { "node_modules\\.bin" } else { "node_modules/.bin" })
+    if dir_exists(nm_bin) { eff_path.push(nm_bin) }
 
     let exe_cmd = if is_windows_target() {
         let win_bash = std.text.eq_ignore_ascii_case(shell, "bash") || std.text.eq_ignore_ascii_case(shell, "sh")
@@ -488,10 +755,13 @@ pub fn accel_try_prettier(
     } else {
         "./node_modules/.bin/prettier"
     }
-    let .Some(q_loc) = shell_quote_arg(local_file) else { return unhandled }
+    let .Some(q_loc) = shell_quote_arg_for_shell(local_file, shell) else {
+        let _ = ffi_rm_rf(local_dir)
+        return unhandled
+    }
     let full_cmd = "${exe_cmd} --cache --cache-location ${q_loc} --cache-strategy content ${args}"
 
-    let er = ffi_exec_run(full_cmd, shell, workdir, env, extra_path, masks, timeout_ms, sandbox, stream_live, log_prefix)
+    let er = ffi_exec_run_ws_rw_ev(full_cmd, shell, workdir, workspace, local_dir, event_path, env, eff_path.view_of(), masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
     let ok = er.ran && er.exit_code == 0
     if ok && file_exists(local_file) {
         if (try std.sys.Fs.make_dir_all(pdir)).is_ok() {
@@ -506,7 +776,7 @@ pub fn accel_try_prettier(
             }
         }
     }
-    let _ = ffi_rm_rf(local_file)
+    let _ = ffi_rm_rf(local_dir)
 
     let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "prettier exited with code ${er.exit_code}" }
     AccelOutput {
@@ -528,7 +798,7 @@ priv struct VitestCmd {
     pub resolved_cmd: str
 }
 
-priv fn extract_vitest_cmd(cmd: str, workdir: str) -> Option<VitestCmd> needs { std.sys.Fs } {
+priv fn extract_vitest_cmd(cmd: str, workdir: str) -> Option<VitestCmd> needs { std.sys.Fs, BrCore } {
     if !is_safe_blood_accel_cmd(cmd) { return .None }
     let c = str_own(cmd.trim())
     if c == "npm test" || c == "npm run test" {
@@ -546,7 +816,7 @@ priv fn extract_vitest_cmd(cmd: str, workdir: str) -> Option<VitestCmd> needs { 
     if c == "node scripts/vitest.mjs run" || c == "node ./scripts/vitest.mjs run" {
         let sc = std.path.join(workdir, "scripts/vitest.mjs")
         if file_exists(sc) {
-            let sct = std.sys.Fs.read_text(sc) catch { _ => "" }
+            let sct = read_confined_regular_text(workdir, "scripts/vitest.mjs", 262144u64) ?? ""
             if sct.contains("vitest.mjs") && sct.contains("process.argv.slice(2)") {
                 return .Some(VitestCmd { runner_prefix: "node scripts/vitest.mjs", resolved_cmd: c })
             }
@@ -569,9 +839,10 @@ priv fn is_safe_vitest_related_path(rel: str) -> bool {
     let is_js_ts = lo.ends_with(".ts") || lo.ends_with(".tsx") || lo.ends_with(".js") ||
                    lo.ends_with(".jsx") || lo.ends_with(".mjs") || lo.ends_with(".cjs")
     if !is_js_ts { return false }
-    if lo.contains("config") || lo.contains("setup") || lo.contains("global") ||
+    if lo.ends_with(".d.ts") || lo.contains("config") || lo.contains("setup") || lo.contains("global") ||
        lo.contains("vitest") || lo.contains("middleware") || lo.contains("instrumentation") ||
-       lo.contains("polyfill") || lo.contains("tsconfig") {
+       lo.contains("polyfill") || lo.contains("tsconfig") || lo.contains("mock") ||
+       lo.contains("fixture") || lo.contains("workspace") {
         return false
     }
     true
@@ -591,9 +862,7 @@ priv fn load_vitest_base(path: str) -> Option<Map<str, str>> needs { std.sys.Fs 
         let rf = try cm.next_field()
         let .Ok(opt_f) = rf else { return .None }
         let .Some(f) = opt_f else { break }
-        let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
-        kb.push_bytes(f.key_raw)
-        let k = kb.to_str() ?? ""
+        let k = decode_json_key_raw(f.key_raw)
         let rv = try f.value.as_str()
         if rv is .Ok(v) {
             m.insert(k, v)
@@ -645,11 +914,15 @@ pub fn accel_try_vitest_related(
     logical_wd: str,
     cache_dir: str,
     repo_idx: RepoIndex,
+    workspace_mutated: bool,
     env: KvMap,
     extra_path: [str],
     masks: [str],
     timeout_ms: i64,
     sandbox: bool,
+    sandbox_strict: bool,
+    cancel_file: str,
+    event_path: str,
     stream_live: bool,
     log_prefix: str,
 ) -> AccelOutput needs { std.sys.Fs, std.sys.Stdio, BrCore } {
@@ -658,23 +931,79 @@ pub fn accel_try_vitest_related(
         out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
         out_masks: [], out_summary: "", out_log: "",
     }
-    if cache_dir.is_empty() || !repo_idx.valid { return unhandled }
+    if cache_dir.is_empty() || sandbox_strict || workspace_mutated || !repo_idx.valid || !is_accel_shell_compat(shell) { return unhandled }
     // Only apply for repo-root vitest commands (where repo_idx paths match workdir directly)
     if !logical_wd.is_empty() && logical_wd != "." { return unhandled }
     let .Some(vc) = extract_vitest_cmd(cmd, workdir) else { return unhandled }
 
     let cfgs: Vec<str> = [
-        "vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs", "vitest.config.cjs",
-        "vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs",
-        "tsconfig.json", "node_modules/vitest/package.json",
+        "vitest.config.ts", "vitest.config.mts", "vitest.config.cts", "vitest.config.js", "vitest.config.mjs", "vitest.config.cjs",
+        "vitest.workspace.ts", "vitest.workspace.js", "vitest.workspace.mjs", "vitest.workspace.json",
+        "vite.config.ts", "vite.config.mts", "vite.config.cts", "vite.config.js", "vite.config.mjs", "vite.config.cjs",
+        "scripts/vitest.mjs",
+        "tsconfig.json", "tsconfig.base.json", "tsconfig.test.json",
+        ".env", ".env.test", ".env.local", ".env.test.local",
+        "node_modules/vitest/package.json",
     ]
-    let vkey = compute_blood_accel_key("vitest-base-v1", plat, repo_root, job_id, logical_wd, vc.resolved_cmd, workspace, workdir, env, extra_path, cfgs.view_of())
+    // Bail out of `vitest related` if vitest config or wrapper sets `passWithNoTests`, `setupFiles`, `globalSetup`,
+    // `typecheck`, `projects`, `workspace`, coverage thresholds, or imports local helper files (`./`/`../`),
+    // OR if `node_modules` has symlinked workspace packages!
+    let vitest_cfg_unsafe: bool = has_symlinked_node_modules_pkg(workdir)
+    // Any root vitest.workspace.* file unconditionally disables `vitest related`!
+    let ws_files: [str; 5] = ["vitest.workspace.ts", "vitest.workspace.js", "vitest.workspace.mjs", "vitest.workspace.cjs", "vitest.workspace.json"]
+    let wfi: u64 = 0u64
+    while !vitest_cfg_unsafe && wfi < 5u64 {
+        if file_exists(std.path.join(workdir, ws_files[wfi])) { vitest_cfg_unsafe = true; break }
+        wfi += 1u64
+    }
+    let vci: u64 = 0u64
+    while !vitest_cfg_unsafe && vci < 17u64 {
+        let cp = std.path.join(workdir, cfgs[vci])
+        if file_exists(cp) {
+            let .Some(ctxt) = read_confined_regular_text(workdir, cfgs[vci], 1048576u64) else { vitest_cfg_unsafe = true; break }
+            let ctxt_low = std.text.ascii_lower_str(ctxt)
+            if ctxt.contains("passWithNoTests") || ctxt.contains("setupFiles") || ctxt.contains("globalSetup") ||
+               ctxt.contains("thresholds") || ctxt.contains("--coverage") ||
+               ctxt_low.contains("typecheck") || ctxt_low.contains("projects") || ctxt_low.contains("workspace") ||
+               ctxt.contains("from './") || ctxt.contains("from \"./") ||
+               ctxt.contains("from '../") || ctxt.contains("from \"../") ||
+               ctxt.contains("require('./") || ctxt.contains("require(\"./") ||
+               ctxt.contains("require('../") || ctxt.contains("require(\"../") {
+                vitest_cfg_unsafe = true
+                break
+            }
+        }
+        vci += 1u64
+    }
+    // Also fail closed if repo has symlinks, TypeScript typecheck tests (`*.test-d.*`), or nested sub-project `vitest`/`vite` configs!
+    if !vitest_cfg_unsafe {
+        let fci: u64 = 0u64
+        while fci < repo_idx.files.len() {
+            let rf_c = repo_idx.files[fci]
+            if !rf_c.deleted {
+                if rf_c.hash.starts_with("120000:") || rf_c.hash.starts_with("SYMLINK:") {
+                    vitest_cfg_unsafe = true
+                    break
+                }
+                let lo_c = std.text.ascii_lower_str(rf_c.path)
+                if lo_c.ends_with(".test-d.ts") || lo_c.ends_with(".test-d.tsx") ||
+                   lo_c.ends_with(".test-d.mts") || lo_c.ends_with(".test-d.cts") ||
+                   lo_c.contains("/vitest.config.") || lo_c.contains("/vitest.workspace.") ||
+                   lo_c.contains("/vite.config.") {
+                    vitest_cfg_unsafe = true
+                    break
+                }
+            }
+            fci += 1u64
+        }
+    }
+    let .Some(vkey) = compute_blood_accel_key("vitest-base-v2", plat, repo_root, job_id, logical_wd, vc.resolved_cmd, workspace, workdir, env, extra_path, cfgs.view_of()) else { return unhandled }
     let vdir = std.path.join(cache_dir, "vitest-base")
     let base_path = std.path.join(vdir, "${vkey}.json")
 
     let use_related: bool = false
     let changed_files: Vec<str> = []
-    if load_vitest_base(base_path) is .Some(base_map) {
+    if !vitest_cfg_unsafe && load_vitest_base(base_path) is .Some(base_map) {
         let matched_base: u64 = 0u64
         let all_safe: bool = true
         let i: u64 = 0u64
@@ -696,17 +1025,49 @@ pub fn accel_try_vitest_related(
             i += 1u64
         }
         let deleted_cnt = if base_map.len() > matched_base { base_map.len() - matched_base } else { 0u64 }
-        if deleted_cnt == 0u64 && all_safe && changed_files.len() >= 1u64 && changed_files.len() <= 16u64 {
-            use_related = true
+        // Restrict `vitest related` to single-file edits AND verify NO JS/TS source or test file uses dynamic imports/fs discovery!
+        if deleted_cnt == 0u64 && all_safe && changed_files.len() == 1u64 {
+            let dyn_safe: bool = true
+            let scanned: u64 = 0u64
+            let ti: u64 = 0u64
+            while ti < repo_idx.files.len() {
+                let trf = repo_idx.files[ti]
+                if !trf.deleted {
+                    let lo = std.text.ascii_lower_str(trf.path)
+                    let is_src = lo.ends_with(".ts") || lo.ends_with(".tsx") || lo.ends_with(".mts") || lo.ends_with(".cts") ||
+                                 lo.ends_with(".js") || lo.ends_with(".jsx") || lo.ends_with(".mjs") || lo.ends_with(".cjs")
+                    if is_src {
+                        scanned += 1u64
+                        if scanned > 2048u64 { dyn_safe = false; break }
+                        let .Some(ttxt) = read_confined_regular_text(workdir, trf.path, 1048576u64) else { dyn_safe = false; break }
+                        if ttxt.contains("import.meta.glob") || ttxt.contains("readdirSync") || ttxt.contains("readdir(") ||
+                           ttxt.contains("import(") || ttxt.contains("import (") || ttxt.contains("import\t(") ||
+                           ttxt.contains("vi.importActual") || ttxt.contains("vi.importMock") ||
+                           ttxt.contains("require(") || ttxt.contains("createRequire") ||
+                           ttxt.contains("readFileSync") || ttxt.contains("readFile(") ||
+                           ttxt.contains("execFileSync") || ttxt.contains("execFile(") ||
+                           ttxt.contains("spawnSync") || ttxt.contains("spawn(") ||
+                           ttxt.contains("execSync") || ttxt.contains("exec(") ||
+                           ttxt.contains("fork(") || ttxt.contains("new Worker") {
+                            dyn_safe = false
+                            break
+                        }
+                    }
+                }
+                ti += 1u64
+            }
+            if dyn_safe {
+                use_related = true
+            }
         }
     }
 
     // Preserve npm's `node_modules/.bin` PATH precedence when invoking vitest directly!
     let eff_path: Vec<str> = []
-    let nm_bin = std.path.join(workdir, if is_windows_target() { "node_modules\\.bin" } else { "node_modules/.bin" })
-    if dir_exists(nm_bin) { eff_path.push(nm_bin) }
     let pi: u64 = 0u64
     while pi < extra_path.len() { eff_path.push(extra_path[pi].clone()); pi += 1u64 }
+    let nm_bin = std.path.join(workdir, if is_windows_target() { "node_modules\\.bin" } else { "node_modules/.bin" })
+    if dir_exists(nm_bin) { eff_path.push(nm_bin) }
 
     let run_cmd: str = cmd.clone()
     if use_related {
@@ -716,7 +1077,7 @@ pub fn accel_try_vitest_related(
         let ci: u64 = 0u64
         let quote_ok: bool = true
         while ci < changed_files.len() {
-            if shell_quote_arg(changed_files[ci]) is .Some(q) {
+            if shell_quote_arg_for_shell(changed_files[ci], shell) is .Some(q) {
                 sb.push_byte(32u8)
                 sb.push_str(q)
             } else {
@@ -734,28 +1095,52 @@ pub fn accel_try_vitest_related(
         }
     }
 
-    let er = ffi_exec_run(run_cmd, shell, workdir, env, eff_path.view_of(), masks, timeout_ms, sandbox, stream_live, log_prefix)
+    let er = ffi_exec_run_ws_ev(run_cmd, shell, workdir, workspace, event_path, env, eff_path.view_of(), masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
     let ok = er.ran && er.exit_code == 0
     let total_ms = er.elapsed_ms
     let log_out = er.out_log
     // If `vitest related` found 0 statically-linked test files, fall back safely to full `cmd`!
     if use_related && !ok && er.ran && (log_out.contains("No test files found") || log_out.contains("No tests found")) {
         use_related = false
-        let er2 = ffi_exec_run(cmd, shell, workdir, env, eff_path.view_of(), masks, timeout_ms, sandbox, stream_live, log_prefix)
+        let rem_tmo: i64 = if timeout_ms > 0 {
+            let used = er.elapsed_ms.to_i64()
+            let r = timeout_ms - used
+            if r <= 0 {
+                return AccelOutput {
+                    handled: true, ok: false, ms: total_ms, err: "vitest timed out",
+                    out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: er.out_state,
+                    out_masks: er.out_masks, out_summary: er.out_summary, out_log: log_out,
+                }
+            }
+            r
+        } else { 0 }
+        let masks2: Vec<str> = []
+        let mi1: u64 = 0u64
+        while mi1 < masks.len() { masks2.push(masks[mi1].clone()); mi1 += 1u64 }
+        let mi2: u64 = 0u64
+        while mi2 < er.out_masks.len() { masks2.push(er.out_masks[mi2].clone()); mi2 += 1u64 }
+        let er2 = ffi_exec_run_ws_ev(cmd, shell, workdir, workspace, event_path, env, eff_path.view_of(), masks2.view_of(), rem_tmo, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
         ok = er2.ran && er2.exit_code == 0
         total_ms += er2.elapsed_ms
         log_out.push(er2.out_log)
         if ok { save_vitest_base(base_path, repo_idx) }
         let err2 = if ok { "" } else if !er2.err.is_empty() { er2.err } else { "vitest exited with code ${er2.exit_code}" }
+        let merged_masks: Vec<str> = []
+        let mma: u64 = 0u64
+        while mma < er.out_masks.len() { merged_masks.push(er.out_masks[mma].clone()); mma += 1u64 }
+        let mmb: u64 = 0u64
+        while mmb < er2.out_masks.len() { merged_masks.push(er2.out_masks[mmb].clone()); mmb += 1u64 }
         return AccelOutput {
             handled: true, ok: ok, ms: total_ms, err: err2,
             out_env: er2.out_env, out_path: er2.out_path, out_outputs: er2.out_outputs, out_state: er2.out_state,
-            out_masks: er2.out_masks, out_summary: er2.out_summary, out_log: log_out,
+            out_masks: merged_masks, out_summary: er2.out_summary, out_log: log_out,
         }
     }
     if ok {
-        save_vitest_base(base_path, repo_idx)
-        if use_related {
+        // Only advance the full-suite baseline when a FULL vitest run passed (never on partial `vitest related` runs!)
+        if !use_related {
+            save_vitest_base(base_path, repo_idx)
+        } else {
             let note = "[bloodrun vitest-related] ran affected tests for ${changed_files.len()} changed file(s) in ${fmt_f64_1(total_ms)} ms\n"
             log_out.push(note)
             if stream_live { write_stdout_str("${log_prefix}${note}") }
@@ -763,9 +1148,11 @@ pub fn accel_try_vitest_related(
     }
 
     let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "vitest exited with code ${er.exit_code}" }
+    let out_st = kv_clone(er.out_state)
+    if use_related { kv_set(mut out_st, "__BLOODRUN_PARTIAL_ACCEL", "1") }
     AccelOutput {
         handled: true, ok: ok, ms: total_ms, err: err,
-        out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: er.out_state,
+        out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: out_st,
         out_masks: er.out_masks, out_summary: er.out_summary, out_log: log_out,
     }
 }

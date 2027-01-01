@@ -1,5 +1,7 @@
 #ifndef _WIN32
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #endif
 #include "br_core.h"
 
@@ -13,19 +15,24 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <direct.h>
 #include <io.h>
+#include <sddl.h>
 #include <sys/stat.h>
 #else
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/fs.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 #endif
 
@@ -81,6 +88,7 @@ bool br_sb_reserve(br_strbuf *sb, size_t add) {
     if (!p) return false;
     sb->data = p;
     sb->cap = ncap;
+    if (sb->len == 0) sb->data[0] = '\0';
     return true;
 }
 
@@ -383,35 +391,158 @@ int br_strncasecmp(const char *a, const char *b, size_t n) {
 char *br_read_file(const char *path, size_t *out_len) {
     if (out_len) *out_len = 0;
     bool is_stdin = (path && strcmp(path, "-") == 0);
+#ifdef _WIN32
     FILE *f = is_stdin ? stdin : fopen(path, "rb");
+#else
+    FILE *f = NULL;
+    if (is_stdin) {
+        f = stdin;
+    } else {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return NULL;
+        f = fdopen(fd, "rb");
+        if (!f) { close(fd); return NULL; }
+    }
+#endif
     if (!f) return NULL;
-    if (!is_stdin && fseek(f, 0, SEEK_END) == 0) {
-        long sz = ftell(f);
-        if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
-            char *buf = (char *)malloc((size_t)sz + 1);
+    if (!is_stdin) {
+#ifdef _WIN32
+        struct _stat64 st64;
+        if (_fstat64(_fileno(f), &st64) == 0 && (st64.st_mode & _S_IFREG) && st64.st_size >= 0 && st64.st_size <= (int64_t)(256U * 1024U * 1024U)) {
+            size_t sz = (size_t)st64.st_size;
+            char *buf = (char *)malloc(sz + 1);
             if (!buf) { fclose(f); return NULL; }
-            size_t rd = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+            size_t rd = sz > 0 ? fread(buf, 1, sz, f) : 0;
+            bool had_err = ferror(f) != 0;
             fclose(f);
+            if (had_err) { free(buf); return NULL; }
             buf[rd] = '\0';
             if (out_len) *out_len = rd;
             return buf;
         }
-        rewind(f);
+#else
+        if (fseek(f, 0, SEEK_END) == 0) {
+            long sz = ftell(f);
+            if (sz >= 0 && (size_t)sz <= (256U * 1024U * 1024U) && fseek(f, 0, SEEK_SET) == 0) {
+                char *buf = (char *)malloc((size_t)sz + 1);
+                if (!buf) { fclose(f); return NULL; }
+                size_t rd = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+                bool had_err = ferror(f) != 0;
+                fclose(f);
+                if (had_err) { free(buf); return NULL; }
+                buf[rd] = '\0';
+                if (out_len) *out_len = rd;
+                return buf;
+            }
+            rewind(f);
+        }
+#endif
     }
-    /* Stream-read fallback for pipes, /dev/stdin, /proc, FIFOs */
+    /* Stream-read fallback for pipes, /dev/stdin, /proc, FIFOs (bounded at 256 MiB) */
     br_strbuf sb; br_sb_init(&sb);
     char chunk[8192];
     size_t n;
     while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
-        if (!br_sb_append(&sb, chunk, n)) {
+        if (sb.len + n > (256U * 1024U * 1024U) || !br_sb_append(&sb, chunk, n)) {
             br_sb_free(&sb);
             if (!is_stdin) fclose(f);
             return NULL;
         }
     }
+    bool had_err = ferror(f) != 0;
     if (!is_stdin) fclose(f);
+    if (had_err) { br_sb_free(&sb); return NULL; }
     if (out_len) *out_len = sb.len;
     return br_sb_take(&sb);
+}
+
+#ifdef _WIN32
+static bool br_win_handle_owned_by_current_user(HANDLE h) {
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    DWORD u_need = 0;
+    GetTokenInformation(tok, TokenUser, NULL, 0, &u_need);
+    TOKEN_USER *tu = u_need ? (TOKEN_USER *)malloc(u_need) : NULL;
+    if (!tu || !GetTokenInformation(tok, TokenUser, tu, u_need, &u_need)) {
+        free(tu);
+        CloseHandle(tok);
+        return false;
+    }
+    DWORD o_need = 0;
+    GetTokenInformation(tok, TokenOwner, NULL, 0, &o_need);
+    TOKEN_OWNER *to = o_need ? (TOKEN_OWNER *)malloc(o_need) : NULL;
+    bool has_to = (to != NULL && GetTokenInformation(tok, TokenOwner, to, o_need, &o_need) != 0);
+    CloseHandle(tok);
+    PSID owner_sid = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD rc = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                               &owner_sid, NULL, NULL, NULL, &sd);
+    bool owned = (rc == ERROR_SUCCESS && owner_sid != NULL &&
+                  (EqualSid(owner_sid, tu->User.Sid) != 0 ||
+                   (has_to && to->Owner != NULL && EqualSid(owner_sid, to->Owner) != 0)));
+    if (sd) LocalFree(sd);
+    free(to);
+    free(tu);
+    return owned;
+}
+#endif
+
+/* Safely read a regular, non-symlink, same-UID file with strict byte cap (prevents sandbox symlink/FIFO/OOM escapes). */
+char *br_read_file_safe_regular(const char *path, size_t max_bytes, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!path || !*path || max_bytes == 0) return NULL;
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path, GENERIC_READ | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &fi) ||
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !br_win_handle_owned_by_current_user(h)) {
+        CloseHandle(h);
+        return NULL;
+    }
+    br_strbuf sb; br_sb_init(&sb);
+    char buf[8192];
+    for (;;) {
+        DWORD want = (DWORD)((max_bytes - sb.len < sizeof(buf)) ? (max_bytes - sb.len) : sizeof(buf));
+        if (want == 0) break;
+        DWORD got = 0;
+        if (!ReadFile(h, buf, want, &got, NULL)) { CloseHandle(h); br_sb_free(&sb); return NULL; }
+        if (got == 0) break;
+        if (!br_sb_append(&sb, buf, got)) { CloseHandle(h); br_sb_free(&sb); return NULL; }
+    }
+    CloseHandle(h);
+    if (out_len) *out_len = sb.len;
+    return sb.data ? br_sb_take(&sb) : br_strdup("");
+#else
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        close(fd);
+        return NULL;
+    }
+    br_strbuf sb; br_sb_init(&sb);
+    char buf[8192];
+    for (;;) {
+        size_t rem = max_bytes - sb.len;
+        if (rem == 0) break;
+        size_t want = rem < sizeof(buf) ? rem : sizeof(buf);
+        ssize_t n = read(fd, buf, want);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            br_sb_free(&sb);
+            return NULL;
+        }
+        if (n == 0) break;
+        if (!br_sb_append(&sb, buf, (size_t)n)) { close(fd); br_sb_free(&sb); return NULL; }
+    }
+    close(fd);
+    if (out_len) *out_len = sb.len;
+    return sb.data ? br_sb_take(&sb) : br_strdup("");
+#endif
 }
 
 bool br_write_file(const char *path, const void *data, size_t len) {
@@ -438,19 +569,134 @@ bool br_write_file(const char *path, const void *data, size_t len) {
 #endif
 }
 
+#ifdef _WIN32
+/* Build a protected owner-only DACL SECURITY_DESCRIPTOR ("D:P(A;;GA;;;<user_sid>)") so private files/dirs
+ * on Windows never inherit permissive ACLs from shared directories such as C:\Temp or C:\ProgramData. */
+static PSECURITY_DESCRIPTOR br_win_owner_only_sd(bool is_dir) {
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return NULL;
+    DWORD need = 0;
+    GetTokenInformation(tok, TokenUser, NULL, 0, &need);
+    if (need == 0) { CloseHandle(tok); return NULL; }
+    TOKEN_USER *tu = (TOKEN_USER *)malloc(need);
+    if (!tu) { CloseHandle(tok); return NULL; }
+    if (!GetTokenInformation(tok, TokenUser, tu, need, &need)) {
+        free(tu);
+        CloseHandle(tok);
+        return NULL;
+    }
+    DWORD o_need = 0;
+    GetTokenInformation(tok, TokenOwner, NULL, 0, &o_need);
+    TOKEN_OWNER *to = o_need ? (TOKEN_OWNER *)malloc(o_need) : NULL;
+    bool has_distinct_owner = (to != NULL && GetTokenInformation(tok, TokenOwner, to, o_need, &o_need) != 0 &&
+                               to->Owner != NULL && EqualSid(to->Owner, tu->User.Sid) == 0);
+    CloseHandle(tok);
+    LPSTR sid_str = NULL;
+    if (!ConvertSidToStringSidA(tu->User.Sid, &sid_str) || !sid_str) {
+        free(to);
+        free(tu);
+        return NULL;
+    }
+    LPSTR own_str = NULL;
+    if (has_distinct_owner) {
+        if (!ConvertSidToStringSidA(to->Owner, &own_str)) own_str = NULL;
+    }
+    free(to);
+    free(tu);
+    char sddl[512];
+    int sn;
+    if (own_str) {
+        sn = snprintf(sddl, sizeof(sddl),
+                      is_dir ? "D:P(A;OICI;GA;;;%s)(A;OICI;GA;;;%s)" : "D:P(A;;GA;;;%s)(A;;GA;;;%s)",
+                      sid_str, own_str);
+        LocalFree(own_str);
+    } else {
+        sn = snprintf(sddl, sizeof(sddl), is_dir ? "D:P(A;OICI;GA;;;%s)" : "D:P(A;;GA;;;%s)", sid_str);
+    }
+    LocalFree(sid_str);
+    if (sn <= 0 || (size_t)sn >= sizeof(sddl)) return NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &sd, NULL)) {
+        return NULL;
+    }
+    return sd;
+}
+
+static bool br_win_apply_sd_dacl(HANDLE h, PSECURITY_DESCRIPTOR sd) {
+    BOOL present = FALSE, def = FALSE;
+    PACL dacl = NULL;
+    if (!GetSecurityDescriptorDacl(sd, &present, &dacl, &def) || !present || !dacl) return false;
+    DWORD rc = SetSecurityInfo(h, SE_FILE_OBJECT,
+                               DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                               NULL, NULL, dacl, NULL);
+    return rc == ERROR_SUCCESS;
+}
+#endif
+
 bool br_write_file_private(const char *path, const void *data, size_t len) {
 #ifdef _WIN32
-    return br_write_file(path, data, len);
+    /* Reject existing reparse points (symlinks/junctions) BEFORE opening/truncating */
+    DWORD attr = GetFileAttributesA(path);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    PSECURITY_DESCRIPTOR sd = br_win_owner_only_sd(false);
+    if (!sd) return false;
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    HANDLE h = CreateFileA(path, GENERIC_WRITE | WRITE_DAC | READ_CONTROL, 0, &sa, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        LocalFree(sd);
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &fi) ||
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !br_win_handle_owned_by_current_user(h) ||
+        !br_win_apply_sd_dacl(h, sd)) {
+        CloseHandle(h);
+        LocalFree(sd);
+        return false;
+    }
+    LocalFree(sd);
+    if (!SetEndOfFile(h)) {
+        CloseHandle(h);
+        return false;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+    size_t off = 0;
+    bool ok = true;
+    while (off < len) {
+        DWORD chunk = (len - off > 0x7fffffffU) ? 0x7fffffffU : (DWORD)(len - off);
+        DWORD wr = 0;
+        if (!WriteFile(h, p + off, chunk, &wr, NULL) || wr == 0) { ok = false; break; }
+        off += wr;
+    }
+    if (!CloseHandle(h)) ok = false;
+    return ok;
 #else
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd < 0) return false;
-    (void)fchmod(fd, 0600);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        close(fd);
+        return false;
+    }
+    if (fchmod(fd, 0600) != 0 || ftruncate(fd, 0) != 0) {
+        close(fd);
+        return false;
+    }
     const uint8_t *p = (const uint8_t *)data;
     size_t off = 0;
     bool ok = true;
     while (off < len) {
         ssize_t w = write(fd, p + off, len - off);
-        if (w <= 0) { ok = false; break; }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false; break;
+        }
+        if (w == 0) { ok = false; break; }
         off += (size_t)w;
     }
     if (close(fd) != 0) ok = false;
@@ -458,19 +704,115 @@ bool br_write_file_private(const char *path, const void *data, size_t len) {
 #endif
 }
 
+#ifndef _WIN32
+static bool br_mkdir_p_mode(const char *path, mode_t mode) {
+    if (!path || !*path) return false;
+    char *tmp = br_strdup(path);
+    if (!tmp) return false;
+    size_t len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (!br_dir_exists(tmp)) {
+                if (mkdir(tmp, mode) != 0 && errno != EEXIST) { free(tmp); return false; }
+            }
+            *p = '/';
+        }
+    }
+    bool ok = br_dir_exists(tmp) || (mkdir(tmp, mode) == 0 || errno == EEXIST);
+    free(tmp);
+    return ok;
+}
+#endif
+
+char *br_strip_trailing_seps(const char *path) {
+    if (!path) return NULL;
+    char *clean = br_strdup(path);
+    if (!clean) return NULL;
+    size_t len = strlen(clean);
+#ifdef _WIN32
+    while (len > 1 && (clean[len - 1] == '\\' || clean[len - 1] == '/') &&
+           !(len == 3 && clean[1] == ':' && (clean[2] == '\\' || clean[2] == '/'))) {
+        clean[--len] = '\0';
+    }
+#else
+    while (len > 1 && clean[len - 1] == '/') {
+        clean[--len] = '\0';
+    }
+#endif
+    return clean;
+}
+
 bool br_mkdir_private(const char *path) {
     if (!path || !*path) return false;
 #ifdef _WIN32
-    return br_mkdir_p(path);
-#else
-    if (br_dir_exists(path)) {
-        chmod(path, 0700);
-        return true;
+    char *clean = br_strip_trailing_seps(path);
+    if (!clean) return false;
+    PSECURITY_DESCRIPTOR sd = br_win_owner_only_sd(true);
+    if (!sd) { free(clean); return false; }
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    DWORD attr = GetFileAttributesA(clean);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        char *tmp = br_strdup(clean);
+        if (!tmp) { LocalFree(sd); free(clean); return false; }
+        char *sep = strrchr(tmp, '\\');
+        char *sep2 = strrchr(tmp, '/');
+        if (sep2 && (!sep || sep2 > sep)) sep = sep2;
+        if (sep && sep > tmp && !(sep == tmp + 2 && tmp[1] == ':')) {
+            *sep = '\0';
+            if (!br_dir_exists(tmp) && !br_mkdir_p(tmp)) {
+                free(tmp);
+                LocalFree(sd);
+                free(clean);
+                return false;
+            }
+        }
+        free(tmp);
+        if (!CreateDirectoryA(clean, &sa) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            LocalFree(sd);
+            free(clean);
+            return false;
+        }
+    } else if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        LocalFree(sd);
+        free(clean);
+        return false;
     }
-    if (mkdir(path, 0700) == 0) return true;
-    if (!br_mkdir_p(path)) return false;
-    chmod(path, 0700);
-    return true;
+    HANDLE h = CreateFileA(clean, WRITE_DAC | READ_CONTROL,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(clean);
+    if (h == INVALID_HANDLE_VALUE) {
+        LocalFree(sd);
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION fi;
+    bool ok = GetFileInformationByHandle(h, &fi) &&
+              (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+              !(fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+              br_win_handle_owned_by_current_user(h) &&
+              br_win_apply_sd_dacl(h, sd);
+    CloseHandle(h);
+    LocalFree(sd);
+    return ok;
+#else
+    char *clean = br_strip_trailing_seps(path);
+    if (!clean) return false;
+    if (mkdir(clean, 0700) != 0 && errno != EEXIST) {
+        if (!br_mkdir_p_mode(clean, 0700)) { free(clean); return false; }
+    }
+    int dfd = open(clean, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    free(clean);
+    if (dfd < 0) return false;
+    struct stat st;
+    bool ok = (fstat(dfd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && fchmod(dfd, 0700) == 0);
+    close(dfd);
+    return ok;
 #endif
 }
 
@@ -483,85 +825,205 @@ bool br_is_safe_artifact_name(const char *name) {
     return true;
 }
 
+#ifdef _WIN32
+static bool is_win_reserved_device_seg(const char *s, size_t n) {
+    /* Strip trailing dots/spaces, split stem before first '.', and strip spaces before '.' (matches Win32 RtlIsDosDeviceName_U) */
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '.')) n--;
+    size_t stem = 0;
+    while (stem < n && s[stem] != '.') stem++;
+    while (stem > 0 && s[stem - 1] == ' ') stem--;
+    if (stem == 3) {
+        if (br_strncasecmp(s, "CON", 3) == 0 || br_strncasecmp(s, "PRN", 3) == 0 ||
+            br_strncasecmp(s, "AUX", 3) == 0 || br_strncasecmp(s, "NUL", 3) == 0) return true;
+    } else if (stem == 4) {
+        if ((br_strncasecmp(s, "COM", 3) == 0 || br_strncasecmp(s, "LPT", 3) == 0) &&
+            s[3] >= '0' && s[3] <= '9') return true;
+    } else if (stem == 6) {
+        if (br_strncasecmp(s, "CONIN$", 6) == 0) return true;
+    } else if (stem == 7) {
+        if (br_strncasecmp(s, "CONOUT$", 7) == 0) return true;
+    }
+    return false;
+}
+#endif
+
 static bool br_canonical_prefix_inside(const char *base_dir, const char *candidate) {
 #ifdef _WIN32
     char base_abs[4096], cand_abs[4096];
     if (!_fullpath(base_abs, base_dir, sizeof(base_abs))) return false;
     if (!_fullpath(cand_abs, candidate, sizeof(cand_abs))) return false;
-    /* Check if any existing prefix of candidate is a reparse point (symlink/junction) escaping base */
-    char probe[4096];
-    snprintf(probe, sizeof(probe), "%s", cand_abs);
     size_t blen = strlen(base_abs);
-    while (blen > 1 && (base_abs[blen - 1] == '\\' || base_abs[blen - 1] == '/')) base_abs[--blen] = '\0';
+    /* Preserve trailing backslash on drive roots like "C:\\" so CreateFileA never sees drive-relative "C:" */
+    while (blen > 1 && (base_abs[blen - 1] == '\\' || base_abs[blen - 1] == '/') &&
+           !(blen == 3 && base_abs[1] == ':' && (base_abs[2] == '\\' || base_abs[2] == '/'))) {
+        base_abs[--blen] = '\0';
+    }
+    DWORD base_attr = GetFileAttributesA(base_abs);
+    if (base_attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD berr = GetLastError();
+        if (berr != ERROR_FILE_NOT_FOUND && berr != ERROR_PATH_NOT_FOUND) return false;
+        /* Walk up non-existent base_dir to its nearest existing ancestor, rejecting dangling/live reparse points and non-NOT_FOUND errors */
+        char bprobe[4096];
+        int bpn = snprintf(bprobe, sizeof(bprobe), "%s", base_abs);
+        if (bpn < 0 || (size_t)bpn >= sizeof(bprobe)) return false;
+        bool anc_ok = false;
+        for (;;) {
+            DWORD a = GetFileAttributesA(bprobe);
+            if (a != INVALID_FILE_ATTRIBUTES) {
+                /* Open via CreateFileA + GetFinalPathNameByHandleA so valid volume mountpoints/junctions
+                 * succeed while dangling reparse points and unreadable ancestors fail closed! */
+                HANDLE ha = CreateFileA(bprobe, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                if (ha == INVALID_HANDLE_VALUE) { anc_ok = false; break; }
+                char anc_final[4096];
+                DWORD an = GetFinalPathNameByHandleA(ha, anc_final, sizeof(anc_final), FILE_NAME_NORMALIZED);
+                CloseHandle(ha);
+                if (an == 0 || an >= sizeof(anc_final)) { anc_ok = false; break; }
+                DWORD cattr = GetFileAttributesA(cand_abs);
+                if (cattr != INVALID_FILE_ATTRIBUTES) {
+                    anc_ok = !(cattr & FILE_ATTRIBUTE_REPARSE_POINT);
+                } else {
+                    DWORD cerr = GetLastError();
+                    anc_ok = (cerr == ERROR_FILE_NOT_FOUND || cerr == ERROR_PATH_NOT_FOUND);
+                }
+                break;
+            }
+            DWORD aerr = GetLastError();
+            if (aerr != ERROR_FILE_NOT_FOUND && aerr != ERROR_PATH_NOT_FOUND) { anc_ok = false; break; }
+            size_t plen = strlen(bprobe);
+            if (plen <= 3 && bprobe[1] == ':' && (plen == 2 || bprobe[2] == '\\')) { anc_ok = false; break; }
+            char *sep = strrchr(bprobe, '\\');
+            if (!sep) { anc_ok = false; break; }
+            if (sep == bprobe + 2 && bprobe[1] == ':') {
+                bprobe[3] = '\0';
+            } else {
+                *sep = '\0';
+            }
+        }
+        return anc_ok;
+    }
+    HANDLE hb = CreateFileA(base_abs, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (hb == INVALID_HANDLE_VALUE) return false;
+    char base_final[4096];
+    DWORD bn = GetFinalPathNameByHandleA(hb, base_final, sizeof(base_final), FILE_NAME_NORMALIZED);
+    CloseHandle(hb);
+    if (bn == 0 || bn >= sizeof(base_final)) return false;
+    const char *bp = base_final;
+    if (strncmp(bp, "\\\\?\\", 4) == 0) bp += 4;
+    size_t bpl = strlen(bp);
+    while (bpl > 1 && bp[bpl - 1] == '\\' && !(bpl == 3 && bp[1] == ':' && bp[2] == '\\')) bpl--;
+
+    char probe[4096];
+    int pn = snprintf(probe, sizeof(probe), "%s", cand_abs);
+    if (pn < 0 || (size_t)pn >= sizeof(probe)) return false;
     for (;;) {
         DWORD attr = GetFileAttributesA(probe);
         if (attr != INVALID_FILE_ATTRIBUTES) {
             HANDLE h = CreateFileA(probe, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
             if (h == INVALID_HANDLE_VALUE) {
-                /* Reject dangling reparse points / symlinks */
-                if (attr & FILE_ATTRIBUTE_REPARSE_POINT) return false;
-            } else {
-                char final_p[4096];
-                DWORD n = GetFinalPathNameByHandleA(h, final_p, sizeof(final_p), FILE_NAME_NORMALIZED);
-                CloseHandle(h);
-                if (n > 0 && n < sizeof(final_p)) {
-                    const char *fp = final_p;
-                    if (strncmp(fp, "\\\\?\\", 4) == 0) fp += 4;
-                    HANDLE hb = CreateFileA(base_abs, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-                    if (hb != INVALID_HANDLE_VALUE) {
-                        char base_final[4096];
-                        DWORD bn = GetFinalPathNameByHandleA(hb, base_final, sizeof(base_final), FILE_NAME_NORMALIZED);
-                        CloseHandle(hb);
-                        if (bn > 0 && bn < sizeof(base_final)) {
-                            const char *bp = base_final;
-                            if (strncmp(bp, "\\\\?\\", 4) == 0) bp += 4;
-                            size_t bpl = strlen(bp);
-                            while (bpl > 1 && bp[bpl - 1] == '\\') bpl--;
-                            if (br_strncasecmp(fp, bp, bpl) != 0) return false;
-                            if (fp[bpl] != '\0' && fp[bpl] != '\\' && fp[bpl] != '/') return false;
-                        }
-                    }
-                }
+                return false; /* fail closed on unreadable existing path or dangling reparse point */
             }
-            break;
+            char final_p[4096];
+            DWORD n = GetFinalPathNameByHandleA(h, final_p, sizeof(final_p), FILE_NAME_NORMALIZED);
+            CloseHandle(h);
+            if (n == 0 || n >= sizeof(final_p)) return false;
+            const char *fp = final_p;
+            if (strncmp(fp, "\\\\?\\", 4) == 0) fp += 4;
+            if (br_strncasecmp(fp, bp, bpl) != 0) return false;
+            if (bpl == 3 && bp[1] == ':' && bp[2] == '\\') return true;
+            if (fp[bpl] != '\0' && fp[bpl] != '\\' && fp[bpl] != '/') return false;
+            return true;
         }
+        DWORD perr = GetLastError();
+        if (perr != ERROR_FILE_NOT_FOUND && perr != ERROR_PATH_NOT_FOUND) return false;
         char *sep = strrchr(probe, '\\');
         if (!sep || (size_t)(sep - probe) < blen) break;
         *sep = '\0';
     }
     return true;
 #else
-    char base_real[4096];
-    if (!realpath(base_dir, base_real)) return true; /* base not yet created */
+    char *base_real = realpath(base_dir, NULL);
+    if (!base_real) {
+        if (errno != ENOENT && errno != ENOTDIR) return false;
+        /* Walk up base_dir to its nearest existing ancestor and verify no dangling symlink (anchor relative base_dir to cwd!) */
+        char base_abs_buf[4096];
+        char *bprobe = NULL;
+        if (base_dir[0] != '/') {
+            char cwd_b[4096];
+            if (!getcwd(cwd_b, sizeof(cwd_b))) return false;
+            int bn = snprintf(base_abs_buf, sizeof(base_abs_buf), "%s/%s", cwd_b, base_dir);
+            if (bn < 0 || (size_t)bn >= sizeof(base_abs_buf)) return false;
+            bprobe = br_strdup(base_abs_buf);
+        } else {
+            bprobe = br_strdup(base_dir);
+        }
+        if (!bprobe) return false;
+        bool anc_ok = false;
+        for (;;) {
+            char *br = realpath(bprobe, NULL);
+            if (br) {
+                /* Live ancestor (including system symlinks like macOS /tmp -> private/tmp): verify candidate has no symlink */
+                struct stat clst;
+                anc_ok = !(lstat(candidate, &clst) == 0 && S_ISLNK(clst.st_mode));
+                free(br);
+                break;
+            }
+            int re = errno;
+            /* Reject dangling symlinks and non-ENOENT errors when realpath failed */
+            struct stat blst;
+            if (lstat(bprobe, &blst) == 0 && S_ISLNK(blst.st_mode)) { anc_ok = false; break; }
+            if (re != ENOENT && re != ENOTDIR) { anc_ok = false; break; }
+            char *sep = strrchr(bprobe, '/');
+            if (!sep) { anc_ok = false; break; }
+            if (sep == bprobe) { anc_ok = true; break; }
+            *sep = '\0';
+        }
+        free(bprobe);
+        return anc_ok;
+    }
     size_t blen = strlen(base_real);
     while (blen > 1 && base_real[blen - 1] == '/') base_real[--blen] = '\0';
-    char probe[4096];
-    snprintf(probe, sizeof(probe), "%s", candidate);
+    bool base_is_root = (blen == 1 && base_real[0] == '/');
+    char *probe = br_strdup(candidate);
+    if (!probe) { free(base_real); return false; }
+    bool ok = false;
     for (;;) {
-        char p_real[4096];
-        if (realpath(probe, p_real)) {
-            if (strncmp(p_real, base_real, blen) != 0) return false;
-            if (p_real[blen] != '\0' && p_real[blen] != '/') return false;
-            return true;
+        char *p_real = realpath(probe, NULL);
+        if (p_real) {
+            if (base_is_root) {
+                ok = (p_real[0] == '/');
+            } else {
+                ok = (strncmp(p_real, base_real, blen) == 0 &&
+                      (p_real[blen] == '\0' || p_real[blen] == '/'));
+            }
+            free(p_real);
+            break;
         }
-        /* Reject dangling symlinks (lstat succeeds with S_ISLNK while realpath fails ENOENT) */
+        int re = errno;
+        /* Reject dangling symlinks and non-ENOENT resolution errors */
         struct stat lst;
-        if (lstat(probe, &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
+        if (lstat(probe, &lst) == 0 && S_ISLNK(lst.st_mode)) { ok = false; break; }
+        if (re != ENOENT && re != ENOTDIR) { ok = false; break; }
         char *sep = strrchr(probe, '/');
-        if (!sep || sep == probe) break;
+        if (!sep) { ok = false; break; }
+        if (sep == probe) { ok = base_is_root; break; }
         *sep = '\0';
     }
-    return true;
+    free(probe);
+    free(base_real);
+    return ok;
 #endif
 }
 
 bool br_resolve_confined_path(const char *base_dir, const char *rel_path, char *out, size_t cap) {
     if (!base_dir || !*base_dir || !out || cap == 0) return false;
     if (!rel_path || !*rel_path || strcmp(rel_path, ".") == 0) {
-        snprintf(out, cap, "%s", base_dir);
-        return true;
+        size_t bl = strlen(base_dir);
+        if (bl >= cap) return false;
+        memcpy(out, base_dir, bl + 1);
+        return br_canonical_prefix_inside(base_dir, out);
     }
     /* Reject absolute paths, drive letters, UNC paths, and control characters */
     if (rel_path[0] == '/' || rel_path[0] == '\\') return false;
@@ -586,22 +1048,25 @@ bool br_resolve_confined_path(const char *base_dir, const char *rel_path, char *
             continue;
         }
         if (memchr(s, ':', n) != NULL) { ok = false; break; }
-        br_sl_push_n(&segs, s, n);
+#ifdef _WIN32
+        if (is_win_reserved_device_seg(s, n)) { ok = false; break; }
+#endif
+        if (!br_sl_push_n(&segs, s, n)) { ok = false; break; }
     }
     if (!ok) { br_sl_free(&segs); return false; }
     br_strbuf joined; br_sb_init(&joined);
-    br_sb_append_str(&joined, base_dir);
-    for (size_t i = 0; i < segs.len; i++) {
+    bool build_ok = br_sb_append_str(&joined, base_dir);
+    for (size_t i = 0; build_ok && i < segs.len; i++) {
         if (joined.len > 0 && joined.data[joined.len - 1] != '/' && joined.data[joined.len - 1] != '\\') {
 #ifdef _WIN32
-            br_sb_append_char(&joined, '\\');
+            build_ok = br_sb_append_char(&joined, '\\');
 #else
-            br_sb_append_char(&joined, '/');
+            build_ok = br_sb_append_char(&joined, '/');
 #endif
         }
-        br_sb_append_str(&joined, segs.items[i]);
+        if (build_ok) build_ok = br_sb_append_str(&joined, segs.items[i]);
     }
-    bool fits = joined.len < cap;
+    bool fits = build_ok && joined.data && joined.len < cap;
     if (fits) {
         memcpy(out, joined.data, joined.len + 1);
         if (!br_canonical_prefix_inside(base_dir, out)) fits = false;
@@ -672,9 +1137,98 @@ bool br_mkdir_p(const char *path) {
     return ok;
 }
 
+#ifndef _WIN32
+static bool br_rm_rf_at(int parent_fd, const char *name, int depth) {
+    if (!name || !*name || depth > 128) return false;
+    struct stat st;
+    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return unlinkat(parent_fd, name, 0) == 0 || errno == ENOENT;
+    }
+    /* Race-free dirfd-relative open (O_DIRECTORY | O_NOFOLLOW) -> fchmod -> fdopendir -> openat/unlinkat */
+    int dfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0 && errno == EACCES) {
+#ifdef __linux__
+        bool chmod_ok = false;
+#ifdef SYS_fchmodat2
+        if (syscall(SYS_fchmodat2, parent_fd, name, (mode_t)0700, AT_SYMLINK_NOFOLLOW) == 0) {
+            chmod_ok = true;
+        }
+#endif
+        if (!chmod_ok) {
+            int pfd = openat(parent_fd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (pfd >= 0) {
+                struct stat pst;
+                if (fstat(pfd, &pst) == 0 && S_ISDIR(pst.st_mode)) {
+                    char fdpath[64];
+                    snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", pfd);
+                    if (chmod(fdpath, 0700) == 0) {
+                        chmod_ok = true;
+                    } else if (errno == EACCES) {
+                        /* Under PR_SET_DUMPABLE == 0 on Linux < 6.6 (no fchmodat2), /proc/self/fd is root-only 0500:
+                         * fork a tiny async-signal-safe helper that enables PR_SET_DUMPABLE ONLY for itself and
+                         * chmods the inherited pinned O_PATH|O_DIRECTORY|O_NOFOLLOW fd — zero TOCTOU, zero parent exposure! */
+                        pid_t cpid = fork();
+                        if (cpid == 0) {
+                            (void)prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+                            int rc = chmod(fdpath, 0700);
+                            _exit(rc == 0 ? 0 : 1);
+                        } else if (cpid > 0) {
+                            int wst = 0;
+                            while (waitpid(cpid, &wst, 0) < 0 && errno == EINTR) {}
+                            if (WIFEXITED(wst) && WEXITSTATUS(wst) == 0) chmod_ok = true;
+                        }
+                    }
+                }
+                close(pfd);
+            }
+        }
+#else
+        (void)fchmodat(parent_fd, name, 0700, AT_SYMLINK_NOFOLLOW);
+#endif
+        dfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    if (dfd >= 0) {
+        struct stat dst;
+        if (fstat(dfd, &dst) == 0 && S_ISDIR(dst.st_mode) && (dst.st_mode & 0700) != 0700) {
+            (void)fchmod(dfd, 0700);
+        }
+        DIR *d = fdopendir(dfd);
+        if (!d) {
+            close(dfd);
+        } else {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                struct stat cst;
+                if (fstatat(dirfd(d), de->d_name, &cst, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISDIR(cst.st_mode)) {
+                    (void)unlinkat(dirfd(d), de->d_name, 0);
+                    continue;
+                }
+                (void)br_rm_rf_at(dirfd(d), de->d_name, depth + 1);
+            }
+            closedir(d);
+        }
+    }
+    return unlinkat(parent_fd, name, AT_REMOVEDIR) == 0 || errno == ENOENT;
+}
+#endif
+
 static bool br_rm_rf_depth(const char *path, int depth) {
     if (!path || !*path || depth > 128) return false;
 #ifdef _WIN32
+    /* Strip trailing '\\' and '/' (preserving drive roots like "C:\\") so Win32 GetFileAttributesA never dereferences a directory symlink/junction! */
+    size_t raw_len = strlen(path);
+    if (raw_len > 1 && (path[raw_len - 1] == '\\' || path[raw_len - 1] == '/') &&
+        !(raw_len == 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))) {
+        char *clean = br_strip_trailing_seps(path);
+        if (!clean) return false;
+        bool ok = br_rm_rf_depth(clean, depth);
+        free(clean);
+        return ok;
+    }
     DWORD attr = GetFileAttributesA(path);
     if (attr == INVALID_FILE_ATTRIBUTES) return true;
     if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
@@ -707,27 +1261,17 @@ static bool br_rm_rf_depth(const char *path, int depth) {
     SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
     return RemoveDirectoryA(path) != 0;
 #else
-    struct stat st;
-    if (lstat(path, &st) != 0) return true;
-    if (!S_ISDIR(st.st_mode)) {
-        return unlink(path) == 0;
+    /* Strip trailing slashes (preserving "/") so POSIX fstatat/openat with O_NOFOLLOW never dereference symlinked dirs */
+    size_t plen = strlen(path);
+    while (plen > 1 && path[plen - 1] == '/') plen--;
+    if (path[plen] != '\0') {
+        char *clean = br_strndup(path, plen);
+        if (!clean) return false;
+        bool ok = br_rm_rf_at(AT_FDCWD, clean, depth);
+        free(clean);
+        return ok;
     }
-    DIR *d = opendir(path);
-    if (d) {
-        size_t plen = strlen(path);
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-            size_t clen = plen + strlen(de->d_name) + 2;
-            char *child = (char *)malloc(clen);
-            if (!child) continue;
-            snprintf(child, clen, "%s/%s", path, de->d_name);
-            br_rm_rf_depth(child, depth + 1);
-            free(child);
-        }
-        closedir(d);
-    }
-    return rmdir(path) == 0;
+    return br_rm_rf_at(AT_FDCWD, path, depth);
 #endif
 }
 
@@ -737,12 +1281,16 @@ bool br_rm_rf(const char *path) {
 
 static bool br_same_file(const char *a, const char *b) {
 #ifdef _WIN32
-    HANDLE ha = CreateFileA(a, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    HANDLE ha = CreateFileA(a, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (ha == INVALID_HANDLE_VALUE) return false;
-    HANDLE hb = CreateFileA(b, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    HANDLE hb = CreateFileA(b, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (hb == INVALID_HANDLE_VALUE) { CloseHandle(ha); return false; }
     BY_HANDLE_FILE_INFORMATION ia, ib;
     bool same = GetFileInformationByHandle(ha, &ia) && GetFileInformationByHandle(hb, &ib) &&
+                !(ia.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                !(ib.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
                 ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
                 ia.nFileIndexHigh == ib.nFileIndexHigh &&
                 ia.nFileIndexLow == ib.nFileIndexLow;
@@ -751,30 +1299,41 @@ static bool br_same_file(const char *a, const char *b) {
     return same;
 #else
     struct stat sa, sb;
-    return stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    return lstat(a, &sa) == 0 && lstat(b, &sb) == 0 &&
+           !S_ISLNK(sa.st_mode) && !S_ISLNK(sb.st_mode) &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 #endif
 }
 
 bool br_copy_file_fast(const char *src, const char *dst, bool try_hardlink) {
     if (br_same_file(src, dst)) return true;
 #ifdef _WIN32
-    if (try_hardlink) {
+    DWORD sattr = GetFileAttributesA(src);
+    if (sattr == INVALID_FILE_ATTRIBUTES || (sattr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    DWORD dattr = GetFileAttributesA(dst);
+    if (dattr != INVALID_FILE_ATTRIBUTES) {
+        if (dattr & FILE_ATTRIBUTE_READONLY) SetFileAttributesA(dst, dattr & ~FILE_ATTRIBUTE_READONLY);
         DeleteFileA(dst);
+    }
+    if (try_hardlink) {
         if (CreateHardLinkA(dst, src, NULL)) return true;
     }
-    return CopyFileA(src, dst, FALSE) != 0;
+    return CopyFileA(src, dst, TRUE) != 0;
 #else
     if (try_hardlink) {
-        unlink(dst);
-        if (link(src, dst) == 0) return true;
+        struct stat hst;
+        if (lstat(src, &hst) == 0 && S_ISREG(hst.st_mode)) {
+            unlink(dst);
+            if (link(src, dst) == 0) return true;
+        }
     }
-    int in_fd = open(src, O_RDONLY | O_NOFOLLOW);
+    int in_fd = open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (in_fd < 0) return false;
     struct stat st;
     if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(in_fd); return false; }
     /* Unlink dst first + O_EXCL|O_NOFOLLOW: never follow dangling symlinks or overwrite hardlinks in place */
     unlink(dst);
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, st.st_mode & 0777);
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, st.st_mode & 0777);
     if (out_fd < 0) { close(in_fd); return false; }
     bool ok = true;
     bool done = false;
@@ -886,26 +1445,193 @@ static bool symlink_target_confined(const char *link_path, const char *root_real
     if (strncmp(resolved, root_real, rlen) != 0) return false;
     return resolved[rlen] == '\0' || resolved[rlen] == '/';
 }
+
+/* Dirfd-relative regular file copy (immune to intermediate directory symlink TOCTOU escapes!) */
+static bool br_copy_file_at(int src_dfd, int dst_dfd, const char *name, bool try_hardlink) {
+    struct stat sst;
+    if (fstatat(src_dfd, name, &sst, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(sst.st_mode)) return false;
+    struct stat dst_st;
+    if (fstatat(dst_dfd, name, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (sst.st_dev == dst_st.st_dev && sst.st_ino == dst_st.st_ino) return true;
+        if (S_ISDIR(dst_st.st_mode)) return false;
+        (void)unlinkat(dst_dfd, name, 0);
+    }
+    if (try_hardlink) {
+        if (linkat(src_dfd, name, dst_dfd, name, 0) == 0) return true;
+    }
+    int in_fd = openat(src_dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (in_fd < 0) return false;
+    struct stat in_st;
+    if (fstat(in_fd, &in_st) != 0 || !S_ISREG(in_st.st_mode)) { close(in_fd); return false; }
+    mode_t mode = in_st.st_mode & 0777;
+    if ((mode & 0600) == 0) mode |= 0600;
+    int out_fd = openat(dst_dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (out_fd < 0) { close(in_fd); return false; }
+    bool ok = true;
+#ifdef __linux__
+    if (ioctl(out_fd, FICLONE, in_fd) != 0) {
+        off_t remain = in_st.st_size;
+        bool cfr_ok = true;
+        while (remain > 0) {
+            ssize_t n = copy_file_range(in_fd, NULL, out_fd, NULL,
+                                        (size_t)(remain > (off_t)(16 * 1024 * 1024) ? (16 * 1024 * 1024) : remain), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                cfr_ok = false; break;
+            }
+            if (n == 0) break;
+            remain -= n;
+        }
+        if (!cfr_ok) {
+            if (lseek(in_fd, 0, SEEK_SET) < 0 || ftruncate(out_fd, 0) != 0 || lseek(out_fd, 0, SEEK_SET) < 0) {
+                ok = false;
+            } else {
+                char buf[65536];
+                for (;;) {
+                    ssize_t rd = read(in_fd, buf, sizeof(buf));
+                    if (rd < 0) { if (errno == EINTR) continue; ok = false; break; }
+                    if (rd == 0) break;
+                    ssize_t off = 0;
+                    while (off < rd) {
+                        ssize_t wr = write(out_fd, buf + off, (size_t)(rd - off));
+                        if (wr < 0) { if (errno == EINTR) continue; ok = false; break; }
+                        off += wr;
+                    }
+                    if (!ok) break;
+                }
+            }
+        }
+    }
+#else
+    char buf[65536];
+    for (;;) {
+        ssize_t rd = read(in_fd, buf, sizeof(buf));
+        if (rd < 0) { if (errno == EINTR) continue; ok = false; break; }
+        if (rd == 0) break;
+        ssize_t off = 0;
+        while (off < rd) {
+            ssize_t wr = write(out_fd, buf + off, (size_t)(rd - off));
+            if (wr < 0) { if (errno == EINTR) continue; ok = false; break; }
+            off += wr;
+        }
+        if (!ok) break;
+    }
+#endif
+    if (ok) {
+        (void)fchmod(out_fd, mode);
+        struct timespec ts[2];
+#ifdef __APPLE__
+        ts[0] = in_st.st_atimespec;
+        ts[1] = in_st.st_mtimespec;
+#else
+        ts[0] = in_st.st_atim;
+        ts[1] = in_st.st_mtim;
+#endif
+        (void)futimens(out_fd, ts);
+    }
+    if (close(out_fd) != 0) ok = false;
+    close(in_fd);
+    if (!ok) (void)unlinkat(dst_dfd, name, 0);
+    return ok;
+}
+
+static bool br_copy_tree_dfd(int src_dfd, int dst_dfd, const char *src_path, bool try_hardlink,
+                             bool skip_git_and_cache, bool skip_ws_meta, int depth, const char *root_real) {
+    if (depth > 128) return false;
+    struct stat sst, dst_st;
+    if (fstat(src_dfd, &sst) != 0 || fstat(dst_dfd, &dst_st) != 0) return false;
+    if (sst.st_dev == dst_st.st_dev && sst.st_ino == dst_st.st_ino) return true;
+    int dup_s = dup(src_dfd);
+    if (dup_s < 0) return false;
+    DIR *dir = fdopendir(dup_s);
+    if (!dir) { close(dup_s); return false; }
+    size_t slen = strlen(src_path);
+    struct dirent *de;
+    bool ok = true;
+    while ((de = readdir(dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (skip_ws_meta && (strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, "node_modules") == 0)) continue;
+        if (skip_git_and_cache && strcmp(de->d_name, "node_modules") == 0) continue;
+        struct stat st;
+        if (fstatat(src_dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            int c_sfd = openat(src_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (c_sfd < 0) { ok = false; continue; }
+            if (mkdirat(dst_dfd, de->d_name, 0755) != 0 && errno != EEXIST) {
+                close(c_sfd); ok = false; continue;
+            }
+            /* O_DIRECTORY | O_NOFOLLOW refuses pre-existing symlinks in dst! */
+            int c_dfd = openat(dst_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (c_dfd < 0) {
+                close(c_sfd); ok = false; continue;
+            }
+            size_t fn = strlen(de->d_name);
+            char *cs = (char *)malloc(slen + fn + 2);
+            if (!cs) { close(c_sfd); close(c_dfd); ok = false; continue; }
+            snprintf(cs, slen + fn + 2, "%s/%s", src_path, de->d_name);
+            if (!br_copy_tree_dfd(c_sfd, c_dfd, cs, try_hardlink, skip_git_and_cache, skip_ws_meta, depth + 1, root_real)) ok = false;
+            free(cs);
+            close(c_sfd);
+            close(c_dfd);
+        } else if (S_ISLNK(st.st_mode)) {
+            char target[4096];
+            ssize_t ln = readlinkat(src_dfd, de->d_name, target, sizeof(target) - 1);
+            if (ln > 0) {
+                target[ln] = '\0';
+                size_t fn = strlen(de->d_name);
+                char *cs = (char *)malloc(slen + fn + 2);
+                if (cs) {
+                    snprintf(cs, slen + fn + 2, "%s/%s", src_path, de->d_name);
+                    if (is_safe_rel_symlink(target, depth) && symlink_target_confined(cs, root_real)) {
+                        (void)unlinkat(dst_dfd, de->d_name, 0);
+                        if (symlinkat(target, dst_dfd, de->d_name) != 0) ok = false;
+                    }
+                    free(cs);
+                }
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            if (!br_copy_file_at(src_dfd, dst_dfd, de->d_name, try_hardlink)) ok = false;
+        }
+    }
+    closedir(dir);
+    return ok;
+}
 #endif
 
-static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardlink, bool skip_git_and_cache, int depth, const char *root_real) {
-    if (depth > 128) return false;
-    if (br_same_file(src, dst)) return true;
-    if (!br_mkdir_p(dst)) return false;
+static bool br_copy_tree_depth(const char *src_in, const char *dst_in, bool try_hardlink, bool skip_git_and_cache, int depth, const char *root_real) {
+    if (depth > 128 || !src_in || !dst_in) return false;
+    char *src_c = (depth == 0) ? br_strip_trailing_seps(src_in) : NULL;
+    char *dst_c = (depth == 0) ? br_strip_trailing_seps(dst_in) : NULL;
+    if (depth == 0 && (!src_c || !dst_c)) { free(src_c); free(dst_c); return false; }
+    const char *src = src_c ? src_c : src_in;
+    const char *dst = dst_c ? dst_c : dst_in;
+    if (br_same_file(src, dst)) { free(src_c); free(dst_c); return true; }
 #ifdef _WIN32
+    /* Refuse pre-existing directory symlinks / NTFS junctions in dst! */
+    DWORD dattr = GetFileAttributesA(dst);
+    if (dattr != INVALID_FILE_ATTRIBUTES) {
+        if ((dattr & FILE_ATTRIBUTE_REPARSE_POINT) || !(dattr & FILE_ATTRIBUTE_DIRECTORY)) { free(src_c); free(dst_c); return false; }
+    } else if (!br_mkdir_p(dst)) {
+        free(src_c); free(dst_c); return false;
+    }
     size_t slen = strlen(src), dlen = strlen(dst);
     char *pattern = (char *)malloc(slen + 4);
-    if (!pattern) return false;
+    if (!pattern) { free(src_c); free(dst_c); return false; }
     snprintf(pattern, slen + 4, "%s\\*", src);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pattern, &fd);
     free(pattern);
-    if (h == INVALID_HANDLE_VALUE) return true;
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD gle = GetLastError();
+        bool empty_ok = (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_NO_MORE_FILES) && br_dir_exists(src);
+        free(src_c); free(dst_c);
+        return empty_ok;
+    }
     bool ok = true;
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if (skip_git_and_cache && (strcmp(fd.cFileName, ".bloodrun") == 0 || strcmp(fd.cFileName, "node_modules") == 0)) continue;
+        if (skip_git_and_cache && strcmp(fd.cFileName, "node_modules") == 0) continue;
         size_t fn = strlen(fd.cFileName);
         char *s = (char *)malloc(slen + fn + 2);
         char *d = (char *)malloc(dlen + fn + 2);
@@ -920,43 +1646,23 @@ static bool br_copy_tree_depth(const char *src, const char *dst, bool try_hardli
         free(s); free(d);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+    free(src_c); free(dst_c);
     return ok;
 #else
-    DIR *dir = opendir(src);
-    if (!dir) return false;
-    size_t slen = strlen(src), dlen = strlen(dst);
-    struct dirent *de;
-    bool ok = true;
-    while ((de = readdir(dir)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (skip_git_and_cache && (strcmp(de->d_name, ".bloodrun") == 0 || strcmp(de->d_name, "node_modules") == 0)) continue;
-        size_t fn = strlen(de->d_name);
-        char *s = (char *)malloc(slen + fn + 2);
-        char *d = (char *)malloc(dlen + fn + 2);
-        if (!s || !d) { free(s); free(d); ok = false; continue; }
-        snprintf(s, slen + fn + 2, "%s/%s", src, de->d_name);
-        snprintf(d, dlen + fn + 2, "%s/%s", dst, de->d_name);
-        struct stat st;
-        if (lstat(s, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
-                if (!br_copy_tree_depth(s, d, try_hardlink, skip_git_and_cache, depth + 1, root_real)) ok = false;
-            } else if (S_ISLNK(st.st_mode)) {
-                char target[4096];
-                ssize_t ln = readlink(s, target, sizeof(target) - 1);
-                if (ln > 0) {
-                    target[ln] = '\0';
-                    if (is_safe_rel_symlink(target, depth) && symlink_target_confined(s, root_real)) {
-                        unlink(d);
-                        if (symlink(target, d) != 0) ok = false;
-                    }
-                }
-            } else if (S_ISREG(st.st_mode)) {
-                if (!br_copy_file_fast(s, d, try_hardlink)) ok = false;
-            }
-        }
-        free(s); free(d);
+    struct stat dst_lst;
+    if (lstat(dst, &dst_lst) == 0) {
+        if (S_ISLNK(dst_lst.st_mode) || !S_ISDIR(dst_lst.st_mode)) { free(src_c); free(dst_c); return false; }
+    } else if (!br_mkdir_p(dst)) {
+        free(src_c); free(dst_c); return false;
     }
-    closedir(dir);
+    int sfd = open(src, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) { free(src_c); free(dst_c); return false; }
+    int dfd = open(dst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) { close(sfd); free(src_c); free(dst_c); return false; }
+    bool ok = br_copy_tree_dfd(sfd, dfd, src, try_hardlink, skip_git_and_cache, false, depth, root_real);
+    close(sfd);
+    close(dfd);
+    free(src_c); free(dst_c);
     return ok;
 #endif
 }
@@ -974,27 +1680,40 @@ bool br_copy_tree_fast(const char *src, const char *dst, bool try_hardlink, bool
 /* Safe isolated workspace creator:
  * - Copies (never hardlinks) writable working-tree files so concurrent jobs cannot mutate host repo
  * - Preserves safe relative symlinks on POSIX (both lexically and via realpath confinement)
- * - Isolates `.git` by hardlinking immutable `.git/objects/` (O(1) zero-copy!) and copying
- *   mutable HEAD/refs/config/index so git & Docker-mounted tools (like TruffleHog) work cleanly! */
-static bool br_copy_ws_depth(const char *src, const char *dst, int depth, const char *root_real) {
-    if (depth > 128) return false;
-    if (br_same_file(src, dst)) return true;
-    if (!br_mkdir_p(dst)) return false;
+ * - Uses dirfd-relative O_NOFOLLOW traversal on POSIX and reparse checks on Windows */
+static bool br_copy_ws_depth(const char *src_in, const char *dst_in, int depth, const char *root_real) {
+    if (depth > 128 || !src_in || !dst_in) return false;
+    char *src_c = (depth == 0) ? br_strip_trailing_seps(src_in) : NULL;
+    char *dst_c = (depth == 0) ? br_strip_trailing_seps(dst_in) : NULL;
+    if (depth == 0 && (!src_c || !dst_c)) { free(src_c); free(dst_c); return false; }
+    const char *src = src_c ? src_c : src_in;
+    const char *dst = dst_c ? dst_c : dst_in;
+    if (br_same_file(src, dst)) { free(src_c); free(dst_c); return true; }
 #ifdef _WIN32
+    DWORD dattr = GetFileAttributesA(dst);
+    if (dattr != INVALID_FILE_ATTRIBUTES) {
+        if ((dattr & FILE_ATTRIBUTE_REPARSE_POINT) || !(dattr & FILE_ATTRIBUTE_DIRECTORY)) { free(src_c); free(dst_c); return false; }
+    } else if (!br_mkdir_p(dst)) {
+        free(src_c); free(dst_c); return false;
+    }
     size_t slen = strlen(src), dlen = strlen(dst);
     char *pattern = (char *)malloc(slen + 4);
-    if (!pattern) return false;
+    if (!pattern) { free(src_c); free(dst_c); return false; }
     snprintf(pattern, slen + 4, "%s\\*", src);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pattern, &fd);
     free(pattern);
-    if (h == INVALID_HANDLE_VALUE) return true;
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD gle = GetLastError();
+        bool empty_ok = (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_NO_MORE_FILES) && br_dir_exists(src);
+        free(src_c); free(dst_c);
+        return empty_ok;
+    }
     bool ok = true;
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if (strcmp(fd.cFileName, ".git") == 0 || strcmp(fd.cFileName, ".bloodrun") == 0 ||
-            strcmp(fd.cFileName, "node_modules") == 0) continue;
+        if (strcmp(fd.cFileName, ".git") == 0 || strcmp(fd.cFileName, "node_modules") == 0) continue;
         size_t fn = strlen(fd.cFileName);
         char *s = (char *)malloc(slen + fn + 2);
         char *d = (char *)malloc(dlen + fn + 2);
@@ -1009,56 +1728,48 @@ static bool br_copy_ws_depth(const char *src, const char *dst, int depth, const 
         free(s); free(d);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+    free(src_c); free(dst_c);
     return ok;
 #else
-    DIR *dir = opendir(src);
-    if (!dir) return false;
-    size_t slen = strlen(src), dlen = strlen(dst);
-    struct dirent *de;
-    bool ok = true;
-    while ((de = readdir(dir)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".bloodrun") == 0 ||
-            strcmp(de->d_name, "node_modules") == 0) continue;
-        size_t fn = strlen(de->d_name);
-        char *s = (char *)malloc(slen + fn + 2);
-        char *d = (char *)malloc(dlen + fn + 2);
-        if (!s || !d) { free(s); free(d); ok = false; continue; }
-        snprintf(s, slen + fn + 2, "%s/%s", src, de->d_name);
-        snprintf(d, dlen + fn + 2, "%s/%s", dst, de->d_name);
-        struct stat st;
-        if (lstat(s, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
-                if (!br_copy_ws_depth(s, d, depth + 1, root_real)) ok = false;
-            } else if (S_ISLNK(st.st_mode)) {
-                char target[4096];
-                ssize_t ln = readlink(s, target, sizeof(target) - 1);
-                if (ln > 0) {
-                    target[ln] = '\0';
-                    if (is_safe_rel_symlink(target, depth) && symlink_target_confined(s, root_real)) {
-                        unlink(d);
-                        if (symlink(target, d) != 0) ok = false;
-                    }
-                }
-            } else if (S_ISREG(st.st_mode)) {
-                if (!br_copy_file_fast(s, d, false)) ok = false;
-            }
-        }
-        free(s); free(d);
+    struct stat dst_lst;
+    if (lstat(dst, &dst_lst) == 0) {
+        if (S_ISLNK(dst_lst.st_mode) || !S_ISDIR(dst_lst.st_mode)) { free(src_c); free(dst_c); return false; }
+    } else if (!br_mkdir_p(dst)) {
+        free(src_c); free(dst_c); return false;
     }
-    closedir(dir);
+    int sfd = open(src, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) { free(src_c); free(dst_c); return false; }
+    int dfd = open(dst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) { close(sfd); free(src_c); free(dst_c); return false; }
+    bool ok = br_copy_tree_dfd(sfd, dfd, src, false, false, true, depth, root_real);
+    close(sfd);
+    close(dfd);
+    free(src_c); free(dst_c);
     return ok;
 #endif
 }
 
-static bool copy_git_dir_isolated(const char *src_git, const char *dst_git) {
-    if (!br_mkdir_p(dst_git)) return false;
+static bool copy_git_dir_isolated(const char *src_git_in, const char *dst_git_in) {
+    char *src_git = br_strip_trailing_seps(src_git_in);
+    char *dst_git = br_strip_trailing_seps(dst_git_in);
+    if (!src_git || !dst_git) { free(src_git); free(dst_git); return false; }
 #ifdef _WIN32
+    DWORD dattr = GetFileAttributesA(dst_git);
+    if (dattr != INVALID_FILE_ATTRIBUTES) {
+        if ((dattr & FILE_ATTRIBUTE_REPARSE_POINT) || !(dattr & FILE_ATTRIBUTE_DIRECTORY)) { free(src_git); free(dst_git); return false; }
+    } else if (!br_mkdir_p(dst_git)) {
+        free(src_git); free(dst_git); return false;
+    }
     char pat[4096];
     snprintf(pat, sizeof(pat), "%s\\*", src_git);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return true;
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD gle = GetLastError();
+        bool empty_ok = (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_NO_MORE_FILES) && br_dir_exists(src_git);
+        free(src_git); free(dst_git);
+        return empty_ok;
+    }
     bool ok = true;
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
@@ -1067,35 +1778,31 @@ static bool copy_git_dir_isolated(const char *src_git, const char *dst_git) {
         snprintf(s, sizeof(s), "%s\\%s", src_git, fd.cFileName);
         snprintf(d, sizeof(d), "%s\\%s", dst_git, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            /* Immutable git objects can be hardlinked in O(1); mutable refs/logs are copied! */
-            bool immut = (strcmp(fd.cFileName, "objects") == 0);
-            if (!br_copy_tree_fast(s, d, immut, false)) ok = false;
+            /* Never hardlink .git/objects so sandboxed jobs cannot overwrite shared mirror packfiles */
+            if (!br_copy_tree_fast(s, d, false, false)) ok = false;
         } else {
             if (!br_copy_file_fast(s, d, false)) ok = false;
         }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+    free(src_git); free(dst_git);
     return ok;
 #else
-    DIR *dir = opendir(src_git);
-    if (!dir) return false;
-    struct dirent *de;
-    bool ok = true;
-    while ((de = readdir(dir)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        char s[4096], d[4096];
-        snprintf(s, sizeof(s), "%s/%s", src_git, de->d_name);
-        snprintf(d, sizeof(d), "%s/%s", dst_git, de->d_name);
-        struct stat st;
-        if (lstat(s, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
-            bool immut = (strcmp(de->d_name, "objects") == 0);
-            if (!br_copy_tree_fast(s, d, immut, false)) ok = false;
-        } else if (S_ISREG(st.st_mode)) {
-            if (!br_copy_file_fast(s, d, false)) ok = false;
-        }
+    struct stat dst_lst;
+    if (lstat(dst_git, &dst_lst) == 0) {
+        if (S_ISLNK(dst_lst.st_mode) || !S_ISDIR(dst_lst.st_mode)) { free(src_git); free(dst_git); return false; }
+    } else if (!br_mkdir_p(dst_git)) {
+        free(src_git); free(dst_git); return false;
     }
-    closedir(dir);
+    int sfd = open(src_git, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) { free(src_git); free(dst_git); return false; }
+    int dfd = open(dst_git, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) { close(sfd); free(src_git); free(dst_git); return false; }
+    /* Copy .git using dirfd-relative O_NOFOLLOW traversal (never hardlinking .git/objects!) */
+    bool ok = br_copy_tree_dfd(sfd, dfd, src_git, false, false, false, 0, NULL);
+    close(sfd);
+    close(dfd);
+    free(src_git); free(dst_git);
     return ok;
 #endif
 }
@@ -1104,9 +1811,10 @@ bool br_copy_tree_workspace(const char *src, const char *dst) {
 #ifdef _WIN32
     if (!br_copy_ws_depth(src, dst, 0, NULL)) return false;
 #else
-    char root_real[4096];
-    const char *rr = realpath(src, root_real) ? root_real : NULL;
-    if (!br_copy_ws_depth(src, dst, 0, rr)) return false;
+    char *rr = realpath(src, NULL);
+    bool ws_ok = br_copy_ws_depth(src, dst, 0, rr);
+    free(rr);
+    if (!ws_ok) return false;
 #endif
     char src_git[4096], dst_git[4096];
     br_path_join(src_git, sizeof(src_git), src, ".git");
@@ -1114,14 +1822,14 @@ bool br_copy_tree_workspace(const char *src, const char *dst) {
 #ifdef _WIN32
     DWORD attr = GetFileAttributesA(src_git);
     if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        if (attr & FILE_ATTRIBUTE_DIRECTORY) copy_git_dir_isolated(src_git, dst_git);
-        else br_copy_file_fast(src_git, dst_git, false);
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) { if (!copy_git_dir_isolated(src_git, dst_git)) return false; }
+        else { if (!br_copy_file_fast(src_git, dst_git, false)) return false; }
     }
 #else
     struct stat st;
     if (lstat(src_git, &st) == 0 && !S_ISLNK(st.st_mode)) {
-        if (S_ISDIR(st.st_mode)) copy_git_dir_isolated(src_git, dst_git);
-        else if (S_ISREG(st.st_mode)) br_copy_file_fast(src_git, dst_git, false);
+        if (S_ISDIR(st.st_mode)) { if (!copy_git_dir_isolated(src_git, dst_git)) return false; }
+        else if (S_ISREG(st.st_mode)) { if (!br_copy_file_fast(src_git, dst_git, false)) return false; }
     }
 #endif
     return true;
@@ -1176,26 +1884,39 @@ void br_temp_dir(char *out, size_t cap) {
 }
 
 static void br_random_bytes(uint8_t *out, size_t n) {
+    if (n == 0) return;
 #ifdef _WIN32
     if (BCryptGenRandom(NULL, out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) return;
+#elif defined(__APPLE__)
+    arc4random_buf(out, n);
+    return;
 #else
-    int fd = open("/dev/urandom", O_RDONLY);
+#if defined(__linux__) && defined(SYS_getrandom)
+    size_t got_gr = 0;
+    while (got_gr < n) {
+        long r = syscall(SYS_getrandom, out + got_gr, n - got_gr, 0);
+        if (r > 0) { got_gr += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (got_gr == n) return;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         size_t got = 0;
         while (got < n) {
             ssize_t r = read(fd, out + got, n - got);
-            if (r <= 0) break;
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (r == 0) break;
             got += (size_t)r;
         }
         close(fd);
         if (got == n) return;
     }
 #endif
-    uint64_t s = (uint64_t)time(NULL) ^ (uint64_t)(uintptr_t)out ^ (uint64_t)(br_now_ms() * 1000.0);
-    for (size_t i = 0; i < n; i++) {
-        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
-        out[i] = (uint8_t)(s & 0xff);
-    }
+    /* Fail closed: never generate predictable non-cryptographic tokens */
+    fprintf(stderr, "bloodrun: fatal: OS CSPRNG unavailable\n");
+    abort();
 }
 
 void br_hex_encode(const uint8_t *in, size_t len, char *out) {
@@ -1332,22 +2053,27 @@ void br_sha256_hex(const void *data, size_t len, char out[65]) {
 
 bool br_sha256_file(const char *path, char out[65]) {
 #ifdef _WIN32
-    DWORD attr = GetFileAttributesA(path);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
+    HANDLE fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (GetFileType(fh) != FILE_TYPE_DISK || !GetFileInformationByHandle(fh, &fi) ||
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(fh);
+        return false;
+    }
     br_sha256_ctx ctx;
     br_sha256_init(&ctx);
     uint8_t buf[65536];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-        br_sha256_update(&ctx, buf, n);
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(fh, buf, sizeof(buf), &got, NULL)) { CloseHandle(fh); return false; }
+        if (got == 0) break;
+        br_sha256_update(&ctx, buf, got);
     }
-    bool io_err = (ferror(f) != 0);
-    fclose(f);
-    if (io_err) return false;
+    CloseHandle(fh);
 #else
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
@@ -1370,6 +2096,62 @@ bool br_sha256_file(const char *path, char out[65]) {
     br_sha256_final(&ctx, h);
     br_hex_encode(h, 32, out);
     return true;
+}
+
+/* Streaming, O_NOFOLLOW + O_NONBLOCK + S_ISREG + size-bounded raw SHA-256 (for host hashFiles() OOM/DoS protection).
+ * Returns bytes hashed (>= 0) on success, -2 if file exceeds max_bytes, or -1 on open/read/non-regular error. */
+int64_t br_sha256_file_raw_bounded(const char *path, uint64_t max_bytes, uint8_t out[32]) {
+    if (!path || !*path || !out) return -1;
+    uint64_t total = 0;
+#ifdef _WIN32
+    HANDLE fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (fh == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (GetFileType(fh) != FILE_TYPE_DISK || !GetFileInformationByHandle(fh, &fi) ||
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(fh);
+        return -1;
+    }
+    uint64_t fsz = (((uint64_t)fi.nFileSizeHigh) << 32) | (uint64_t)fi.nFileSizeLow;
+    if (fsz > max_bytes) { CloseHandle(fh); return -2; }
+    br_sha256_ctx ctx;
+    br_sha256_init(&ctx);
+    uint8_t buf[65536];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(fh, buf, sizeof(buf), &got, NULL)) { CloseHandle(fh); return -1; }
+        if (got == 0) break;
+        if (total + (uint64_t)got > max_bytes) { CloseHandle(fh); return -2; }
+        total += (uint64_t)got;
+        br_sha256_update(&ctx, buf, got);
+    }
+    CloseHandle(fh);
+#else
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+    if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) { close(fd); return -2; }
+    br_sha256_ctx ctx;
+    br_sha256_init(&ctx);
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        if (total + (uint64_t)n > max_bytes) { close(fd); return -2; }
+        total += (uint64_t)n;
+        br_sha256_update(&ctx, buf, (size_t)n);
+    }
+    close(fd);
+#endif
+    br_sha256_final(&ctx, out);
+    return (int64_t)total;
 }
 
 static size_t br_b64_impl(const uint8_t *in, size_t len, char *out, size_t cap, const char *tbl, bool pad) {
@@ -1430,6 +2212,7 @@ void br_json_free(br_jval *v) {
         br_json_free(v->items[i]);
     }
     free(v->keys);
+    free(v->klens);
     free(v->items);
     free(v);
 }
@@ -1471,12 +2254,42 @@ static bool jp_str_raw(br_jparser *p, char **out_s, size_t *out_n) {
                         else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
                         else { br_sb_free(&sb); return false; }
                     }
+                    /* Properly combine UTF-16 surrogate pairs into valid 4-byte UTF-8 */
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (p->pos + 6 <= p->len && p->s[p->pos] == '\\' && p->s[p->pos + 1] == 'u') {
+                            unsigned lo = 0;
+                            bool lo_ok = true;
+                            for (int k = 0; k < 4; k++) {
+                                char h = p->s[p->pos + 2 + k];
+                                lo <<= 4;
+                                if (h >= '0' && h <= '9') lo |= (unsigned)(h - '0');
+                                else if (h >= 'a' && h <= 'f') lo |= (unsigned)(h - 'a' + 10);
+                                else if (h >= 'A' && h <= 'F') lo |= (unsigned)(h - 'A' + 10);
+                                else { lo_ok = false; break; }
+                            }
+                            if (lo_ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                p->pos += 6;
+                                cp = 0x10000U + (((cp - 0xD800U) << 10) | (lo - 0xDC00U));
+                            } else {
+                                cp = 0xFFFD;
+                            }
+                        } else {
+                            cp = 0xFFFD;
+                        }
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        cp = 0xFFFD;
+                    }
                     if (cp < 0x80) br_sb_append_char(&sb, (char)cp);
                     else if (cp < 0x800) {
                         br_sb_append_char(&sb, (char)(0xC0 | (cp >> 6)));
                         br_sb_append_char(&sb, (char)(0x80 | (cp & 0x3F)));
-                    } else {
+                    } else if (cp < 0x10000) {
                         br_sb_append_char(&sb, (char)(0xE0 | (cp >> 12)));
+                        br_sb_append_char(&sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+                        br_sb_append_char(&sb, (char)(0x80 | (cp & 0x3F)));
+                    } else {
+                        br_sb_append_char(&sb, (char)(0xF0 | (cp >> 18)));
+                        br_sb_append_char(&sb, (char)(0x80 | ((cp >> 12) & 0x3F)));
                         br_sb_append_char(&sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
                         br_sb_append_char(&sb, (char)(0x80 | (cp & 0x3F)));
                     }
@@ -1548,15 +2361,18 @@ static br_jval *jp_val(br_jparser *p) {
             if (v->len == v->cap) {
                 size_t nc = v->cap ? v->cap * 2 : 8;
                 char **nk = (char **)realloc(v->keys, nc * sizeof(char *));
+                size_t *nl = (size_t *)realloc(v->klens, nc * sizeof(size_t));
                 br_jval **ni = (br_jval **)realloc(v->items, nc * sizeof(br_jval *));
-                if (!nk || !ni) {
+                if (!nk || !nl || !ni) {
                     if (nk) v->keys = nk;
+                    if (nl) v->klens = nl;
                     if (ni) v->items = ni;
                     free(k); br_json_free(el); br_json_free(v); return NULL;
                 }
-                v->keys = nk; v->items = ni; v->cap = nc;
+                v->keys = nk; v->klens = nl; v->items = ni; v->cap = nc;
             }
             v->keys[v->len] = k;
+            v->klens[v->len] = kn;
             v->items[v->len] = el;
             v->len++;
             jp_ws(p);
@@ -1604,8 +2420,14 @@ br_jval *br_json_parse(const char *text, size_t len) {
 
 const br_jval *br_json_get(const br_jval *obj, const char *key) {
     if (!obj || obj->type != BR_J_OBJ || !key) return NULL;
-    for (size_t i = 0; i < obj->len; i++) {
-        if (strcmp(obj->keys[i], key) == 0) return obj->items[i];
+    size_t klen = strlen(key);
+    /* Last-key-wins (matches JS JSON.parse) + exact klens comparison (immune to embedded NUL keys!) */
+    for (size_t i = obj->len; i > 0; i--) {
+        size_t idx = i - 1;
+        if (obj->keys && obj->klens && obj->keys[idx] && obj->klens[idx] == klen &&
+            memcmp(obj->keys[idx], key, klen) == 0) {
+            return obj->items[idx];
+        }
     }
     return NULL;
 }

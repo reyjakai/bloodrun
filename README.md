@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/reyjakai/bloodrun/releases/tag/v0.11.1"><img src="https://img.shields.io/badge/release-v0.11.1-e11d48?style=flat-square" alt="v0.11.1"></a>
-  <img src="https://img.shields.io/badge/Pure%20Blood-78.5%25%20(0.0.28)-dc2626?style=flat-square" alt="78.5% Pure Blood">
+  <a href="https://github.com/reyjakai/bloodrun/releases/tag/v0.12.0"><img src="https://img.shields.io/badge/release-v0.12.0-e11d48?style=flat-square" alt="v0.12.0"></a>
+  <img src="https://img.shields.io/badge/Pure%20Blood-76.9%25%20(0.0.28)-dc2626?style=flat-square" alt="76.9% Pure Blood">
   <img src="https://img.shields.io/badge/binary-3.06%20MiB%20Linux%20x64-0284c7?style=flat-square" alt="Binary size">
   <img src="https://img.shields.io/badge/linked-libc%20%2B%20libm-10b981?style=flat-square" alt="libc + libm">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License"></a>
@@ -12,17 +12,17 @@
 
 **Don't let GitHub be your single point of failure.**
 
-**Bloodrun** is a **3.06 MiB** Pure-[Blood `0.0.28`](https://github.com/blood-lang/blood) CI runner and standalone server (`78.5%` Blood, linking only `libc + libm` on Linux) that runs `.github/workflows/*.yml` on your own hardware — authenticated as a **native GitHub App**, reporting **GitHub Check Runs**, and backed by a **native `git@` OpenSSH + Smart HTTP Git mirror** with **4-case split-brain reconciliation**.
+**Bloodrun** is a compact Pure-[Blood `0.0.28`](https://github.com/blood-lang/blood) CI runner and standalone server (`76.9%` Blood, linking only `libc + libm` on Linux) that runs `.github/workflows/*.yml` on your own hardware — authenticated as a **native GitHub App**, reporting **GitHub Check Runs**, and backed by a **native OpenSSH + Smart HTTP Git mirror** with **4-case split-brain reconciliation**.
 
-- **Zero False Greens (Fail-Closed by Default)** — Reusable workflows (`jobs.<id>.uses:`), job-level `container:`, deployment `environment:` rules, OS-mismatched `runs-on:` legs (including `[self-hosted, windows]` on Linux), cross-repo/custom-ref `actions/checkout`, and missing/mismatched `actions/setup-python` or `actions/setup-node` versions all **fail closed loudly** instead of reporting silent greens. `setup-python` shims coexisting `python3.x` binaries and reports actual probed versions.
-- **Native `git@` OpenSSH + Smart HTTP Git Mirror** — `git remote add bloodrun ssh://git@...` with real Ed25519/RSA/ECDSA/FIDO2-SK auth (`bloodrun ssh-key add|list|remove`), forced-command zero-copy streaming `bloodrun ssh-serve` (unlimited repo size, Git Protocol v2, live key revocation), managed `--ssh-bind` (`PR_SET_PDEATHSIG`), plus `256 MiB` Smart HTTP (`--max-git-pack-mb`). Full-history `44 MiB` `syntaqx/syntaqx.com` (`1,007` commits) pushes in **`2.36 s`** and clones in **`2.84 s`**.
+- **Zero False Greens (Fail-Closed by Default)** — Reusable workflows (`jobs.<id>.uses:`), job-level `container:`, deployment `environment:` rules, OIDC `permissions: id-token: write`, OS-mismatched `runs-on:` legs (including `[self-hosted, windows]` on Linux), cross-repo/custom-ref `actions/checkout`, `--sandbox` on Windows (exits `126`), and missing/mismatched `actions/setup-python` or `actions/setup-node` versions all **fail closed loudly** instead of reporting silent greens. `setup-python` shims coexisting `python3.x` binaries and reports actual probed versions.
+- **Native OpenSSH + Smart HTTP Git Mirror** — `git remote add bloodrun ssh://<user>@<host>:2222/owner/repo.git` (or `ssh://git@...` when running under a dedicated `git` OS user) with real Ed25519/RSA/ECDSA/FIDO2-SK auth + per-repo & read-only ACLs (`bloodrun ssh-key add <pubkey> --user <u> [--read-only] [--repos a/b,c/d]`), forced-command zero-copy streaming `bloodrun ssh-serve` (unlimited repo size, Git Protocol v2, live key revocation), managed `--ssh-bind` (`PR_SET_PDEATHSIG`), plus `256 MiB` Smart HTTP (`--max-git-pack-mb`).
 - **4-Case Bidirectional Split-Brain Reconciliation (`NEVER --force`, Never Expires Commits)** — GitHub down? Push to Bloodrun; CI runs offline immediately and unpushed commits live in `pushback/` until reconciled (never auto-expired). On recovery:
   1. **Fast-forward:** pushes to upstream + replays queued Check Runs.
   2. **Already merged:** detects ancestor & aligns local mirror.
-  3. **`--amend` / rebase / cherry-pick:** matches identical tree or `git cherry` patch-id (with merge-commit guard), archives WIP to `refs/bloodrun/superseded/<sha8>`, realigns mirror & drops stale WIP checks.
+  3. **`--amend` / rebase / cherry-pick:** matches identical tree (when non-empty) or `git cherry` patch-id (with merge-commit guard), archives WIP to `refs/bloodrun/superseded/<sha8>`, realigns mirror & drops stale WIP checks.
   4. **True split-brain / protected branch (`GH006`):** pushes non-destructive rescue ref `bloodrun-reconcile/<branch>-<sha8>`, posts `action_required` Check Run & records conflict (`GET/POST /api/reconcile`, `DELETE /api/reconcile/conflicts/<id>`).
-- **Native GitHub App + Checks API** — Signs RS256 JWTs natively, mints single-repo 1-hour tokens with least-privilege per-job `permissions:`, posts Check Runs with step tables, masked logs, inline `::error`/`::warning` annotations, annotated-tag SHA peeling, a working GitHub **Re-run** button, durable `queue/` persistence across restarts, default 30-min job timeouts, configurable `--exec-workers`, and `POST /api/runs/<id>/cancel`.
-- **Opt-In Caching & Hardened Isolation** — Step caching is **opt-in (`--cache`)** across `run`, `agent`, and `server`, with a token-aware deploy/publish denylist (`npm publish`, `terraform ... apply`, `kubectl ... apply`, `wrangler ... deploy`, `docker ... push`, `git ... push`, deploy-named jobs/actions). Subprocesses inherit a strict minimal host-env allowlist (blocking `AWS_SECRET_ACCESS_KEY`, `DATABASE_URL`, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR`, `DOCKER_HOST`, `GITHUB_TOKEN`, `BLOODRUN_*`), and Linux `--sandbox` isolates namespaces + `PR_SET_DUMPABLE=0` + read-only `tmpfs` masks over server secrets, mirrors, and (for fork PRs) shared caches ([SECURITY.md](SECURITY.md)).
+- **Native GitHub App + Checks API + Distributed Agents** — Signs RS256 JWTs natively, mints single-repo 1-hour tokens with least-privilege per-job `permissions:`, posts Check Runs with step tables, `GITHUB_STEP_SUMMARY`, masked logs, inline `::error`/`::warning` annotations, annotated-tag SHA peeling, workflow-level `concurrency:` (`cancel-in-progress: true` and `false` serialization), browser `/login` cookie auth for `--ui-token`, durable `queue/` + single-instance `server.lock`, configurable `--exec-workers`, `POST /api/runs/<id>/cancel`, and built-in distributed worker broker (`/api/agent/*` via `--agent-token`) for `bloodrun agent`.
+- **Opt-In Caching & Hardened Isolation** — Step caching is **opt-in (`--cache`)** across `run`, `agent`, and `server`, with a token-aware deploy/publish denylist (`npm publish`, `terraform ... apply`, `kubectl ... apply`, `wrangler ... deploy`, `docker ... push`, `git ... push`, deploy-named jobs/actions) and Remote CAS `env_delta`/`path_delta`/artifact-path validation. Subprocesses inherit a strict minimal host-env allowlist, `GITHUB_*` command files are read with `O_NOFOLLOW` + regular-file verification, and Linux `--sandbox` isolates namespaces (`CLONE_NEWUSER|NEWUTS|NEWIPC|NEWNS|NEWPID` with fresh private `/proc` remount, `RLIMIT_CORE=0`, async-signal-safe FD close) + `PR_SET_DUMPABLE=0` + read-only `tmpfs` masks (plus strict `/tmp` and `<state_dir>/work` isolation for fork PRs; [SECURITY.md](SECURITY.md)).
 
 ---
 
@@ -43,19 +43,31 @@ Cold runs are honest bare-metal execution speed (no cache); 1-file edit and warm
 | **`reyjakai/bloodwright`** *(6 jobs: JS + Python + Blood + Chrome + TruffleHog)* | `213 s` | **`86.9 s`** (`2.5×`) | **`17.5 s`** (`12.1×`) | — | **`63.7 ms`** |
 | **`encode/httpx`** *(Python 3.12 + `pytest` + `ruff` + docs)* | `70 s` | **`43.8 s`** (`1.6×`) | — | — | **`4.1 ms`** |
 
-<sub>*<strong>Remote CAS</strong> = fresh clone with empty local cache hydrating from `bloodrun cache serve`. Note: on `syntaqx.com`, cold execution on a 2014 4-core i7-4790K is roughly parity with GitHub's cloud runner (`62.4 s` vs `60 s`); the big speedups come from incremental 1-file edit runs (`vitest related`, incremental `tsc`/ESLint/Prettier, lockfile `npm ci` hardlinks, subtree caching) and warm cache hits.</sub>
+<sub>*<strong>Remote CAS</strong> = fresh clone with empty local cache hydrating from `bloodrun cache serve`. Note: on `syntaqx.com`, cold execution on a 2014 4-core i7-4790K is roughly parity with GitHub's cloud runner (`62.4 s` vs `60 s`); the big speedups come from incremental 1-file edit runs (`vitest related`, incremental `tsc`/ESLint/Prettier, lockfile `npm ci` fast cache, subtree caching) and warm cache hits.</sub>
 
-### Synthetic Orchestration Overhead vs. OSS Runners (Linux `x86_64`, Median of 5 Runs)
+### Live Head-to-Head Verification (`v0.12.0` on Windows 11, AMD Ryzen 7 5800X3D)
 
-Measured on Orthanc (`i7-4790K`, no-op steps to isolate runner overhead only — reproduce locally with `node benchmarks/compare_oss.mjs`):
+Measured live against GitHub Actions API runs (`eslint/eslint` `#53030045241`, `yargs/yargs-parser` `#50714348324`, `reyjakai/bloodwright` `#52750524477`/`#52913434878`) with zero YAML edits:
 
-| Metric | **`bloodrun v0.11.1`** | `wrkflw v0.9.0` (Rust) | `gitea` (Go) | `forgejo` (Go) | `act` (Go) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Binary Size** | **`3.06 MiB`** | `19.42 MiB` | `17.22 MiB` | `17.82 MiB` | `20.94 MiB` |
-| **Cold CLI (`--version`)** | **`1.32–1.55 ms`** | `2.50 ms` | `5.00 ms` | `4.89 ms` | `5.05 ms` |
-| **Validate / Dry-Run** | **`1.32 ms`** *(4-job validate)* / **`7.79 ms`** *(7-job dry-run)* | `2.70 ms` / `29.60 ms` | `21.06 ms` | `937.34 ms` | `349.19 ms` |
-| **Parallel Host DAG (Cold)** | **`9.53 ms`** *(4 jobs)* / **`11.55 ms`** *(7 jobs)* | `211.30 ms` *(4 jobs)* | `224.68 ms` | `393.67 ms` | `331.40 ms` |
-| **Parallel Host DAG (Warm `--cache`)** | **`7.73 ms`** *(4 jobs)* / **`9.37 ms`** *(7 jobs)* | no step cache | no step cache | no step cache | no step cache |
+| Benchmark | GitHub Actions Cloud | Bloodrun `v0.12.0` | Speedup |
+| :--- | ---: | ---: | ---: |
+| **Runner orchestration (`checkout` + `setup-node` + setup/post)** | `13.0–15.0 s` | **`30–34 ms`** | **`~400–500×`** |
+| **`reyjakai/bloodwright` `windows-daemon` (`npm ci` + `tsc` + `node --test`)** | `~20–35 s` | **`7.68 s` cold / `6.57 s` 1-edit / `128.9 ms` warm** | **`60×` warm** |
+| **`npm ci --ignore-scripts` on 1-file edit (`--cache` lockfile fast path)** | `19–33 s` | **`2.6 ms`** | **`>7,000×`** |
+| **4-Job Fan-In DAG (`benchmarks/compare_oss.mjs`, median of 5)** | `~15–25 s` | **`324.5 ms` cold / `43.2 ms` warm** | **`>340×`** |
+| **Core engine (`bloodrun bench`)** | — | **`6.18 µs` YAML parse / `0.93 µs` expr eval** | — |
+
+<sub>Note: On Windows without Defender exclusions on `%TEMP%`, cold single-threaded Node/Mocha workloads with thousands of small files (e.g. `eslint/eslint` `Test (windows-latest, lts/*)`: `234.4 s` cold vs `136 s` on GHA's Defender-excluded `D:\a` VM) pay real-time antivirus I/O overhead inside the workload itself, even while Bloodrun cuts runner orchestration overhead from `15.0 s` to `0.03 s`.</sub>
+
+### Reproducible Synthetic Orchestration Benchmark (`benchmarks/compare_oss.mjs`)
+
+Run `node benchmarks/compare_oss.mjs` locally to measure only the tools actually installed on your machine (`bloodrun`, `wrkflw`, and `act`) on a 4-job no-op fan-in DAG (median of 5 runs, zero hardcoded baselines):
+
+```bash
+node benchmarks/compare_oss.mjs
+```
+
+<sub>Note: `compare_oss.mjs` measures synthetic 4-job no-op DAG orchestration overhead only (binary size, `--version`, validate/dry-run, cold 4-job DAG, and warm `--cache` DAG). Real-world CI speed depends on project build/test workload and host hardware.</sub>
 
 ---
 
@@ -77,7 +89,7 @@ Bloodrun links only **`libc.so.6`** and **`libm.so.6`** (`ldd ./bloodrun` on Lin
 
 ## Quickstart
 
-Download `bloodrun-linux-x86_64` or `bloodrun.exe` from [Releases](https://github.com/reyjakai/bloodrun/releases/tag/v0.11.1), or build with [Blood `0.0.28`](https://github.com/blood-lang/blood):
+Download `bloodrun.exe` or build `bloodrun` from source via [Releases](https://github.com/reyjakai/bloodrun/releases/tag/v0.12.0) and [Blood `0.0.28`](https://github.com/blood-lang/blood):
 
 ```bash
 blood check && blood test && blood build bloodrun.main --release --opt=3 --lto=thin -o bloodrun
@@ -95,26 +107,30 @@ bloodrun migrate
 bloodrun server --bind 127.0.0.1:8080 --setup-app
 # Open http://127.0.0.1:8080/setup -> click "Create Bloodrun GitHub App"
 
-# Register SSH developer keys (live reload, zero shell access)
-bloodrun ssh-key add ~/.ssh/id_ed25519.pub --user chase
+# Register SSH developer keys (live reload, zero shell access; supports --read-only & --repos)
+bloodrun ssh-key add ~/.ssh/id_ed25519.pub --user chase --repos owner/repo
 
 # Start server with managed OpenSSH mirror + Linux --sandbox + opt-in --cache
 export BLOODRUN_UI_TOKEN="ui_..."
+export BLOODRUN_AGENT_TOKEN="agent_..."
 bloodrun server \
   --bind 0.0.0.0:8080 --ssh-bind 0.0.0.0:2222 --public-url https://ci.example.com \
   --repo owner/repo --workers 6 --exec-workers 4 --shard-tests auto \
   --sandbox --cache --poll 60 --cron --serve-cas --cas-token "$CAS_TOKEN"
 
-# Add SSH remote — push & run CI even when GitHub is 503!
-git remote add bloodrun ssh://git@ci.example.com:2222/owner/repo.git
+# Add SSH remote (use your server OS username, or `git` if running bloodrun server under a dedicated `git` user)
+git remote add bloodrun ssh://$(whoami)@ci.example.com:2222/owner/repo.git
 git push bloodrun main
 ```
 
-### 2. Local Runner, Remote CAS & Self-Hosted Agent
+### 2. Local Runner, Remote CAS & Distributed Bloodrun Agent
+
+`bloodrun agent` is Bloodrun's native multi-slot distributed worker agent for `bloodrun server --agent-token` (which exposes `POST /api/agent/jobs` and `/api/agent/*` for explicit distributed job dispatch; webhook/poll/cron workflows execute directly in the server's `--exec-workers` pool — not GitHub's proprietary Azure Pipelines runner protocol):
 
 ```bash
 bloodrun run .bloodrun/workflows/ci.yml -W 6 --cache --shard-tests auto
 bloodrun cache serve --bind 0.0.0.0:8787 --token "$CAS_TOKEN"
+bloodrun agent config --url https://github.com/owner/repo --api-url https://ci.example.com/api/agent --token "$BLOODRUN_AGENT_TOKEN"
 bloodrun agent run --slots 6 --cache
 ```
 
@@ -129,7 +145,8 @@ Bloodrun intentionally fails closed rather than silently returning green for fea
 - **Deployment `environment:` protection rules & environment secrets** — not supported; fails closed unless `--allow-unsupported-actions` is explicitly passed.
 - **Cross-OS job routing** — jobs targeting `windows-*` or `macos-*` fail closed on Linux hosts (and vice versa).
 - **Cross-repository / custom-ref `actions/checkout`** — `repository:` (other than current repo) and non-matching `ref:` fail closed.
-- **Not yet supported:** `concurrency:` groups, OIDC `id-token` minting, `workflow_run` / `issue_comment` / `merge_group` webhook triggers, Windows/macOS namespace sandboxing (`--allow-fork-prs` is Linux `--sandbox` only).
+- **Not yet supported:** OIDC `id-token: write` minting (fails closed), job-level `concurrency:` (workflow-level `concurrency:` is enforced for both `cancel-in-progress: true` and `false`), `workflow_run` / `issue_comment` / `merge_group` webhook triggers, and Windows/macOS OS namespace sandboxing (`--sandbox` fails closed with exit `126` on Windows; `--allow-fork-prs` is Linux `--sandbox` only).
+- **Distributed agent protocol:** `bloodrun agent` speaks Bloodrun's native `/api/agent/*` protocol to `bloodrun server --agent-token` (for jobs submitted via `POST /api/agent/jobs` or compatible custom brokers; webhook/poll/cron server runs execute in `--exec-workers`), not GitHub's proprietary Azure Pipelines runner protocol.
 - **Caching caveat:** `--cache` is opt-in and meant for deterministic build/lint/test steps. In monorepos where subdirectory steps import sibling packages outside their `working-directory`, pass `--no-smart-cache` so the full repo tree is hashed.
 
 ---
@@ -140,7 +157,7 @@ Bloodrun intentionally fails closed rather than silently returning green for fea
   <img src="docs/assets/architecture.png" alt="Bloodrun Pure-Blood Architecture" width="100%">
 </p>
 
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 15 Pure-Blood `0.0.28` modules (`20,281` lines) + 5 slim C23 FFI shims (`5,543` lines)
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 15 Pure-Blood `0.0.28` modules (`34,547` lines) + 5 slim C23 FFI shims (`10,390` lines)
 - **[SECURITY.md](SECURITY.md)** — Honest threat model, Linux `--sandbox` boundaries, host-env allowlist, forced-command OpenSSH, and GitHub App auth
-- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Building, running all `78/78` E2E + `21/21` Blood unit tests, and self-CI (`.bloodrun/workflows/ci.yml`)
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Building, running all `107` E2E tests (`tests/run_tests.mjs`) + `21/21` Blood unit tests, and self-CI (`.bloodrun/workflows/ci.yml`)
 - **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)** — `Don't suck.`

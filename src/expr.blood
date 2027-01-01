@@ -70,12 +70,13 @@ pub fn kv_get(m: KvMap, key: str) -> Option<str> {
 }
 
 pub fn kv_get_ci(m: KvMap, key: str) -> Option<str> {
-    let i: u64 = 0u64
-    while i < m.items.len() {
+    // Search backwards so later case-differing overrides always win!
+    let i = m.items.len()
+    while i > 0u64 {
+        i -= 1u64
         if std.text.eq_ignore_ascii_case(m.items[i].key, key) {
             return .Some(m.items[i].val.clone())
         }
-        i += 1u64
     }
     .None
 }
@@ -86,6 +87,40 @@ pub fn kv_copy(mut dst: KvMap, src: KvMap) {
         kv_set(mut dst, src.items[i].key, src.items[i].val)
         i += 1u64
     }
+}
+
+pub fn kv_remove_ci(mut m: KvMap, key: str) {
+    let kept: Vec<KvEntry> = []
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        if !std.text.eq_ignore_ascii_case(m.items[i].key, key) {
+            kept.push(KvEntry { key: m.items[i].key.clone(), val: m.items[i].val.clone() })
+        }
+        i += 1u64
+    }
+    m.items = kept
+}
+
+pub fn pin_sandbox_event_path(mut env: KvMap, github_ctx: KvMap, sandbox: bool, sandbox_strict: bool) {
+    if !(sandbox || sandbox_strict) { return }
+    kv_remove_ci(mut env, "GITHUB_EVENT_PATH")
+    let ev_p = kv_get(github_ctx, "event_path") ?? ""
+    if !ev_p.is_empty() {
+        kv_set(mut env, "GITHUB_EVENT_PATH", ev_p)
+    }
+}
+
+// UTF-8-safe ASCII case-insensitive prefix/suffix checks (never panic on multi-byte codepoint boundaries!)
+pub fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    let pn = prefix.len()
+    s.len() >= pn && s.is_char_boundary(pn) && std.text.eq_ignore_ascii_case(s[0u64..pn], prefix)
+}
+
+pub fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let sn = suffix.len()
+    if s.len() < sn { return false }
+    let start = s.len() - sn
+    s.is_char_boundary(start) && std.text.eq_ignore_ascii_case(s[start..s.len()], suffix)
 }
 
 pub fn kv_to_json(m: KvMap) -> str {
@@ -111,14 +146,17 @@ pub struct ExprCtx {
     pub runner: KvMap
     pub inputs: KvMap
     pub matrix: KvMap
+    pub matrix_json: KvMap
     pub strategy: KvMap
     pub job: KvMap
     pub steps: KvMap
     pub needs: KvMap
     pub workspace: str
     pub bool_inputs: Vec<str>
+    pub num_inputs: Vec<str>
     pub job_failed: bool
     pub job_cancelled: bool
+    pub dep_skipped: bool
 }
 
 pub fn expr_ctx_new() -> ExprCtx {
@@ -130,14 +168,17 @@ pub fn expr_ctx_new() -> ExprCtx {
         runner: kv_new(),
         inputs: kv_new(),
         matrix: kv_new(),
+        matrix_json: kv_new(),
         strategy: kv_new(),
         job: kv_new(),
         steps: kv_new(),
         needs: kv_new(),
         workspace: "",
         bool_inputs: [],
+        num_inputs: [],
         job_failed: false,
         job_cancelled: false,
+        dep_skipped: false,
     }
 }
 
@@ -145,6 +186,9 @@ pub fn expr_ctx_clone(c: ExprCtx) -> ExprCtx {
     let bi: Vec<str> = []
     let i: u64 = 0u64
     while i < c.bool_inputs.len() { bi.push(c.bool_inputs[i].clone()); i += 1u64 }
+    let ni: Vec<str> = []
+    let j: u64 = 0u64
+    while j < c.num_inputs.len() { ni.push(c.num_inputs[j].clone()); j += 1u64 }
     ExprCtx {
         github: kv_clone(c.github),
         env: kv_clone(c.env),
@@ -153,14 +197,17 @@ pub fn expr_ctx_clone(c: ExprCtx) -> ExprCtx {
         runner: kv_clone(c.runner),
         inputs: kv_clone(c.inputs),
         matrix: kv_clone(c.matrix),
+        matrix_json: kv_clone(c.matrix_json),
         strategy: kv_clone(c.strategy),
         job: kv_clone(c.job),
         steps: kv_clone(c.steps),
         needs: kv_clone(c.needs),
         workspace: c.workspace.clone(),
         bool_inputs: bi,
+        num_inputs: ni,
         job_failed: c.job_failed,
         job_cancelled: c.job_cancelled,
+        dep_skipped: c.dep_skipped,
     }
 }
 
@@ -188,23 +235,27 @@ priv struct EvalVal {
     pub bval: bool
     pub nval: f64
     pub sval: str
+    pub filtered: bool
 }
 
-priv fn ev_null() -> EvalVal { EvalVal { kind: .Null, bval: false, nval: 0.0, sval: "" } }
-priv fn ev_bool(b: bool) -> EvalVal { EvalVal { kind: .Bool, bval: b, nval: 0.0, sval: "" } }
-priv fn ev_num(d: f64) -> EvalVal { EvalVal { kind: .Num, bval: false, nval: d, sval: "" } }
-priv fn ev_str(s: str) -> EvalVal { EvalVal { kind: .Str, bval: false, nval: 0.0, sval: s.clone() } }
-priv fn ev_json(s: str) -> EvalVal { EvalVal { kind: .Json, bval: false, nval: 0.0, sval: s.clone() } }
+priv fn ev_null() -> EvalVal { EvalVal { kind: .Null, bval: false, nval: 0.0, sval: "", filtered: false } }
+priv fn ev_bool(b: bool) -> EvalVal { EvalVal { kind: .Bool, bval: b, nval: 0.0, sval: "", filtered: false } }
+priv fn ev_num(d: f64) -> EvalVal { EvalVal { kind: .Num, bval: false, nval: d, sval: "", filtered: false } }
+priv fn ev_str(s: str) -> EvalVal { EvalVal { kind: .Str, bval: false, nval: 0.0, sval: s.clone(), filtered: false } }
+priv fn ev_json(s: str) -> EvalVal { EvalVal { kind: .Json, bval: false, nval: 0.0, sval: s.clone(), filtered: false } }
+priv fn ev_json_filtered(s: str) -> EvalVal { EvalVal { kind: .Json, bval: false, nval: 0.0, sval: s.clone(), filtered: true } }
 
 priv fn is_nan_f64(x: f64) -> bool {
     x != x
 }
 
-priv fn f64_to_compact_str(x: f64) -> str {
+pub fn f64_to_compact_str(x: f64) -> str {
     if is_nan_f64(x) { return "NaN" }
-    let iv = x.to_i64()
-    if iv.to_f64() == x && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
-        return "${iv}"
+    if x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        let iv = x.to_i64()
+        if iv.to_f64() == x {
+            return "${iv}"
+        }
     }
     "${x}"
 }
@@ -266,146 +317,181 @@ priv fn ev_equal(a: EvalVal, b: EvalVal) -> bool {
     }
     if a.kind == .Null && b.kind == .Null { return true }
     if a.kind == .Bool && b.kind == .Bool { return a.bval == b.bval }
-    if a.kind == .Num && b.kind == .Num { return a.nval == b.nval }
-    if a.kind == .Str && b.kind == .Bool {
-        if std.text.eq_ignore_ascii_case(a.sval, "true") { return b.bval == true }
-        if std.text.eq_ignore_ascii_case(a.sval, "false") { return b.bval == false }
+    if a.kind == .Num && b.kind == .Num {
+        if is_nan_f64(a.nval) || is_nan_f64(b.nval) { return false }
+        return a.nval == b.nval
     }
-    if a.kind == .Bool && b.kind == .Str {
-        if std.text.eq_ignore_ascii_case(b.sval, "true") { return a.bval == true }
-        if std.text.eq_ignore_ascii_case(b.sval, "false") { return a.bval == false }
-    }
-    if a.kind == .Null {
-        if b.kind == .Str { return b.sval.is_empty() }
+    if a.kind == .Json || b.kind == .Json {
+        if a.kind == .Json && b.kind == .Json { return a.sval == b.sval }
         return false
     }
-    if b.kind == .Null {
-        if a.kind == .Str { return a.sval.is_empty() }
-        return false
-    }
+    // GHA cross-type equality coerces both sides to numbers (null->0, false->0, true->1, ""->0, non-numeric str->NaN != anything)
     if ev_to_num(a) is .Some(na) {
         if ev_to_num(b) is .Some(nb) {
             return na == nb
         }
     }
-    std.text.eq_ignore_ascii_case(ev_to_str(a), ev_to_str(b))
+    false
 }
 
-priv fn ev_compare(a: EvalVal, b: EvalVal) -> i64 {
+priv fn ev_compare(a: EvalVal, b: EvalVal) -> Option<i64> {
     if a.kind == .Str && b.kind == .Str {
-        return ascii_cmp_ci(a.sval, b.sval)
+        return .Some(ascii_cmp_ci(a.sval, b.sval))
     }
+    if a.kind == .Json || b.kind == .Json { return .None }
     if ev_to_num(a) is .Some(na) {
         if ev_to_num(b) is .Some(nb) {
-            if na < nb { return -1 }
-            if na > nb { return 1 }
-            return 0
+            if na < nb { return .Some(-1) }
+            if na > nb { return .Some(1) }
+            return .Some(0)
         }
     }
-    ascii_cmp_ci(ev_to_str(a), ev_to_str(b))
+    .None
 }
 
-// Glob matcher supporting `*`, `**`, `?`
+// O(N*M) DP glob matcher supporting `*`, `**` (at path boundaries), `?`
 pub fn glob_match(pat: str, text: str) -> bool {
-    glob_match_at(pat, 0u64, text, 0u64)
-}
-
-priv fn glob_match_at(pat: str, pi: u64, text: str, ti: u64) -> bool {
     let pn = pat.len()
     let tn = text.len()
-    let p = pi
-    let t = ti
-    while p < pn {
-        let pc = pat.byte(p)
-        if pc == 42u8 && p + 1u64 < pn && pat.byte(p + 1u64) == 42u8 {
-            p += 2u64
-            if p < pn && (pat.byte(p) == 47u8 || pat.byte(p) == 92u8) { p += 1u64 }
-            if p >= pn { return true }
-            let k = t
-            while k <= tn {
-                if glob_match_at(pat, p, text, k) { return true }
-                k += 1u64
-            }
-            return false
-        } else if pc == 42u8 {
-            p += 1u64
-            if p >= pn {
-                let k = t
-                while k < tn {
-                    if text.byte(k) == 47u8 { return false }
-                    k += 1u64
-                }
-                return true
-            }
-            let k = t
-            while k < tn && text.byte(k) != 47u8 {
-                if glob_match_at(pat, p, text, k) { return true }
-                k += 1u64
-            }
-            return glob_match_at(pat, p, text, k)
-        } else if pc == 63u8 {
-            if t >= tn || text.byte(t) == 47u8 { return false }
-            p += 1u64
-            t += 1u64
-        } else {
-            if t >= tn { return false }
-            let pnorm = if pc == 92u8 { 47u8 } else { pc }
-            let tnorm = if text.byte(t) == 92u8 { 47u8 } else { text.byte(t) }
-            if pnorm != tnorm { return false }
-            p += 1u64
-            t += 1u64
+    if pn > 512u64 || tn > 4096u64 { return false }
+    let stride = tn + 1u64
+    let dp: Vec<bool> = Vec.filled((pn + 1u64) * stride, false)
+    dp[0u64] = true
+    let i: u64 = 1u64
+    while i <= pn {
+        let pc = pat.byte(i - 1u64)
+        let norm_p = if pc == 92u8 { 47u8 } else { pc }
+        if norm_p == 42u8 {
+            dp[i * stride] = dp[(i - 1u64) * stride]
+        } else if norm_p == 47u8 && i >= 3u64 && pat.byte(i - 2u64) == 42u8 && pat.byte(i - 3u64) == 42u8 && (i == 3u64 || pat.byte(i - 4u64) == 47u8 || pat.byte(i - 4u64) == 92u8) {
+            dp[i * stride] = dp[(i - 3u64) * stride]
         }
+        i += 1u64
     }
-    t == tn
+    let r: u64 = 1u64
+    while r <= pn {
+        let raw_pc = pat.byte(r - 1u64)
+        let pc = if raw_pc == 92u8 { 47u8 } else { raw_pc }
+        let is_dstar = pc == 42u8 && ((r < pn && pat.byte(r) == 42u8) || (r >= 2u64 && pat.byte(r - 2u64) == 42u8))
+        let is_slash_after_dstar = pc == 47u8 && r >= 3u64 && pat.byte(r - 2u64) == 42u8 && pat.byte(r - 3u64) == 42u8 && (r == 3u64 || pat.byte(r - 4u64) == 47u8 || pat.byte(r - 4u64) == 92u8)
+        let c: u64 = 1u64
+        while c <= tn {
+            let raw_tc = text.byte(c - 1u64)
+            let tc = if raw_tc == 92u8 { 47u8 } else { raw_tc }
+            let ok: bool = false
+            if is_slash_after_dstar {
+                // `**/` matches 0 directories ONLY at start of string or right after `/`
+                let at_boundary = (c == 0u64) || (c >= 1u64 && (text.byte(c - 1u64) == 47u8 || text.byte(c - 1u64) == 92u8))
+                let zero_dir = if r == 3u64 { c == 0u64 } else { at_boundary }
+                ok = (zero_dir && dp[(r - 3u64) * stride + c]) || (tc == 47u8 && dp[(r - 1u64) * stride + (c - 1u64)])
+            } else if pc == 42u8 {
+                let prev_row = dp[(r - 1u64) * stride + c]
+                let prev_col = dp[r * stride + (c - 1u64)]
+                if is_dstar {
+                    ok = prev_row || prev_col
+                } else {
+                    ok = prev_row || (tc != 47u8 && prev_col)
+                }
+            } else if pc == 63u8 {
+                ok = tc != 47u8 && dp[(r - 1u64) * stride + (c - 1u64)]
+            } else {
+                ok = pc == tc && dp[(r - 1u64) * stride + (c - 1u64)]
+            }
+            dp[r * stride + c] = ok
+            c += 1u64
+        }
+        r += 1u64
+    }
+    dp[pn * stride + tn]
 }
 
-priv fn collect_files_rec(root: str, rel: str, mut out: Vec<str>, depth: i64) needs { std.sys.Fs } {
-    if depth > 32 { return }
+priv fn collect_files_rec(root: str, rel: str, mut out: Vec<str>, depth: i64, mut truncated: bool) needs { std.sys.Fs } {
+    if truncated { return }
+    if depth > 32 { truncated = true; return }
     let full = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
     let entries = std.sys.Fs.list(full) catch { _ => return }
     let i: u64 = 0u64
     while i < entries.len() {
         let name = entries[i].name
         let kind = entries[i].kind
-        if name == "." || name == ".." || name == ".git" || name == "node_modules" || name == ".bloodrun" {
+        if name == "." || name == ".." || name == ".git" || name == "node_modules" {
             i += 1u64
             continue
         }
         let nrel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
         if kind == .Dir {
-            collect_files_rec(root, nrel, mut out, depth + 1)
+            collect_files_rec(root, nrel, mut out, depth + 1, mut truncated)
+            if truncated { return }
         } else if kind == .File {
+            if out.len() >= 16384u64 { truncated = true; return }
             out.push(nrel)
         }
         i += 1u64
     }
 }
 
-priv fn fn_hash_files(workspace: str, args: [EvalVal]) -> EvalVal needs { std.sys.Fs } {
+priv fn fn_hash_files(mut p: EpState, workspace: str, args: [EvalVal]) -> EvalVal needs { std.sys.Fs, BrCore } {
     if workspace.is_empty() || args.is_empty() { return ev_str("") }
     let all: Vec<str> = []
-    collect_files_rec(workspace, "", mut all, 0)
+    let truncated: bool = false
+    collect_files_rec(workspace, "", mut all, 0, mut truncated)
+    if truncated {
+        ep_err(mut p, "hashFiles(): workspace exceeds safety traversal limit (max 16384 files / depth 32)")
+        return ev_str("")
+    }
     all.sort()
+    let pats: Vec<str> = []
+    let a: u64 = 0u64
+    while a < args.len() {
+        let raw_arg = ev_to_str(args[a])
+        let alines = raw_arg.lines()
+        let li: u64 = 0u64
+        while li < alines.len() {
+            let ln = alines[li].trim()
+            if !ln.is_empty() { pats.push(str_own(ln)) }
+            li += 1u64
+        }
+        a += 1u64
+    }
+    if pats.is_empty() { return ev_str("") }
     let outer = std.crypto.Sha256.new()
     let matched: u64 = 0u64
+    let total_hashed: u64 = 0u64
+    let per_file_cap: u64 = 67108864u64
+    let total_cap: u64 = 268435456u64
+    let digest_buf = Vec.filled(32u64, 0u8)
     let i: u64 = 0u64
     while i < all.len() {
         let inc: bool = false
-        let a: u64 = 0u64
-        while a < args.len() {
-            let ps = ev_to_str(args[a])
+        let pi: u64 = 0u64
+        while pi < pats.len() {
+            let ps = pats[pi]
             let neg = ps.starts_with("!")
             let pat = if neg { str_own(ps[1u64..ps.len()]) } else { ps.clone() }
-            while pat.starts_with("./") { pat = str_own(pat[2u64..pat.len()]) }
-            if glob_match(pat, all[i]) { inc = !neg }
-            a += 1u64
+            let had_dot_prefix = pat.starts_with("./") || pat.starts_with(".\\")
+            while pat.starts_with("./") || pat.starts_with(".\\") { pat = str_own(pat[2u64..pat.len()]) }
+            let dir_pat = pat.clone()
+            while dir_pat.ends_with("/") || dir_pat.ends_with("\\") { dir_pat = str_own(dir_pat[0u64..dir_pat.len() - 1u64]) }
+            let is_match = if pat == "." || (had_dot_prefix && pat.is_empty()) {
+                true
+            } else {
+                glob_match(pat, all[i]) || (!dir_pat.is_empty() && glob_match("${dir_pat}/**", all[i]))
+            }
+            if is_match { inc = !neg }
+            pi += 1u64
         }
         if inc {
             let full = std.path.join(workspace, all[i])
-            let rdata = try std.sys.Fs.read(full)
-            if rdata is .Ok(bytes) {
-                let d = std.crypto.sha256(bytes.view_of())
-                outer.update(d)
+            let rem_budget = if total_cap > total_hashed { total_cap - total_hashed } else { 0u64 }
+            let lim = if per_file_cap < rem_budget { per_file_cap } else { rem_budget }
+            let got = ffi_sha256_file_raw_bounded(full, lim, mut digest_buf.items.slice_mut(0u64, 32u64))
+            if got == -2 {
+                ep_err(mut p, "hashFiles(): matched file '${all[i]}' exceeds safety size limit")
+                return ev_str("")
+            }
+            if got >= 0 {
+                total_hashed += got.to_u64()
+                outer.update(digest_buf.view_of())
                 matched += 1u64
             }
         }
@@ -423,6 +509,7 @@ priv struct EpState {
     pub failed: bool
     pub err: str
     pub depth: i64
+    pub dry: bool
 }
 
 priv fn ep_err(mut p: EpState, msg: str) {
@@ -447,11 +534,14 @@ priv fn ep_ws(mut p: EpState) {
 priv fn ep_match(mut p: EpState, tok: str) -> bool {
     ep_ws(mut p)
     let tn = tok.len()
-    if p.pos + tn <= p.s.len() && p.s[p.pos..p.pos + tn] == tok {
-        p.pos += tn
-        return true
+    if p.pos + tn > p.s.len() { return false }
+    let k: u64 = 0u64
+    while k < tn {
+        if p.s.byte(p.pos + k) != tok.byte(k) { return false }
+        k += 1u64
     }
-    false
+    p.pos += tn
+    true
 }
 
 priv fn is_ascii_alpha(b: u8) -> bool {
@@ -464,6 +554,83 @@ priv fn is_ascii_digit(b: u8) -> bool {
 
 priv fn is_ident_cont(b: u8) -> bool {
     is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 45u8
+}
+
+priv fn validate_json_cursor_rec(mut c: std.json.Cursor, depth: i64) -> bool {
+    if depth > 64 { return false }
+    let rk = try c.kind()
+    let .Ok(k) = rk else { return false }
+    if k == .Null { return (try c.as_null()).is_ok() }
+    if k == .Bool { return (try c.as_bool()).is_ok() }
+    if k == .Number { return (try c.as_f64()).is_ok() }
+    if k == .Str { return (try c.as_str()).is_ok() }
+    if k == .Array {
+        while true {
+            let rn = try c.next_elem()
+            let .Ok(opt) = rn else { return false }
+            let .Some(el) = opt else { return true }
+            let elm = el
+            if !validate_json_cursor_rec(mut elm, depth + 1) { return false }
+        }
+        return true
+    }
+    if k == .Object {
+        while true {
+            let rn = try c.next_field()
+            let .Ok(opt) = rn else { return false }
+            let .Some(f) = opt else { return true }
+            let fvm = f.value
+            if !validate_json_cursor_rec(mut fvm, depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+pub fn is_valid_json_object(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") { return false }
+    let jb = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(jb.view_of())
+    let raw_r = try c.raw()
+    let .Ok(raw_bytes) = raw_r else { return false }
+    if raw_bytes.len() != jb.len() { return false }
+    let c2 = std.json.Cursor.new(jb.view_of())
+    if !validate_json_cursor_rec(mut c2, 0) { return false }
+    let c3 = std.json.Cursor.new(jb.view_of())
+    if (try c3.kind()) is .Ok(k) { k == .Object } else { false }
+}
+
+priv fn parse_json_strict_eval(trimmed: str) -> Option<EvalVal> {
+    if trimmed.is_empty() { return .None }
+    let jb = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(jb.view_of())
+    let raw_r = try c.raw()
+    let .Ok(raw_bytes) = raw_r else { return .None }
+    // Ensure the parsed JSON value covers the entire trimmed input (no trailing garbage!)
+    if raw_bytes.len() != jb.len() { return .None }
+    let c2 = std.json.Cursor.new(jb.view_of())
+    if !validate_json_cursor_rec(mut c2, 0) { return .None }
+    let c3 = std.json.Cursor.new(jb.view_of())
+    let rk = try c3.kind()
+    let .Ok(k) = rk else { return .None }
+    if k == .Null { return .Some(ev_null()) }
+    if k == .Bool {
+        let rb = try c3.as_bool()
+        if rb is .Ok(b) { return .Some(ev_bool(b)) }
+        return .None
+    }
+    if k == .Number {
+        let rd = try c3.as_f64()
+        if rd is .Ok(d) { return .Some(ev_num(d)) }
+        return .None
+    }
+    if k == .Str {
+        let rs = try c3.as_str()
+        if rs is .Ok(sv) { return .Some(ev_str(sv)) }
+        return .None
+    }
+    .Some(ev_json(str_own(trimmed)))
 }
 
 priv fn cursor_to_eval(c: std.json.Cursor) -> EvalVal {
@@ -489,7 +656,7 @@ priv fn cursor_to_eval(c: std.json.Cursor) -> EvalVal {
     ev_json(b.to_str() ?? "null")
 }
 
-priv fn json_array_contains(json_s: str, needle: str) -> bool {
+priv fn json_array_contains_val(json_s: str, needle: EvalVal) -> bool {
     let jb = std.bytes.of_str(json_s)
     let c = std.json.Cursor.new(jb.view_of())
     let rk = try c.kind()
@@ -503,7 +670,7 @@ priv fn json_array_contains(json_s: str, needle: str) -> bool {
         let .Ok(opt) = rn else { break }
         let .Some(el) = opt else { break }
         let ev = cursor_to_eval(el)
-        if std.text.eq_ignore_ascii_case(ev_to_str(ev), needle) {
+        if ev_equal(ev, needle) {
             return true
         }
     }
@@ -533,13 +700,13 @@ priv fn json_array_join(json_s: str, sep: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn json_deref_field(json_s: str, prop: str) -> EvalVal {
+priv fn json_deref_field_opt(json_s: str, prop: str) -> Option<EvalVal> {
     let jb = std.bytes.of_str(json_s)
     let c = std.json.Cursor.new(jb.view_of())
     let rf = try c.get_field(prop)
     if rf is .Ok(opt) {
         if opt is .Some(child) {
-            return cursor_to_eval(child)
+            return .Some(cursor_to_eval(child))
         }
     }
     // Fallback: case-insensitive property lookup (GitHub Actions semantics)
@@ -551,16 +718,209 @@ priv fn json_deref_field(json_s: str, prop: str) -> EvalVal {
                 let rnf = try cm.next_field()
                 let .Ok(opt_f) = rnf else { break }
                 let .Some(f) = opt_f else { break }
-                let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
-                kb.push_bytes(f.key_raw)
-                let kstr = kb.to_str() ?? ""
+                let kstr = decode_json_key_raw(f.key_raw)
                 if std.text.eq_ignore_ascii_case(kstr, prop) {
-                    return cursor_to_eval(f.value)
+                    return .Some(cursor_to_eval(f.value))
                 }
             }
         }
     }
-    ev_null()
+    .None
+}
+
+priv fn json_deref_field(json_s: str, prop: str) -> EvalVal {
+    json_deref_field_opt(json_s, prop) ?? ev_null()
+}
+
+priv fn ev_to_json_literal(v: EvalVal) -> str {
+    if v.kind == .Json { return v.sval.clone() }
+    if v.kind == .Null { return "null" }
+    if v.kind == .Bool { return if v.bval { "true" } else { "false" } }
+    if v.kind == .Num { return f64_to_compact_str(v.nval) }
+    std.json.encode<str>(v.sval)
+}
+
+priv fn json_deref_wildcard(json_s: str) -> EvalVal {
+    let jb = std.bytes.of_str(json_s)
+    let c = std.json.Cursor.new(jb.view_of())
+    let rk = try c.kind()
+    let .Ok(k) = rk else { return ev_json("[]") }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let first: bool = true
+    if k == .Array {
+        while true {
+            let rn = try c.next_elem()
+            let .Ok(opt) = rn else { break }
+            let .Some(el) = opt else { break }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str(ev_to_json_literal(cursor_to_eval(el)))
+        }
+    } else if k == .Object {
+        while true {
+            let rnf = try c.next_field()
+            let .Ok(opt_f) = rnf else { break }
+            let .Some(f) = opt_f else { break }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str(ev_to_json_literal(cursor_to_eval(f.value)))
+        }
+    }
+    out.push_byte(93u8)
+    ev_json_filtered(out.to_str() ?? "[]")
+}
+
+// Apply `.prop` across a filtered array (`fromJSON(...).*.prop` and nested `.*.*`)
+priv fn json_deref_field_or_map(json_s: str, prop: str, is_filtered: bool) -> (EvalVal, bool) {
+    if prop == "*" {
+        if is_filtered {
+            // Flatten nested arrays/objects (e.g. `fromJSON('[{"t":["a","b"]},{"t":["c"]}]').*.t.*` -> `["a","b","c"]`)
+            let jb = std.bytes.of_str(json_s)
+            let c = std.json.Cursor.new(jb.view_of())
+            let rk = try c.kind()
+            if rk is .Ok(k) {
+                if k == .Array {
+                    let out = std.bytes.Bytes.new()
+                    out.push_byte(91u8)
+                    let first: bool = true
+                    while true {
+                        let rn = try c.next_elem()
+                        let .Ok(opt) = rn else { break }
+                        let .Some(el) = opt else { break }
+                        let ev = cursor_to_eval(el)
+                        if ev.kind == .Json {
+                            let sub = json_deref_wildcard(ev.sval)
+                            let sb = std.bytes.of_str(sub.sval)
+                            let sc = std.json.Cursor.new(sb.view_of())
+                            while true {
+                                let srn = try sc.next_elem()
+                                let .Ok(sopt) = srn else { break }
+                                let .Some(sel) = sopt else { break }
+                                if !first { out.push_byte(44u8) }
+                                first = false
+                                out.push_str(ev_to_json_literal(cursor_to_eval(sel)))
+                            }
+                        }
+                    }
+                    out.push_byte(93u8)
+                    return (ev_json_filtered(out.to_str() ?? "[]"), true)
+                }
+            }
+        }
+        return (json_deref_wildcard(json_s), true)
+    }
+    if is_filtered {
+        let jb = std.bytes.of_str(json_s)
+        let c = std.json.Cursor.new(jb.view_of())
+        let rk = try c.kind()
+        if rk is .Ok(k) {
+            if k == .Array {
+                let out = std.bytes.Bytes.new()
+                out.push_byte(91u8)
+                let first: bool = true
+                while true {
+                    let rn = try c.next_elem()
+                    let .Ok(opt) = rn else { break }
+                    let .Some(el) = opt else { break }
+                    let ev = cursor_to_eval(el)
+                    if ev.kind == .Json {
+                        if json_deref_field_opt(ev.sval, prop) is .Some(sub) {
+                            if !first { out.push_byte(44u8) }
+                            first = false
+                            out.push_str(ev_to_json_literal(sub))
+                        }
+                    }
+                }
+                out.push_byte(93u8)
+                return (ev_json_filtered(out.to_str() ?? "[]"), true)
+            }
+        }
+    }
+    (json_deref_field(json_s, prop), false)
+}
+
+priv fn json_deref_parts(start_val: EvalVal, parts: [str], start_i: u64) -> EvalVal {
+    json_deref_parts_filtered(start_val, parts, start_i, false)
+}
+
+priv fn is_numeric_subscript_str(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    let b0 = t.byte(0u64)
+    if !(b0 == 45u8 || (b0 >= 48u8 && b0 <= 57u8)) { return false }
+    (try std.num.parse_f64(t)).is_ok()
+}
+
+priv fn json_deref_parts_filtered(start_val: EvalVal, parts: [str], start_i: u64, start_filtered: bool) -> EvalVal {
+    let cur = EvalVal { kind: start_val.kind, bval: start_val.bval, nval: start_val.nval, sval: start_val.sval.clone(), filtered: start_filtered }
+    let filtered: bool = start_filtered
+    let i = start_i
+    while i < parts.len() {
+        if cur.kind != .Json { return ev_null() }
+        let part = parts[i]
+        if part == "__BR_INVALID_IDX__" {
+            return ev_null()
+        }
+        if part == "*" {
+            let (nv, nf) = json_deref_field_or_map(cur.sval, "*", filtered)
+            cur = nv
+            filtered = nf
+        } else if part == "__BR_LIT_STAR__" {
+            let (nv, nf) = if filtered {
+                let jb = std.bytes.of_str(cur.sval)
+                let c = std.json.Cursor.new(jb.view_of())
+                if (try c.kind()) is .Ok(.Array) {
+                    let out = std.bytes.Bytes.new()
+                    out.push_byte(91u8)
+                    let first: bool = true
+                    let cm = c
+                    while true {
+                        let rn = try cm.next_elem()
+                        let .Ok(opt) = rn else { break }
+                        let .Some(el) = opt else { break }
+                        let ev = cursor_to_eval(el)
+                        if ev.kind == .Json {
+                            if json_deref_field_opt(ev.sval, "*") is .Some(sub) {
+                                if !first { out.push_byte(44u8) }
+                                first = false
+                                out.push_str(ev_to_json_literal(sub))
+                            }
+                        }
+                    }
+                    out.push_byte(93u8)
+                    (ev_json_filtered(out.to_str() ?? "[]"), true)
+                } else {
+                    (json_deref_field(cur.sval, "*"), false)
+                }
+            } else {
+                (json_deref_field(cur.sval, "*"), false)
+            }
+            cur = nv
+            filtered = nf
+        } else if is_nonneg_int_str(part.trim()) {
+            let pt = str_own(part.trim())
+            let idx_o: Option<u64> = try std.num.parse_u64(pt)
+            if idx_o is .Some(idx) {
+                let el = json_deref_index(cur.sval, idx)
+                cur = if el.kind != .Null { el } else if cur.sval.trim().starts_with("[") { ev_null() } else { json_deref_field(cur.sval, part) }
+                filtered = false
+            } else {
+                cur = if cur.sval.trim().starts_with("[") { ev_null() } else { json_deref_field(cur.sval, part) }
+                filtered = false
+            }
+        } else if is_numeric_subscript_str(part) && cur.sval.trim().starts_with("[") {
+            cur = ev_null()
+            filtered = false
+        } else {
+            let (nv, nf) = json_deref_field_or_map(cur.sval, part, filtered)
+            cur = nv
+            filtered = nf
+        }
+        i += 1u64
+    }
+    cur.filtered = filtered
+    cur
 }
 
 priv fn json_deref_index(json_s: str, idx: u64) -> EvalVal {
@@ -573,46 +933,56 @@ priv fn json_deref_index(json_s: str, idx: u64) -> EvalVal {
     ev_null()
 }
 
-priv fn eval_call(mut p: EpState, ctx: ExprCtx, fname: str, args: [EvalVal]) -> EvalVal needs { std.sys.Fs } {
+priv fn eval_call(mut p: EpState, ctx: ExprCtx, fname: str, args: [EvalVal]) -> EvalVal needs { std.sys.Fs, BrCore } {
     if std.text.eq_ignore_ascii_case(fname, "success") {
+        if !args.is_empty() { ep_err(mut p, "success() takes 0 arguments"); return ev_null() }
         p.has_status = true
-        return ev_bool(!ctx.job_failed && !ctx.job_cancelled)
+        return ev_bool(!ctx.job_failed && !ctx.job_cancelled && !ctx.dep_skipped)
     }
     if std.text.eq_ignore_ascii_case(fname, "failure") {
+        if !args.is_empty() { ep_err(mut p, "failure() takes 0 arguments"); return ev_null() }
         p.has_status = true
         return ev_bool(ctx.job_failed)
     }
     if std.text.eq_ignore_ascii_case(fname, "always") {
+        if !args.is_empty() { ep_err(mut p, "always() takes 0 arguments"); return ev_null() }
         p.has_status = true
         return ev_bool(true)
     }
     if std.text.eq_ignore_ascii_case(fname, "cancelled") {
+        if !args.is_empty() { ep_err(mut p, "cancelled() takes 0 arguments"); return ev_null() }
         p.has_status = true
         return ev_bool(ctx.job_cancelled)
     }
     if std.text.eq_ignore_ascii_case(fname, "contains") {
-        if args.len() < 2u64 { return ev_bool(false) }
-        if args[0u64].kind == .Json && args[0u64].sval.starts_with("[") {
-            return ev_bool(json_array_contains(args[0u64].sval, ev_to_str(args[1u64])))
+        if args.len() != 2u64 { ep_err(mut p, "contains() requires exactly 2 arguments"); return ev_null() }
+        if args[0u64].kind == .Json {
+            let jtr = args[0u64].sval.trim()
+            if jtr.starts_with("[") {
+                return ev_bool(json_array_contains_val(str_own(jtr), args[1u64]))
+            }
+            if jtr.starts_with("{") {
+                return ev_bool(false)
+            }
         }
         let hay = std.text.ascii_lower_str(ev_to_str(args[0u64]))
         let ned = std.text.ascii_lower_str(ev_to_str(args[1u64]))
         return ev_bool(hay.contains(ned))
     }
     if std.text.eq_ignore_ascii_case(fname, "startsWith") {
-        if args.len() < 2u64 { return ev_bool(false) }
+        if args.len() != 2u64 { ep_err(mut p, "startsWith() requires exactly 2 arguments"); return ev_null() }
         let a = std.text.ascii_lower_str(ev_to_str(args[0u64]))
         let b = std.text.ascii_lower_str(ev_to_str(args[1u64]))
         return ev_bool(a.starts_with(b))
     }
     if std.text.eq_ignore_ascii_case(fname, "endsWith") {
-        if args.len() < 2u64 { return ev_bool(false) }
+        if args.len() != 2u64 { ep_err(mut p, "endsWith() requires exactly 2 arguments"); return ev_null() }
         let a = std.text.ascii_lower_str(ev_to_str(args[0u64]))
         let b = std.text.ascii_lower_str(ev_to_str(args[1u64]))
         return ev_bool(a.ends_with(b))
     }
     if std.text.eq_ignore_ascii_case(fname, "format") {
-        if args.is_empty() { return ev_str("") }
+        if args.is_empty() { ep_err(mut p, "format() requires at least 1 argument"); return ev_null() }
         let f = ev_to_str(args[0u64])
         let out = std.bytes.Bytes.new()
         let fn_len = f.len()
@@ -638,10 +1008,18 @@ priv fn eval_call(mut p: EpState, ctx: ExprCtx, fname: str, args: [EvalVal]) -> 
                     else { idx = idx * 10u64 + (f.byte(j) - 48u8).to_u64() }
                     j += 1u64
                 }
-                if !overflow && j < fn_len && f.byte(j) == 125u8 && idx + 1u64 < args.len() {
-                    out.push_str(ev_to_str(args[idx + 1u64]))
-                    i = j + 1u64
-                    continue
+                if j < fn_len && f.byte(j) == 125u8 {
+                    if !overflow && idx + 1u64 < args.len() {
+                        out.push_str(ev_to_str(args[idx + 1u64]))
+                        i = j + 1u64
+                        continue
+                    } else if !p.dry {
+                        ep_err(mut p, "format() placeholder index out of range")
+                        return ev_null()
+                    } else {
+                        i = j + 1u64
+                        continue
+                    }
                 }
             }
             out.push_byte(c)
@@ -650,7 +1028,7 @@ priv fn eval_call(mut p: EpState, ctx: ExprCtx, fname: str, args: [EvalVal]) -> 
         return ev_str(out.to_str() ?? "")
     }
     if std.text.eq_ignore_ascii_case(fname, "join") {
-        if args.is_empty() { return ev_str("") }
+        if args.is_empty() || args.len() > 2u64 { ep_err(mut p, "join() requires 1 or 2 arguments"); return ev_null() }
         let sep = if args.len() >= 2u64 { ev_to_str(args[1u64]) } else { "," }
         if args[0u64].kind == .Json && args[0u64].sval.starts_with("[") {
             return ev_str(json_array_join(args[0u64].sval, sep))
@@ -658,7 +1036,7 @@ priv fn eval_call(mut p: EpState, ctx: ExprCtx, fname: str, args: [EvalVal]) -> 
         return ev_str(ev_to_str(args[0u64]))
     }
     if std.text.eq_ignore_ascii_case(fname, "toJSON") {
-        if args.is_empty() { return ev_str("null") }
+        if args.len() != 1u64 { ep_err(mut p, "toJSON() requires exactly 1 argument"); return ev_null() }
         let a = args[0u64]
         if a.kind == .Json { return ev_str(a.sval) }
         if a.kind == .Null { return ev_str("null") }
@@ -667,20 +1045,301 @@ priv fn eval_call(mut p: EpState, ctx: ExprCtx, fname: str, args: [EvalVal]) -> 
         return ev_str(std.json.encode<str>(a.sval))
     }
     if std.text.eq_ignore_ascii_case(fname, "fromJSON") {
-        if args.is_empty() { return ev_null() }
+        if args.len() != 1u64 {
+            ep_err(mut p, "fromJSON() requires exactly 1 argument")
+            return ev_null()
+        }
+        if p.dry { return ev_null() }
         let raw = ev_to_str(args[0u64])
-        let jb = std.bytes.of_str(raw)
-        let c = std.json.Cursor.new(jb.view_of())
-        return cursor_to_eval(c)
+        let trimmed = raw.trim()
+        if parse_json_strict_eval(str_own(trimmed)) is .Some(v) {
+            return v
+        }
+        ep_err(mut p, "fromJSON() failed to parse JSON")
+        return ev_null()
     }
     if std.text.eq_ignore_ascii_case(fname, "hashFiles") {
-        return fn_hash_files(ctx.workspace, args)
+        if args.is_empty() { ep_err(mut p, "hashFiles() requires at least 1 argument"); return ev_null() }
+        if p.dry { return ev_str("") }
+        return fn_hash_files(mut p, ctx.workspace, args)
     }
     ep_err(mut p, "unknown function '${fname}'")
     ev_null()
 }
 
+priv fn ctx_leaf_to_json(ctx: ExprCtx, root: str, full_key: str, val: str) -> str {
+    if std.text.eq_ignore_ascii_case(root, "strategy") {
+        if std.text.eq_ignore_ascii_case(full_key, "fail-fast") {
+            if std.text.eq_ignore_ascii_case(val, "true") { return "true" }
+            if std.text.eq_ignore_ascii_case(val, "false") { return "false" }
+        }
+        if std.text.eq_ignore_ascii_case(full_key, "max-parallel") ||
+           std.text.eq_ignore_ascii_case(full_key, "job-index") ||
+           std.text.eq_ignore_ascii_case(full_key, "job-total") {
+            let vt = val.trim()
+            let iv_opt: Option<i64> = try std.num.parse_i64(vt)
+            if !vt.is_empty() && iv_opt.is_some() { return str_own(vt) }
+        }
+    }
+    let is_bool_in: bool = if std.text.eq_ignore_ascii_case(root, "inputs") {
+        let b: bool = false
+        let bi: u64 = 0u64
+        while bi < ctx.bool_inputs.len() {
+            if std.text.eq_ignore_ascii_case(ctx.bool_inputs[bi], full_key) { b = true; break }
+            bi += 1u64
+        }
+        b
+    } else if std.text.eq_ignore_ascii_case(root, "github") && (
+        std.text.eq_ignore_ascii_case(full_key, "event.pull_request.draft") ||
+        std.text.eq_ignore_ascii_case(full_key, "event.deleted") ||
+        std.text.eq_ignore_ascii_case(full_key, "event.forced") ||
+        std.text.eq_ignore_ascii_case(full_key, "event.created")
+    ) {
+        true
+    } else { false }
+    if is_bool_in {
+        if std.text.eq_ignore_ascii_case(val, "true") { return "true" }
+        if std.text.eq_ignore_ascii_case(val, "false") || val.is_empty() { return "false" }
+    }
+    if std.text.eq_ignore_ascii_case(root, "inputs") {
+        let ni_k: u64 = 0u64
+        while ni_k < ctx.num_inputs.len() {
+            if std.text.eq_ignore_ascii_case(ctx.num_inputs[ni_k], full_key) {
+                let vt = val.trim()
+                let vt_low = std.text.ascii_lower_str(vt)
+                if !vt.is_empty() && !vt_low.contains("inf") && !vt_low.contains("nan") {
+                    if (try std.num.parse_f64(vt)) is .Ok(nv) {
+                        if !is_nan_f64(nv) { return f64_to_compact_str(nv) }
+                    }
+                }
+                break
+            }
+            ni_k += 1u64
+        }
+    }
+    if is_structured_json_ctx_key(root, full_key) {
+        let vt = val.trim()
+        if (vt.starts_with("[") || vt.starts_with("{")) && parse_json_strict_eval(str_own(vt)).is_some() {
+            return str_own(vt)
+        }
+    }
+    std.json.encode<str>(val)
+}
+
+priv fn kv_flat_typed_to_json(ctx: ExprCtx, root: str, m: KvMap) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode<str>(m.items[i].key))
+        out.push_byte(58u8)
+        out.push_str(ctx_leaf_to_json(ctx, root, m.items[i].key, m.items[i].val))
+        i += 1u64
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+// Resolve object filter `.*` across flat KvMap keys (e.g. `needs.*.result`, `steps.*.outcome`)
+priv fn resolve_kv_wildcard(ctx: ExprCtx, root: str, m: KvMap, parts: [str], star_i: u64) -> EvalVal {
+    let pfx_b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < star_i {
+        if parts[i].is_empty() || parts[i] == "__BR_INVALID_IDX__" { return ev_null() }
+        if i > 0u64 { pfx_b.push_byte(46u8) }
+        let pseg = if parts[i] == "__BR_LIT_STAR__" { "*" } else { parts[i] }
+        pfx_b.push_str(pseg)
+        i += 1u64
+    }
+    let pfx = pfx_b.to_str() ?? ""
+    let pfx_dot = if pfx.is_empty() { "" } else { "${pfx}." }
+    let sfx_b = std.bytes.Bytes.new()
+    let has_special_tail: bool = false
+    let j = star_i + 1u64
+    while j < parts.len() {
+        if parts[j].is_empty() || parts[j] == "__BR_INVALID_IDX__" || parts[j] == "*" || parts[j] == "__BR_LIT_STAR__" || is_nonneg_int_str(parts[j]) || is_numeric_subscript_str(parts[j]) {
+            has_special_tail = true
+        }
+        if j > star_i + 1u64 { sfx_b.push_byte(46u8) }
+        sfx_b.push_str(parts[j])
+        j += 1u64
+    }
+    let sfx = sfx_b.to_str() ?? ""
+    let dot_sfx = if sfx.is_empty() { "" } else { ".${sfx}" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let first: bool = true
+    let seen_flat: Vec<str> = []
+    let k: u64 = 0u64
+    while k < m.items.len() {
+        let ek = m.items[k].key
+        let ok_pfx = pfx_dot.is_empty() || (ek.len() > pfx_dot.len() && starts_with_ascii_ci(ek, pfx_dot))
+        if ok_pfx {
+            let rem = if pfx_dot.is_empty() { ek.clone() } else { str_own(ek[pfx_dot.len()..ek.len()]) }
+            if dot_sfx.is_empty() || has_special_tail {
+                if !rem.contains(".") {
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    seen_flat.push(rem.clone())
+                    out.push_str(ctx_leaf_to_json(ctx, root, ek, m.items[k].val))
+                }
+            } else if rem.len() > dot_sfx.len() && ends_with_ascii_ci(rem, dot_sfx) {
+                let seg = rem[0u64..rem.len() - dot_sfx.len()]
+                if !seg.is_empty() && !seg.contains(".") {
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    seen_flat.push(str_own(seg))
+                    out.push_str(ctx_leaf_to_json(ctx, root, ek, m.items[k].val))
+                }
+            }
+        }
+        k += 1u64
+    }
+    // Also reconstruct nested child subtrees (e.g. `github.*`, `needs.*.outputs`, `needs.*.result[0]`, `needs.*.outputs['*']`)!
+    if dot_sfx.is_empty() || first || has_special_tail {
+        let seen_segs: Vec<str> = []
+        let j: u64 = 0u64
+        while j < m.items.len() {
+            let ek = m.items[j].key
+            let ok_pfx = pfx_dot.is_empty() || (ek.len() > pfx_dot.len() && starts_with_ascii_ci(ek, pfx_dot))
+            if ok_pfx {
+                let rem = if pfx_dot.is_empty() { ek.clone() } else { str_own(ek[pfx_dot.len()..ek.len()]) }
+                let dp: Option<u64> = .None
+                let ri: u64 = 0u64
+                while ri < rem.len() { if rem.byte(ri) == 46u8 { dp = .Some(ri); break }; ri += 1u64 }
+                if dp is .Some(d) {
+                    let seg = str_own(rem[0u64..d])
+                    let dup: bool = false
+                    let si: u64 = 0u64
+                    while si < seen_segs.len() { if std.text.eq_ignore_ascii_case(seen_segs[si], seg) { dup = true; break }; si += 1u64 }
+                    let sfi: u64 = 0u64
+                    while !dup && sfi < seen_flat.len() { if std.text.eq_ignore_ascii_case(seen_flat[sfi], seg) { dup = true; break }; sfi += 1u64 }
+                    if !dup && !seg.is_empty() {
+                        seen_segs.push(seg.clone())
+                        let child_pfx = if pfx_dot.is_empty() { seg.clone() } else { "${pfx_dot}${seg}" }
+                        if kv_subtree_to_json_depth(ctx, root, m, child_pfx, 0) is .Some(cj) {
+                            if !first { out.push_byte(44u8) }
+                            first = false
+                            out.push_str(cj)
+                        }
+                    }
+                }
+            }
+            j += 1u64
+        }
+        out.push_byte(93u8)
+        let base_arr = ev_json_filtered(out.to_str() ?? "[]")
+        if star_i + 1u64 < parts.len() {
+            return json_deref_parts_filtered(base_arr, parts, star_i + 1u64, true)
+        }
+        return base_arr
+    }
+    out.push_byte(93u8)
+    ev_json_filtered(out.to_str() ?? "[]")
+}
+
+// Reconstruct nested JSON object from flat dotted keys under `prefix.` (e.g. `needs.build` -> `{"result":"success","outputs":{"tag":"v1"}}`)
+priv fn kv_subtree_to_json_depth(ctx: ExprCtx, root: str, m: KvMap, prefix: str, depth: i64) -> Option<str> {
+    if depth > 8 { return .None }
+    let pfx_dot = if prefix.is_empty() { "" } else { "${prefix}." }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let count: u64 = 0u64
+    let seen_groups: Vec<str> = []
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        let ek = m.items[i].key
+        let matched = if pfx_dot.is_empty() { true } else { ek.len() > pfx_dot.len() && starts_with_ascii_ci(ek, pfx_dot) }
+        if matched {
+            let sub = if pfx_dot.is_empty() { ek.clone() } else { str_own(ek[pfx_dot.len()..ek.len()]) }
+            let dot_pos: Option<u64> = .None
+            let si: u64 = 0u64
+            while si < sub.len() { if sub.byte(si) == 46u8 { dot_pos = .Some(si); break }; si += 1u64 }
+            if dot_pos is .Some(dp) {
+                let grp = str_own(sub[0u64..dp])
+                let dup: bool = false
+                let gi: u64 = 0u64
+                while gi < seen_groups.len() { if std.text.eq_ignore_ascii_case(seen_groups[gi], grp) { dup = true; break }; gi += 1u64 }
+                if !dup && !grp.is_empty() {
+                    seen_groups.push(grp.clone())
+                    let next_pfx = if pfx_dot.is_empty() { grp.clone() } else { "${pfx_dot}${grp}" }
+                    if kv_subtree_to_json_depth(ctx, root, m, next_pfx, depth + 1) is .Some(nested) {
+                        if count > 0u64 { out.push_byte(44u8) }
+                        out.push_str(std.json.encode<str>(grp))
+                        out.push_byte(58u8)
+                        out.push_str(nested)
+                        count += 1u64
+                    }
+                }
+            } else {
+                if count > 0u64 { out.push_byte(44u8) }
+                out.push_str(std.json.encode<str>(sub))
+                out.push_byte(58u8)
+                out.push_str(ctx_leaf_to_json(ctx, root, ek, m.items[i].val))
+                count += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if count == 0u64 { return .None }
+    out.push_byte(125u8)
+    .Some(out.to_str() ?? "{}")
+}
+
+priv fn kv_subtree_to_json(ctx: ExprCtx, root: str, m: KvMap, prefix: str) -> Option<str> {
+    kv_subtree_to_json_depth(ctx, root, m, prefix, 0)
+}
+
+priv fn matrix_json_obj_str(m_json: KvMap, m_str: KvMap) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m_json.items.len() {
+        if count > 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode<str>(m_json.items[i].key))
+        out.push_byte(58u8)
+        out.push_str(m_json.items[i].val)
+        count += 1u64
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < m_str.items.len() {
+        if kv_get_ci(m_json, m_str.items[j].key).is_none() {
+            if count > 0u64 { out.push_byte(44u8) }
+            out.push_str(std.json.encode<str>(m_str.items[j].key))
+            out.push_byte(58u8)
+            out.push_str(std.json.encode<str>(m_str.items[j].val))
+            count += 1u64
+        }
+        j += 1u64
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
 priv fn resolve_path_lookup(ctx: ExprCtx, root: str, parts: [str]) -> EvalVal {
+    // Typed matrix lookup (preserves YAML booleans, numbers, arrays, and nested objects!)
+    if std.text.eq_ignore_ascii_case(root, "matrix") {
+        if parts.is_empty() {
+            return ev_json(matrix_json_obj_str(ctx.matrix_json, ctx.matrix))
+        }
+        if parts[0u64] == "__BR_INVALID_IDX__" {
+            return ev_null()
+        }
+        if parts[0u64] == "*" {
+            return json_deref_parts(ev_json(matrix_json_obj_str(ctx.matrix_json, ctx.matrix)), parts, 0u64)
+        }
+        let first_mk = if parts[0u64] == "__BR_LIT_STAR__" { "*" } else { parts[0u64] }
+        if kv_get_ci(ctx.matrix_json, first_mk) is .Some(raw_j) {
+            let jb = std.bytes.of_str(raw_j)
+            let c = std.json.Cursor.new(jb.view_of())
+            let base_v = cursor_to_eval(c)
+            if parts.len() == 1u64 { return base_v }
+            return json_deref_parts(base_v, parts, 1u64)
+        }
+    }
     let kv: Option<KvMap> = if std.text.eq_ignore_ascii_case(root, "github") { .Some(kv_clone(ctx.github)) }
         else if std.text.eq_ignore_ascii_case(root, "env") { .Some(kv_clone(ctx.env)) }
         else if std.text.eq_ignore_ascii_case(root, "vars") { .Some(kv_clone(ctx.vars)) }
@@ -695,31 +1354,78 @@ priv fn resolve_path_lookup(ctx: ExprCtx, root: str, parts: [str]) -> EvalVal {
         else { .None }
     let .Some(m) = kv else { return ev_null() }
     if parts.is_empty() {
+        if std.text.eq_ignore_ascii_case(root, "needs") || std.text.eq_ignore_ascii_case(root, "steps") || std.text.eq_ignore_ascii_case(root, "github") {
+            return ev_json(kv_subtree_to_json(ctx, root, m, "") ?? "{}")
+        }
+        if std.text.eq_ignore_ascii_case(root, "inputs") || std.text.eq_ignore_ascii_case(root, "strategy") {
+            return ev_json(kv_flat_typed_to_json(ctx, root, m))
+        }
         return ev_json(kv_to_json(m))
     }
+
+    // Check for object filter `.*` anywhere in parts (e.g. `needs.*.result`, `github.event.pull_request.labels.*.name`)
+    let star_pos: Option<u64> = .None
+    let si: u64 = 0u64
+    while si < parts.len() {
+        if parts[si] == "*" { star_pos = .Some(si); break }
+        si += 1u64
+    }
+    if star_pos is .Some(sp) {
+        // Check if any prefix up to `*` maps to a known structured JSON array/object (e.g. `github.event.commits[0].modified.*`)
+        let cut_s: u64 = sp
+        while cut_s > 0u64 {
+            let pfx_b = std.bytes.Bytes.new()
+            let pi: u64 = 0u64
+            while pi < cut_s {
+                if pi > 0u64 { pfx_b.push_byte(46u8) }
+                pfx_b.push_str(parts[pi])
+                pi += 1u64
+            }
+            let pfx_k = pfx_b.to_str() ?? ""
+            if !pfx_k.is_empty() && is_structured_json_ctx_key(root, pfx_k) {
+                if kv_get_ci(m, pfx_k) is .Some(pv) {
+                    let pv_t = pv.trim()
+                    if pv_t.starts_with("[") || pv_t.starts_with("{") {
+                        return json_deref_parts(ev_json(str_own(pv_t)), parts, cut_s)
+                    }
+                }
+            }
+            cut_s -= 1u64
+        }
+        return resolve_kv_wildcard(ctx, root, m, parts, sp)
+    }
+
     let joined = std.bytes.Bytes.new()
+    let has_empty_seg: bool = false
     let i: u64 = 0u64
     while i < parts.len() {
+        if parts[i].is_empty() || parts[i] == "__BR_INVALID_IDX__" { has_empty_seg = true }
         if i > 0u64 { joined.push_byte(46u8) }
-        joined.push_str(parts[i])
+        let seg = if parts[i] == "__BR_LIT_STAR__" { "*" } else { parts[i] }
+        joined.push_str(seg)
         i += 1u64
     }
     let key = joined.to_str() ?? ""
+    if key.is_empty() || has_empty_seg {
+        return ev_null()
+    }
     if kv_get_ci(m, key) is .Some(v) {
+        if std.text.eq_ignore_ascii_case(root, "strategy") {
+            if std.text.eq_ignore_ascii_case(key, "fail-fast") {
+                if std.text.eq_ignore_ascii_case(v, "true") { return ev_bool(true) }
+                if std.text.eq_ignore_ascii_case(v, "false") { return ev_bool(false) }
+            }
+            if std.text.eq_ignore_ascii_case(key, "max-parallel") ||
+               std.text.eq_ignore_ascii_case(key, "job-index") ||
+               std.text.eq_ignore_ascii_case(key, "job-total") {
+                if (try std.num.parse_f64(v)) is .Ok(nv) { return ev_num(nv) }
+            }
+        }
         let is_bool_in: bool = if std.text.eq_ignore_ascii_case(root, "inputs") {
             let b: bool = false
             let bi: u64 = 0u64
             while bi < ctx.bool_inputs.len() {
                 if std.text.eq_ignore_ascii_case(ctx.bool_inputs[bi], key) { b = true; break }
-                bi += 1u64
-            }
-            b
-        } else if std.text.eq_ignore_ascii_case(root, "github") && key.len() > 13u64 && std.text.eq_ignore_ascii_case(key[0u64..13u64], "event.inputs.") {
-            let in_k = str_own(key[13u64..key.len()])
-            let b: bool = false
-            let bi: u64 = 0u64
-            while bi < ctx.bool_inputs.len() {
-                if std.text.eq_ignore_ascii_case(ctx.bool_inputs[bi], in_k) { b = true; break }
                 bi += 1u64
             }
             b
@@ -735,12 +1441,208 @@ priv fn resolve_path_lookup(ctx: ExprCtx, root: str, parts: [str]) -> EvalVal {
             if std.text.eq_ignore_ascii_case(v, "true") { return ev_bool(true) }
             if std.text.eq_ignore_ascii_case(v, "false") || v.is_empty() { return ev_bool(false) }
         }
+        if std.text.eq_ignore_ascii_case(root, "inputs") {
+            let ni_k: u64 = 0u64
+            while ni_k < ctx.num_inputs.len() {
+                if std.text.eq_ignore_ascii_case(ctx.num_inputs[ni_k], key) {
+                    let vt = v.trim()
+                    let vt_low = std.text.ascii_lower_str(vt)
+                    if !vt.is_empty() && !vt_low.contains("inf") && !vt_low.contains("nan") {
+                        if (try std.num.parse_f64(vt)) is .Ok(nv) {
+                            if !is_nan_f64(nv) { return ev_num(nv) }
+                        }
+                    }
+                    break
+                }
+                ni_k += 1u64
+            }
+        }
+        // Preserve structured JSON arrays/objects ONLY for known structured github.event.* array fields (never coerce commit messages / PR titles!)
+        if is_structured_json_ctx_key(root, key) {
+            let vt = v.trim()
+            if vt.starts_with("[") || vt.starts_with("{") {
+                if parse_json_strict_eval(str_own(vt)) is .Some(jv) { return jv }
+            }
+        }
         return ev_str(v)
+    }
+
+    // Check if any shorter prefix holds a known structured JSON object/array (e.g. `github.event.pull_request.labels[0].name`, never string contexts like `env.CFG.ok`!)
+    let cut = parts.len() - 1u64
+    while cut > 0u64 {
+        let pb = std.bytes.Bytes.new()
+        let pi: u64 = 0u64
+        while pi < cut {
+            if pi > 0u64 { pb.push_byte(46u8) }
+            pb.push_str(parts[pi])
+            pi += 1u64
+        }
+        let pk = pb.to_str() ?? ""
+        if is_structured_json_ctx_key(root, pk) {
+            if kv_get_ci(m, pk) is .Some(pv) {
+                let pt = pv.trim()
+                if pt.starts_with("{") || pt.starts_with("[") {
+                    return json_deref_parts(ev_json(str_own(pt)), parts, cut)
+                }
+            }
+        }
+        cut -= 1u64
+    }
+
+    // Reconstruct nested subtree object if flat dotted children exist (e.g. `needs.build`, `github.event`)
+    if !key.is_empty() {
+        if kv_subtree_to_json(ctx, root, m, key) is .Some(sub_j) {
+            return ev_json(sub_j)
+        }
     }
     ev_null()
 }
 
-priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+priv fn is_structured_json_ctx_key(root: str, key: str) -> bool {
+    std.text.eq_ignore_ascii_case(root, "github") && (
+        std.text.eq_ignore_ascii_case(key, "event.pull_request.labels") ||
+        std.text.eq_ignore_ascii_case(key, "event.commits") ||
+        std.text.eq_ignore_ascii_case(key, "event.pull_request.assignees") ||
+        std.text.eq_ignore_ascii_case(key, "event.pull_request.requested_reviewers")
+    )
+}
+
+priv fn json_deref_literal_key_map(json_s: str, key: str) -> EvalVal {
+    let rb = std.bytes.of_str(json_s)
+    let c = std.json.Cursor.new(rb.view_of())
+    let rk = try c.kind()
+    let .Ok(k) = rk else { return ev_null() }
+    if k != .Array { return json_deref_field(json_s, key) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let first: bool = true
+    let cm = c
+    while true {
+        let re = try cm.next_elem()
+        let .Ok(opt_e) = re else { break }
+        let .Some(el) = opt_e else { break }
+        let ek = try el.kind()
+        if ek is .Ok(evk) {
+            if evk == .Object {
+                let ev_obj = cursor_to_eval(el)
+                if ev_obj.kind == .Json {
+                    if json_deref_field_opt(ev_obj.sval, key) is .Some(sub) {
+                        if !first { out.push_byte(44u8) }
+                        first = false
+                        out.push_str(ev_to_json_literal(sub))
+                    }
+                }
+            }
+        }
+    }
+    out.push_byte(93u8)
+    ev_json_filtered(out.to_str() ?? "[]")
+}
+
+priv fn apply_json_postfix(mut p: EpState, ctx: ExprCtx, init_v: EvalVal) -> EvalVal needs { std.sys.Fs, BrCore } {
+    let res = EvalVal { kind: init_v.kind, bval: init_v.bval, nval: init_v.nval, sval: init_v.sval.clone(), filtered: init_v.filtered }
+    let filtered: bool = init_v.filtered
+    let n = p.s.len()
+    while !p.failed {
+        ep_ws(mut p)
+        if p.pos < n && p.s.byte(p.pos) == 46u8 {
+            p.pos += 1u64
+            let ps = p.pos
+            while p.pos < n && (is_ident_cont(p.s.byte(p.pos)) || p.s.byte(p.pos) == 42u8) { p.pos += 1u64 }
+            if p.pos == ps { ep_err(mut p, "expected property name after '.'"); break }
+            let prop = str_own(p.s[ps..p.pos])
+            if !p.dry && res.kind == .Json {
+                let (nv, nf) = json_deref_field_or_map(res.sval, prop, filtered)
+                res = nv
+                filtered = nf
+            } else {
+                res = ev_null()
+                filtered = false
+            }
+        } else if p.pos < n && p.s.byte(p.pos) == 91u8 {
+            p.pos += 1u64
+            if p.depth >= 48 { ep_err(mut p, "expression nesting depth exceeded"); break }
+            p.depth += 1
+            let idxv = ep_or(mut p, ctx)
+            p.depth -= 1
+            if !ep_match(mut p, "]") { ep_err(mut p, "expected ']'"); break }
+            if !p.dry && res.kind == .Json {
+                if idxv.kind == .Null || idxv.kind == .Bool || idxv.kind == .Json {
+                    res = ev_null()
+                    filtered = false
+                } else if idxv.kind == .Num {
+                    let is_arr_j = res.sval.trim().starts_with("[")
+                    if idxv.nval >= 0.0 && idxv.nval <= 9007199254740992.0 {
+                        let ui = idxv.nval.to_u64()
+                        if ui.to_f64() == idxv.nval {
+                            let iv_res = json_deref_index(res.sval, ui)
+                            if iv_res.kind != .Null {
+                                res = iv_res
+                            } else if is_arr_j {
+                                res = ev_null()
+                            } else {
+                                res = json_deref_field(res.sval, ev_to_str(idxv))
+                            }
+                        } else if is_arr_j {
+                            res = ev_null()
+                        } else {
+                            res = json_deref_field(res.sval, ev_to_str(idxv))
+                        }
+                    } else if is_arr_j {
+                        res = ev_null()
+                    } else {
+                        res = json_deref_field(res.sval, ev_to_str(idxv))
+                    }
+                    filtered = false
+                } else {
+                    let ks = ev_to_str(idxv)
+                    let ks_t = ks.trim()
+                    if is_nonneg_int_str(ks_t) && res.sval.trim().starts_with("[") {
+                        let ui_o: Option<u64> = try std.num.parse_u64(ks_t)
+                        if ui_o is .Some(ui_k) {
+                            res = json_deref_index(res.sval, ui_k)
+                            filtered = false
+                        } else {
+                            res = ev_null()
+                            filtered = false
+                        }
+                    } else if is_numeric_subscript_str(ks_t) && res.sval.trim().starts_with("[") {
+                        res = ev_null()
+                        filtered = false
+                    } else {
+                        // Bracket index ['*'] is a literal key lookup (honoring active `.*` filter map!), NEVER a wildcard!
+                        let (nv, nf) = if ks == "*" {
+                            if filtered { (json_deref_literal_key_map(res.sval, "*"), true) }
+                            else { (json_deref_field(res.sval, "*"), false) }
+                        } else {
+                            json_deref_field_or_map(res.sval, ks, filtered)
+                        }
+                        if nv.kind == .Null && !filtered {
+                            let ui_o: Option<u64> = try std.num.parse_u64(ks_t)
+                            if ui_o is .Some(ui_k) {
+                                res = json_deref_index(res.sval, ui_k)
+                            } else {
+                                res = nv
+                            }
+                        } else {
+                            res = nv
+                            filtered = nf
+                        }
+                    }
+                }
+            } else {
+                res = ev_null()
+                filtered = false
+            }
+        } else {
+            break
+        }
+    }
+    res.filtered = filtered
+    res
+}
+
+priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs, BrCore } {
     if p.failed || p.depth > 48 { return ev_null() }
     ep_ws(mut p)
     let n = p.s.len()
@@ -750,14 +1652,14 @@ priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs }
     }
     let c = p.s.byte(p.pos)
 
-    // Parenthesized expression
+    // Parenthesized expression (with optional trailing .prop / [idx] / .* dereference)
     if c == 40u8 {
         p.pos += 1u64
         p.depth += 1
         let v = ep_or(mut p, ctx)
         p.depth -= 1
         if !ep_match(mut p, ")") { ep_err(mut p, "expected ')'") }
-        return v
+        return apply_json_postfix(mut p, ctx, v)
     }
 
     // Single-quoted string literal ('...' with '' escape)
@@ -787,10 +1689,32 @@ priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs }
         return ev_str(out.to_str() ?? "")
     }
 
-    // Number literal
+    // Number literal (supports decimal, float, exponent, and 0x hex literals)
     if is_ascii_digit(c) || (c == 45u8 && p.pos + 1u64 < n && is_ascii_digit(p.s.byte(p.pos + 1u64))) {
         let start = p.pos
-        if c == 45u8 { p.pos += 1u64 }
+        let neg = c == 45u8
+        if neg { p.pos += 1u64 }
+        if p.pos + 2u64 < n && p.s.byte(p.pos) == 48u8 && (p.s.byte(p.pos + 1u64) == 120u8 || p.s.byte(p.pos + 1u64) == 88u8) {
+            p.pos += 2u64
+            let hs = p.pos
+            let hv: i64 = 0
+            while p.pos < n {
+                let hb = p.s.byte(p.pos)
+                let d: i64 = if hb >= 48u8 && hb <= 57u8 { (hb - 48u8).to_i64() }
+                    else if hb >= 97u8 && hb <= 102u8 { (hb - 97u8 + 10u8).to_i64() }
+                    else if hb >= 65u8 && hb <= 70u8 { (hb - 65u8 + 10u8).to_i64() }
+                    else { -1 }
+                if d < 0 { break }
+                if hv > 576460752303423487 || (hv == 576460752303423487 && d > 15) {
+                    ep_err(mut p, "hex literal overflow")
+                    return ev_null()
+                }
+                hv = hv * 16 + d
+                p.pos += 1u64
+            }
+            if p.pos == hs { ep_err(mut p, "invalid hex literal"); return ev_null() }
+            return ev_num(if neg { (-hv).to_f64() } else { hv.to_f64() })
+        }
         while p.pos < n && is_ascii_digit(p.s.byte(p.pos)) { p.pos += 1u64 }
         if p.pos < n && p.s.byte(p.pos) == 46u8 {
             p.pos += 1u64
@@ -817,15 +1741,18 @@ priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs }
         if p.pos < n && p.s.byte(p.pos) == 40u8 {
             p.pos += 1u64
             let args: Vec<EvalVal> = []
+            let closed_call: bool = false
             ep_ws(mut p)
             if p.pos < n && p.s.byte(p.pos) == 41u8 {
                 p.pos += 1u64
+                closed_call = true
             } else {
                 while p.pos < n && !p.failed {
                     p.depth += 1
                     let av = ep_or(mut p, ctx)
                     p.depth -= 1
-                    if args.len() < 16u64 { args.push(av) }
+                    if args.len() < 64u64 { args.push(av) }
+                    else { ep_err(mut p, "too many arguments in function call"); break }
                     ep_ws(mut p)
                     if p.pos < n && p.s.byte(p.pos) == 44u8 {
                         p.pos += 1u64
@@ -833,36 +1760,18 @@ priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs }
                     }
                     if p.pos < n && p.s.byte(p.pos) == 41u8 {
                         p.pos += 1u64
+                        closed_call = true
                         break
                     }
                     ep_err(mut p, "expected ',' or ')' in function call")
                     break
                 }
             }
-            let res = if p.failed { ev_null() } else { eval_call(mut p, ctx, ident, args.view_of()) }
-            // Support trailing .prop / [idx] dereference on JSON result (e.g. fromJSON(...).ok)
-            while !p.failed && res.kind == .Json {
-                ep_ws(mut p)
-                if p.pos < n && p.s.byte(p.pos) == 46u8 {
-                    p.pos += 1u64
-                    let ps = p.pos
-                    while p.pos < n && is_ident_cont(p.s.byte(p.pos)) { p.pos += 1u64 }
-                    let prop = str_own(p.s[ps..p.pos])
-                    res = json_deref_field(res.sval, prop)
-                } else if p.pos < n && p.s.byte(p.pos) == 91u8 {
-                    p.pos += 1u64
-                    let idxv = ep_or(mut p, ctx)
-                    if !ep_match(mut p, "]") { ep_err(mut p, "expected ']'"); break }
-                    if idxv.kind == .Num && idxv.nval >= 0.0 {
-                        res = json_deref_index(res.sval, idxv.nval.to_u64())
-                    } else {
-                        res = json_deref_field(res.sval, ev_to_str(idxv))
-                    }
-                } else {
-                    break
-                }
+            if !p.failed && !closed_call {
+                ep_err(mut p, "expected ')' to close function call")
             }
-            return res
+            let res = if p.failed { ev_null() } else { eval_call(mut p, ctx, ident, args.view_of()) }
+            return apply_json_postfix(mut p, ctx, res)
         }
         if std.text.eq_ignore_ascii_case(ident, "true") { return ev_bool(true) }
         if std.text.eq_ignore_ascii_case(ident, "false") { return ev_bool(false) }
@@ -877,6 +1786,7 @@ priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs }
                 while p.pos < n && (is_ident_cont(p.s.byte(p.pos)) || p.s.byte(p.pos) == 42u8) {
                     p.pos += 1u64
                 }
+                if p.pos == ps { ep_err(mut p, "expected property name after '.'"); break }
                 parts.push(str_own(p.s[ps..p.pos]))
             } else if p.pos < n && p.s.byte(p.pos) == 91u8 {
                 p.pos += 1u64
@@ -884,11 +1794,32 @@ priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs }
                 let idxv = ep_or(mut p, ctx)
                 p.depth -= 1
                 if !ep_match(mut p, "]") { ep_err(mut p, "expected ']'"); break }
-                parts.push(ev_to_str(idxv))
+                if idxv.kind == .Null || idxv.kind == .Bool || idxv.kind == .Json {
+                    parts.push("__BR_INVALID_IDX__")
+                } else {
+                    let idx_s = ev_to_str(idxv)
+                    parts.push(if idx_s == "*" { "__BR_LIT_STAR__" } else { idx_s })
+                }
             } else {
                 break
             }
         }
+        let known_ctx = std.text.eq_ignore_ascii_case(ident, "github") ||
+            std.text.eq_ignore_ascii_case(ident, "env") ||
+            std.text.eq_ignore_ascii_case(ident, "vars") ||
+            std.text.eq_ignore_ascii_case(ident, "secrets") ||
+            std.text.eq_ignore_ascii_case(ident, "runner") ||
+            std.text.eq_ignore_ascii_case(ident, "inputs") ||
+            std.text.eq_ignore_ascii_case(ident, "matrix") ||
+            std.text.eq_ignore_ascii_case(ident, "strategy") ||
+            std.text.eq_ignore_ascii_case(ident, "job") ||
+            std.text.eq_ignore_ascii_case(ident, "steps") ||
+            std.text.eq_ignore_ascii_case(ident, "needs")
+        if !known_ctx {
+            ep_err(mut p, "unknown context or identifier '${ident}'")
+            return ev_null()
+        }
+        if p.dry { return ev_null() }
         return resolve_path_lookup(ctx, ident, parts.view_of())
     }
 
@@ -896,7 +1827,7 @@ priv fn ep_primary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs }
     ev_null()
 }
 
-priv fn ep_unary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+priv fn ep_unary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs, BrCore } {
     if p.failed || p.depth > 48 {
         ep_err(mut p, "expression nesting depth exceeded")
         return ev_null()
@@ -912,7 +1843,7 @@ priv fn ep_unary(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
     ep_primary(mut p, ctx)
 }
 
-priv fn ep_cmp(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+priv fn ep_cmp(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs, BrCore } {
     let left = ep_unary(mut p, ctx)
     while !p.failed {
         let op: i64 = if ep_match(mut p, "<=") { 1 }
@@ -922,14 +1853,17 @@ priv fn ep_cmp(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
             else { 0 }
         if op == 0 { break }
         let right = ep_unary(mut p, ctx)
-        let c = ev_compare(left, right)
-        let b = if op == 1 { c <= 0 } else if op == 2 { c >= 0 } else if op == 3 { c < 0 } else { c > 0 }
+        let b = if ev_compare(left, right) is .Some(c) {
+            if op == 1 { c <= 0 } else if op == 2 { c >= 0 } else if op == 3 { c < 0 } else { c > 0 }
+        } else {
+            false
+        }
         left = ev_bool(b)
     }
     left
 }
 
-priv fn ep_eq(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+priv fn ep_eq(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs, BrCore } {
     let left = ep_cmp(mut p, ctx)
     while !p.failed {
         let op: i64 = if ep_match(mut p, "==") { 1 }
@@ -943,33 +1877,41 @@ priv fn ep_eq(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
     left
 }
 
-priv fn ep_and(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+priv fn ep_and(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs, BrCore } {
     let left = ep_eq(mut p, ctx)
     while !p.failed && ep_match(mut p, "&&") {
+        let prev_dry = p.dry
+        let take_rhs = ev_truthy(left)
+        if !take_rhs { p.dry = true }
         let right = ep_eq(mut p, ctx)
-        if ev_truthy(left) {
+        p.dry = prev_dry
+        if take_rhs {
             left = right
         }
     }
     left
 }
 
-priv fn ep_or(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs } {
+priv fn ep_or(mut p: EpState, ctx: ExprCtx) -> EvalVal needs { std.sys.Fs, BrCore } {
     let left = ep_and(mut p, ctx)
     while !p.failed && ep_match(mut p, "||") {
+        let prev_dry = p.dry
+        let take_rhs = !ev_truthy(left)
+        if !take_rhs { p.dry = true }
         let right = ep_and(mut p, ctx)
-        if !ev_truthy(left) {
+        p.dry = prev_dry
+        if take_rhs {
             left = right
         }
     }
     left
 }
 
-pub fn expr_eval(expr: str, ctx: ExprCtx) -> ExprResult needs { std.sys.Fs } fails { ExprError } {
-    if expr.is_empty() {
-        return ExprResult { text: "", truthy: false, has_status: false }
+pub fn expr_eval(expr: str, ctx: ExprCtx) -> ExprResult needs { std.sys.Fs, BrCore } fails { ExprError } {
+    if expr.trim().is_empty() {
+        fail ExprError { message: "empty expression" }
     }
-    let st = EpState { s: expr.clone(), pos: 0u64, has_status: false, failed: false, err: "", depth: 0 }
+    let st = EpState { s: expr.clone(), pos: 0u64, has_status: false, failed: false, err: "", depth: 0, dry: false }
     let v = ep_or(mut st, ctx)
     ep_ws(mut st)
     if !st.failed && st.pos < st.s.len() {
@@ -981,7 +1923,7 @@ pub fn expr_eval(expr: str, ctx: ExprCtx) -> ExprResult needs { std.sys.Fs } fai
     ExprResult { text: ev_to_str(v), truthy: ev_truthy(v), has_status: st.has_status }
 }
 
-pub fn expr_interpolate(tmpl: str, ctx: ExprCtx) -> str needs { std.sys.Fs } fails { ExprError } {
+pub fn expr_interpolate(tmpl: str, ctx: ExprCtx) -> str needs { std.sys.Fs, BrCore } fails { ExprError } {
     if tmpl.is_empty() { return "" }
     let out = std.bytes.Bytes.with_capacity(tmpl.len())
     let n = tmpl.len()
@@ -1030,25 +1972,589 @@ pub fn expr_interpolate(tmpl: str, ctx: ExprCtx) -> str needs { std.sys.Fs } fai
     out.to_str() ?? ""
 }
 
-pub fn expr_eval_if(cond: str, ctx: ExprCtx) -> bool needs { std.sys.Fs } fails { ExprError } {
+pub fn parse_bool_strict(raw: str) -> Result<bool, str> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t == "true" { return .Ok(true) }
+    if t == "false" { return .Ok(false) }
+    .Err("expected boolean ('true' or 'false'), got '${raw.trim()}'")
+}
+
+pub fn parse_timeout_minutes_strict(raw: str) -> Result<i64, str> {
+    let tv = raw.trim()
+    if tv.is_empty() { return .Err("expected numeric timeout-minutes, got ''") }
+    let iv_opt: Option<i64> = try std.num.parse_i64(tv)
+    if iv_opt is .Some(v) {
+        if v < 0 { return .Err("timeout-minutes must be >= 0, got '${tv}'") }
+        return .Ok(if v > 35000 { 35000 } else { v })
+    }
+    let fv_opt: Option<f64> = try std.num.parse_f64(tv)
+    if fv_opt is .Some(fv) {
+        if !(fv == fv) || fv < 0.0 || fv > 1.0e18 {
+            return .Err("invalid timeout-minutes '${tv}'")
+        }
+        if fv == 0.0 { return .Ok(0) }
+        if fv >= 35000.0 { return .Ok(35000) }
+        let fi = fv.to_i64()
+        let c = if fi.to_f64() < fv { fi + 1 } else { fi }
+        return .Ok(if c < 1 { 1 } else if c > 35000 { 35000 } else { c })
+    }
+    .Err("expected numeric timeout-minutes, got '${tv}'")
+}
+
+pub fn expr_eval_if(cond: str, ctx: ExprCtx) -> bool needs { std.sys.Fs, BrCore } fails { ExprError } {
+    expr_eval_if_impl(cond, ctx, false)?
+}
+
+// Returns true only when `t` contains `${{` outside single-quoted literals,
+// OR a complete `${{ ... }}` pair inside a single-quoted literal, OR a single-quoted
+// embedded template whose inner expression itself contains quotes (e.g. `'${{ format('}}') }}'`),
+// while allowing bare `if: contains(env.MSG, '${{')` and `if: contains(env.MSG, '${{') && contains(env.MSG, '}}')`!
+priv fn if_has_embedded_template(t: str) -> bool needs { std.sys.Fs, BrCore } {
+    let n = t.len()
+    let i: u64 = 0u64
+    let saw_open_in_any_q: bool = false
+    while i < n {
+        if t.byte(i) == 39u8 {
+            i += 1u64
+            let saw_open_in_q: bool = false
+            let saw_pair_in_q: bool = false
+            while i < n {
+                if !saw_open_in_q && i + 2u64 < n && t.byte(i) == 36u8 && t.byte(i + 1u64) == 123u8 && t.byte(i + 2u64) == 123u8 {
+                    saw_open_in_q = true
+                    saw_open_in_any_q = true
+                    i += 3u64
+                    continue
+                }
+                if saw_open_in_q && i + 1u64 < n && t.byte(i) == 125u8 && t.byte(i + 1u64) == 125u8 {
+                    saw_pair_in_q = true
+                    i += 2u64
+                    continue
+                }
+                if t.byte(i) == 39u8 {
+                    if i + 1u64 < n && t.byte(i + 1u64) == 39u8 { i += 2u64; continue }
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            if saw_pair_in_q { return true }
+            continue
+        }
+        if i + 2u64 < n && t.byte(i) == 36u8 && t.byte(i + 1u64) == 123u8 && t.byte(i + 2u64) == 123u8 {
+            return true
+        }
+        i += 1u64
+    }
+    if !saw_open_in_any_q { return false }
+    let st = EpState { s: t.clone(), pos: 0u64, has_status: false, failed: false, err: "", depth: 0, dry: true }
+    let _ = ep_or(mut st, expr_ctx_new())
+    ep_ws(mut st)
+    st.failed || st.pos < st.s.len()
+}
+
+// Tests whether closing the current single-quoted literal at `q_close` (treating `${{` inside it as
+// literal characters instead of an embedded template) yields a syntactically valid expression in `t`
+// (replacing any subsequent outside-quote `${{ ... }}` with `(true)`). Prevents cross-literal splices
+// such as `if: ${{ success() }} && env.A == '${{ env.X == ' && env.B == ' }}'`.
+priv fn lit_close_valid_in_expr(prefix_rewritten: str, t: str, q_close: u64, already_in_q: bool, depth: i64) -> bool needs { std.sys.Fs, BrCore } {
+    let un = t.len()
+    let tb = std.bytes.Bytes.new()
+    tb.push_str(prefix_rewritten)
+    if already_in_q {
+        tb.push_byte(39u8)
+    } else {
+        tb.push_str("'x'")
+    }
+    let i = q_close + 1u64
+    let in_q: bool = false
+    while i < un {
+        if in_q {
+            if i + 2u64 < un && t.byte(i) == 36u8 && t.byte(i + 1u64) == 123u8 && t.byte(i + 2u64) == 123u8 {
+                // If a later single-quoted literal contains an embedded template (e.g. `'${{ ')' }}'`),
+                // test recursively whether closing THAT literal at its first unescaped `'` yields a valid
+                // expression — zero token-peek heuristics!
+                let s3 = i + 3u64
+                let j3 = s3
+                let sq3: bool = false
+                let f3: bool = false
+                let q3_first: u64 = 0u64
+                let has_q3: bool = false
+                while j3 + 1u64 < un {
+                    if sq3 {
+                        if t.byte(j3) == 39u8 {
+                            if j3 + 1u64 < un && t.byte(j3 + 1u64) == 39u8 { j3 += 2u64; continue }
+                            sq3 = false
+                        }
+                        j3 += 1u64
+                    } else {
+                        if t.byte(j3) == 39u8 {
+                            if !has_q3 { q3_first = j3; has_q3 = true }
+                            sq3 = true
+                            j3 += 1u64
+                            continue
+                        }
+                        if t.byte(j3) == 125u8 && t.byte(j3 + 1u64) == 125u8 { f3 = true; break }
+                        j3 += 1u64
+                    }
+                }
+                if f3 {
+                    let close_is_valid: bool = false
+                    if has_q3 && depth < 8 {
+                        close_is_valid = lit_close_valid_in_expr(tb.to_str() ?? "", t.clone(), q3_first, true, depth + 1)
+                    }
+                    if !close_is_valid {
+                        let sub3 = str_own(t[s3..j3].trim())
+                        if !sub3.is_empty() {
+                            let c3 = EpState { s: sub3, pos: 0u64, has_status: false, failed: false, err: "", depth: 0, dry: true }
+                            let _ = ep_or(mut c3, expr_ctx_new())
+                            ep_ws(mut c3)
+                            if !c3.failed && c3.pos == c3.s.len() {
+                                i = j3 + 2u64
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            if t.byte(i) == 39u8 {
+                if i + 1u64 < un && t.byte(i + 1u64) == 39u8 {
+                    tb.push_byte(39u8); tb.push_byte(39u8)
+                    i += 2u64
+                    continue
+                }
+                tb.push_byte(39u8)
+                in_q = false
+                i += 1u64
+                continue
+            }
+            tb.push_byte(t.byte(i))
+            i += 1u64
+        } else {
+            if t.byte(i) == 39u8 {
+                tb.push_byte(39u8)
+                in_q = true
+                i += 1u64
+                continue
+            }
+            if i + 2u64 < un && t.byte(i) == 36u8 && t.byte(i + 1u64) == 123u8 && t.byte(i + 2u64) == 123u8 {
+                let j = i + 3u64
+                let sq: bool = false
+                let fnd: bool = false
+                while j + 1u64 < un {
+                    if sq {
+                        if t.byte(j) == 39u8 {
+                            if j + 1u64 < un && t.byte(j + 1u64) == 39u8 { j += 2u64; continue }
+                            sq = false
+                        }
+                        j += 1u64
+                    } else {
+                        if t.byte(j) == 39u8 { sq = true; j += 1u64; continue }
+                        if t.byte(j) == 125u8 && t.byte(j + 1u64) == 125u8 { fnd = true; break }
+                        j += 1u64
+                    }
+                }
+                if !fnd { return false }
+                tb.push_str("(true)")
+                i = j + 2u64
+                continue
+            }
+            tb.push_byte(t.byte(i))
+            i += 1u64
+        }
+    }
+    if in_q { return false }
+    let cand = tb.to_str() ?? ""
+    let chk = EpState { s: cand, pos: 0u64, has_status: false, failed: false, err: "", depth: 0, dry: true }
+    let _ = ep_or(mut chk, expr_ctx_new())
+    ep_ws(mut chk)
+    !chk.failed && chk.pos == chk.s.len()
+}
+
+priv fn expr_eval_if_impl(cond: str, ctx: ExprCtx, force_dry: bool) -> bool needs { std.sys.Fs, BrCore } fails { ExprError } {
     let t = cond.trim()
     if t.is_empty() {
-        return !ctx.job_failed && !ctx.job_cancelled
+        return !ctx.job_failed && !ctx.job_cancelled && !ctx.dep_skipped
     }
-    let inner = if t.len() >= 5u64 && t.starts_with(r"${{") && t.ends_with("}}") {
-        str_own(t[3u64..t.len() - 2u64])
+    // Unwrap single outer `${{ ... }}` or multiple embedded `${{ ... }}` expressions cleanly
+    let inner: str = if t.contains(r"${{") && if_has_embedded_template(str_own(t)) {
+        // Check if there is a single `${{ ... }}` spanning the entire string
+        let single_outer: bool = t.starts_with(r"${{") && t.ends_with("}}")
+        if single_outer {
+            // Verify no premature `}}` closes before end
+            let scan: u64 = 3u64
+            let in_sq: bool = false
+            while scan + 1u64 < t.len() - 2u64 {
+                if in_sq {
+                    if t.byte(scan) == 39u8 {
+                        if scan + 1u64 < t.len() && t.byte(scan + 1u64) == 39u8 { scan += 2u64; continue }
+                        in_sq = false
+                    }
+                    scan += 1u64
+                } else {
+                    if t.byte(scan) == 39u8 { in_sq = true; scan += 1u64; continue }
+                    if t.byte(scan) == 125u8 && t.byte(scan + 1u64) == 125u8 { single_outer = false; break }
+                    scan += 1u64
+                }
+            }
+        }
+        let inner = if single_outer {
+            str_own(t[3u64..t.len() - 2u64])
+        } else {
+            // Rewrite `${{ expr }}` lazily without eager evaluation:
+            // - outside quotes: `(expr)`
+            // - inside single-quoted string `'a${{ e1 }}b${{ e2 }}c'`: `format('a{0}b{1}c', (e1), (e2))`
+            //   so `&&`/`||` short-circuiting and status functions work identically to GitHub Actions!
+            let ub = std.bytes.Bytes.new()
+            let ui: u64 = 0u64
+            let un = t.len()
+            while ui < un {
+                if t.byte(ui) == 39u8 {
+                    // Scan complete single-quoted literal (tracking embedded `${{ ... }}`)
+                    let qstart = ui
+                    ui += 1u64
+                    let seg_parts: Vec<str> = []
+                    let seg_exprs: Vec<str> = []
+                    let cur_seg = std.bytes.Bytes.new()
+                    let closed_q: bool = false
+                    while ui < un {
+                        if ui + 2u64 < un && t.byte(ui) == 36u8 && t.byte(ui + 1u64) == 123u8 && t.byte(ui + 2u64) == 123u8 {
+                            // Scan for matching `}}` (respecting nested single-quoted strings like `'${{')'}}'` inside the expression),
+                            // and verify via full-expression parse (`lit_close_valid_in_expr`) that this `${{` is not a literal `'${{'`!
+                            let s2 = ui + 3u64
+                            let f2: bool = false
+                            let j2 = s2
+                            if s2 < un {
+                                let sq2: bool = false
+                                while j2 + 1u64 < un {
+                                    if sq2 {
+                                        if t.byte(j2) == 39u8 {
+                                            if j2 + 1u64 < un && t.byte(j2 + 1u64) == 39u8 { j2 += 2u64; continue }
+                                            sq2 = false
+                                        }
+                                        j2 += 1u64
+                                    } else {
+                                        if t.byte(j2) == 39u8 { sq2 = true; j2 += 1u64; continue }
+                                        if t.byte(j2) == 125u8 && t.byte(j2 + 1u64) == 125u8 { f2 = true; break }
+                                        j2 += 1u64
+                                    }
+                                }
+                            }
+                            if f2 {
+                                let sub_e = str_own(t[s2..j2].trim())
+                                // Reject runaway cross-literal splices (e.g. `'${{ foo'` + `'bar}}'`,
+                                // `'${{ ' && env.C == ' }}'`, or `${{ success() }} && env.A == '${{ env.X == ' && env.B == ' }}'`).
+                                let accept_f2: bool = true
+                                if !sub_e.is_empty() && sub_e.contains("'") {
+                                    // Find the first unescaped `'` inside `t[s2..j2]`. If closing the outer literal there
+                                    // yields a complete valid expression, this `${{` is literal text, NOT a cross-literal template!
+                                    let q_first: u64 = s2
+                                    let found_qf: bool = false
+                                    while q_first < j2 {
+                                        if t.byte(q_first) == 39u8 {
+                                            if q_first + 1u64 < j2 && t.byte(q_first + 1u64) == 39u8 { q_first += 2u64; continue }
+                                            found_qf = true
+                                            break
+                                        }
+                                        q_first += 1u64
+                                    }
+                                    if found_qf && lit_close_valid_in_expr(ub.to_str() ?? "", str_own(t), q_first, false, 0) {
+                                        accept_f2 = false
+                                    }
+                                    if accept_f2 {
+                                        let chk = EpState { s: sub_e.clone(), pos: 0u64, has_status: false, failed: false, err: "", depth: 0, dry: true }
+                                        let _ = ep_or(mut chk, expr_ctx_new())
+                                        ep_ws(mut chk)
+                                        if chk.failed || chk.pos < chk.s.len() { accept_f2 = false }
+                                    }
+                                }
+                                if accept_f2 {
+                                    if sub_e.is_empty() { fail ExprError { message: "empty expression in if: condition" } }
+                                    seg_parts.push(cur_seg.to_str() ?? "")
+                                    cur_seg = std.bytes.Bytes.new()
+                                    seg_exprs.push(sub_e)
+                                    ui = j2 + 2u64
+                                    continue
+                                }
+                            }
+                            // Literal `'${{'` with no closing `}}` inside this quoted string — treat as plain characters!
+                            cur_seg.push_str(r"${{")
+                            ui += 3u64
+                            continue
+                        }
+                        if t.byte(ui) == 39u8 {
+                            if ui + 1u64 < un && t.byte(ui + 1u64) == 39u8 {
+                                cur_seg.push_byte(39u8); cur_seg.push_byte(39u8)
+                                ui += 2u64
+                                continue
+                            }
+                            ui += 1u64
+                            closed_q = true
+                            break
+                        }
+                        cur_seg.push_byte(t.byte(ui))
+                        ui += 1u64
+                    }
+                    if !closed_q { fail ExprError { message: "unterminated string literal in if: condition" } }
+                    if seg_exprs.is_empty() {
+                        ub.push_str(t[qstart..ui])
+                    } else {
+                        seg_parts.push(cur_seg.to_str() ?? "")
+                        ub.push_str("format('")
+                        let pi: u64 = 0u64
+                        while pi < seg_parts.len() {
+                            let sp_s = seg_parts[pi]
+                            let si_c: u64 = 0u64
+                            while si_c < sp_s.len() {
+                                let ch = sp_s.byte(si_c)
+                                if ch == 123u8 { ub.push_str("{{") }
+                                else if ch == 125u8 { ub.push_str("}}") }
+                                else { ub.push_byte(ch) }
+                                si_c += 1u64
+                            }
+                            if pi < seg_exprs.len() {
+                                ub.push_str("{${pi}}")
+                            }
+                            pi += 1u64
+                        }
+                        ub.push_byte(39u8)
+                        let ei: u64 = 0u64
+                        while ei < seg_exprs.len() {
+                            ub.push_str(", (")
+                            ub.push_str(seg_exprs[ei])
+                            ub.push_byte(41u8)
+                            ei += 1u64
+                        }
+                        ub.push_byte(41u8)
+                    }
+                    continue
+                }
+                if ui + 2u64 < un && t.byte(ui) == 36u8 && t.byte(ui + 1u64) == 123u8 && t.byte(ui + 2u64) == 123u8 {
+                    let s2 = ui + 3u64
+                    let j2 = s2
+                    let sq2: bool = false
+                    let f2: bool = false
+                    while j2 + 1u64 < un {
+                        if sq2 {
+                            if t.byte(j2) == 39u8 {
+                                if j2 + 1u64 < un && t.byte(j2 + 1u64) == 39u8 { j2 += 2u64; continue }
+                                sq2 = false
+                            }
+                            j2 += 1u64
+                        } else {
+                            if t.byte(j2) == 39u8 { sq2 = true; j2 += 1u64; continue }
+                            if t.byte(j2) == 125u8 && t.byte(j2 + 1u64) == 125u8 { f2 = true; break }
+                            j2 += 1u64
+                        }
+                    }
+                    if !f2 { fail ExprError { message: r"unclosed '${{' in if: condition" } }
+                    let sub_e = str_own(t[s2..j2].trim())
+                    if sub_e.is_empty() { fail ExprError { message: "empty expression in if: condition" } }
+                    ub.push_byte(40u8)
+                    ub.push_str(sub_e)
+                    ub.push_byte(41u8)
+                    ui = j2 + 2u64
+                } else {
+                    ub.push_byte(t.byte(ui))
+                    ui += 1u64
+                }
+            }
+            ub.to_str() ?? ""
+        }
+        // Scan rewritten `inner` (all `${{ ... }}` delimiters already unwrapped!) for status function calls outside string literals
+        let pre_has_status: bool = false
+        if ctx.job_failed || ctx.job_cancelled || ctx.dep_skipped {
+            let si0: u64 = 0u64
+            let slen0 = inner.len()
+            let in_q0: bool = false
+            while si0 < slen0 {
+                let b = inner.byte(si0)
+                if in_q0 {
+                    if b == 39u8 {
+                        if si0 + 1u64 < slen0 && inner.byte(si0 + 1u64) == 39u8 { si0 += 2u64; continue }
+                        in_q0 = false
+                    }
+                    si0 += 1u64
+                    continue
+                }
+                if b == 39u8 { in_q0 = true; si0 += 1u64; continue }
+                if is_ascii_alpha(b) || b == 95u8 {
+                    let ws = si0
+                    while si0 < slen0 && is_ident_cont(inner.byte(si0)) { si0 += 1u64 }
+                    let tok = inner[ws..si0]
+                    let jw = si0
+                    while jw < slen0 && (inner.byte(jw) == 32u8 || inner.byte(jw) == 9u8 || inner.byte(jw) == 10u8 || inner.byte(jw) == 13u8) { jw += 1u64 }
+                    if jw < slen0 && inner.byte(jw) == 40u8 &&
+                       (std.text.eq_ignore_ascii_case(tok, "always") ||
+                        std.text.eq_ignore_ascii_case(tok, "failure") ||
+                        std.text.eq_ignore_ascii_case(tok, "cancelled") ||
+                        std.text.eq_ignore_ascii_case(tok, "success")) {
+                        pre_has_status = true
+                        break
+                    }
+                    continue
+                }
+                si0 += 1u64
+            }
+        }
+        let dry_short_circuit = force_dry || ((ctx.job_failed || ctx.job_cancelled || ctx.dep_skipped) && !pre_has_status)
+        // Implicit `success() && (...)`: syntax-check `inner` with dry=true (never swallow typos/syntax errors!), then short-circuit!
+        if dry_short_circuit {
+            let dp = EpState { s: inner, pos: 0u64, depth: 0, dry: true, has_status: false, failed: false, err: "" }
+            let _ = ep_or(mut dp, ctx)
+            ep_ws(mut dp)
+            if !dp.failed && dp.pos < dp.s.len() {
+                ep_err(mut dp, "unexpected trailing token in expression")
+            }
+            if dp.failed { fail ExprError { message: dp.err } }
+            return false
+        }
+        let r = expr_eval(inner, ctx)?
+        if !r.has_status && (ctx.job_failed || ctx.job_cancelled || ctx.dep_skipped) {
+            return false
+        }
+        return r.truthy
     } else {
-        str_own(t)
+        // Plain `if:` without `${{ ... }}` wrapper
+        let pre_has_status2: bool = false
+        if ctx.job_failed || ctx.job_cancelled || ctx.dep_skipped {
+            let si: u64 = 0u64
+            let slen = t.len()
+            let in_q: bool = false
+            while si < slen {
+                let b = t.byte(si)
+                if in_q {
+                    if b == 39u8 {
+                        if si + 1u64 < slen && t.byte(si + 1u64) == 39u8 { si += 2u64; continue }
+                        in_q = false
+                    }
+                    si += 1u64
+                    continue
+                }
+                if b == 39u8 { in_q = true; si += 1u64; continue }
+                if is_ascii_alpha(b) || b == 95u8 {
+                    let ws = si
+                    while si < slen && is_ident_cont(t.byte(si)) { si += 1u64 }
+                    let tok = t[ws..si]
+                    let jw = si
+                    while jw < slen && (t.byte(jw) == 32u8 || t.byte(jw) == 9u8 || t.byte(jw) == 10u8 || t.byte(jw) == 13u8) { jw += 1u64 }
+                    if jw < slen && t.byte(jw) == 40u8 &&
+                       (std.text.eq_ignore_ascii_case(tok, "always") ||
+                        std.text.eq_ignore_ascii_case(tok, "failure") ||
+                        std.text.eq_ignore_ascii_case(tok, "cancelled") ||
+                        std.text.eq_ignore_ascii_case(tok, "success")) {
+                        pre_has_status2 = true
+                        break
+                    }
+                    continue
+                }
+                si += 1u64
+            }
+            if !pre_has_status2 {
+                let dp2 = EpState { s: str_own(t), pos: 0u64, depth: 0, dry: true, has_status: false, failed: false, err: "" }
+                let _ = ep_or(mut dp2, ctx)
+                ep_ws(mut dp2)
+                if !dp2.failed && dp2.pos < dp2.s.len() {
+                    ep_err(mut dp2, "unexpected trailing token in expression")
+                }
+                if dp2.failed { fail ExprError { message: dp2.err } }
+                return false
+            }
+        }
+        let r2 = expr_eval(str_own(t), ctx)?
+        if !r2.has_status && (ctx.job_failed || ctx.job_cancelled || ctx.dep_skipped) {
+            return false
+        }
+        return r2.truthy
     }
-    let r = expr_eval(inner, ctx)?
-    if !r.has_status && (ctx.job_failed || ctx.job_cancelled) {
-        return false
+}
+
+// Pure syntax validation for `${{ ... }}` templates & `if:` conditions (`bloodrun validate` — dry=true, zero side effects!)
+pub fn expr_validate_syntax(expr: str) needs { std.sys.Fs, BrCore } fails { ExprError } {
+    if expr.trim().is_empty() {
+        fail ExprError { message: "empty expression" }
     }
-    r.truthy
+    let ctx = expr_ctx_new()
+    let st = EpState { s: expr.clone(), pos: 0u64, has_status: false, failed: false, err: "", depth: 0, dry: true }
+    let _ = ep_or(mut st, ctx)
+    ep_ws(mut st)
+    if !st.failed && st.pos < st.s.len() {
+        ep_err(mut st, "trailing unexpected tokens")
+    }
+    if st.failed {
+        fail ExprError { message: st.err }
+    }
+}
+
+pub fn expr_validate_template(tmpl: str) needs { std.sys.Fs, BrCore } fails { ExprError } {
+    if !tmpl.contains(r"${{") { return }
+    let n = tmpl.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 2u64 < n && tmpl.byte(i) == 36u8 && tmpl.byte(i + 1u64) == 123u8 && tmpl.byte(i + 2u64) == 123u8 {
+            let start = i + 3u64
+            let j = start
+            let in_sq: bool = false
+            let found: bool = false
+            while j + 1u64 < n {
+                if in_sq {
+                    if tmpl.byte(j) == 39u8 {
+                        if j + 1u64 < n && tmpl.byte(j + 1u64) == 39u8 { j += 2u64; continue }
+                        in_sq = false
+                    }
+                    j += 1u64
+                } else {
+                    if tmpl.byte(j) == 39u8 { in_sq = true; j += 1u64; continue }
+                    if tmpl.byte(j) == 125u8 && tmpl.byte(j + 1u64) == 125u8 { found = true; break }
+                    j += 1u64
+                }
+            }
+            if !found { fail ExprError { message: r"unclosed '${{' expression" } }
+            expr_validate_syntax(str_own(tmpl[start..j]))?
+            i = j + 2u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn expr_validate_if(cond: str) needs { std.sys.Fs, BrCore } fails { ExprError } {
+    let t = cond.trim()
+    if t.is_empty() { return }
+    let ctx = expr_ctx_new()
+    // Setting job_failed=true triggers dry-mode syntax validation without executing fromJSON()/hashFiles()!
+    // If cond contains a status function (always/failure/cancelled/success), parse the rewritten expression with dry=true.
+    if t.contains(r"${{") && if_has_embedded_template(str_own(t)) {
+        let single_outer: bool = t.starts_with(r"${{") && t.ends_with("}}")
+        if single_outer {
+            let scan: u64 = 3u64
+            let in_sq: bool = false
+            while scan + 1u64 < t.len() - 2u64 {
+                if in_sq {
+                    if t.byte(scan) == 39u8 {
+                        if scan + 1u64 < t.len() && t.byte(scan + 1u64) == 39u8 { scan += 2u64; continue }
+                        in_sq = false
+                    }
+                    scan += 1u64
+                } else {
+                    if t.byte(scan) == 39u8 { in_sq = true; scan += 1u64; continue }
+                    if t.byte(scan) == 125u8 && t.byte(scan + 1u64) == 125u8 { single_outer = false; break }
+                    scan += 1u64
+                }
+            }
+        }
+        if single_outer {
+            expr_validate_syntax(str_own(t[3u64..t.len() - 2u64]))?
+            return
+        }
+        // Validate embedded `${{ ... }}` templates AND outer if expression syntax in strict dry mode (never execute fromJSON/hashFiles!)
+        let _ = expr_eval_if_impl(str_own(t), ctx, true)?
+        return
+    }
+    expr_validate_syntax(str_own(t))?
 }
 
 test "expr_eval handles operators, functions, fromJSON, format and status semantics" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, BrCore } {
         let ctx = expr_ctx_new()
         kv_set(mut ctx.env, "GLOBAL_TAG", "alpha")
         kv_set(mut ctx.matrix, "os", "linux")

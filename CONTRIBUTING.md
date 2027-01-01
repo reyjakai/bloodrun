@@ -8,7 +8,7 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (`Don't suck.`).
 
 ## Building & Testing Locally (Linux `x86_64`)
 
-Bloodrun's core engine, standalone CI server, OpenSSH Git mirror, and 4-case reconciler are written in Pure [Blood](https://github.com/blood-lang/blood) (`0.0.28`, `78.5%` of the codebase across 15 modules) with slim C23 OS/kernel/accelerator FFI shims (linking only `libc` + `libm`).
+Bloodrun's core engine, standalone CI server, OpenSSH Git mirror, and 4-case reconciler are written in Pure [Blood](https://github.com/blood-lang/blood) (`0.0.28`, `76.9%` of the codebase across 15 modules) with slim C23 OS/kernel/accelerator FFI shims (linking only `libc` + `libm`).
 
 ```bash
 # Typecheck Pure-Blood codebase
@@ -20,10 +20,10 @@ blood test
 # Build release binary (--opt=3 --lto=thin -> ~3.06 MiB)
 blood build bloodrun.main --release --opt=3 --lto=thin -o bloodrun
 
-# Run full integration test suite (78/78, Node 22+)
+# Run full integration test suite (107 tests on Linux; cross-platform subset on Windows with POSIX-only tests explicitly skipped, Node 22+)
 BLOODRUN_BIN=./bloodrun node --test tests/run_tests.mjs
 
-# Run self-CI workflow (typecheck + unit tests + release build + full 78/78 E2E suite)
+# Run self-CI workflow (typecheck + unit tests + release build + full E2E suite)
 ./bloodrun run .bloodrun/workflows/ci.yml
 
 # Run reproducible side-by-side OSS runner comparison (uses installed tools on PATH)

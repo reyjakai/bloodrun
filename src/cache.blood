@@ -65,11 +65,29 @@ pub fn is_valid_sha256_hex(s: str) -> bool {
 pub fn is_safe_artifact_name(name: str) -> bool {
     if name.is_empty() || name.len() > 255u64 { return false }
     if name == "." || name == ".." { return false }
+    let last = name.byte(name.len() - 1u64)
+    if last == 46u8 || last == 32u8 { return false }
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".tmp") || low.ends_with(".old") { return false }
     let i: u64 = 0u64
     while i < name.len() {
         let c = name.byte(i)
-        if c == 47u8 || c == 92u8 || c == 58u8 || c < 32u8 || c == 127u8 { return false }
+        if c == 47u8 || c == 92u8 || c == 58u8 || c < 32u8 || c == 127u8 ||
+           c == 42u8 || c == 63u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 124u8 {
+            return false
+        }
         i += 1u64
+    }
+    // Reject Windows reserved DOS device names (with optional space/extension, e.g. `CON`, `NUL .txt`, `COM0`)
+    let stem_end: u64 = 0u64
+    while stem_end < low.len() && low.byte(stem_end) != 46u8 { stem_end += 1u64 }
+    while stem_end > 0u64 && low.byte(stem_end - 1u64) == 32u8 { stem_end -= 1u64 }
+    let stem = low[0u64..stem_end]
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$" {
+        return false
+    }
+    if stem.len() == 4u64 && (stem.starts_with("com") || stem.starts_with("lpt")) && is_ascii_digit(stem.byte(3u64)) {
+        return false
     }
     true
 }
@@ -119,6 +137,9 @@ pub fn cache_compute_key(
         sha_update_cstr(mut h, normalize_toolchain_path_for_key(extra_path[pi]))
         pi += 1u64
     }
+    // Explicit domain separator between extra_path and env prevents P:a/P:b collision!
+    let sep_b = std.bytes.of_str("\x01ENV:\n")
+    h.update(sep_b.view_of())
 
     if !env.items.is_empty() {
         let keys: Vec<str> = []
@@ -158,22 +179,54 @@ pub fn cache_blob_path(cache_dir: str, sha: str) -> str {
 pub fn cache_store_blob(cache_dir: str, src_path: str) -> Option<str> needs { std.sys.Fs, BrCore } {
     let blobs_dir = std.path.join(cache_dir, "blobs")
     std.sys.Fs.make_dir_all(blobs_dir) catch { _ => return .None }
+    let _ = ffi_chmod(blobs_dir, 0o700u32)
     let lst = std.sys.Fs.lstat(src_path) catch { _ => return .None }
     if lst.kind != .File { return .None }
     let raw = std.sys.Fs.read(src_path) catch { _ => return .None }
     let sha = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
     let dst = cache_blob_path(cache_dir, sha)
-    let ex = std.sys.Fs.exists(dst) catch { _ => false }
-    if ex { return .Some(sha) }
-    std.sys.Fs.write_atomic(dst, raw.view_of()) catch { _ => {
-        let ex2 = std.sys.Fs.exists(dst) catch { _ => false }
-        if !ex2 { return .None }
-    } }
-    let _ = ffi_chmod(dst, 0o600u32)
-    .Some(sha)
+    let lock_p = std.path.join(cache_dir, ".cas-put.lock")
+    let lfd = ffi_flock_acquire(lock_p, 2000)
+    if lfd == -2 {
+        // Concurrent cache_clear may have removed cache_dir: recreate & retry lock once.
+        std.sys.Fs.make_dir_all(blobs_dir) catch { _ => return .None }
+        let _ = ffi_chmod(blobs_dir, 0o700u32)
+        lfd = ffi_flock_acquire(lock_p, 2000)
+    }
+    if lfd < 0 { return .None }
+    // Always write/refresh blob atomically via 0600 O_NOFOLLOW private temp file under `.cas-put.lock`
+    // (zero 0644 window; 60s grace window protects in-flight step writes).
+    let tmp = "${dst}.tmp.${ffi_random_hex(6)}"
+    let ok_w: bool = if ffi_write_file_private_bytes(tmp, raw.view_of()) {
+        if (try std.sys.Fs.rename(tmp, dst)).is_ok() {
+            true
+        } else {
+            let _ = ffi_rm_rf(tmp)
+            file_exists(dst)
+        }
+    } else {
+        let _ = ffi_rm_rf(tmp)
+        false
+    }
+    let _ = BrCore.release_ws_slot(lfd)
+    if ok_w { .Some(sha) } else { .None }
 }
 
-pub fn cache_lookup(cache_dir: str, key: str) -> CacheEntry needs { std.sys.Fs } {
+pub fn cached_path_delta_dir_ok(cache_dir: str, raw_p: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    let exp_p = expand_cached_path_delta(cache_dir, raw_p)
+    if exp_p.is_empty() { return false }
+    let is_abs = exp_p.starts_with("/") || exp_p.starts_with("\\\\") ||
+        (exp_p.len() >= 3u64 && exp_p.byte(1u64) == 58u8 && (exp_p.byte(2u64) == 47u8 || exp_p.byte(2u64) == 92u8))
+    if is_abs || workspace.is_empty() {
+        return dir_exists(exp_p)
+    }
+    if ffi_resolve_confined(workspace, exp_p) is .Some(abs_p) {
+        return dir_exists(abs_p)
+    }
+    false
+}
+
+pub fn cache_lookup_in_ws(cache_dir: str, key: str, workspace: str) -> CacheEntry needs { std.sys.Fs, BrCore } {
     let path = cache_step_path(cache_dir, key)
     let ex = std.sys.Fs.exists(path) catch { _ => false }
     if !ex { return cache_entry_empty() }
@@ -219,9 +272,7 @@ pub fn cache_lookup(cache_dir: str, key: str) -> CacheEntry needs { std.sys.Fs }
                 let rf = try ec_mut.next_field()
                 let .Ok(opt_f) = rf else { break }
                 let .Some(f) = opt_f else { break }
-                let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
-                kb.push_bytes(f.key_raw)
-                let k = kb.to_str() ?? ""
+                let k = decode_json_key_raw(f.key_raw)
                 let rv = try f.value.as_str()
                 if rv is .Ok(v) { kv_set(mut env_delta, k, v) }
             }
@@ -238,7 +289,12 @@ pub fn cache_lookup(cache_dir: str, key: str) -> CacheEntry needs { std.sys.Fs }
                 let .Ok(opt_e) = re else { break }
                 let .Some(el) = opt_e else { break }
                 let rv = try el.as_str()
-                if rv is .Ok(v) { path_delta.push(v) }
+                if rv is .Ok(v) {
+                    if !cached_path_delta_dir_ok(cache_dir, v, workspace) {
+                        return cache_entry_empty()
+                    }
+                    path_delta.push(v)
+                }
             }
         }
     }
@@ -252,9 +308,7 @@ pub fn cache_lookup(cache_dir: str, key: str) -> CacheEntry needs { std.sys.Fs }
                 let rf = try oc_mut.next_field()
                 let .Ok(opt_f) = rf else { break }
                 let .Some(f) = opt_f else { break }
-                let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
-                kb.push_bytes(f.key_raw)
-                let k = kb.to_str() ?? ""
+                let k = decode_json_key_raw(f.key_raw)
                 let rv = try f.value.as_str()
                 if rv is .Ok(v) { kv_set(mut outputs, k, v) }
             }
@@ -271,6 +325,10 @@ pub fn cache_lookup(cache_dir: str, key: str) -> CacheEntry needs { std.sys.Fs }
         artifacts: arts,
         log: log,
     }
+}
+
+pub fn cache_lookup(cache_dir: str, key: str) -> CacheEntry needs { std.sys.Fs, BrCore } {
+    cache_lookup_in_ws(cache_dir, key, "")
 }
 
 pub fn cache_encode_entry_json(
@@ -319,15 +377,35 @@ pub fn cache_store(
     outputs: KvMap,
     artifacts: [CacheArtifact],
     log: str,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, BrCore } {
     if exit_code != 0 { return false }
     let steps_dir = std.path.join(cache_dir, "steps")
     std.sys.Fs.make_dir_all(steps_dir) catch { _ => return false }
+    let _ = ffi_chmod(steps_dir, 0o700u32)
     let path = cache_step_path(cache_dir, key)
     let js = cache_encode_entry_json(exit_code, env_delta, path_delta, outputs, artifacts, log)
-    let jb = std.bytes.of_str(js)
-    std.sys.Fs.write_atomic(path, jb.view_of()) catch { _ => return false }
-    true
+    let lock_p = std.path.join(cache_dir, ".cas-put.lock")
+    let lfd = ffi_flock_acquire(lock_p, 2000)
+    if lfd == -2 {
+        std.sys.Fs.make_dir_all(steps_dir) catch { _ => return false }
+        let _ = ffi_chmod(steps_dir, 0o700u32)
+        lfd = ffi_flock_acquire(lock_p, 2000)
+    }
+    if lfd < 0 { return false }
+    let tmp_path = "${path}.tmp.${ffi_random_hex(6)}"
+    let ok: bool = if ffi_write_file_private(tmp_path, js) {
+        if (try std.sys.Fs.rename(tmp_path, path)).is_ok() {
+            true
+        } else {
+            let _ = ffi_rm_rf(tmp_path)
+            false
+        }
+    } else {
+        let _ = ffi_rm_rf(tmp_path)
+        false
+    }
+    let _ = BrCore.release_ws_slot(lfd)
+    ok
 }
 
 priv fn dir_stats_rec(dir: str, mut stats: CacheStats, depth: i64) needs { std.sys.Fs } {
@@ -337,7 +415,7 @@ priv fn dir_stats_rec(dir: str, mut stats: CacheStats, depth: i64) needs { std.s
     while i < entries.len() {
         let name = entries[i].name
         let kind = entries[i].kind
-        if name == "." || name == ".." { i += 1u64; continue }
+        if name == "." || name == ".." || name.ends_with(".lock") || name.ends_with(".tmp") || name.contains(".tmp.") { i += 1u64; continue }
         let child = std.path.join(dir, name)
         if kind == .Dir {
             dir_stats_rec(child, mut stats, depth + 1)
@@ -356,6 +434,203 @@ pub fn cache_stats(cache_dir: str) -> CacheStats needs { std.sys.Fs } {
     if !ex { return stats }
     dir_stats_rec(cache_dir, mut stats, 0)
     stats
+}
+
+pub fn blob_contains_secret(raw: [u8], masks: [str]) -> bool {
+    if masks.is_empty() || raw.is_empty() { return false }
+    let sb = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        sb.push_byte(if b >= 32u8 && b < 127u8 { b } else { 10u8 })
+        i += 1u64
+    }
+    let txt = sb.to_str() ?? ""
+    let mi: u64 = 0u64
+    while mi < masks.len() {
+        let m = masks[mi]
+        if m.len() >= 3u64 {
+            let lines = m.lines()
+            let li: u64 = 0u64
+            while li < lines.len() {
+                let ln = lines[li].trim()
+                if ln.len() >= 3u64 {
+                    if txt.contains(ln) { return true }
+                    if ln.len() >= 6u64 {
+                        let lnb = std.bytes.of_str(ln)
+                        let b64 = std.enc.base64_str(lnb.view_of(), std.enc.Base64.Standard)
+                        let b64_core = if b64.len() > 4u64 { str_own(b64[0u64..b64.len() - 2u64]) } else { b64 }
+                        if b64_core.len() >= 6u64 && txt.contains(b64_core) { return true }
+                    }
+                }
+                li += 1u64
+            }
+        }
+        mi += 1u64
+    }
+    false
+}
+
+priv struct PruneItem {
+    pub path: str
+    pub mtime_ns: i64
+    pub size: u64
+    pub blobs: Vec<str>
+}
+
+pub fn cache_prune_to_quota(cache_dir: str, max_bytes: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if max_bytes == 0u64 { return 0u64 }
+    let steps_dir = std.path.join(cache_dir, "steps")
+    let blobs_dir = std.path.join(cache_dir, "blobs")
+    // Acquire the same `.cas-put.lock` used by local & Remote CAS writes so concurrent puts never race pruning!
+    let lock_fd = ffi_flock_acquire(std.path.join(cache_dir, ".cas-put.lock"), 2000)
+    if lock_fd < 0 { return 0u64 }
+    let sb_stats = CacheStats { entries: 0u64, bytes: 0u64 }
+    if std.sys.Fs.exists(steps_dir) catch { _ => false } { dir_stats_rec(steps_dir, mut sb_stats, 0) }
+    if std.sys.Fs.exists(blobs_dir) catch { _ => false } { dir_stats_rec(blobs_dir, mut sb_stats, 0) }
+    if sb_stats.bytes <= max_bytes {
+        let _ = BrCore.release_ws_slot(lock_fd)
+        return 0u64
+    }
+    let removed: u64 = 0u64
+    let cur_bytes = sb_stats.bytes
+    let items: Vec<PruneItem> = []
+    let blob_refcnt = Map.new<str, u64>()
+    let blob_sizes = Map.new<str, u64>()
+    let entries = std.sys.Fs.list(steps_dir) catch { _ => [] }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm.ends_with(".json") && !nm.ends_with(".tmp") {
+            let p = std.path.join(steps_dir, nm)
+            if (try std.sys.Fs.lstat(p)) is .Ok(st) {
+                if st.kind == .File {
+                    let sblobs: Vec<str> = []
+                    if (try std.sys.Fs.read(p)) is .Ok(raw) {
+                        let c = std.json.Cursor.new(raw.view_of())
+                        if (try c.get_field("artifacts")) is .Ok(opt_a) {
+                            if opt_a is .Some(ac) {
+                                let ac_m = ac
+                                while true {
+                                    let re = try ac_m.next_elem()
+                                    let .Ok(opt_e) = re else { break }
+                                    let .Some(el) = opt_e else { break }
+                                    let sh = el.str_or("sha256", "") catch { _ => "" }
+                                    if is_valid_sha256_hex(sh) && !sblobs.contains(sh) {
+                                        sblobs.push(sh.clone())
+                                        let prev_c = blob_refcnt.lookup(sh) ?? 0u64
+                                        blob_refcnt.insert(sh.clone(), prev_c + 1u64)
+                                        if blob_sizes.lookup(sh).is_none() {
+                                            if (try std.sys.Fs.lstat(std.path.join(blobs_dir, sh))) is .Ok(bst) {
+                                                blob_sizes.insert(sh, bst.len)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    items.push(PruneItem { path: p, mtime_ns: st.modified.ns, size: st.len, blobs: sblobs })
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Phase 1: Reap expired (>60s) unreferenced/orphaned blobs FIRST and record freshness of all remaining blobs
+    // so Phase 2 ONLY counts truly reclaimable blobs and never destroys `<60s` live steps whose blobs cannot be deleted yet!
+    let now_ns = std.time.wall_ns()
+    let blob_fresh = Map.new<str, bool>()
+    let b_entries0 = std.sys.Fs.list(blobs_dir) catch { _ => [] }
+    let bi0: u64 = 0u64
+    while bi0 < b_entries0.len() {
+        let bnm = b_entries0[bi0].name
+        if is_valid_sha256_hex(bnm) {
+            let bp = std.path.join(blobs_dir, bnm)
+            if (try std.sys.Fs.lstat(bp)) is .Ok(bst) {
+                let too_fresh = bst.modified.ns > now_ns || (now_ns - bst.modified.ns) < 60000000000
+                blob_fresh.insert(bnm.clone(), too_fresh)
+                if blob_refcnt.lookup(bnm).is_none() && !too_fresh {
+                    if (try std.sys.Fs.remove(bp)).is_ok() {
+                        removed += 1u64
+                        cur_bytes = if cur_bytes > bst.len { cur_bytes - bst.len } else { 0u64 }
+                    }
+                }
+            }
+        }
+        bi0 += 1u64
+    }
+    // Phase 2: Only if still over quota after reaping orphans, evict oldest non-fresh live steps down to 80% of quota,
+    // subtracting a blob's bytes from `cur_bytes` ONLY when Phase 3 will actually reclaim it (`!blob_fresh`)!
+    let target_bytes = (max_bytes * 4u64) / 5u64
+    let evicted_any: bool = false
+    if cur_bytes > max_bytes {
+        items.sort_by { a, b =>
+            if a.mtime_ns < b.mtime_ns { .Less } else if a.mtime_ns > b.mtime_ns { .Greater } else { .Equal }
+        }
+        let ei: u64 = 0u64
+        while ei < items.len() && cur_bytes > target_bytes {
+            let step_too_fresh = items[ei].mtime_ns > now_ns || (now_ns - items[ei].mtime_ns) < 60000000000
+            if step_too_fresh { ei += 1u64; continue }
+            if (try std.sys.Fs.remove(items[ei].path)).is_ok() {
+                removed += 1u64
+                evicted_any = true
+                cur_bytes = if cur_bytes > items[ei].size { cur_bytes - items[ei].size } else { 0u64 }
+                let sbi: u64 = 0u64
+                while sbi < items[ei].blobs.len() {
+                    let sh = items[ei].blobs[sbi]
+                    let rc_prev = blob_refcnt.lookup(sh) ?? 0u64
+                    if rc_prev <= 1u64 {
+                        blob_refcnt.insert(sh.clone(), 0u64)
+                        if !(blob_fresh.lookup(sh) ?? true) {
+                            let bsz = blob_sizes.lookup(sh) ?? 0u64
+                            cur_bytes = if cur_bytes > bsz { cur_bytes - bsz } else { 0u64 }
+                        }
+                    } else {
+                        blob_refcnt.insert(sh.clone(), rc_prev - 1u64)
+                    }
+                    sbi += 1u64
+                }
+            }
+            ei += 1u64
+        }
+    }
+    // Phase 3: If live steps were evicted, sweep blobs whose refcount dropped to 0!
+    if evicted_any {
+        let b_entries = std.sys.Fs.list(blobs_dir) catch { _ => [] }
+        let bi: u64 = 0u64
+        while bi < b_entries.len() {
+            let bnm = b_entries[bi].name
+            if is_valid_sha256_hex(bnm) && (blob_refcnt.lookup(bnm) ?? 0u64) == 0u64 {
+                let bp = std.path.join(blobs_dir, bnm)
+                let too_fresh: bool = if (try std.sys.Fs.lstat(bp)) is .Ok(bst) {
+                    bst.modified.ns > now_ns || (now_ns - bst.modified.ns) < 60000000000
+                } else { false }
+                if !too_fresh {
+                    if (try std.sys.Fs.remove(bp)).is_ok() { removed += 1u64 }
+                }
+            }
+            bi += 1u64
+        }
+    }
+    let _ = BrCore.release_ws_slot(lock_fd)
+    removed
+}
+
+pub fn path_basename_any(p: str) -> str {
+    let end = p.len()
+    while end > 0u64 && (p.byte(end - 1u64) == 47u8 || p.byte(end - 1u64) == 92u8) {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    let i = end
+    while i > 0u64 {
+        let c = p.byte(i - 1u64)
+        if c == 47u8 || c == 92u8 {
+            return str_own(p[i..end])
+        }
+        i -= 1u64
+    }
+    str_own(p[0u64..end])
 }
 
 pub fn cache_clear(cache_dir: str) -> bool needs { std.sys.Fs } {
@@ -410,26 +685,36 @@ test "cache_compute_key is deterministic and excludes GITHUB_WORKSPACE" {
     assert is_valid_sha256_hex(k1)
 }
 
-test "cache_store and cache_lookup round-trip in MemFs" {
-    provide { std.sys.MemFs } {
+test "cache_store and cache_lookup round-trip" {
+    provide { std.sys.Host, BrCore } {
+        let base_t = std.path.join(ffi_temp_dir(), "bloodrun-cache-ut-${ffi_random_hex(6)}")
+        let cdir = std.path.join(base_t, "cache")
+        let bin_d = std.path.join(base_t, "bin")
+        let _ = try std.sys.Fs.make_dir_all(bin_d)
         let env_d = kv_new()
         kv_set(mut env_d, "MY_VAR", "42")
         let outs = kv_new()
         kv_set(mut outs, "res", "ok")
-        let paths: Vec<str> = ["/opt/bin"]
+        let paths: Vec<str> = [bin_d.clone()]
         let key = sha256_hex_str("step-1")
-        assert cache_store("/cache", key, 0, env_d, paths.view_of(), outs, [], "hello log\n")
-        let got = cache_lookup("/cache", key)
+        assert cache_store(cdir, key, 0, env_d, paths.view_of(), outs, [], "hello log\n")
+        let got = cache_lookup(cdir, key)
         assert got.hit
         assert got.exit_code == 0
         assert kv_get(got.env_delta, "MY_VAR") == .Some("42")
         assert kv_get(got.outputs, "res") == .Some("ok")
         assert got.path_delta.len() == 1u64
         assert got.log == "hello log\n"
-        let st = cache_stats("/cache")
-        assert st.entries == 1u64
+        // Missing toolchain path_delta (e.g. from Remote CAS on a fresh host) MUST miss cache!
+        let missing_paths: Vec<str> = [r"$BLOODRUN_CACHE/toolchains/node-v20/bin"]
+        let key2 = sha256_hex_str("step-2")
+        assert cache_store(cdir, key2, 0, env_d, missing_paths.view_of(), outs, [], "")
+        assert !cache_lookup(cdir, key2).hit
+        let st = cache_stats(cdir)
+        assert st.entries == 2u64
         assert st.bytes > 0u64
-        assert cache_clear("/cache")
-        assert cache_stats("/cache").entries == 0u64
+        assert cache_clear(cdir)
+        assert cache_stats(cdir).entries == 0u64
+        let _ = ffi_rm_rf(base_t)
     }
 }

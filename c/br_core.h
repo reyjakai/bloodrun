@@ -72,10 +72,12 @@ char *br_strndup(const char *s, size_t n);
 int br_strcasecmp(const char *a, const char *b);
 int br_strncasecmp(const char *a, const char *b, size_t n);
 char *br_read_file(const char *path, size_t *out_len);
+char *br_read_file_safe_regular(const char *path, size_t max_bytes, size_t *out_len);
 bool br_write_file(const char *path, const void *data, size_t len);
 bool br_write_file_private(const char *path, const void *data, size_t len);
 bool br_file_exists(const char *path);
 bool br_dir_exists(const char *path);
+char *br_strip_trailing_seps(const char *path);
 bool br_mkdir_p(const char *path);
 bool br_mkdir_private(const char *path);
 bool br_is_safe_artifact_name(const char *name);
@@ -104,6 +106,7 @@ void br_sha256_update(br_sha256_ctx *ctx, const void *data, size_t len);
 void br_sha256_final(br_sha256_ctx *ctx, uint8_t hash[32]);
 void br_sha256_hex(const void *data, size_t len, char out[65]);
 bool br_sha256_file(const char *path, char out[65]);
+int64_t br_sha256_file_raw_bounded(const char *path, uint64_t max_bytes, uint8_t out[32]);
 void br_hex_encode(const uint8_t *in, size_t len, char *out);
 size_t br_base64_encode(const uint8_t *in, size_t len, char *out, size_t out_cap);
 
@@ -125,6 +128,7 @@ struct br_jval {
     char    *sval;
     size_t   slen;
     char   **keys;
+    size_t  *klens;
     br_jval **items;
     size_t   len;
     size_t   cap;
@@ -143,6 +147,7 @@ typedef struct {
     const char *command;
     const char *shell;
     const char *workdir;
+    const char *workspace;
     const br_kvmap *env;
     const br_strlist *extra_path;
     const br_strlist *masks;
@@ -152,6 +157,8 @@ typedef struct {
     bool stream_live;
     const char *log_prefix;
     const char *cancel_file;
+    const char *extra_rw_dir;
+    const char *event_path;
     br_kvmap   *out_env;
     br_strlist *out_path;
     br_kvmap   *out_outputs;
@@ -193,8 +200,11 @@ typedef struct {
     int         shard_tests;
     bool        no_subshard;
     bool        sandbox;
+    bool        sandbox_strict;
     bool        stream_live;
     const char *log_prefix;
+    const char *cancel_file;
+    const char *event_path;
     br_kvmap   *out_env;
     br_strlist *out_path;
     br_kvmap   *out_outputs;
@@ -204,6 +214,7 @@ typedef struct {
     br_strbuf  *out_log;
 } br_accel_req;
 
+bool br_is_allowed_host_env(const char *k, const char *v);
 bool br_accel_is_tsc_cmd(const char *cmd, const char *workdir);
 int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
 int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
@@ -211,6 +222,7 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
 /* ---- Minimal Native OS HTTP/HTTPS Transport (br_http.c) ---- */
 typedef struct {
     int       status;
+    int       retry_after_s;
     br_strbuf body;
 } br_http_resp;
 
@@ -238,6 +250,7 @@ int32_t  br_ffi_chmod_tree_ro(const uint8_t *dir, size_t dlen);
 int32_t  br_ffi_rm_rf(const uint8_t *path, size_t plen);
 int32_t  br_ffi_chmod(const uint8_t *path, size_t plen, uint32_t mode);
 int32_t  br_ffi_write_file_private(const uint8_t *path, size_t plen, const uint8_t *data, size_t dlen);
+uint64_t br_ffi_read_file_safe_regular(const uint8_t *path, size_t plen, uint64_t max_bytes);
 uint64_t br_ffi_resolve_confined(const uint8_t *base, size_t blen, const uint8_t *rel, size_t rlen);
 uint64_t br_ffi_realpath(const uint8_t *path, size_t plen);
 uint64_t br_ffi_temp_dir(void);
@@ -251,6 +264,7 @@ int32_t  br_ffi_set_sandbox_mask_dir(const uint8_t *dir, size_t dlen);
 int32_t  br_ffi_set_sandbox_mask_file(const uint8_t *path, size_t plen);
 int32_t  br_ffi_set_sandbox_cache_dir(const uint8_t *dir, size_t dlen);
 int32_t  br_ffi_set_non_dumpable(void);
+uint64_t br_ffi_host_arch(void);
 
 #ifdef __cplusplus
 }

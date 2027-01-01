@@ -19,6 +19,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 #endif
 
@@ -66,6 +67,8 @@ int32_t br_ffi_res_copy_free(uint64_t h, uint8_t *out, size_t out_len) {
 }
 
 static char *dup_slice(const uint8_t *p, size_t n) {
+    /* Reject embedded NUL bytes across Blood -> C FFI boundary (prevents path/cmd truncation) */
+    if (n > 0 && p && memchr(p, 0, n) != NULL) return NULL;
     char *s = (char *)malloc(n + 1);
     if (!s) return NULL;
     if (n > 0 && p) memcpy(s, p, n);
@@ -73,11 +76,46 @@ static char *dup_slice(const uint8_t *p, size_t n) {
     return s;
 }
 
+static int64_t safe_d2i64(double v, int64_t lo, int64_t hi, int64_t def) {
+    if (v != v) return def; /* NaN */
+    if (v < (double)lo) return lo;
+    if (v > (double)hi) return hi;
+    return (int64_t)v;
+}
+
+/* Reject embedded NUL bytes (\u0000) in JSON strings AND object keys across Blood -> C FFI boundary (fail-closed!) */
+static bool jval_has_nul_rec(const br_jval *v, int depth) {
+    if (!v) return false;
+    if (depth > 64) return true;
+    if (v->type == BR_J_STR) {
+        return v->sval && v->slen > 0 && memchr(v->sval, 0, v->slen) != NULL;
+    }
+    if (v->type == BR_J_ARR) {
+        for (size_t i = 0; i < v->len; i++) {
+            if (jval_has_nul_rec(v->items[i], depth + 1)) return true;
+        }
+    } else if (v->type == BR_J_OBJ) {
+        for (size_t i = 0; i < v->len; i++) {
+            if (v->keys && v->klens && v->keys[i] && v->klens[i] > 0 && memchr(v->keys[i], 0, v->klens[i]) != NULL) {
+                return true;
+            }
+            if (jval_has_nul_rec(v->items[i], depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
 static void parse_kv_obj(const br_jval *obj, br_kvmap *dst) {
     if (!obj || obj->type != BR_J_OBJ) return;
     for (size_t i = 0; i < obj->len; i++) {
+        const char *k = (obj->keys) ? obj->keys[i] : NULL;
+        if (!k || !*k || strchr(k, '=') != NULL) continue;
         if (obj->items[i] && obj->items[i]->type == BR_J_STR) {
-            br_kv_set(dst, obj->keys[i], obj->items[i]->sval);
+#ifdef _WIN32
+            br_kv_set_ci(dst, k, obj->items[i]->sval);
+#else
+            br_kv_set(dst, k, obj->items[i]->sval);
+#endif
         }
     }
 }
@@ -115,9 +153,9 @@ static void append_sl_json_ffi(br_strbuf *sb, const br_strlist *sl) {
 uint64_t br_ffi_exec_run(const uint8_t *req_json, size_t req_len) {
     br_jval *j = br_json_parse((const char *)req_json, req_len);
     br_strbuf out; br_sb_init(&out);
-    if (!j || j->type != BR_J_OBJ) {
+    if (!j || j->type != BR_J_OBJ || jval_has_nul_rec(j, 0)) {
         br_json_free(j);
-        br_sb_append_str(&out, "{\"ran\":false,\"exit_code\":1,\"err\":\"invalid exec request JSON\"}");
+        br_sb_append_str(&out, "{\"ran\":false,\"exit_code\":1,\"err\":\"invalid exec request JSON or embedded NUL byte\"}");
         return make_ffi_buf(&out);
     }
 
@@ -133,21 +171,27 @@ uint64_t br_ffi_exec_run(const uint8_t *req_json, size_t req_len) {
     parse_str_arr(br_json_get(j, "masks"), &masks);
 
     const char *sh = br_json_str(j, "shell", "");
+    const char *ws = br_json_str(j, "workspace", "");
     br_exec_req req;
     memset(&req, 0, sizeof(req));
     req.command     = br_json_str(j, "command", "");
     req.shell       = (sh && *sh) ? sh : NULL;
     req.workdir     = br_json_str(j, "workdir", ".");
+    req.workspace   = (ws && *ws) ? ws : NULL;
     req.env         = &env;
     req.extra_path  = &extra_path;
     req.masks       = &masks;
     const char *cf = br_json_str(j, "cancel_file", "");
-    req.timeout_ms     = (int64_t)br_json_num(j, "timeout_ms", 0);
+    const char *erw = br_json_str(j, "extra_rw_dir", "");
+    const char *evp = br_json_str(j, "event_path", "");
+    req.timeout_ms     = safe_d2i64(br_json_num(j, "timeout_ms", 0), 0, 2147483647LL * 1000LL, 0);
     req.sandbox        = br_json_bool(j, "sandbox", false);
     req.sandbox_strict = br_json_bool(j, "sandbox_strict", false);
     req.stream_live    = br_json_bool(j, "stream_live", false);
     req.log_prefix     = br_json_str(j, "log_prefix", "");
     req.cancel_file    = (cf && *cf) ? cf : NULL;
+    req.extra_rw_dir   = (erw && *erw) ? erw : NULL;
+    req.event_path     = (evp && *evp) ? evp : NULL;
     req.out_env     = &out_env;
     req.out_path    = &out_path;
     req.out_outputs = &out_outputs;
@@ -192,9 +236,9 @@ int32_t br_ffi_accel_is_tsc(const uint8_t *cmd, size_t cmd_len, const uint8_t *w
 static uint64_t run_accel_common(const uint8_t *req_json, size_t req_len, bool is_tsc) {
     br_jval *j = br_json_parse((const char *)req_json, req_len);
     br_strbuf out; br_sb_init(&out);
-    if (!j || j->type != BR_J_OBJ) {
+    if (!j || j->type != BR_J_OBJ || jval_has_nul_rec(j, 0)) {
         br_json_free(j);
-        br_sb_append_str(&out, "{\"handled\":false,\"ok\":false,\"ms\":0,\"err\":\"invalid accel request\"}");
+        br_sb_append_str(&out, "{\"handled\":false,\"ok\":false,\"ms\":0,\"err\":\"invalid accel request or embedded NUL byte\"}");
         return make_ffi_buf(&out);
     }
 
@@ -222,13 +266,18 @@ static uint64_t run_accel_common(const uint8_t *req_json, size_t req_len, bool i
     req.env         = &env;
     req.extra_path  = &extra_path;
     req.masks       = &masks;
-    req.timeout_ms  = (int64_t)br_json_num(j, "timeout_ms", 0);
+    req.timeout_ms  = safe_d2i64(br_json_num(j, "timeout_ms", 0), 0, 2147483647LL * 1000LL, 0);
     req.use_cache   = br_json_bool(j, "use_cache", false);
-    req.shard_tests = (int)br_json_num(j, "shard_tests", 0);
-    req.no_subshard = br_json_bool(j, "no_subshard", false);
-    req.sandbox     = br_json_bool(j, "sandbox", false);
-    req.stream_live = br_json_bool(j, "stream_live", false);
-    req.log_prefix  = br_json_str(j, "log_prefix", "");
+    req.shard_tests    = (int)safe_d2i64(br_json_num(j, "shard_tests", 0), -1, 64, 0);
+    req.no_subshard    = br_json_bool(j, "no_subshard", false);
+    req.sandbox        = br_json_bool(j, "sandbox", false);
+    req.sandbox_strict = br_json_bool(j, "sandbox_strict", false);
+    req.stream_live    = br_json_bool(j, "stream_live", false);
+    req.log_prefix     = br_json_str(j, "log_prefix", "");
+    const char *acf    = br_json_str(j, "cancel_file", "");
+    const char *aevp   = br_json_str(j, "event_path", "");
+    req.cancel_file    = (acf && *acf) ? acf : NULL;
+    req.event_path     = (aevp && *aevp) ? aevp : NULL;
     req.out_env     = &out_env;
     req.out_path    = &out_path;
     req.out_outputs = &out_outputs;
@@ -275,7 +324,7 @@ uint64_t br_ffi_accel_node_test(const uint8_t *req_json, size_t req_len) {
 uint64_t br_ffi_http_req(const uint8_t *req_json, size_t req_len) {
     br_jval *j = br_json_parse((const char *)req_json, req_len);
     br_strbuf out; br_sb_init(&out);
-    if (!j || j->type != BR_J_OBJ) {
+    if (!j || j->type != BR_J_OBJ || jval_has_nul_rec(j, 0)) {
         br_json_free(j);
         br_sb_append_str(&out, "{\"ok\":false,\"status\":0,\"body\":\"\",\"err\":\"invalid http request\"}");
         return make_ffi_buf(&out);
@@ -283,16 +332,19 @@ uint64_t br_ffi_http_req(const uint8_t *req_json, size_t req_len) {
     const char *url  = br_json_str(j, "url", "");
     const char *meth = br_json_str(j, "method", "GET");
     const char *auth = br_json_str(j, "auth", "");
-    const char *body = br_json_str(j, "body", "");
-    int timeout_ms   = (int)br_json_num(j, "timeout_ms", 30000);
+    const br_jval *bv = br_json_get(j, "body");
+    const char *body = (bv && bv->type == BR_J_STR && bv->sval) ? bv->sval : "";
+    size_t body_len  = (bv && bv->type == BR_J_STR) ? bv->slen : 0;
+    int timeout_ms   = (int)safe_d2i64(br_json_num(j, "timeout_ms", 30000), 1, 3600000, 30000);
 
     br_http_resp resp;
     char err[512] = {0};
     bool ok = br_http_request(url, meth, (auth && *auth) ? auth : NULL,
-                              (body && *body) ? body : NULL, body ? strlen(body) : 0,
+                              body_len > 0 ? body : NULL, body_len,
                               timeout_ms, &resp, err, sizeof(err));
 
-    br_sb_append_fmt(&out, "{\"ok\":%s,\"status\":%d,\"body\":", ok ? "true" : "false", resp.status);
+    br_sb_append_fmt(&out, "{\"ok\":%s,\"status\":%d,\"retry_after_s\":%d,\"body\":",
+                     ok ? "true" : "false", resp.status, resp.retry_after_s);
     br_sb_append_json_str(&out, resp.body.data ? resp.body.data : "", resp.body.len);
     br_sb_append_str(&out, ",\"err\":");
     br_sb_append_json_str(&out, err, strlen(err));
@@ -328,24 +380,31 @@ int32_t br_ffi_copy_file_fast(const uint8_t *src, size_t slen, const uint8_t *ds
 #ifndef _WIN32
 static bool chmod_tree_ro_rec(const char *dir, int depth) {
     if (depth > 128) return false;
-    DIR *d = opendir(dir);
-    if (!d) return false;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return false;
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return false; }
     char *full = (char *)malloc(4096);
     if (!full) { closedir(d); return false; }
     bool ok = true;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (strlen(dir) + 1 + strlen(de->d_name) + 1 > 4096) { ok = false; break; }
-        br_path_join(full, 4096, dir, de->d_name);
         struct stat st;
-        if (lstat(full, &st) != 0) { ok = false; break; }
+        if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) { ok = false; break; }
         if (S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
+            if (strlen(dir) + 1 + strlen(de->d_name) + 1 > 4096) { ok = false; break; }
+            br_path_join(full, 4096, dir, de->d_name);
             if (!chmod_tree_ro_rec(full, depth + 1)) { ok = false; break; }
         } else if (S_ISREG(st.st_mode)) {
+            int ffd = openat(dirfd(d), de->d_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (ffd < 0) { ok = false; break; }
+            struct stat fst;
             mode_t ro = (st.st_mode & 0777) & ~(mode_t)0222;
-            if (chmod(full, ro) != 0) { ok = false; break; }
+            bool fok = (fstat(ffd, &fst) == 0 && S_ISREG(fst.st_mode) && fchmod(ffd, ro) == 0);
+            close(ffd);
+            if (!fok) { ok = false; break; }
         }
     }
     free(full);
@@ -354,16 +413,54 @@ static bool chmod_tree_ro_rec(const char *dir, int depth) {
 }
 #endif
 
-int32_t br_ffi_chmod_tree_ro(const uint8_t *dir, size_t dlen) {
 #ifdef _WIN32
-    (void)dir; (void)dlen;
-    return 1;
+static bool win_chmod_tree_ro_rec(const char *dir, int depth) {
+    if (depth > 64) return false;
+    DWORD dir_attr = GetFileAttributesA(dir);
+    if (dir_attr == INVALID_FILE_ATTRIBUTES ||
+        (dir_attr & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        !(dir_attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+    size_t dlen = strlen(dir);
+    char *pat = (char *)malloc(dlen + 3);
+    if (!pat) return false;
+    snprintf(pat, dlen + 3, "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        size_t clen = dlen + strlen(fd.cFileName) + 2;
+        char *child = (char *)malloc(clen);
+        if (!child) { ok = false; break; }
+        snprintf(child, clen, "%s\\%s", dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!win_chmod_tree_ro_rec(child, depth + 1)) ok = false;
+        } else {
+            if (!SetFileAttributesA(child, fd.dwFileAttributes | FILE_ATTRIBUTE_READONLY)) ok = false;
+        }
+        free(child);
+    } while (ok && FindNextFileA(h, &fd));
+    FindClose(h);
+    return ok;
+}
+#endif
+
+int32_t br_ffi_chmod_tree_ro(const uint8_t *dir, size_t dlen) {
+    char *raw = dup_slice(dir, dlen);
+    char *d = raw ? br_strip_trailing_seps(raw) : NULL;
+    free(raw);
+#ifdef _WIN32
+    bool ok = d ? win_chmod_tree_ro_rec(d, 0) : false;
 #else
-    char *d = dup_slice(dir, dlen);
     bool ok = d ? chmod_tree_ro_rec(d, 0) : false;
+#endif
     free(d);
     return ok ? 1 : 0;
-#endif
 }
 
 int32_t br_ffi_rm_rf(const uint8_t *path, size_t plen) {
@@ -374,15 +471,31 @@ int32_t br_ffi_rm_rf(const uint8_t *path, size_t plen) {
 }
 
 int32_t br_ffi_chmod(const uint8_t *path, size_t plen, uint32_t mode) {
-#ifdef _WIN32
-    (void)path; (void)plen; (void)mode;
-    return 1;
-#else
     char *p = dup_slice(path, plen);
-    bool ok = p ? (chmod(p, (mode_t)(mode & 0777)) == 0) : false;
+#ifdef _WIN32
+    bool ok = false;
+    if (p) {
+        DWORD attr = GetFileAttributesA(p);
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            DWORD next = (mode & 0200u) ? (attr & ~(DWORD)FILE_ATTRIBUTE_READONLY) : (attr | FILE_ATTRIBUTE_READONLY);
+            ok = SetFileAttributesA(p, next) != 0;
+        }
+    }
+#else
+    bool ok = false;
+    if (p) {
+        int fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
+                ok = (fchmod(fd, (mode_t)(mode & 0777)) == 0);
+            }
+            close(fd);
+        }
+    }
+#endif
     free(p);
     return ok ? 1 : 0;
-#endif
 }
 
 int32_t br_ffi_write_file_private(const uint8_t *path, size_t plen, const uint8_t *data, size_t dlen) {
@@ -390,6 +503,31 @@ int32_t br_ffi_write_file_private(const uint8_t *path, size_t plen, const uint8_
     bool ok = p ? br_write_file_private(p, data, dlen) : false;
     free(p);
     return ok ? 1 : 0;
+}
+
+uint64_t br_ffi_read_file_safe_regular(const uint8_t *path, size_t plen, uint64_t max_bytes) {
+    char *p = dup_slice(path, plen);
+    if (!p) return 0;
+    if (max_bytes == 0 || max_bytes > (64ULL * 1024ULL * 1024ULL + 1ULL)) { free(p); return 0; }
+    size_t cap = (size_t)max_bytes;
+    size_t len = 0;
+    char *data = br_read_file_safe_regular(p, cap, &len);
+    free(p);
+    if (!data) return 0;
+    br_ffi_buf *b = (br_ffi_buf *)malloc(sizeof(br_ffi_buf));
+    if (!b) { free(data); return 0; }
+    b->data = data;
+    b->len = len;
+    return (uint64_t)(uintptr_t)b;
+}
+
+int64_t br_ffi_sha256_file_raw_bounded(const uint8_t *path, size_t plen, uint64_t max_bytes, uint8_t *out, size_t out_len) {
+    if (!out || out_len < 32) return -1;
+    char *p = dup_slice(path, plen);
+    if (!p) return -1;
+    int64_t r = br_sha256_file_raw_bounded(p, max_bytes, out);
+    free(p);
+    return r;
 }
 
 uint64_t br_ffi_resolve_confined(const uint8_t *base, size_t blen, const uint8_t *rel, size_t rlen) {
@@ -402,20 +540,42 @@ uint64_t br_ffi_resolve_confined(const uint8_t *base, size_t blen, const uint8_t
 }
 
 uint64_t br_ffi_realpath(const uint8_t *path, size_t plen) {
-    char *p = dup_slice(path, plen);
-    char out[4096] = {0};
-    if (p && *p) {
+    if (plen > 0) {
+        char *p = dup_slice(path, plen);
+        if (!p) return 0; /* fail closed on embedded NUL byte or allocation error! */
+        char out[4096] = {0};
 #ifdef _WIN32
-        if (!_fullpath(out, p, sizeof(out))) snprintf(out, sizeof(out), "%s", p);
+        bool resolved = false;
+        HANDLE h = CreateFileA(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            char fp[4096];
+            DWORD n = GetFinalPathNameByHandleA(h, fp, sizeof(fp), FILE_NAME_NORMALIZED);
+            CloseHandle(h);
+            if (n > 0 && n < sizeof(fp)) {
+                if (strncmp(fp, "\\\\?\\UNC\\", 8) == 0) {
+                    snprintf(out, sizeof(out), "\\\\%s", fp + 8);
+                } else if (strncmp(fp, "\\\\?\\", 4) == 0) {
+                    snprintf(out, sizeof(out), "%s", fp + 4);
+                } else {
+                    snprintf(out, sizeof(out), "%s", fp);
+                }
+                resolved = true;
+            }
+        }
+        if (!resolved) {
+            if (!_fullpath(out, p, sizeof(out))) snprintf(out, sizeof(out), "%s", p);
+        }
 #else
         char *rp = realpath(p, NULL);
         if (rp) { snprintf(out, sizeof(out), "%s", rp); free(rp); }
         else snprintf(out, sizeof(out), "%s", p);
 #endif
-    } else {
-        if (!br_get_cwd(out, sizeof(out))) snprintf(out, sizeof(out), ".");
+        free(p);
+        return make_ffi_str(out);
     }
-    free(p);
+    char out[4096] = {0};
+    if (!br_get_cwd(out, sizeof(out))) snprintf(out, sizeof(out), ".");
     return make_ffi_str(out);
 }
 
@@ -423,6 +583,14 @@ uint64_t br_ffi_temp_dir(void) {
     char tmp[2048] = {0};
     br_temp_dir(tmp, sizeof(tmp));
     return make_ffi_str(tmp);
+}
+
+uint64_t br_ffi_home_dir(void) {
+    const char *h = getenv("HOME");
+#ifdef _WIN32
+    if (!h || !*h) h = getenv("USERPROFILE");
+#endif
+    return make_ffi_str(h ? h : "");
 }
 
 int32_t br_ffi_cpu_count(void) {
@@ -494,13 +662,27 @@ uint64_t br_ffi_acquire_ws_slot(const uint8_t *repo, size_t rlen, const uint8_t 
     return make_ffi_buf(&out);
 }
 
+#ifdef _WIN32
+#define BR_WIN_FLOCK_MAX 256
+static INIT_ONCE g_win_flock_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_win_flock_cs;
+static HANDLE g_win_flock_handles[BR_WIN_FLOCK_MAX];
+static BOOL CALLBACK init_win_flock_cs(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_win_flock_cs);
+    for (int i = 0; i < BR_WIN_FLOCK_MAX; i++) g_win_flock_handles[i] = INVALID_HANDLE_VALUE;
+    return TRUE;
+}
+#endif
+
 int32_t br_ffi_flock_open(const uint8_t *path, size_t plen, int32_t timeout_ms) {
 #ifndef _WIN32
     char *p = dup_slice(path, plen);
     if (!p) return -1;
     int fd = open(p, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int oerr = errno;
     free(p);
-    if (fd < 0) return -1;
+    if (fd < 0) return (oerr == ENOENT) ? -2 : -1;
     int waited = 0;
     if (timeout_ms < 0) timeout_ms = 0;
     while (waited <= timeout_ms) {
@@ -514,8 +696,137 @@ int32_t br_ffi_flock_open(const uint8_t *path, size_t plen, int32_t timeout_ms) 
     close(fd);
     return -1;
 #else
-    (void)path; (void)plen; (void)timeout_ms;
-    return 0;
+    InitOnceExecuteOnce(&g_win_flock_once, init_win_flock_cs, NULL, NULL);
+    char *p = dup_slice(path, plen);
+    if (!p) return -1;
+    /* Omit FILE_SHARE_DELETE so another process cannot unlink/replace the lock file, and reject reparse points */
+    HANDLE h = CreateFileA(p, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD cerr = GetLastError();
+    free(p);
+    if (h == INVALID_HANDLE_VALUE) return (cerr == ERROR_PATH_NOT_FOUND) ? -2 : -1;
+    BY_HANDLE_FILE_INFORMATION lfi;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &lfi) ||
+        (lfi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(h);
+        return -1;
+    }
+    int waited = 0;
+    if (timeout_ms < 0) timeout_ms = 0;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    bool locked = false;
+    while (waited <= timeout_ms) {
+        if (LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+            locked = true;
+            break;
+        }
+        DWORD e = GetLastError();
+        if (e != ERROR_LOCK_VIOLATION && e != ERROR_IO_PENDING) break;
+        Sleep(20);
+        waited += 20;
+    }
+    if (!locked) { CloseHandle(h); return -1; }
+    EnterCriticalSection(&g_win_flock_cs);
+    int slot = -1;
+    for (int i = 0; i < BR_WIN_FLOCK_MAX; i++) {
+        if (g_win_flock_handles[i] == INVALID_HANDLE_VALUE) {
+            g_win_flock_handles[i] = h;
+            slot = 1000 + i;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_win_flock_cs);
+    if (slot < 0) {
+        UnlockFileEx(h, 0, 1, 0, &ov);
+        CloseHandle(h);
+        return -1;
+    }
+    return slot;
+#endif
+}
+
+/* Read-only shared lock for RO bind-mounted directories (e.g., <state_dir>/artifacts in Linux --sandbox).
+ * Returns fd/slot >= 0 when locked, -3 when lock file does not exist (ENOENT), or -1 on error/timeout. */
+int32_t br_ffi_flock_open_ro(const uint8_t *path, size_t plen, int32_t timeout_ms) {
+#ifndef _WIN32
+    char *p = dup_slice(path, plen);
+    if (!p) return -1;
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int oerr = errno;
+    free(p);
+    if (fd < 0) return (oerr == ENOENT) ? -3 : -1;
+    int waited = 0;
+    if (timeout_ms < 0) timeout_ms = 0;
+    while (waited <= timeout_ms) {
+        if (flock(fd, LOCK_SH | LOCK_NB) == 0) return fd;
+        if (errno == EINTR) continue;
+        if (errno != EWOULDBLOCK && errno != EAGAIN) break;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+        waited += 20;
+    }
+    close(fd);
+    return -1;
+#else
+    InitOnceExecuteOnce(&g_win_flock_once, init_win_flock_cs, NULL, NULL);
+    char *p = dup_slice(path, plen);
+    if (!p) return -1;
+    HANDLE h = CreateFileA(p, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD cerr = GetLastError();
+    free(p);
+    if (h == INVALID_HANDLE_VALUE) {
+        return (cerr == ERROR_FILE_NOT_FOUND || cerr == ERROR_PATH_NOT_FOUND) ? -3 : -1;
+    }
+    BY_HANDLE_FILE_INFORMATION lfi;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &lfi) ||
+        (lfi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(h);
+        return -1;
+    }
+    int waited = 0;
+    if (timeout_ms < 0) timeout_ms = 0;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    bool locked = false;
+    while (waited <= timeout_ms) {
+        if (LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+            locked = true;
+            break;
+        }
+        DWORD e = GetLastError();
+        if (e != ERROR_LOCK_VIOLATION && e != ERROR_IO_PENDING) break;
+        Sleep(20);
+        waited += 20;
+    }
+    if (!locked) { CloseHandle(h); return -1; }
+    EnterCriticalSection(&g_win_flock_cs);
+    int slot = -1;
+    for (int i = 0; i < BR_WIN_FLOCK_MAX; i++) {
+        if (g_win_flock_handles[i] == INVALID_HANDLE_VALUE) {
+            g_win_flock_handles[i] = h;
+            slot = 1000 + i;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_win_flock_cs);
+    if (slot < 0) {
+        UnlockFileEx(h, 0, 1, 0, &ov);
+        CloseHandle(h);
+        return -1;
+    }
+    return slot;
+#endif
+}
+
+uint64_t br_ffi_host_arch(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return make_ffi_str("arm64");
+#else
+    return make_ffi_str("x64");
 #endif
 }
 
@@ -536,9 +847,13 @@ int32_t br_ffi_run_sshd_pdeath(const uint8_t *bin, size_t blen, const uint8_t *c
     char *c = dup_slice(cfg, clen);
     if (!b || !c) { free(b); free(c); return -1; }
     pid_t ppid = getpid();
+    long pre_maxfd = sysconf(_SC_OPEN_MAX);
+    if (pre_maxfd < 64) pre_maxfd = 4096;
+    if (pre_maxfd > 65536) pre_maxfd = 65536;
     pid_t pid = fork();
     if (pid < 0) { free(b); free(c); return -1; }
     if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
 #ifdef __linux__
         (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (getppid() != ppid) _exit(0);
@@ -549,9 +864,16 @@ int32_t br_ffi_run_sshd_pdeath(const uint8_t *bin, size_t blen, const uint8_t *c
             dup2(devnull, STDOUT_FILENO);
             if (devnull > 2) close(devnull);
         }
-        long maxfd = sysconf(_SC_OPEN_MAX);
-        if (maxfd < 64 || maxfd > 4096) maxfd = 1024;
-        for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
+        /* Async-signal-safe close of inherited FDs >= 3 (no opendir/malloc/sysconf after fork!) */
+        {
+            bool closed_all = false;
+#if defined(__linux__) && defined(SYS_close_range)
+            if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0) closed_all = true;
+#endif
+            if (!closed_all) {
+                for (int fd = 3; fd < (int)pre_maxfd; fd++) close(fd);
+            }
+        }
         char *argv[] = { b, "-D", "-e", "-f", c, NULL };
         execv(b, argv);
         _exit(127);
@@ -571,9 +893,21 @@ int32_t br_ffi_run_sshd_pdeath(const uint8_t *bin, size_t blen, const uint8_t *c
 
 int32_t br_ffi_release_ws_slot(int32_t lock_fd) {
 #ifndef _WIN32
-    if (lock_fd >= 0) close(lock_fd);
+    if (lock_fd > 2) close(lock_fd);
 #else
-    (void)lock_fd;
+    if (lock_fd >= 1000 && lock_fd < 1000 + BR_WIN_FLOCK_MAX) {
+        InitOnceExecuteOnce(&g_win_flock_once, init_win_flock_cs, NULL, NULL);
+        EnterCriticalSection(&g_win_flock_cs);
+        HANDLE h = g_win_flock_handles[lock_fd - 1000];
+        g_win_flock_handles[lock_fd - 1000] = INVALID_HANDLE_VALUE;
+        LeaveCriticalSection(&g_win_flock_cs);
+        if (h != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov;
+            memset(&ov, 0, sizeof(ov));
+            UnlockFileEx(h, 0, 1, 0, &ov);
+            CloseHandle(h);
+        }
+    }
 #endif
     return 1;
 }

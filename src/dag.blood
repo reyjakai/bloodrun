@@ -21,7 +21,9 @@ pub struct Step {
     pub with: KvMap
     pub env: KvMap
     pub continue_on_error: bool
+    pub continue_on_error_expr: str
     pub timeout_minutes: i64
+    pub timeout_minutes_expr: str
     pub line: i64
 }
 
@@ -29,6 +31,7 @@ pub struct JobService {
     pub name: str
     pub image: str
     pub ports: Vec<str>
+    pub volumes: Vec<str>
     pub env: KvMap
     pub options: str
 }
@@ -37,10 +40,15 @@ pub struct Job {
     pub id: str
     pub instance_id: str
     pub name: str
+    pub name_expr: str
     pub runs_on: str
     pub uses: str
     pub container: str
     pub environment: str
+    pub environment_url: str
+    pub concurrency_group: str
+    pub concurrency_cancel: bool
+    pub concurrency_cancel_expr: str
     pub if_cond: str
     pub defaults_shell: str
     pub defaults_workdir: str
@@ -50,12 +58,17 @@ pub struct Job {
     pub has_permissions: bool
     pub outputs_expr: KvMap
     pub matrix_vals: KvMap
+    pub matrix_json: KvMap
     pub services: Vec<JobService>
     pub steps: Vec<Step>
     pub timeout_minutes: i64
+    pub timeout_minutes_expr: str
     pub continue_on_error: bool
+    pub continue_on_error_expr: str
     pub fail_fast: bool
+    pub fail_fast_expr: str
     pub max_parallel: i64
+    pub max_parallel_expr: str
     pub line: i64
 }
 
@@ -78,6 +91,10 @@ pub struct Workflow {
     pub triggers: Vec<EventTrigger>
     pub dispatch_defaults: KvMap
     pub dispatch_bool_inputs: Vec<str>
+    pub dispatch_num_inputs: Vec<str>
+    pub concurrency_group: str
+    pub concurrency_cancel: bool
+    pub concurrency_cancel_expr: str
     pub env: KvMap
     pub permissions: KvMap
     pub has_permissions: bool
@@ -90,11 +107,23 @@ pub struct WorkflowError {
     pub message: str
 }
 
+pub fn platform_tag_for_arch(arch: str) -> str {
+    let t = std.os.target()
+    let a = if arch == "arm64" { "arm64" } else { "x64" }
+    if t is .Windows { "win-${a}" }
+    else if t is .MacOs { "macos-${a}" }
+    else { "linux-${a}" }
+}
+
 pub fn platform_tag() -> str {
     let t = std.os.target()
     if t is .Windows { "win-x64" }
     else if t is .MacOs { "macos-arm64" }
     else { "linux-x64" }
+}
+
+pub fn platform_tag_live() -> str needs { BrCore } {
+    platform_tag_for_arch(ffi_host_arch())
 }
 
 pub fn is_windows_target() -> bool {
@@ -127,9 +156,10 @@ pub fn fmt_f64_2(v: f64) -> str {
     if abs_f < 10 { "${whole}.0${abs_f}" } else { "${whole}.${abs_f}" }
 }
 
-priv fn copy_yaml_map_to_kv(doc: YamlDoc, map_opt: Option<u64>, mut dst: KvMap) {
-    let .Some(mid) = map_opt else { return }
-    if doc.nodes[mid].kind != .Map { return }
+priv fn copy_yaml_map_to_kv_strict(doc: YamlDoc, map_opt: Option<u64>, mut dst: KvMap, field_name: str) -> Result<(), str> {
+    let .Some(mid) = map_opt else { return .Ok(()) }
+    if doc.nodes[mid].kind == .Null { return .Ok(()) }
+    if doc.nodes[mid].kind != .Map { return .Err("'${field_name}' must be a YAML mapping") }
     let n = doc.nodes[mid].keys.len()
     let i: u64 = 0u64
     while i < n {
@@ -137,16 +167,20 @@ priv fn copy_yaml_map_to_kv(doc: YamlDoc, map_opt: Option<u64>, mut dst: KvMap) 
         let k = doc.nodes[mid].keys[i]
         let vkind = doc.nodes[vid].kind
         if vkind == .Null {
-            i += 1u64
-            continue
-        }
-        if vkind == .Scalar {
+            // Preserve explicit null override as empty string so job/step `env: { FOO: null }` clears workflow `env: { FOO: prod }`!
+            kv_set(mut dst, k, "")
+        } else if vkind == .Scalar {
             kv_set(mut dst, k, doc.nodes[vid].scalar)
         } else {
             kv_set(mut dst, k, yaml_to_json(doc, vid))
         }
         i += 1u64
     }
+    .Ok(())
+}
+
+priv fn copy_yaml_map_to_kv(doc: YamlDoc, map_opt: Option<u64>, mut dst: KvMap) {
+    let _ = copy_yaml_map_to_kv_strict(doc, map_opt, mut dst, "map")
 }
 
 priv fn ynode_scalar_str(doc: YamlDoc, opt_id: Option<u64>) -> str {
@@ -155,6 +189,27 @@ priv fn ynode_scalar_str(doc: YamlDoc, opt_id: Option<u64>) -> str {
     if k == .Null { return "" }
     if k == .Scalar { return doc.nodes[id].scalar.clone() }
     yaml_to_json(doc, id)
+}
+
+priv fn yaml_bool_strict(doc: YamlDoc, map_id: u64, key: str, def: bool) -> Result<bool, str> {
+    let .Some(vid) = yaml_get(doc, map_id, key) else { return .Ok(def) }
+    if doc.nodes[vid].kind != .Scalar { return .Err("'${key}' must be a boolean") }
+    let s = doc.nodes[vid].scalar.trim()
+    if s.contains(r"${{") { return .Ok(def) }
+    if std.text.eq_ignore_ascii_case(s, "true") { return .Ok(true) }
+    if std.text.eq_ignore_ascii_case(s, "false") { return .Ok(false) }
+    .Err("invalid boolean for '${key}': '${s}'")
+}
+
+priv fn yaml_int_strict(doc: YamlDoc, map_id: u64, key: str, def: i64) -> Result<i64, str> {
+    let .Some(vid) = yaml_get(doc, map_id, key) else { return .Ok(def) }
+    if doc.nodes[vid].kind != .Scalar { return .Err("'${key}' must be an integer") }
+    let s = doc.nodes[vid].scalar.trim()
+    if s.contains(r"${{") { return .Ok(def) }
+    let parsed: Option<i64> = try std.num.parse_i64(s)
+    let .Some(v) = parsed else { return .Err("invalid integer for '${key}': '${s}'") }
+    if v < 0 { return .Err("'${key}' must be non-negative") }
+    .Ok(v)
 }
 
 priv fn yaml_bool(doc: YamlDoc, map_id: u64, key: str, def: bool) -> bool {
@@ -174,217 +229,430 @@ priv fn yaml_int(doc: YamlDoc, map_id: u64, key: str, def: i64) -> i64 {
     def
 }
 
+priv fn copy_yaml_map_to_kv_json(doc: YamlDoc, map_opt: Option<u64>, mut dst_str: KvMap, mut dst_json: KvMap) {
+    let .Some(mid) = map_opt else { return }
+    if doc.nodes[mid].kind != .Map { return }
+    let n = doc.nodes[mid].keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let vid = doc.nodes[mid].vals[i]
+        let k = doc.nodes[mid].keys[i]
+        let vkind = doc.nodes[vid].kind
+        if vkind == .Null {
+            kv_set_ci(mut dst_str, k, "")
+            kv_set_ci(mut dst_json, k, "null")
+            i += 1u64
+            continue
+        }
+        if vkind == .Scalar {
+            kv_set_ci(mut dst_str, k, doc.nodes[vid].scalar)
+        } else {
+            kv_set_ci(mut dst_str, k, yaml_to_json(doc, vid))
+        }
+        kv_set_ci(mut dst_json, k, yaml_to_json(doc, vid))
+        i += 1u64
+    }
+}
+
+priv fn yaml_expr_str(doc: YamlDoc, map_id: u64, key: str) -> str {
+    let .Some(vid) = yaml_get(doc, map_id, key) else { return "" }
+    if doc.nodes[vid].kind != .Scalar { return "" }
+    let s = doc.nodes[vid].scalar.trim()
+    if s.contains(r"${{") { str_own(s) } else { "" }
+}
+
 const MAX_MATRIX_COMBOS: u64 = 256u64
 
-pub fn expand_matrix(doc: YamlDoc, mat_opt: Option<u64>) -> Vec<KvMap> {
+pub fn expand_matrix_strict(doc: YamlDoc, mat_opt: Option<u64>) -> Result<(Vec<KvMap>, Vec<KvMap>), str> {
     let combos: Vec<KvMap> = []
+    let combos_j: Vec<KvMap> = []
     combos.push(kv_new())
-    let .Some(mat_id) = mat_opt else { return combos }
-    if doc.nodes[mat_id].kind != .Map { return combos }
+    combos_j.push(kv_new())
+    let .Some(mat_id) = mat_opt else { return .Ok((combos, combos_j)) }
+    if doc.nodes[mat_id].kind != .Map {
+        return .Err("dynamic/non-mapping strategy.matrix expressions are not supported (fail closed)")
+    }
 
     // Cartesian product of all non-include/exclude sequence keys
     let kn = doc.nodes[mat_id].keys.len()
+    let has_dim_key: bool = false
+    let has_include_key: bool = false
+    let orig_dim_keys: Vec<str> = []
     let i: u64 = 0u64
     while i < kn {
         let key = doc.nodes[mat_id].keys[i]
         let vid = doc.nodes[mat_id].vals[i]
-        if key == "include" || key == "exclude" {
+        if key == "include" {
+            has_include_key = true
             i += 1u64
             continue
         }
-        if doc.nodes[vid].kind != .Seq || doc.nodes[vid].vals.is_empty() {
+        if key == "exclude" {
             i += 1u64
             continue
+        }
+        has_dim_key = true
+        orig_dim_keys.push(key.clone())
+        if doc.nodes[vid].kind != .Seq || doc.nodes[vid].vals.is_empty() {
+            return .Err("strategy.matrix.${key} must be a non-empty static YAML sequence (dynamic matrix expressions are not supported)")
         }
         let next: Vec<KvMap> = []
+        let next_j: Vec<KvMap> = []
         let ci: u64 = 0u64
         while ci < combos.len() {
             let vi: u64 = 0u64
             while vi < doc.nodes[vid].vals.len() {
-                if next.len() >= MAX_MATRIX_COMBOS { break }
+                if next.len() >= MAX_MATRIX_COMBOS {
+                    return .Err("strategy.matrix exceeds maximum of 256 combinations")
+                }
                 let m = kv_clone(combos[ci])
-                let sv = ynode_scalar_str(doc, .Some(doc.nodes[vid].vals[vi]))
+                let mj = kv_clone(combos_j[ci])
+                let item_id = doc.nodes[vid].vals[vi]
+                let sv = ynode_scalar_str(doc, .Some(item_id))
                 kv_set(mut m, key, sv)
+                kv_set(mut mj, key, yaml_to_json(doc, item_id))
                 next.push(m)
+                next_j.push(mj)
                 vi += 1u64
             }
             ci += 1u64
         }
         combos = next
+        combos_j = next_j
         i += 1u64
     }
-
-    // Apply exclude
-    if yaml_get(doc, mat_id, "exclude") is .Some(excl_id) {
-        if doc.nodes[excl_id].kind == .Seq {
-            let kept: Vec<KvMap> = []
-            let ci: u64 = 0u64
-            while ci < combos.len() {
-                let drop: bool = false
-                let ei: u64 = 0u64
-                while ei < doc.nodes[excl_id].vals.len() && !drop {
-                    let em = doc.nodes[excl_id].vals[ei]
-                    if doc.nodes[em].kind == .Map && !doc.nodes[em].keys.is_empty() {
-                        let matched: bool = true
-                        let ki: u64 = 0u64
-                        while ki < doc.nodes[em].keys.len() {
-                            let ek = doc.nodes[em].keys[ki]
-                            let ev = ynode_scalar_str(doc, .Some(doc.nodes[em].vals[ki]))
-                            let cv = kv_get(combos[ci], ek)
-                            if cv is .Some(cv_s) {
-                                if cv_s != ev { matched = false; break }
-                            } else {
-                                matched = false
-                                break
-                            }
-                            ki += 1u64
-                        }
-                        if matched { drop = true }
-                    }
-                    ei += 1u64
-                }
-                if !drop { kept.push(kv_clone(combos[ci])) }
-                ci += 1u64
-            }
-            combos = kept
-        }
+    if !has_dim_key && !has_include_key {
+        return .Err("strategy.matrix must define at least one dimension or non-empty 'include'")
     }
 
-    // Apply include
-    if yaml_get(doc, mat_id, "include") is .Some(incl_id) {
-        if doc.nodes[incl_id].kind == .Seq {
+    // Apply exclude (case-insensitive string match + typed JSON match so null != "" and True == true!)
+    if yaml_get(doc, mat_id, "exclude") is .Some(excl_id) {
+        if doc.nodes[excl_id].kind != .Seq {
+            return .Err("strategy.matrix.exclude must be a YAML sequence")
+        }
+        let ei_v: u64 = 0u64
+        while ei_v < doc.nodes[excl_id].vals.len() {
+            let em = doc.nodes[excl_id].vals[ei_v]
+            if doc.nodes[em].kind != .Map || doc.nodes[em].keys.is_empty() {
+                return .Err("strategy.matrix.exclude entries must be non-empty YAML mappings")
+            }
+            ei_v += 1u64
+        }
+        let kept: Vec<KvMap> = []
+        let kept_j: Vec<KvMap> = []
+        let ci: u64 = 0u64
+        while ci < combos.len() {
+            let drop: bool = false
             let ei: u64 = 0u64
-            while ei < doc.nodes[incl_id].vals.len() {
-                let im = doc.nodes[incl_id].vals[ei]
-                if doc.nodes[im].kind == .Map {
-                    let augmented_any: bool = false
-                    let ci: u64 = 0u64
-                    while ci < combos.len() {
-                        if !combos[ci].items.is_empty() {
-                            let matched: bool = true
-                            let ki: u64 = 0u64
-                            while ki < doc.nodes[im].keys.len() {
-                                let ik = doc.nodes[im].keys[ki]
-                                if kv_get(combos[ci], ik) is .Some(existing) {
-                                    let iv = ynode_scalar_str(doc, .Some(doc.nodes[im].vals[ki]))
-                                    if existing != iv { matched = false; break }
-                                }
-                                ki += 1u64
-                            }
-                            if matched {
-                                copy_yaml_map_to_kv(doc, .Some(im), mut combos[ci])
-                                augmented_any = true
-                            }
+            while ei < doc.nodes[excl_id].vals.len() && !drop {
+                let em = doc.nodes[excl_id].vals[ei]
+                if doc.nodes[em].kind == .Map && !doc.nodes[em].keys.is_empty() {
+                    let matched: bool = true
+                    let ki: u64 = 0u64
+                    while ki < doc.nodes[em].keys.len() {
+                        let ek = doc.nodes[em].keys[ki]
+                        let ev_j = yaml_to_json(doc, doc.nodes[em].vals[ki])
+                        let cv_j = kv_get_ci(combos_j[ci], ek)
+                        if cv_j is .Some(cjs) {
+                            if !std.text.eq_ignore_ascii_case(cjs, ev_j) { matched = false; break }
+                        } else {
+                            matched = false
+                            break
                         }
-                        ci += 1u64
+                        ki += 1u64
                     }
-                    if !augmented_any {
-                        if combos.len() == 1u64 && combos[0u64].items.is_empty() {
-                            copy_yaml_map_to_kv(doc, .Some(im), mut combos[0u64])
-                        } else if combos.len() < MAX_MATRIX_COMBOS {
-                            let m = kv_new()
-                            copy_yaml_map_to_kv(doc, .Some(im), mut m)
-                            combos.push(m)
-                        }
-                    }
+                    if matched { drop = true }
                 }
                 ei += 1u64
             }
+            if !drop {
+                kept.push(kv_clone(combos[ci]))
+                kept_j.push(kv_clone(combos_j[ci]))
+            }
+            ci += 1u64
         }
+        combos = kept
+        combos_j = kept_j
     }
 
-    combos
+    // Apply include: match ONLY against pre-include base combinations (typed JSON + case-insensitive!)
+    if yaml_get(doc, mat_id, "include") is .Some(incl_id) {
+        if doc.nodes[incl_id].kind != .Seq || doc.nodes[incl_id].vals.is_empty() {
+            return .Err("strategy.matrix.include must be a non-empty YAML sequence")
+        }
+        let has_base = !(combos.len() == 1u64 && combos[0u64].items.is_empty())
+        let base_count = if has_base { combos.len() } else { 0u64 }
+        let added_first_empty: bool = false
+        let ei: u64 = 0u64
+        while ei < doc.nodes[incl_id].vals.len() {
+            let im = doc.nodes[incl_id].vals[ei]
+            if doc.nodes[im].kind != .Map || doc.nodes[im].keys.is_empty() {
+                return .Err("strategy.matrix.include entries must be non-empty YAML mappings")
+            }
+            let augmented_any: bool = false
+            let ci: u64 = 0u64
+            while ci < base_count {
+                let matched: bool = true
+                let ki: u64 = 0u64
+                while ki < doc.nodes[im].keys.len() {
+                    let ik = doc.nodes[im].keys[ki]
+                    // Match ONLY against original matrix dimension keys (never previously-added include keys!)
+                    let is_orig_dim: bool = false
+                    let di_k: u64 = 0u64
+                    while di_k < orig_dim_keys.len() {
+                        if std.text.eq_ignore_ascii_case(orig_dim_keys[di_k], ik) { is_orig_dim = true; break }
+                        di_k += 1u64
+                    }
+                    if is_orig_dim {
+                        if kv_get_ci(combos_j[ci], ik) is .Some(existing_j) {
+                            let iv_j = yaml_to_json(doc, doc.nodes[im].vals[ki])
+                            if !std.text.eq_ignore_ascii_case(existing_j, iv_j) { matched = false; break }
+                        }
+                    }
+                    ki += 1u64
+                }
+                if matched {
+                    copy_yaml_map_to_kv_json(doc, .Some(im), mut combos[ci], mut combos_j[ci])
+                    augmented_any = true
+                }
+                ci += 1u64
+            }
+            if !augmented_any {
+                if !has_base && !added_first_empty && combos.len() == 1u64 && combos[0u64].items.is_empty() {
+                    copy_yaml_map_to_kv_json(doc, .Some(im), mut combos[0u64], mut combos_j[0u64])
+                    added_first_empty = true
+                } else if combos.len() < MAX_MATRIX_COMBOS {
+                    let m = kv_new()
+                    let mj = kv_new()
+                    copy_yaml_map_to_kv_json(doc, .Some(im), mut m, mut mj)
+                    combos.push(m)
+                    combos_j.push(mj)
+                } else {
+                    return .Err("strategy.matrix.include exceeds maximum of 256 combinations")
+                }
+            }
+            ei += 1u64
+        }
+    }
+    if combos.is_empty() {
+        return .Err("strategy.matrix produced 0 combinations after exclude")
+    }
+
+    .Ok((combos, combos_j))
 }
 
-priv fn parse_services_from_yaml(doc: YamlDoc, svc_opt: Option<u64>) -> Vec<JobService> {
+priv fn parse_services_from_yaml(doc: YamlDoc, svc_opt: Option<u64>) -> Result<Vec<JobService>, str> {
     let out: Vec<JobService> = []
-    let .Some(sid) = svc_opt else { return out }
-    if doc.nodes[sid].kind != .Map { return out }
+    let .Some(sid) = svc_opt else { return .Ok(out) }
+    if doc.nodes[sid].kind == .Null { return .Ok(out) }
+    if doc.nodes[sid].kind != .Map { return .Err("'services' must be a YAML mapping") }
     let i: u64 = 0u64
     while i < doc.nodes[sid].keys.len() {
         let sname = doc.nodes[sid].keys[i]
         let sn = doc.nodes[sid].vals[i]
-        if doc.nodes[sn].kind == .Map {
-            let img = yaml_str(doc, sn, "image", "")
-            let opts = yaml_str(doc, sn, "options", "")
-            let env_m = kv_new()
-            copy_yaml_map_to_kv(doc, yaml_get(doc, sn, "env"), mut env_m)
-            let ports: Vec<str> = []
-            if yaml_get(doc, sn, "ports") is .Some(pid) {
-                if doc.nodes[pid].kind == .Seq {
-                    let pi: u64 = 0u64
-                    while pi < doc.nodes[pid].vals.len() {
-                        let pv = ynode_scalar_str(doc, .Some(doc.nodes[pid].vals[pi]))
-                        if !pv.is_empty() { ports.push(pv) }
-                        pi += 1u64
+        if doc.nodes[sn].kind != .Map { return .Err("service '${sname}' must be a YAML mapping") }
+        let img_raw = match parse_optional_scalar_str_strict(doc, sn, "image") {
+            .Ok(v) => v
+            .Err(em) => return .Err("service '${sname}': ${em}")
+        }
+        let img = str_own(img_raw.trim())
+        if img.is_empty() { return .Err("service '${sname}' is missing required non-empty 'image'") }
+        let opts = match parse_optional_scalar_str_strict(doc, sn, "options") {
+            .Ok(v) => v
+            .Err(em) => return .Err("service '${sname}': ${em}")
+        }
+        let env_m = kv_new()
+        if copy_yaml_map_to_kv_strict(doc, yaml_get(doc, sn, "env"), mut env_m, "services.${sname}.env") is .Err(e) { return .Err(e) }
+        let ports: Vec<str> = []
+        if yaml_get(doc, sn, "ports") is .Some(pid) {
+            if doc.nodes[pid].kind != .Seq && doc.nodes[pid].kind != .Null { return .Err("service '${sname}'.ports must be a sequence") }
+            if doc.nodes[pid].kind == .Seq {
+                let pi: u64 = 0u64
+                while pi < doc.nodes[pid].vals.len() {
+                    let pnode = doc.nodes[doc.nodes[pid].vals[pi]]
+                    if pnode.kind != .Scalar || pnode.scalar.trim().is_empty() {
+                        return .Err("service '${sname}'.ports entries must be non-empty scalars")
                     }
+                    ports.push(str_own(pnode.scalar.trim()))
+                    pi += 1u64
                 }
             }
-            if !img.is_empty() {
-                out.push(JobService { name: sname.clone(), image: img, ports: ports, env: env_m, options: opts })
+        }
+        let volumes: Vec<str> = []
+        if yaml_get(doc, sn, "volumes") is .Some(vid) {
+            if doc.nodes[vid].kind != .Seq && doc.nodes[vid].kind != .Null { return .Err("service '${sname}'.volumes must be a sequence") }
+            if doc.nodes[vid].kind == .Seq {
+                let vi: u64 = 0u64
+                while vi < doc.nodes[vid].vals.len() {
+                    let vnode = doc.nodes[doc.nodes[vid].vals[vi]]
+                    if vnode.kind != .Scalar || vnode.scalar.trim().is_empty() {
+                        return .Err("service '${sname}'.volumes entries must be non-empty strings")
+                    }
+                    volumes.push(str_own(vnode.scalar.trim()))
+                    vi += 1u64
+                }
             }
         }
+        out.push(JobService { name: sname.clone(), image: img, ports: ports, volumes: volumes, env: env_m, options: opts })
         i += 1u64
     }
-    out
+    .Ok(out)
 }
 
-priv fn parse_steps_from_yaml(doc: YamlDoc, steps_opt: Option<u64>) -> Vec<Step> {
+priv fn parse_if_cond_strict(doc: YamlDoc, map_id: u64) -> Result<str, str> {
+    let .Some(id) = yaml_get(doc, map_id, "if") else { return .Ok("") }
+    if doc.nodes[id].kind == .Null { return .Ok("false") }
+    if doc.nodes[id].kind == .Scalar { return .Ok(doc.nodes[id].scalar.clone()) }
+    .Err("'if' must be a scalar expression")
+}
+
+priv fn parse_optional_scalar_str_strict(doc: YamlDoc, map_id: u64, key: str) -> Result<str, str> {
+    let .Some(id) = yaml_get(doc, map_id, key) else { return .Ok("") }
+    if doc.nodes[id].kind == .Null { return .Ok("") }
+    if doc.nodes[id].kind == .Scalar { return .Ok(doc.nodes[id].scalar.clone()) }
+    .Err("'${key}' must be a string scalar")
+}
+
+priv fn parse_runs_on_strict(doc: YamlDoc, map_id: u64) -> Result<str, str> {
+    let .Some(id) = yaml_get(doc, map_id, "runs-on") else { return .Ok("") }
+    let nd = doc.nodes[id]
+    if nd.kind == .Scalar {
+        let s = nd.scalar.trim()
+        if s.is_empty() { return .Err("'runs-on' cannot be empty") }
+        return .Ok(str_own(s))
+    }
+    if nd.kind == .Seq {
+        if nd.vals.is_empty() { return .Err("'runs-on' sequence cannot be empty") }
+        let i: u64 = 0u64
+        while i < nd.vals.len() {
+            let vn = doc.nodes[nd.vals[i]]
+            if vn.kind != .Scalar || vn.scalar.trim().is_empty() {
+                return .Err("'runs-on' sequence entries must be non-empty strings")
+            }
+            i += 1u64
+        }
+        return .Ok(ynode_scalar_str(doc, .Some(id)))
+    }
+    if nd.kind == .Map {
+        let parts: Vec<str> = []
+        if yaml_get(doc, id, "group") is .Some(gid) {
+            let gn = doc.nodes[gid]
+            if gn.kind != .Scalar || gn.scalar.trim().is_empty() {
+                return .Err("'runs-on.group' must be a non-empty string")
+            }
+            parts.push(gn.scalar.trim().clone())
+        }
+        if yaml_get(doc, id, "labels") is .Some(lid) {
+            let ln = doc.nodes[lid]
+            if ln.kind == .Scalar {
+                if ln.scalar.trim().is_empty() {
+                    return .Err("'runs-on.labels' must be a non-empty string or sequence of strings")
+                }
+                parts.push(ln.scalar.trim().clone())
+            } else if ln.kind == .Seq {
+                if ln.vals.is_empty() {
+                    return .Err("'runs-on.labels' sequence cannot be empty")
+                }
+                let li: u64 = 0u64
+                while li < ln.vals.len() {
+                    let vn = doc.nodes[ln.vals[li]]
+                    if vn.kind != .Scalar || vn.scalar.trim().is_empty() {
+                        return .Err("'runs-on.labels' entries must be non-empty strings")
+                    }
+                    parts.push(vn.scalar.trim().clone())
+                    li += 1u64
+                }
+            } else {
+                return .Err("'runs-on.labels' must be a string or sequence of strings")
+            }
+        }
+        if parts.is_empty() {
+            return .Err("'runs-on' mapping must specify non-empty 'group' or 'labels'")
+        }
+        return .Ok(std.text.join(parts, ","))
+    }
+    .Err("'runs-on' must be a string, non-empty sequence of strings, or {group, labels} mapping")
+}
+
+priv fn parse_steps_from_yaml(doc: YamlDoc, steps_opt: Option<u64>) -> Result<Vec<Step>, str> {
     let out: Vec<Step> = []
-    let .Some(sid) = steps_opt else { return out }
-    if doc.nodes[sid].kind != .Seq { return out }
+    let .Some(sid) = steps_opt else { return .Ok(out) }
+    if doc.nodes[sid].kind != .Seq { return .Err("'steps' must be a YAML sequence") }
     let i: u64 = 0u64
     while i < doc.nodes[sid].vals.len() {
         let sn = doc.nodes[sid].vals[i]
         if doc.nodes[sn].kind != .Map {
-            out.push(Step {
-                id: "", name: "", uses: "", run: "", shell: "", working_dir: "", if_cond: "",
-                with: kv_new(), env: kv_new(), continue_on_error: false, timeout_minutes: 0, line: doc.nodes[sn].line,
-            })
-            i += 1u64
-            continue
+            return .Err("step at line ${doc.nodes[sn].line} must be a YAML mapping")
         }
         let with_m = kv_new()
         let env_m = kv_new()
-        copy_yaml_map_to_kv(doc, yaml_get(doc, sn, "with"), mut with_m)
-        copy_yaml_map_to_kv(doc, yaml_get(doc, sn, "env"), mut env_m)
+        if copy_yaml_map_to_kv_strict(doc, yaml_get(doc, sn, "with"), mut with_m, "with") is .Err(e) { return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        if copy_yaml_map_to_kv_strict(doc, yaml_get(doc, sn, "env"), mut env_m, "env") is .Err(e) { return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        let uses_s = match parse_optional_scalar_str_strict(doc, sn, "uses") { .Ok(v) => v, .Err(e) => return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        let run_s = match parse_optional_scalar_str_strict(doc, sn, "run") { .Ok(v) => v, .Err(e) => return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        if uses_s.trim().is_empty() && run_s.trim().is_empty() {
+            return .Err("step at line ${doc.nodes[sn].line} must define non-empty 'run' or 'uses'")
+        }
+        if !uses_s.trim().is_empty() && !run_s.trim().is_empty() {
+            return .Err("step at line ${doc.nodes[sn].line} cannot define both 'run' and 'uses'")
+        }
+        let step_if = match parse_if_cond_strict(doc, sn) { .Ok(v) => v, .Err(e) => return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        let step_coe = match yaml_bool_strict(doc, sn, "continue-on-error", false) { .Ok(b) => b, .Err(e) => return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        let step_to = match yaml_int_strict(doc, sn, "timeout-minutes", 0) { .Ok(v) => v, .Err(e) => return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        let step_id = match parse_optional_scalar_str_strict(doc, sn, "id") { .Ok(v) => v, .Err(e) => return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        let step_name = match parse_optional_scalar_str_strict(doc, sn, "name") { .Ok(v) => v, .Err(e) => return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        let step_shell = match parse_optional_scalar_str_strict(doc, sn, "shell") { .Ok(v) => v, .Err(e) => return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
+        let step_wd = match parse_optional_scalar_str_strict(doc, sn, "working-directory") { .Ok(v) => v, .Err(e) => return .Err("step at line ${doc.nodes[sn].line}: ${e}") }
         out.push(Step {
-            id: yaml_str(doc, sn, "id", ""),
-            name: yaml_str(doc, sn, "name", ""),
-            uses: yaml_str(doc, sn, "uses", ""),
-            run: yaml_str(doc, sn, "run", ""),
-            shell: yaml_str(doc, sn, "shell", ""),
-            working_dir: yaml_str(doc, sn, "working-directory", ""),
-            if_cond: yaml_str(doc, sn, "if", ""),
+            id: step_id,
+            name: step_name,
+            uses: uses_s,
+            run: run_s,
+            shell: step_shell,
+            working_dir: step_wd,
+            if_cond: step_if,
             with: with_m,
             env: env_m,
-            continue_on_error: yaml_bool(doc, sn, "continue-on-error", false),
-            timeout_minutes: yaml_int(doc, sn, "timeout-minutes", 0),
+            continue_on_error: step_coe,
+            continue_on_error_expr: yaml_expr_str(doc, sn, "continue-on-error"),
+            timeout_minutes: step_to,
+            timeout_minutes_expr: yaml_expr_str(doc, sn, "timeout-minutes"),
             line: doc.nodes[sn].line,
         })
         i += 1u64
     }
-    out
+    .Ok(out)
 }
 
-priv fn parse_str_seq_yaml(doc: YamlDoc, map_id: u64, key: str) -> Vec<str> {
+priv fn parse_str_seq_yaml_strict(doc: YamlDoc, map_id: u64, key: str) -> Result<Vec<str>, str> {
     let out: Vec<str> = []
-    let .Some(vid) = yaml_get(doc, map_id, key) else { return out }
+    let .Some(vid) = yaml_get(doc, map_id, key) else { return .Ok(out) }
     if doc.nodes[vid].kind == .Scalar {
         let s = doc.nodes[vid].scalar.trim()
-        if !s.is_empty() { out.push(str_own(s)) }
-    } else if doc.nodes[vid].kind == .Seq {
+        if s.is_empty() { return .Err("'${key}' filter cannot be empty") }
+        out.push(str_own(s))
+        return .Ok(out)
+    }
+    if doc.nodes[vid].kind == .Seq {
+        if doc.nodes[vid].vals.is_empty() {
+            return .Err("'${key}' filter sequence cannot be empty")
+        }
         let i: u64 = 0u64
         while i < doc.nodes[vid].vals.len() {
             let item = doc.nodes[vid].vals[i]
-            if doc.nodes[item].kind == .Scalar {
-                let s = doc.nodes[item].scalar.trim()
-                if !s.is_empty() { out.push(str_own(s)) }
+            if doc.nodes[item].kind != .Scalar {
+                return .Err("'${key}' filter entries must be strings")
             }
+            let s = doc.nodes[item].scalar.trim()
+            if s.is_empty() {
+                return .Err("'${key}' filter entries cannot be empty")
+            }
+            out.push(str_own(s))
             i += 1u64
         }
+        return .Ok(out)
     }
-    out
+    .Err("'${key}' filter must be a string or YAML sequence")
 }
 
 priv fn event_trigger_bare(ev: str) -> EventTrigger {
@@ -394,73 +662,110 @@ priv fn event_trigger_bare(ev: str) -> EventTrigger {
     }
 }
 
-priv fn cron_field_matches(field: str, val: u64, min_v: u64, max_v: u64, is_dow: bool) -> bool {
+priv fn parse_cron_atom(s: str, is_dow: bool, is_mon: bool) -> Option<u64> {
+    if is_nonneg_int_str(s) {
+        let p: Option<u64> = try std.num.parse_u64(s)
+        return p
+    }
+    if is_dow {
+        if std.text.eq_ignore_ascii_case(s, "SUN") { return .Some(0u64) }
+        if std.text.eq_ignore_ascii_case(s, "MON") { return .Some(1u64) }
+        if std.text.eq_ignore_ascii_case(s, "TUE") { return .Some(2u64) }
+        if std.text.eq_ignore_ascii_case(s, "WED") { return .Some(3u64) }
+        if std.text.eq_ignore_ascii_case(s, "THU") { return .Some(4u64) }
+        if std.text.eq_ignore_ascii_case(s, "FRI") { return .Some(5u64) }
+        if std.text.eq_ignore_ascii_case(s, "SAT") { return .Some(6u64) }
+    }
+    if is_mon {
+        if std.text.eq_ignore_ascii_case(s, "JAN") { return .Some(1u64) }
+        if std.text.eq_ignore_ascii_case(s, "FEB") { return .Some(2u64) }
+        if std.text.eq_ignore_ascii_case(s, "MAR") { return .Some(3u64) }
+        if std.text.eq_ignore_ascii_case(s, "APR") { return .Some(4u64) }
+        if std.text.eq_ignore_ascii_case(s, "MAY") { return .Some(5u64) }
+        if std.text.eq_ignore_ascii_case(s, "JUN") { return .Some(6u64) }
+        if std.text.eq_ignore_ascii_case(s, "JUL") { return .Some(7u64) }
+        if std.text.eq_ignore_ascii_case(s, "AUG") { return .Some(8u64) }
+        if std.text.eq_ignore_ascii_case(s, "SEP") { return .Some(9u64) }
+        if std.text.eq_ignore_ascii_case(s, "OCT") { return .Some(10u64) }
+        if std.text.eq_ignore_ascii_case(s, "NOV") { return .Some(11u64) }
+        if std.text.eq_ignore_ascii_case(s, "DEC") { return .Some(12u64) }
+    }
+    .None
+}
+
+priv fn cron_field_eval(field: str, val: u64, min_v: u64, max_v: u64, is_dow: bool, is_mon: bool, validate_only: bool) -> bool {
     let f = field.trim()
     if f.is_empty() { return false }
     let eff_max = if is_dow { 7u64 } else { max_v }
     let parts = f.split(",")
+    let matched: bool = false
     let pi: u64 = 0u64
     while pi < parts.len() {
         let tok = parts[pi].trim()
-        if !tok.is_empty() {
-            let step: u64 = 1u64
-            let saw_slash: bool = false
-            let range_part: str = str_own(tok)
-            if (try tok.find("/")) is .Ok(sl) {
-                saw_slash = true
-                range_part = str_own(tok[0u64..sl].trim())
-                let step_s = str_own(tok[sl + 1u64..tok.len()].trim())
-                if !is_nonneg_int_str(step_s) { pi += 1u64; continue }
-                let st_o: Option<u64> = try std.num.parse_u64(step_s)
-                let .Some(sv) = st_o else { pi += 1u64; continue }
-                if sv == 0u64 { pi += 1u64; continue }
-                step = sv
-            }
-            let lo: u64 = min_v
-            let hi: u64 = max_v
-            let range_ok: bool = true
-            if range_part == "*" {
-                lo = min_v
-                hi = max_v
-            } else if (try range_part.find("-")) is .Ok(dash) {
-                let ls = str_own(range_part[0u64..dash].trim())
-                let hs = str_own(range_part[dash + 1u64..range_part.len()].trim())
-                if !is_nonneg_int_str(ls) || !is_nonneg_int_str(hs) {
-                    range_ok = false
-                } else {
-                    let lo_o: Option<u64> = try std.num.parse_u64(ls)
-                    let hi_o: Option<u64> = try std.num.parse_u64(hs)
-                    if lo_o is .Some(lv) && hi_o is .Some(hv) {
-                        lo = lv
-                        hi = hv
-                    } else {
-                        range_ok = false
-                    }
-                }
-            } else if is_nonneg_int_str(range_part) {
-                let v_o: Option<u64> = try std.num.parse_u64(range_part)
-                if v_o is .Some(v) {
-                    lo = v
-                    hi = if saw_slash { eff_max } else { v }
-                } else {
-                    range_ok = false
-                }
-            } else {
-                range_ok = false
-            }
-            if range_ok && lo >= min_v && hi <= eff_max && lo <= hi {
-                let cur = lo
-                while cur <= hi {
-                    let norm = if is_dow && cur == 7u64 { 0u64 } else { cur }
-                    if norm == val { return true }
-                    if step > hi - cur { break }
-                    cur += step
-                }
+        if tok.is_empty() { return false }
+        let step: u64 = 1u64
+        let saw_slash: bool = false
+        let range_part: str = str_own(tok)
+        if (try tok.find("/")) is .Ok(sl) {
+            saw_slash = true
+            range_part = str_own(tok[0u64..sl].trim())
+            let step_s = str_own(tok[sl + 1u64..tok.len()].trim())
+            if !is_nonneg_int_str(step_s) { return false }
+            let st_o: Option<u64> = try std.num.parse_u64(step_s)
+            let .Some(sv) = st_o else { return false }
+            if sv == 0u64 { return false }
+            step = sv
+        }
+        let lo: u64 = min_v
+        let hi: u64 = max_v
+        if range_part == "*" {
+            lo = min_v
+            hi = max_v
+        } else if (try range_part.find("-")) is .Ok(dash) {
+            let ls = str_own(range_part[0u64..dash].trim())
+            let hs = str_own(range_part[dash + 1u64..range_part.len()].trim())
+            let .Some(lv) = parse_cron_atom(ls, is_dow, is_mon) else { return false }
+            let .Some(hv) = parse_cron_atom(hs, is_dow, is_mon) else { return false }
+            lo = lv
+            hi = hv
+        } else {
+            let .Some(v) = parse_cron_atom(range_part, is_dow, is_mon) else { return false }
+            lo = v
+            // Stepped single start (e.g. 1/2) stops at max_v (6 for DOW) so it never wraps onto Sunday,
+            // while explicit Sunday start `7/N` uses hi=7 (matching `7-7/N` -> Sunday only).
+            hi = if saw_slash { if is_dow && v == 7u64 { 7u64 } else { max_v } } else { v }
+        }
+        if lo < min_v || hi > eff_max || lo > hi { return false }
+        if !validate_only {
+            let cur = lo
+            while cur <= hi {
+                let norm = if is_dow && cur == 7u64 { 0u64 } else { cur }
+                if norm == val { matched = true }
+                if step > hi - cur { break }
+                cur += step
             }
         }
         pi += 1u64
     }
-    false
+    if validate_only { true } else { matched }
+}
+
+pub fn cron_is_valid(expr: str) -> bool {
+    let norm = expr.replace("\t", " ")
+    let raw_toks = norm.split(" ")
+    let fields: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_toks.len() {
+        let t = raw_toks[i].trim()
+        if !t.is_empty() { fields.push(str_own(t)) }
+        i += 1u64
+    }
+    if fields.len() != 5u64 { return false }
+    cron_field_eval(fields[0u64], 0u64, 0u64, 59u64, false, false, true) &&
+    cron_field_eval(fields[1u64], 0u64, 0u64, 23u64, false, false, true) &&
+    cron_field_eval(fields[2u64], 1u64, 1u64, 31u64, false, false, true) &&
+    cron_field_eval(fields[3u64], 1u64, 1u64, 12u64, false, true, true) &&
+    cron_field_eval(fields[4u64], 0u64, 0u64, 6u64, true, false, true)
 }
 
 pub fn cron_matches_utc(expr: str, minute: u64, hour: u64, dom: u64, month: u64, dow: u64) -> bool {
@@ -474,14 +779,15 @@ pub fn cron_matches_utc(expr: str, minute: u64, hour: u64, dom: u64, month: u64,
         i += 1u64
     }
     if fields.len() != 5u64 { return false }
-    let min_ok = cron_field_matches(fields[0u64], minute, 0u64, 59u64, false)
-    let hour_ok = cron_field_matches(fields[1u64], hour, 0u64, 23u64, false)
-    let mon_ok = cron_field_matches(fields[3u64], month, 1u64, 12u64, false)
+    if !cron_is_valid(expr) { return false }
+    let min_ok = cron_field_eval(fields[0u64], minute, 0u64, 59u64, false, false, false)
+    let hour_ok = cron_field_eval(fields[1u64], hour, 0u64, 23u64, false, false, false)
+    let mon_ok = cron_field_eval(fields[3u64], month, 1u64, 12u64, false, true, false)
     if !min_ok || !hour_ok || !mon_ok { return false }
-    let dom_ok = cron_field_matches(fields[2u64], dom, 1u64, 31u64, false)
-    let dow_ok = cron_field_matches(fields[4u64], dow, 0u64, 6u64, true)
-    let dom_wild = fields[2u64].starts_with("*")
-    let dow_wild = fields[4u64].starts_with("*")
+    let dom_ok = cron_field_eval(fields[2u64], dom, 1u64, 31u64, false, false, false)
+    let dow_ok = cron_field_eval(fields[4u64], dow, 0u64, 6u64, true, false, false)
+    let dom_wild = fields[2u64] == "*" || fields[2u64].starts_with("*/")
+    let dow_wild = fields[4u64] == "*" || fields[4u64].starts_with("*/")
     if !dom_wild && !dow_wild { dom_ok || dow_ok } else { dom_ok && dow_ok }
 }
 
@@ -523,13 +829,13 @@ pub fn gh_glob_match(pat: str, text: str) -> bool {
     while r <= pn {
         let pc = pat.byte(r - 1u64)
         let is_double_star = pc == 42u8 && ((r < pn && pat.byte(r) == 42u8) || (r >= 2u64 && pat.byte(r - 2u64) == 42u8))
-        let is_slash_after_dstar = pc == 47u8 && r >= 3u64 && pat.byte(r - 2u64) == 42u8 && pat.byte(r - 3u64) == 42u8
+        let is_slash_after_dstar = pc == 47u8 && r >= 3u64 && pat.byte(r - 2u64) == 42u8 && pat.byte(r - 3u64) == 42u8 && (r == 3u64 || pat.byte(r - 4u64) == 47u8)
         let c: u64 = 1u64
         while c <= tn {
             let tc = text.byte(c - 1u64)
             let ok: bool = false
             if is_slash_after_dstar {
-                // `**/` matches 0 directories (skip `**/` completely) OR matches literal `/`
+                // `**/` matches 0 directories ONLY when preceded by start or `/` (never `foo**/bar` -> `foobar`)
                 ok = dp[(r - 3u64) * stride + c] || (tc == 47u8 && dp[(r - 1u64) * stride + (c - 1u64)])
             } else if pc == 42u8 {
                 let prev_row = dp[(r - 1u64) * stride + c]
@@ -582,8 +888,8 @@ pub fn workflow_matches_event(
             i += 1u64
             continue
         }
-        // PR activity type filter (GitHub defaults to opened/synchronize/reopened)
-        if std.text.eq_ignore_ascii_case(event, "pull_request") && !pr_action.is_empty() {
+        // Activity type filter (`types:` applies to ALL events, with PR defaults when omitted)
+        if !pr_action.is_empty() {
             if !tr.types.is_empty() {
                 let tok: bool = false
                 let ti: u64 = 0u64
@@ -592,7 +898,7 @@ pub fn workflow_matches_event(
                     ti += 1u64
                 }
                 if !tok { i += 1u64; continue }
-            } else {
+            } else if std.text.eq_ignore_ascii_case(event, "pull_request") || std.text.eq_ignore_ascii_case(event, "pull_request_target") {
                 if pr_action != "opened" && pr_action != "synchronize" && pr_action != "reopened" {
                     i += 1u64
                     continue
@@ -605,7 +911,7 @@ pub fn workflow_matches_event(
                 if !match_filter_list(tr.tags.view_of(), ref_name) { i += 1u64; continue }
             } else if !tr.tags_ignore.is_empty() {
                 if match_filter_list(tr.tags_ignore.view_of(), ref_name) { i += 1u64; continue }
-            } else if !tr.branches.is_empty() {
+            } else if !tr.branches.is_empty() || !tr.branches_ignore.is_empty() {
                 i += 1u64
                 continue
             }
@@ -614,13 +920,13 @@ pub fn workflow_matches_event(
                 if !match_filter_list(tr.branches.view_of(), ref_name) { i += 1u64; continue }
             } else if !tr.branches_ignore.is_empty() {
                 if match_filter_list(tr.branches_ignore.view_of(), ref_name) { i += 1u64; continue }
-            } else if !tr.tags.is_empty() {
+            } else if !tr.tags.is_empty() || !tr.tags_ignore.is_empty() {
                 i += 1u64
                 continue
             }
         }
-        // Path filters (only enforced when changed_files is non-empty; fail-open to run when diff unavailable)
-        if !changed_files.is_empty() {
+        // Path filters (ignored on tag pushes per GHA semantics; fail-open when diff unavailable)
+        if !is_tag && !changed_files.is_empty() {
             if !tr.paths.is_empty() {
                 let any_hit: bool = false
                 let fi: u64 = 0u64
@@ -644,38 +950,102 @@ pub fn workflow_matches_event(
     false
 }
 
-priv fn parse_permissions_from_yaml(doc: YamlDoc, perm_opt: Option<u64>) -> (KvMap, bool) {
+priv fn parse_permissions_from_yaml(doc: YamlDoc, perm_opt: Option<u64>) -> Result<(KvMap, bool), str> {
     let out = kv_new()
-    let .Some(pid) = perm_opt else { return (out, false) }
+    let .Some(pid) = perm_opt else { return .Ok((out, false)) }
     let kind = doc.nodes[pid].kind
     if kind == .Scalar {
         let s = std.text.ascii_lower_str(doc.nodes[pid].scalar.trim())
         if s == "read-all" {
+            kv_set(mut out, "actions", "read")
             kv_set(mut out, "contents", "read")
             kv_set(mut out, "issues", "read")
+            kv_set(mut out, "packages", "read")
+            kv_set(mut out, "pages", "read")
             kv_set(mut out, "pull-requests", "read")
             kv_set(mut out, "checks", "read")
             kv_set(mut out, "statuses", "read")
             kv_set(mut out, "deployments", "read")
+            kv_set(mut out, "security-events", "read")
             kv_set(mut out, "metadata", "read")
-            return (out, true)
+            return .Ok((out, true))
         }
         if s == "write-all" {
+            kv_set(mut out, "actions", "write")
             kv_set(mut out, "contents", "write")
             kv_set(mut out, "issues", "write")
+            kv_set(mut out, "packages", "write")
+            kv_set(mut out, "pages", "write")
             kv_set(mut out, "pull-requests", "write")
             kv_set(mut out, "checks", "write")
             kv_set(mut out, "statuses", "write")
             kv_set(mut out, "deployments", "write")
-            return (out, true)
+            kv_set(mut out, "security-events", "write")
+            kv_set(mut out, "metadata", "read")
+            return .Ok((out, true))
         }
-        return (out, true)
+        return .Err("invalid permissions value '${s}' (expected 'read-all', 'write-all', or mapping)")
     }
     if kind == .Map {
-        copy_yaml_map_to_kv(doc, .Some(pid), mut out)
-        return (out, true)
+        let pi: u64 = 0u64
+        while pi < doc.nodes[pid].keys.len() {
+            let pk = doc.nodes[pid].keys[pi]
+            let pkl = std.text.ascii_lower_str(pk)
+            let valid_scope = pkl == "actions" || pkl == "attestations" || pkl == "checks" || pkl == "contents" ||
+                pkl == "deployments" || pkl == "discussions" || pkl == "id-token" || pkl == "issues" ||
+                pkl == "metadata" || pkl == "models" || pkl == "packages" || pkl == "pages" ||
+                pkl == "pull-requests" || pkl == "repository-projects" || pkl == "security-events" || pkl == "statuses"
+            if !valid_scope {
+                return .Err("unknown permissions scope '${pk}'")
+            }
+            let pv_id = doc.nodes[pid].vals[pi]
+            if doc.nodes[pv_id].kind != .Scalar {
+                return .Err("permissions.${pk} must be 'read', 'write', or 'none'")
+            }
+            let pv = std.text.ascii_lower_str(doc.nodes[pv_id].scalar.trim())
+            if pv != "read" && pv != "write" && pv != "none" {
+                return .Err("invalid permissions.${pk} value '${pv}' (expected 'read', 'write', or 'none')")
+            }
+            kv_set(mut out, pkl, pv)
+            pi += 1u64
+        }
+        return .Ok((out, true))
     }
-    (out, true)
+    .Err("permissions must be 'read-all', 'write-all', or a YAML mapping")
+}
+
+priv fn parse_concurrency_from_yaml(doc: YamlDoc, conc_opt: Option<u64>) -> Result<(str, bool, str), str> {
+    let .Some(cid) = conc_opt else { return .Ok(("", false, "")) }
+    if doc.nodes[cid].kind == .Scalar {
+        let g = str_own(doc.nodes[cid].scalar.trim())
+        if g.is_empty() { return .Err("concurrency group cannot be empty") }
+        return .Ok((g, false, ""))
+    }
+    if doc.nodes[cid].kind == .Map {
+        let .Some(gid) = yaml_get(doc, cid, "group") else {
+            return .Err("concurrency mapping is missing required 'group'")
+        }
+        if doc.nodes[gid].kind != .Scalar {
+            return .Err("concurrency.group must be a string")
+        }
+        let grp = str_own(doc.nodes[gid].scalar.trim())
+        if grp.is_empty() {
+            return .Err("concurrency.group cannot be empty")
+        }
+        let cip_expr = yaml_expr_str(doc, cid, "cancel-in-progress")
+        let cip: bool = false
+        if yaml_get(doc, cid, "cancel-in-progress") is .Some(cn_id) && cip_expr.is_empty() {
+            if doc.nodes[cn_id].kind != .Scalar {
+                return .Err("concurrency.cancel-in-progress must be a boolean or expression")
+            }
+            let raw_b = std.text.ascii_lower_str(doc.nodes[cn_id].scalar.trim())
+            if raw_b == "true" { cip = true }
+            else if raw_b == "false" { cip = false }
+            else { return .Err("invalid concurrency.cancel-in-progress value '${raw_b}'") }
+        }
+        return .Ok((grp, cip, cip_expr))
+    }
+    .Err("concurrency must be a string or YAML mapping")
 }
 
 pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowError } {
@@ -683,18 +1053,39 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
     if doc.nodes[doc.root].kind != .Map {
         fail WorkflowError { message: "workflow root must be a YAML mapping" }
     }
-    let wf_name = yaml_str(doc, doc.root, "name", path)
+    let wf_name_raw = match parse_optional_scalar_str_strict(doc, doc.root, "name") {
+        .Ok(v) => v
+        .Err(em) => fail WorkflowError { message: "workflow ${em}" }
+    }
+    let wf_name = if wf_name_raw.is_empty() { path.clone() } else { wf_name_raw }
     let wf_env = kv_new()
-    copy_yaml_map_to_kv(doc, yaml_get(doc, doc.root, "env"), mut wf_env)
-    let (wf_perms, wf_has_perms) = parse_permissions_from_yaml(doc, yaml_get(doc, doc.root, "permissions"))
+    if copy_yaml_map_to_kv_strict(doc, yaml_get(doc, doc.root, "env"), mut wf_env, "env") is .Err(em) {
+        fail WorkflowError { message: em }
+    }
+    let (wf_perms, wf_has_perms) = match parse_permissions_from_yaml(doc, yaml_get(doc, doc.root, "permissions")) {
+        .Ok(p) => p
+        .Err(em) => fail WorkflowError { message: em }
+    }
+    let (wf_conc_group, wf_conc_cancel, wf_conc_cancel_expr) = match parse_concurrency_from_yaml(doc, yaml_get(doc, doc.root, "concurrency")) {
+        .Ok(c) => c
+        .Err(em) => fail WorkflowError { message: em }
+    }
 
     let def_shell: str = ""
     let def_wd: str = ""
     if yaml_get(doc, doc.root, "defaults") is .Some(def_id) {
-        if yaml_get(doc, def_id, "run") is .Some(dr_id) {
-            if doc.nodes[dr_id].kind == .Map {
-                def_shell = yaml_str(doc, dr_id, "shell", "")
-                def_wd = yaml_str(doc, dr_id, "working-directory", "")
+        if doc.nodes[def_id].kind != .Map && doc.nodes[def_id].kind != .Null {
+            fail WorkflowError { message: "workflow 'defaults' must be a YAML mapping" }
+        }
+        if doc.nodes[def_id].kind == .Map {
+            if yaml_get(doc, def_id, "run") is .Some(dr_id) {
+                if doc.nodes[dr_id].kind != .Map && doc.nodes[dr_id].kind != .Null {
+                    fail WorkflowError { message: "workflow 'defaults.run' must be a YAML mapping" }
+                }
+                if doc.nodes[dr_id].kind == .Map {
+                    def_shell = match parse_optional_scalar_str_strict(doc, dr_id, "shell") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "workflow defaults.run: ${em}" } }
+                    def_wd = match parse_optional_scalar_str_strict(doc, dr_id, "working-directory") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "workflow defaults.run: ${em}" } }
+                }
             }
         }
     }
@@ -703,21 +1094,26 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
     let triggers: Vec<EventTrigger> = []
     let dispatch_defaults = kv_new()
     let dispatch_bool_inputs: Vec<str> = []
+    let dispatch_num_inputs: Vec<str> = []
     if yaml_get(doc, doc.root, "on") is .Some(on_id) {
         let okind = doc.nodes[on_id].kind
         if okind == .Scalar {
-            let ev = doc.nodes[on_id].scalar.clone()
+            let ev = str_own(doc.nodes[on_id].scalar.trim())
+            if ev.is_empty() { fail WorkflowError { message: "on: event name cannot be empty" } }
             events.push(ev.clone())
             triggers.push(event_trigger_bare(ev))
         } else if okind == .Seq {
+            if doc.nodes[on_id].vals.is_empty() { fail WorkflowError { message: "on: sequence cannot be empty" } }
             let ei: u64 = 0u64
             while ei < doc.nodes[on_id].vals.len() {
                 let vid = doc.nodes[on_id].vals[ei]
-                if doc.nodes[vid].kind == .Scalar {
-                    let ev = doc.nodes[vid].scalar.clone()
-                    events.push(ev.clone())
-                    triggers.push(event_trigger_bare(ev))
+                if doc.nodes[vid].kind != .Scalar {
+                    fail WorkflowError { message: "on: sequence entries must be event name strings" }
                 }
+                let ev = str_own(doc.nodes[vid].scalar.trim())
+                if ev.is_empty() { fail WorkflowError { message: "on: sequence entries cannot be empty" } }
+                events.push(ev.clone())
+                triggers.push(event_trigger_bare(ev))
                 ei += 1u64
             }
         } else if okind == .Map {
@@ -726,7 +1122,30 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                 let ev = doc.nodes[on_id].keys[ei].clone()
                 let ev_node = doc.nodes[on_id].vals[ei]
                 events.push(ev.clone())
-                if doc.nodes[ev_node].kind == .Map {
+                if std.text.eq_ignore_ascii_case(ev, "schedule") {
+                    if doc.nodes[ev_node].kind != .Seq || doc.nodes[ev_node].vals.is_empty() {
+                        fail WorkflowError { message: "on.schedule must be a non-empty sequence of { cron: '...' } mappings" }
+                    }
+                    let crons: Vec<str> = []
+                    let si: u64 = 0u64
+                    while si < doc.nodes[ev_node].vals.len() {
+                        let snode = doc.nodes[ev_node].vals[si]
+                        if doc.nodes[snode].kind != .Map {
+                            fail WorkflowError { message: "on.schedule entry must be a mapping with 'cron'" }
+                        }
+                        let cexpr = str_own(yaml_str(doc, snode, "cron", "").trim())
+                        if cexpr.is_empty() {
+                            fail WorkflowError { message: "on.schedule entry is missing non-empty 'cron'" }
+                        }
+                        crons.push(cexpr)
+                        si += 1u64
+                    }
+                    triggers.push(EventTrigger {
+                        event: ev,
+                        branches: [], branches_ignore: [], tags: [], tags_ignore: [],
+                        paths: [], paths_ignore: [], types: [], crons: crons,
+                    })
+                } else if doc.nodes[ev_node].kind == .Map {
                     if std.text.eq_ignore_ascii_case(ev, "workflow_dispatch") {
                         if yaml_get(doc, ev_node, "inputs") is .Some(in_id) {
                             if doc.nodes[in_id].kind == .Map {
@@ -738,6 +1157,8 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                                         let itype = yaml_str(doc, in_node, "type", "")
                                         if std.text.eq_ignore_ascii_case(itype, "boolean") {
                                             dispatch_bool_inputs.push(in_name.clone())
+                                        } else if std.text.eq_ignore_ascii_case(itype, "number") {
+                                            dispatch_num_inputs.push(in_name.clone())
                                         }
                                         let idef = yaml_str(doc, in_node, "default", "")
                                         if !idef.is_empty() {
@@ -751,35 +1172,37 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                             }
                         }
                     }
-                    triggers.push(EventTrigger {
-                        event: ev,
-                        branches: parse_str_seq_yaml(doc, ev_node, "branches"),
-                        branches_ignore: parse_str_seq_yaml(doc, ev_node, "branches-ignore"),
-                        tags: parse_str_seq_yaml(doc, ev_node, "tags"),
-                        tags_ignore: parse_str_seq_yaml(doc, ev_node, "tags-ignore"),
-                        paths: parse_str_seq_yaml(doc, ev_node, "paths"),
-                        paths_ignore: parse_str_seq_yaml(doc, ev_node, "paths-ignore"),
-                        types: parse_str_seq_yaml(doc, ev_node, "types"),
-                        crons: [],
-                    })
-                } else if std.text.eq_ignore_ascii_case(ev, "schedule") && doc.nodes[ev_node].kind == .Seq {
-                    let crons: Vec<str> = []
-                    let si: u64 = 0u64
-                    while si < doc.nodes[ev_node].vals.len() {
-                        let snode = doc.nodes[ev_node].vals[si]
-                        if doc.nodes[snode].kind == .Map {
-                            let cexpr = str_own(yaml_str(doc, snode, "cron", "").trim())
-                            if !cexpr.is_empty() { crons.push(cexpr) }
-                        }
-                        si += 1u64
+                    let brs = match parse_str_seq_yaml_strict(doc, ev_node, "branches") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "on.${ev}: ${em}" } }
+                    let brs_ign = match parse_str_seq_yaml_strict(doc, ev_node, "branches-ignore") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "on.${ev}: ${em}" } }
+                    let tgs = match parse_str_seq_yaml_strict(doc, ev_node, "tags") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "on.${ev}: ${em}" } }
+                    let tgs_ign = match parse_str_seq_yaml_strict(doc, ev_node, "tags-ignore") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "on.${ev}: ${em}" } }
+                    let pths = match parse_str_seq_yaml_strict(doc, ev_node, "paths") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "on.${ev}: ${em}" } }
+                    let pths_ign = match parse_str_seq_yaml_strict(doc, ev_node, "paths-ignore") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "on.${ev}: ${em}" } }
+                    let typs = match parse_str_seq_yaml_strict(doc, ev_node, "types") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "on.${ev}: ${em}" } }
+                    if !brs.is_empty() && !brs_ign.is_empty() {
+                        fail WorkflowError { message: "on.${ev}: cannot specify both 'branches' and 'branches-ignore'" }
+                    }
+                    if !tgs.is_empty() && !tgs_ign.is_empty() {
+                        fail WorkflowError { message: "on.${ev}: cannot specify both 'tags' and 'tags-ignore'" }
+                    }
+                    if !pths.is_empty() && !pths_ign.is_empty() {
+                        fail WorkflowError { message: "on.${ev}: cannot specify both 'paths' and 'paths-ignore'" }
                     }
                     triggers.push(EventTrigger {
                         event: ev,
-                        branches: [], branches_ignore: [], tags: [], tags_ignore: [],
-                        paths: [], paths_ignore: [], types: [], crons: crons,
+                        branches: brs,
+                        branches_ignore: brs_ign,
+                        tags: tgs,
+                        tags_ignore: tgs_ign,
+                        paths: pths,
+                        paths_ignore: pths_ign,
+                        types: typs,
+                        crons: [],
                     })
-                } else {
+                } else if doc.nodes[ev_node].kind == .Null {
                     triggers.push(event_trigger_bare(ev))
+                } else {
+                    fail WorkflowError { message: "on.${ev} must be empty or a YAML mapping" }
                 }
                 ei += 1u64
             }
@@ -798,17 +1221,81 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
     while ji < doc.nodes[jobs_id].keys.len() {
         let jid = doc.nodes[jobs_id].keys[ji]
         let jn = doc.nodes[jobs_id].vals[ji]
-        if doc.nodes[jn].kind != .Map { ji += 1u64; continue }
+        if doc.nodes[jn].kind != .Map {
+            fail WorkflowError { message: "job '${jid}' must be a YAML mapping" }
+        }
 
         let strat = yaml_get(doc, jn, "strategy")
+        if strat is .Some(st_id) {
+            if doc.nodes[st_id].kind != .Map {
+                fail WorkflowError { message: "job '${jid}': strategy must be a YAML mapping" }
+            }
+        }
         let mat: Option<u64> = if strat is .Some(st_id) { yaml_get(doc, st_id, "matrix") } else { .None }
-        let fail_fast = if strat is .Some(st_id) { yaml_bool(doc, st_id, "fail-fast", true) } else { true }
-        let max_par = if strat is .Some(st_id) { yaml_int(doc, st_id, "max-parallel", 0) } else { 0 }
+        let fail_fast: bool = true
+        let fail_fast_expr = if strat is .Some(st_id) { yaml_expr_str(doc, st_id, "fail-fast") } else { "" }
+        if strat is .Some(st_id) && fail_fast_expr.is_empty() {
+            if yaml_get(doc, st_id, "fail-fast") is .Some(ff_id) {
+                if doc.nodes[ff_id].kind != .Scalar {
+                    fail WorkflowError { message: "job '${jid}': strategy.fail-fast must be a boolean or expression" }
+                }
+                let ffs = std.text.ascii_lower_str(doc.nodes[ff_id].scalar.trim())
+                if ffs == "true" { fail_fast = true }
+                else if ffs == "false" { fail_fast = false }
+                else { fail WorkflowError { message: "job '${jid}': invalid strategy.fail-fast value '${ffs}'" } }
+            }
+        }
+        let max_par: i64 = 0
+        let max_par_expr = if strat is .Some(st_id) { yaml_expr_str(doc, st_id, "max-parallel") } else { "" }
+        if strat is .Some(st_id) && max_par_expr.is_empty() {
+            if yaml_get(doc, st_id, "max-parallel") is .Some(mp_id) {
+                if doc.nodes[mp_id].kind != .Scalar {
+                    fail WorkflowError { message: "job '${jid}': strategy.max-parallel must be a positive integer or expression" }
+                }
+                let mps = doc.nodes[mp_id].scalar.trim()
+                if !is_nonneg_int_str(mps) {
+                    fail WorkflowError { message: "job '${jid}': invalid strategy.max-parallel value '${mps}'" }
+                }
+                let mpv: Option<i64> = try std.num.parse_i64(mps)
+                let .Some(mv) = mpv else { fail WorkflowError { message: "job '${jid}': invalid strategy.max-parallel value '${mps}'" } }
+                if mv < 1 { fail WorkflowError { message: "job '${jid}': strategy.max-parallel must be >= 1" } }
+                max_par = mv
+            }
+        }
 
-        let combos = expand_matrix(doc, mat)
+        let (combos, combos_j) = match expand_matrix_strict(doc, mat) {
+            .Ok(pair) => pair
+            .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+        }
+        let (j_conc_group, j_conc_cancel, j_conc_cancel_expr) = match parse_concurrency_from_yaml(doc, yaml_get(doc, jn, "concurrency")) {
+            .Ok(c) => c
+            .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+        }
+        let steps = match parse_steps_from_yaml(doc, yaml_get(doc, jn, "steps")) {
+            .Ok(ss) => ss
+            .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+        }
+        let job_uses_chk = match parse_optional_scalar_str_strict(doc, jn, "uses") {
+            .Ok(v) => v
+            .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+        }
+        if steps.is_empty() && job_uses_chk.trim().is_empty() {
+            fail WorkflowError { message: "job '${jid}' has neither non-empty 'steps' nor 'uses'" }
+        }
+        if !steps.is_empty() && !job_uses_chk.trim().is_empty() {
+            fail WorkflowError { message: "job '${jid}' cannot define both 'steps' and 'uses'" }
+        }
+        let job_runs_on_chk = match parse_runs_on_strict(doc, jn) {
+            .Ok(v) => v
+            .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+        }
+        if !steps.is_empty() && job_runs_on_chk.trim().is_empty() {
+            fail WorkflowError { message: "job '${jid}' with 'steps' is missing required 'runs-on'" }
+        }
+        let seen_inst_ids: Vec<str> = []
         let ci: u64 = 0u64
         while ci < combos.len() {
-            let inst_id: str = if !combos[ci].items.is_empty() {
+            let base_inst: str = if !combos[ci].items.is_empty() {
                 let b = std.bytes.Bytes.new()
                 b.push_str(jid)
                 b.push_byte(91u8)
@@ -823,8 +1310,21 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
             } else {
                 jid.clone()
             }
+            // Guarantee collision-free instance_id even when matrix values contain commas or disjoint include keys share values!
+            let inst_id = base_inst.clone()
+            if seen_inst_ids.contains(inst_id) {
+                let suf: u64 = 2u64
+                while seen_inst_ids.contains("${base_inst}#${suf}") { suf += 1u64 }
+                inst_id = "${base_inst}#${suf}"
+            }
+            seen_inst_ids.push(inst_id.clone())
 
-            let jname_raw = yaml_str(doc, jn, "name", inst_id)
+            let jname_s = match parse_optional_scalar_str_strict(doc, jn, "name") {
+                .Ok(v) => v
+                .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+            }
+            let jname_expr = jname_s.clone()
+            let jname_raw = if jname_s.is_empty() { inst_id.clone() } else { jname_s }
             let jname = if jname_raw.contains("$${{") && !combos[ci].items.is_empty() {
                 let res = jname_raw.clone()
                 let mki: u64 = 0u64
@@ -839,37 +1339,79 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
             } else {
                 jname_raw
             }
-            let runs_on = ynode_scalar_str(doc, yaml_get(doc, jn, "runs-on"))
-            let job_uses = yaml_str(doc, jn, "uses", "")
+            let runs_on = job_runs_on_chk.clone()
+            let job_uses = job_uses_chk.clone()
             let job_container: str = ""
             if yaml_get(doc, jn, "container") is .Some(cn_id) {
                 if doc.nodes[cn_id].kind == .Scalar {
-                    job_container = doc.nodes[cn_id].scalar.clone()
+                    let cs = str_own(doc.nodes[cn_id].scalar.trim())
+                    if cs.is_empty() { fail WorkflowError { message: "job '${jid}': 'container' cannot be empty" } }
+                    job_container = cs
                 } else if doc.nodes[cn_id].kind == .Map {
-                    let img = yaml_str(doc, cn_id, "image", "")
-                    job_container = if !img.is_empty() { img } else { "<container-map>" }
+                    let .Some(img_id) = yaml_get(doc, cn_id, "image") else {
+                        fail WorkflowError { message: "job '${jid}': 'container' mapping is missing required 'image'" }
+                    }
+                    if doc.nodes[img_id].kind != .Scalar || doc.nodes[img_id].scalar.trim().is_empty() {
+                        fail WorkflowError { message: "job '${jid}': 'container.image' must be a non-empty string" }
+                    }
+                    job_container = str_own(doc.nodes[img_id].scalar.trim())
+                } else if doc.nodes[cn_id].kind != .Null {
+                    fail WorkflowError { message: "job '${jid}': 'container' must be a string or YAML mapping" }
                 }
             }
             let job_environment: str = ""
+            let job_environment_url: str = ""
             if yaml_get(doc, jn, "environment") is .Some(en_id) {
                 if doc.nodes[en_id].kind == .Scalar {
-                    job_environment = doc.nodes[en_id].scalar.clone()
+                    let es = str_own(doc.nodes[en_id].scalar.trim())
+                    if es.is_empty() { fail WorkflowError { message: "job '${jid}': 'environment' cannot be empty" } }
+                    job_environment = es
                 } else if doc.nodes[en_id].kind == .Map {
-                    let enm = yaml_str(doc, en_id, "name", "")
-                    job_environment = if !enm.is_empty() { enm } else { "<environment-map>" }
+                    let .Some(enm_id) = yaml_get(doc, en_id, "name") else {
+                        fail WorkflowError { message: "job '${jid}': 'environment' mapping is missing required 'name'" }
+                    }
+                    if doc.nodes[enm_id].kind != .Scalar || doc.nodes[enm_id].scalar.trim().is_empty() {
+                        fail WorkflowError { message: "job '${jid}': 'environment.name' must be a non-empty string" }
+                    }
+                    job_environment = str_own(doc.nodes[enm_id].scalar.trim())
+                    job_environment_url = match parse_optional_scalar_str_strict(doc, en_id, "url") {
+                        .Ok(v) => v
+                        .Err(em) => fail WorkflowError { message: "job '${jid}' environment: ${em}" }
+                    }
+                } else if doc.nodes[en_id].kind != .Null {
+                    fail WorkflowError { message: "job '${jid}': 'environment' must be a string or YAML mapping" }
                 }
             }
-            let if_cond = yaml_str(doc, jn, "if", "")
-            let timeout_m = yaml_int(doc, jn, "timeout-minutes", 0)
-            let cont_err = yaml_bool(doc, jn, "continue-on-error", false)
+            let if_cond = match parse_if_cond_strict(doc, jn) {
+                .Ok(v) => v
+                .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+            }
+            let timeout_m = match yaml_int_strict(doc, jn, "timeout-minutes", 0) {
+                .Ok(v) => v
+                .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+            }
+            let timeout_m_expr = yaml_expr_str(doc, jn, "timeout-minutes")
+            let cont_err = match yaml_bool_strict(doc, jn, "continue-on-error", false) {
+                .Ok(b) => b
+                .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+            }
+            let cont_err_expr = yaml_expr_str(doc, jn, "continue-on-error")
 
             let j_shell: str = ""
             let j_wd: str = ""
             if yaml_get(doc, jn, "defaults") is .Some(jd_id) {
-                if yaml_get(doc, jd_id, "run") is .Some(jdr_id) {
-                    if doc.nodes[jdr_id].kind == .Map {
-                        j_shell = yaml_str(doc, jdr_id, "shell", "")
-                        j_wd = yaml_str(doc, jdr_id, "working-directory", "")
+                if doc.nodes[jd_id].kind != .Map && doc.nodes[jd_id].kind != .Null {
+                    fail WorkflowError { message: "job '${jid}': 'defaults' must be a YAML mapping" }
+                }
+                if doc.nodes[jd_id].kind == .Map {
+                    if yaml_get(doc, jd_id, "run") is .Some(jdr_id) {
+                        if doc.nodes[jdr_id].kind != .Map && doc.nodes[jdr_id].kind != .Null {
+                            fail WorkflowError { message: "job '${jid}': 'defaults.run' must be a YAML mapping" }
+                        }
+                        if doc.nodes[jdr_id].kind == .Map {
+                            j_shell = match parse_optional_scalar_str_strict(doc, jdr_id, "shell") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "job '${jid}' defaults.run: ${em}" } }
+                            j_wd = match parse_optional_scalar_str_strict(doc, jdr_id, "working-directory") { .Ok(v) => v, .Err(em) => fail WorkflowError { message: "job '${jid}' defaults.run: ${em}" } }
+                        }
                     }
                 }
             }
@@ -882,28 +1424,51 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                     let ni: u64 = 0u64
                     while ni < doc.nodes[nid].vals.len() {
                         let nv = doc.nodes[nid].vals[ni]
-                        if doc.nodes[nv].kind == .Scalar { needs.push(doc.nodes[nv].scalar.clone()) }
+                        if doc.nodes[nv].kind != .Scalar {
+                            fail WorkflowError { message: "job '${jid}': needs entries must be job ID strings" }
+                        }
+                        needs.push(doc.nodes[nv].scalar.clone())
                         ni += 1u64
                     }
+                } else {
+                    fail WorkflowError { message: "job '${jid}': 'needs' must be a string or sequence of job IDs" }
                 }
             }
 
             let jenv = kv_new()
-            copy_yaml_map_to_kv(doc, yaml_get(doc, jn, "env"), mut jenv)
-            let (jperms, jhas_perms) = parse_permissions_from_yaml(doc, yaml_get(doc, jn, "permissions"))
+            if copy_yaml_map_to_kv_strict(doc, yaml_get(doc, jn, "env"), mut jenv, "env") is .Err(em) {
+                fail WorkflowError { message: "job '${jid}': ${em}" }
+            }
+            let (jperms, jhas_perms) = match parse_permissions_from_yaml(doc, yaml_get(doc, jn, "permissions")) {
+                .Ok(p) => p
+                .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+            }
             let jouts = kv_new()
-            copy_yaml_map_to_kv(doc, yaml_get(doc, jn, "outputs"), mut jouts)
-            let services = parse_services_from_yaml(doc, yaml_get(doc, jn, "services"))
-            let steps = parse_steps_from_yaml(doc, yaml_get(doc, jn, "steps"))
+            if copy_yaml_map_to_kv_strict(doc, yaml_get(doc, jn, "outputs"), mut jouts, "outputs") is .Err(em) {
+                fail WorkflowError { message: "job '${jid}': ${em}" }
+            }
+            let services = match parse_services_from_yaml(doc, yaml_get(doc, jn, "services")) {
+                .Ok(sv) => sv
+                .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+            }
+            let steps_c = match parse_steps_from_yaml(doc, yaml_get(doc, jn, "steps")) {
+                .Ok(ss) => ss
+                .Err(em) => fail WorkflowError { message: "job '${jid}': ${em}" }
+            }
 
             jobs.push(Job {
                 id: jid.clone(),
                 instance_id: inst_id,
                 name: jname,
+                name_expr: jname_expr,
                 runs_on: runs_on,
                 uses: job_uses.clone(),
                 container: job_container.clone(),
                 environment: job_environment.clone(),
+                environment_url: job_environment_url.clone(),
+                concurrency_group: j_conc_group.clone(),
+                concurrency_cancel: j_conc_cancel,
+                concurrency_cancel_expr: j_conc_cancel_expr.clone(),
                 if_cond: if_cond,
                 defaults_shell: j_shell,
                 defaults_workdir: j_wd,
@@ -913,17 +1478,38 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
                 has_permissions: jhas_perms,
                 outputs_expr: jouts,
                 matrix_vals: kv_clone(combos[ci]),
+                matrix_json: kv_clone(combos_j[ci]),
                 services: services,
-                steps: steps,
+                steps: steps_c,
                 timeout_minutes: timeout_m,
+                timeout_minutes_expr: timeout_m_expr,
                 continue_on_error: cont_err,
+                continue_on_error_expr: cont_err_expr,
                 fail_fast: fail_fast,
+                fail_fast_expr: fail_fast_expr.clone(),
                 max_parallel: max_par,
+                max_parallel_expr: max_par_expr.clone(),
                 line: doc.nodes[jn].line,
             })
             ci += 1u64
         }
         ji += 1u64
+    }
+
+    if triggers.is_empty() {
+        fail WorkflowError { message: "workflow is missing required 'on:' trigger definition" }
+    }
+    // Validate any schedule cron expressions up front so `bloodrun validate` catches bad crons
+    let ti_v: u64 = 0u64
+    while ti_v < triggers.len() {
+        let ci_v: u64 = 0u64
+        while ci_v < triggers[ti_v].crons.len() {
+            if !cron_is_valid(triggers[ti_v].crons[ci_v]) {
+                fail WorkflowError { message: "invalid cron expression '${triggers[ti_v].crons[ci_v]}'" }
+            }
+            ci_v += 1u64
+        }
+        ti_v += 1u64
     }
 
     Workflow {
@@ -933,6 +1519,10 @@ pub fn workflow_parse_text(path: str, raw: str) -> Workflow fails { WorkflowErro
         triggers: triggers,
         dispatch_defaults: dispatch_defaults,
         dispatch_bool_inputs: dispatch_bool_inputs,
+        dispatch_num_inputs: dispatch_num_inputs,
+        concurrency_group: wf_conc_group,
+        concurrency_cancel: wf_conc_cancel,
+        concurrency_cancel_expr: wf_conc_cancel_expr,
         env: wf_env,
         permissions: wf_perms,
         has_permissions: wf_has_perms,
@@ -947,6 +1537,94 @@ pub fn workflow_load(path: str) -> Workflow needs { std.sys.Fs } fails { Workflo
         _ => fail WorkflowError { message: "cannot read workflow file: ${path}" }
     }
     workflow_parse_text(path, raw)?
+}
+
+priv fn wf_chk_tmpl(label: str, s: str) needs { std.sys.Fs, BrCore } fails { WorkflowError } {
+    if s.contains(r"${{") {
+        expr_validate_template(s) catch { ExprError { message } => fail WorkflowError { message: "${label}: ${message}" } }
+    }
+}
+
+pub fn workflow_validate_expressions(wf: Workflow) needs { std.sys.Fs, BrCore } fails { WorkflowError } {
+    wf_chk_tmpl("workflow.defaults.run.shell", wf.defaults_shell)?
+    wf_chk_tmpl("workflow.defaults.run.working-directory", wf.defaults_workdir)?
+    wf_chk_tmpl("workflow.concurrency.group", wf.concurrency_group)?
+    wf_chk_tmpl("workflow.concurrency.cancel-in-progress", wf.concurrency_cancel_expr)?
+    let wei: u64 = 0u64
+    while wei < wf.env.items.len() {
+        wf_chk_tmpl("workflow.env.${wf.env.items[wei].key}", wf.env.items[wei].val)?
+        wei += 1u64
+    }
+    let ji: u64 = 0u64
+    while ji < wf.jobs.len() {
+        let j = wf.jobs[ji]
+        if !j.if_cond.trim().is_empty() {
+            expr_validate_if(j.if_cond) catch { ExprError { message } => fail WorkflowError { message: "job '${j.id}' if: ${message}" } }
+        }
+        wf_chk_tmpl("job '${j.id}' name", j.name_expr)?
+        wf_chk_tmpl("job '${j.id}' runs-on", j.runs_on)?
+        wf_chk_tmpl("job '${j.id}' uses", j.uses)?
+        wf_chk_tmpl("job '${j.id}' container", j.container)?
+        wf_chk_tmpl("job '${j.id}' environment", j.environment)?
+        wf_chk_tmpl("job '${j.id}' environment.url", j.environment_url)?
+        wf_chk_tmpl("job '${j.id}' defaults.run.shell", j.defaults_shell)?
+        wf_chk_tmpl("job '${j.id}' defaults.run.working-directory", j.defaults_workdir)?
+        wf_chk_tmpl("job '${j.id}' timeout-minutes", j.timeout_minutes_expr)?
+        wf_chk_tmpl("job '${j.id}' continue-on-error", j.continue_on_error_expr)?
+        wf_chk_tmpl("job '${j.id}' strategy.fail-fast", j.fail_fast_expr)?
+        wf_chk_tmpl("job '${j.id}' strategy.max-parallel", j.max_parallel_expr)?
+        wf_chk_tmpl("job '${j.id}' concurrency.group", j.concurrency_group)?
+        wf_chk_tmpl("job '${j.id}' concurrency.cancel-in-progress", j.concurrency_cancel_expr)?
+        let jsvi: u64 = 0u64
+        while jsvi < j.services.len() {
+            let sv = j.services[jsvi]
+            wf_chk_tmpl("job '${j.id}' services.${sv.name}.image", sv.image)?
+            wf_chk_tmpl("job '${j.id}' services.${sv.name}.options", sv.options)?
+            let spi: u64 = 0u64
+            while spi < sv.ports.len() { wf_chk_tmpl("job '${j.id}' services.${sv.name}.ports", sv.ports[spi])?; spi += 1u64 }
+            let svi: u64 = 0u64
+            while svi < sv.volumes.len() { wf_chk_tmpl("job '${j.id}' services.${sv.name}.volumes", sv.volumes[svi])?; svi += 1u64 }
+            let sei_s: u64 = 0u64
+            while sei_s < sv.env.items.len() { wf_chk_tmpl("job '${j.id}' services.${sv.name}.env.${sv.env.items[sei_s].key}", sv.env.items[sei_s].val)?; sei_s += 1u64 }
+            jsvi += 1u64
+        }
+        let jei: u64 = 0u64
+        while jei < j.env.items.len() {
+            wf_chk_tmpl("job '${j.id}' env.${j.env.items[jei].key}", j.env.items[jei].val)?
+            jei += 1u64
+        }
+        let joi: u64 = 0u64
+        while joi < j.outputs_expr.items.len() {
+            wf_chk_tmpl("job '${j.id}' outputs.${j.outputs_expr.items[joi].key}", j.outputs_expr.items[joi].val)?
+            joi += 1u64
+        }
+        let si: u64 = 0u64
+        while si < j.steps.len() {
+            let st = j.steps[si]
+            if !st.if_cond.trim().is_empty() {
+                expr_validate_if(st.if_cond) catch { ExprError { message } => fail WorkflowError { message: "job '${j.id}' step ${si + 1u64} if: ${message}" } }
+            }
+            wf_chk_tmpl("job '${j.id}' step ${si + 1u64} name", st.name)?
+            wf_chk_tmpl("job '${j.id}' step ${si + 1u64} shell", st.shell)?
+            wf_chk_tmpl("job '${j.id}' step ${si + 1u64} timeout-minutes", st.timeout_minutes_expr)?
+            wf_chk_tmpl("job '${j.id}' step ${si + 1u64} continue-on-error", st.continue_on_error_expr)?
+            wf_chk_tmpl("job '${j.id}' step ${si + 1u64} run", st.run)?
+            wf_chk_tmpl("job '${j.id}' step ${si + 1u64} uses", st.uses)?
+            wf_chk_tmpl("job '${j.id}' step ${si + 1u64} working-directory", st.working_dir)?
+            let swi: u64 = 0u64
+            while swi < st.with.items.len() {
+                wf_chk_tmpl("job '${j.id}' step ${si + 1u64} with.${st.with.items[swi].key}", st.with.items[swi].val)?
+                swi += 1u64
+            }
+            let sei: u64 = 0u64
+            while sei < st.env.items.len() {
+                wf_chk_tmpl("job '${j.id}' step ${si + 1u64} env.${st.env.items[sei].key}", st.env.items[sei].val)?
+                sei += 1u64
+            }
+            si += 1u64
+        }
+        ji += 1u64
+    }
 }
 
 pub fn dag_validate(wf: Workflow) fails { WorkflowError } {
@@ -1148,7 +1826,7 @@ priv fn write_stderr_str(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(s)
 }
 
-pub fn cmd_validate(workflow_path: str, repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cmd_validate(workflow_path: str, repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, BrCore } {
     let wfs = discover_workflows(workflow_path, repo_root)
     if wfs.is_empty() {
         write_stderr_str("bloodrun validate: no workflow files found")
@@ -1171,7 +1849,13 @@ pub fn cmd_validate(workflow_path: str, repo_root: str) -> u8 needs { std.sys.Fs
             write_stderr_str("INVALID ${wp}: ${message}")
             rc = 1u8
         } else {
-            write_stdout_str("VALID ${wp} (${wf.jobs.len()} jobs)\n")
+            let evres = try workflow_validate_expressions(wf)
+            if evres is .Err(WorkflowError { message }) {
+                write_stderr_str("INVALID ${wp}: ${message}")
+                rc = 1u8
+            } else {
+                write_stdout_str("VALID ${wp} (${wf.jobs.len()} jobs)\n")
+            }
         }
         wi += 1u64
     }
@@ -1261,30 +1945,40 @@ pub fn cmd_graph(workflow_path: str, repo_root: str) -> u8 needs { std.sys.Fs, s
         write_stderr_str("bloodrun graph: no workflow files found")
         return 2u8
     }
+    let rc: u8 = 0u8
     let wi: u64 = 0u64
     while wi < wfs.len() {
         let wp = wfs[wi]
         let wf = workflow_load(wp) catch {
             WorkflowError { message } => {
                 write_stderr_str("bloodrun graph: ${message}")
+                rc = 1u8
                 wi += 1u64
                 continue
             }
         }
         write_stdout_str("flowchart LR\n")
+        let seen_ids: Vec<str> = []
         let ji: u64 = 0u64
         while ji < wf.jobs.len() {
-            write_stdout_str("  ${wf.jobs[ji].id}[\"${wf.jobs[ji].name}\"]\n")
-            let ni: u64 = 0u64
-            while ni < wf.jobs[ji].needs.len() {
-                write_stdout_str("  ${wf.jobs[ji].needs[ni]} --> ${wf.jobs[ji].id}\n")
-                ni += 1u64
+            let jid = wf.jobs[ji].id
+            let dup: bool = false
+            let si: u64 = 0u64
+            while si < seen_ids.len() { if seen_ids[si] == jid { dup = true; break }; si += 1u64 }
+            if !dup {
+                seen_ids.push(jid.clone())
+                write_stdout_str("  ${jid}[\"${wf.jobs[ji].name}\"]\n")
+                let ni: u64 = 0u64
+                while ni < wf.jobs[ji].needs.len() {
+                    write_stdout_str("  ${wf.jobs[ji].needs[ni]} --> ${jid}\n")
+                    ni += 1u64
+                }
             }
             ji += 1u64
         }
         wi += 1u64
     }
-    0u8
+    rc
 }
 
 pub fn cmd_cache(action: str, cache_dir_arg: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -1297,13 +1991,17 @@ pub fn cmd_cache(action: str, cache_dir_arg: str) -> u8 needs { std.sys.Fs, std.
         write_stderr_str("Failed to clear cache: ${cdir}")
         return 1u8
     }
+    if action != "stats" {
+        write_stderr_str("bloodrun cache: unknown action '${action}' (expected stats|clear|serve)")
+        return 2u8
+    }
     let st = cache_stats(cdir)
     let kib = fmt_f64_2(st.bytes.to_f64() / 1024.0)
     write_stdout_str("Cache dir: ${cdir}\nEntries:   ${st.entries}\nSize:      ${kib} KiB (${st.bytes} bytes)\n")
     0u8
 }
 
-pub fn cmd_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cmd_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio, BrCore } {
     let sample_yaml = "name: CI\non: [push, pull_request]\nenv:\n  NODE_ENV: test\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo lint\n  build:\n    needs: lint\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        node: [20, 22]\n        os: [linux, windows]\n    steps:\n      - uses: actions/checkout@v4\n      - name: Build\n        if: $${{ matrix.os == 'linux' && startsWith(env.NODE_ENV, 'te') }}\n        run: echo build\n"
 
     let iters: u64 = 2000u64
@@ -1485,7 +2183,7 @@ test "cron_matches_utc evaluates 5-field POSIX schedules accurately" {
     assert !workflow_matches_cron_utc(sched_wf, 1u64, 14u64, 8u64, 6u64, 1u64)
     assert kv_get(sched_wf.dispatch_defaults, "dry_run") == .Some("false")
     assert kv_get(sched_wf.dispatch_defaults, "all") == .Some("true")
-    provide { std.sys.Host } {
+    provide { std.sys.Host, BrCore } {
         let ectx = expr_ctx_new()
         kv_copy(mut ectx.inputs, sched_wf.dispatch_defaults)
         ectx.bool_inputs = sched_wf.dispatch_bool_inputs

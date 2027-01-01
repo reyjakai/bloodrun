@@ -12,7 +12,7 @@ namespace bloodrun
 //   • Minimal C OS-FFI shims for namespaces/Job-Objects, test/tsc accel & TLS
 // ============================================================================
 
-const APP_VERSION: str = "0.11.1"
+const APP_VERSION: str = "0.12.0"
 
 priv fn is_nonneg_int_str(s: str) -> bool {
     if s.is_empty() { return false }
@@ -47,14 +47,14 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("USAGE:\n")
     write_stdout_str("  bloodrun run [workflow.yml] [options]       Run workflow(s) with parallel DAG scheduler\n")
     write_stdout_str("  bloodrun server [options]                   Zero-GHA CI server (GitHub App + SSH/HTTP Git mirror + reconciler)\n")
-    write_stdout_str("  bloodrun ssh-key <add|list|remove>          Manage SSH public keys for git@<host>:owner/repo.git mirror\n")
+    write_stdout_str("  bloodrun ssh-key <add|list|remove>          Manage SSH keys (--read-only, --repos owner/repo,...)\n")
     write_stdout_str("  bloodrun ssh-serve --state-dir <d>          Forced-command streaming SSH Git gateway (used by sshd)\n")
     write_stdout_str("  bloodrun migrate [--dry-run|--copy] [-C d]  Move or copy .github/workflows/*.yml -> .bloodrun/workflows/\n")
     write_stdout_str("  bloodrun list [workflow.yml] [--json]       List workflows, jobs, matrix & DAG deps\n")
     write_stdout_str("  bloodrun validate [workflow.yml]            Validate YAML syntax & job dependency DAG\n")
     write_stdout_str("  bloodrun graph [workflow.yml]               Print Mermaid job dependency graph\n")
     write_stdout_str("  bloodrun cache <stats|clear|serve>          Inspect, clear, or serve shared HTTP CAS cache\n")
-    write_stdout_str("  bloodrun agent <config|run|status|remove>   GitHub self-hosted runner (multi-slot)\n")
+    write_stdout_str("  bloodrun agent <config|run|status|remove>   Distributed Bloodrun runner agent (multi-slot)\n")
     write_stdout_str("  bloodrun bench                              Built-in YAML & expression micro-benchmark\n")
     write_stdout_str("  bloodrun --version | --help\n\n")
     write_stdout_str("RUN OPTIONS:\n")
@@ -69,7 +69,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("  --cache-dir <dir>           Custom cache directory\n")
     write_stdout_str("  --remote-cache <url>        Shared HTTP/HTTPS remote CAS cache (e.g. http://host:8787)\n")
     write_stdout_str("  --remote-token <tok>        Bearer auth token for --remote-cache (or BLOODRUN_REMOTE_TOKEN)\n")
-    write_stdout_str("  --sandbox                   Enable OS isolation (Linux namespaces / Win Job Objects)\n")
+    write_stdout_str("  --sandbox                   Enable OS isolation (Linux namespaces; fails closed on Windows)\n")
     write_stdout_str("  --dry-run                   Parse, expand matrix & evaluate conditions without executing\n")
     write_stdout_str("  --no-native-actions         Disable built-in native checkout/cache/setup-* fast paths\n")
     write_stdout_str("  --allow-unsupported-actions Warn & skip unknown third-party `uses:` instead of failing\n")
@@ -82,11 +82,12 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout_str("  -q, --quiet                 Suppress live logs & human summary\n\n")
     write_stdout_str("AGENT OPTIONS:\n")
     write_stdout_str("  bloodrun agent config --url <repo> --token <tok> [--name <n>] [--labels <csv>] [--api-url <u>] [--config <f>]\n")
-    write_stdout_str("  bloodrun agent run [--slots N] [--once] [--sandbox] [--cache] [--config <f>] [--json]\n\n")
+    write_stdout_str("  bloodrun agent run [--slots N] [--once] [--sandbox] [--cache] [--cache-dir <d>] [--config <f>] [--json]\n\n")
     write_stdout_str("SERVER OPTIONS (Zero-GitHub-Orchestration CI):\n")
     write_stdout_str("  bloodrun server --repo <owner/name> [--app-id <id> --app-private-key <key.pem>]\n")
     write_stdout_str("                  [--app-installation-id <id>] [--setup-app] [--bind 127.0.0.1:8788]\n")
-    write_stdout_str("                  [--webhook-secret <sec>] [--poll <sec>] [--run-initial] [--cron]\n")
+    write_stdout_str("                  [--webhook-secret <sec>] [--ui-token <tok>] [--cas-token <tok>] [--agent-token <tok>]\n")
+    write_stdout_str("                  [--poll <sec>] [--run-initial] [--cron]\n")
     write_stdout_str("                  [--token <gh_tok>] [--job-token <tok>] [--forward-github-token]\n")
     write_stdout_str("                  [--public-url <url>] [--workflows-dir .bloodrun/workflows]\n")
     write_stdout_str("                  [--ssh-bind 0.0.0.0:2222] [--ssh-authorized-keys <file>]\n")
@@ -105,7 +106,7 @@ priv fn print_migrate_help() needs { std.sys.Stdio } {
     write_stdout_str("  -h, --help            Show this help message\n")
 }
 
-priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
+priv fn parse_run_opts(args: [str], start_idx: u64) -> Result<RunOpts, str> {
     let opts = RunOpts {
         workflow_path: "",
         repo_root: "",
@@ -127,6 +128,7 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
         native_actions: true,
         allow_unsupported: false,
         isolate_jobs: true,
+        isolate_jobs_explicit: false,
         secrets: kv_new(),
         vars: kv_new(),
         inputs: kv_new(),
@@ -157,52 +159,69 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
     let i = start_idx
     while i < args.len() {
         let a = args[i]
-        if (a == "-e" || a == "--event") && i + 1u64 < args.len() {
+        if a == "--help" || a == "-h" {
+            return .Err("__HELP__")
+        } else if a == "-e" || a == "--event" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '${a}'") }
             i += 1u64
             opts.event = args[i].clone()
-        } else if (a == "-j" || a == "--job") && i + 1u64 < args.len() {
+        } else if a == "-j" || a == "--job" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '${a}'") }
             i += 1u64
             opts.job_filter = args[i].clone()
-        } else if (a == "-W" || a == "--workers") && i + 1u64 < args.len() {
+        } else if a == "-W" || a == "--workers" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '${a}'") }
             i += 1u64
-            if is_nonneg_int_str(args[i]) {
-                let p: Option<i64> = try std.num.parse_i64(args[i])
-                if p is .Some(v) { opts.workers = v }
-            }
-        } else if a == "--shard-tests" && i + 1u64 < args.len() {
+            if !is_nonneg_int_str(args[i]) { return .Err("invalid ${a} '${args[i]}' (expected non-negative integer)") }
+            let p: Option<i64> = try std.num.parse_i64(args[i])
+            let .Some(v) = p else { return .Err("invalid ${a} '${args[i]}'") }
+            opts.workers = v
+        } else if a == "--shard-tests" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '--shard-tests'") }
             i += 1u64
             if args[i] == "auto" {
                 opts.shard_tests = -1
             } else if is_nonneg_int_str(args[i]) {
                 let p: Option<i64> = try std.num.parse_i64(args[i])
-                if p is .Some(v) { opts.shard_tests = v }
+                let .Some(v) = p else { return .Err("invalid --shard-tests '${args[i]}'") }
+                opts.shard_tests = v
+            } else {
+                return .Err("invalid --shard-tests '${args[i]}' (expected 'auto' or integer)")
             }
         } else if a == "--no-subshard" {
             opts.no_subshard = true
-        } else if (a == "-C" || a == "--workdir") && i + 1u64 < args.len() {
+        } else if a == "-C" || a == "--workdir" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '${a}'") }
             i += 1u64
             opts.repo_root = args[i].clone()
-        } else if a == "--cache-dir" && i + 1u64 < args.len() {
+        } else if a == "--cache-dir" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '--cache-dir'") }
             i += 1u64
             opts.cache_dir = args[i].clone()
-        } else if a == "--remote-cache" && i + 1u64 < args.len() {
+        } else if a == "--remote-cache" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '--remote-cache'") }
             i += 1u64
             opts.remote_cache = args[i].clone()
-        } else if a == "--remote-token" && i + 1u64 < args.len() {
+        } else if a == "--remote-token" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '--remote-token'") }
             i += 1u64
             opts.remote_token = args[i].clone()
         } else if a == "--cache" {
             opts.use_cache = true
+        } else if a == "--no-cache" {
+            opts.use_cache = false
         } else if a == "--no-smart-cache" {
             opts.smart_cache = false
         } else if a == "--sandbox" {
             opts.sandbox = true
-        } else if a == "--default-timeout-min" && i + 1u64 < args.len() {
+        } else if a == "--default-timeout-min" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '--default-timeout-min'") }
             i += 1u64
-            if is_nonneg_int_str(args[i]) {
-                let p: Option<i64> = try std.num.parse_i64(args[i])
-                if p is .Some(v) { opts.default_timeout_min = v }
-            }
+            if !is_nonneg_int_str(args[i]) { return .Err("invalid --default-timeout-min '${args[i]}' (expected non-negative integer)") }
+            let p: Option<i64> = try std.num.parse_i64(args[i])
+            let .Some(v) = p else { return .Err("invalid --default-timeout-min '${args[i]}'") }
+            if v > 43200 { return .Err("invalid --default-timeout-min '${args[i]}' (must be <= 43200)") }
+            opts.default_timeout_min = v
         } else if a == "--dry-run" {
             opts.dry_run = true
         } else if a == "--json" {
@@ -215,32 +234,49 @@ priv fn parse_run_opts(args: [str], start_idx: u64) -> RunOpts {
             opts.allow_unsupported = true
         } else if a == "--isolate-jobs" {
             opts.isolate_jobs = true
+            opts.isolate_jobs_explicit = true
         } else if a == "--shared-workdir" {
             opts.isolate_jobs = false
-        } else if (a == "-s" || a == "--secret") && i + 1u64 < args.len() {
+            opts.isolate_jobs_explicit = false
+        } else if a == "-s" || a == "--secret" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '${a}'") }
             i += 1u64
-            if find_eq(args[i]) is .Some(eq) {
-                kv_set(mut opts.secrets, kv_key(args[i], eq), kv_val(args[i], eq))
-            }
-        } else if a == "--var" && i + 1u64 < args.len() {
+            let .Some(eq) = find_eq(args[i]) else { return .Err("invalid ${a} '${args[i]}' (expected KEY=VAL)") }
+            if eq == 0u64 { return .Err("empty key in ${a} '${args[i]}'") }
+            kv_set_ci(mut opts.secrets, kv_key(args[i], eq), kv_val(args[i], eq))
+        } else if a == "--var" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '--var'") }
             i += 1u64
-            if find_eq(args[i]) is .Some(eq) {
-                kv_set(mut opts.vars, kv_key(args[i], eq), kv_val(args[i], eq))
-            }
-        } else if a == "--input" && i + 1u64 < args.len() {
+            let .Some(eq) = find_eq(args[i]) else { return .Err("invalid --var '${args[i]}' (expected KEY=VAL)") }
+            if eq == 0u64 { return .Err("empty key in --var '${args[i]}'") }
+            kv_set_ci(mut opts.vars, kv_key(args[i], eq), kv_val(args[i], eq))
+        } else if a == "--input" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '--input'") }
             i += 1u64
-            if find_eq(args[i]) is .Some(eq) {
-                kv_set(mut opts.inputs, kv_key(args[i], eq), kv_val(args[i], eq))
+            let .Some(eq) = find_eq(args[i]) else { return .Err("invalid --input '${args[i]}' (expected KEY=VAL)") }
+            if eq == 0u64 { return .Err("empty key in --input '${args[i]}'") }
+            kv_set_ci(mut opts.inputs, kv_key(args[i], eq), kv_val(args[i], eq))
+        } else if a == "--" {
+            i += 1u64
+            while i < args.len() {
+                if opts.workflow_path.is_empty() { opts.workflow_path = args[i].clone() }
+                else { return .Err("unexpected extra workflow argument '${args[i]}' (pass a single workflow file or directory)") }
+                i += 1u64
             }
-        } else if !a.starts_with("-") && opts.workflow_path.is_empty() {
+            break
+        } else if a.starts_with("-") {
+            return .Err("unknown option '${a}' (run 'bloodrun --help')")
+        } else if opts.workflow_path.is_empty() {
             opts.workflow_path = a.clone()
+        } else {
+            return .Err("unexpected extra workflow argument '${a}' (pass a single workflow file or directory)")
         }
         i += 1u64
     }
-    opts
+    .Ok(opts)
 }
 
-priv fn parse_agent_opts(args: [str], start_idx: u64) -> AgentCliOpts {
+priv fn parse_agent_opts(args: [str], start_idx: u64) -> Result<AgentCliOpts, str> {
     let opts = AgentCliOpts {
         action: "status",
         url: "",
@@ -253,35 +289,78 @@ priv fn parse_agent_opts(args: [str], start_idx: u64) -> AgentCliOpts {
         once: false,
         sandbox: false,
         use_cache: false,
+        cache_dir: "",
         json_out: false,
     }
     let i = start_idx
+    if i < args.len() && (args[i] == "--help" || args[i] == "-h") {
+        return .Err("__HELP__")
+    }
     if i < args.len() && !args[i].starts_with("-") {
         opts.action = args[i].clone()
         i += 1u64
     }
     while i < args.len() {
         let a = args[i]
-        if a == "--url" && i + 1u64 < args.len() { i += 1u64; opts.url = args[i].clone() }
-        else if a == "--token" && i + 1u64 < args.len() { i += 1u64; opts.token = args[i].clone() }
-        else if a == "--name" && i + 1u64 < args.len() { i += 1u64; opts.name = args[i].clone() }
-        else if a == "--labels" && i + 1u64 < args.len() { i += 1u64; opts.labels = args[i].clone() }
-        else if a == "--api-url" && i + 1u64 < args.len() { i += 1u64; opts.api_url = args[i].clone() }
-        else if a == "--config" && i + 1u64 < args.len() { i += 1u64; opts.config = args[i].clone() }
-        else if a == "--slots" && i + 1u64 < args.len() {
+        if a == "--help" || a == "-h" { return .Err("__HELP__") }
+        else if a == "--url" {
+            if opts.action != "config" { return .Err("'--url' is only valid with 'bloodrun agent config'") }
+            if i + 1u64 >= args.len() { return .Err("missing value for '--url'") }
+            i += 1u64; opts.url = args[i].clone()
+        } else if a == "--token" {
+            if opts.action != "config" { return .Err("'--token' is only valid with 'bloodrun agent config'") }
+            if i + 1u64 >= args.len() { return .Err("missing value for '--token'") }
+            i += 1u64; opts.token = args[i].clone()
+        } else if a == "--name" {
+            if opts.action != "config" { return .Err("'--name' is only valid with 'bloodrun agent config'") }
+            if i + 1u64 >= args.len() { return .Err("missing value for '--name'") }
+            i += 1u64; opts.name = args[i].clone()
+        } else if a == "--labels" {
+            if opts.action != "config" { return .Err("'--labels' is only valid with 'bloodrun agent config'") }
+            if i + 1u64 >= args.len() { return .Err("missing value for '--labels'") }
+            i += 1u64; opts.labels = args[i].clone()
+        } else if a == "--api-url" {
+            if opts.action != "config" { return .Err("'--api-url' is only valid with 'bloodrun agent config'") }
+            if i + 1u64 >= args.len() { return .Err("missing value for '--api-url'") }
+            i += 1u64; opts.api_url = args[i].clone()
+        } else if a == "--config" {
+            if i + 1u64 >= args.len() { return .Err("missing value for '--config'") }
+            i += 1u64; opts.config = args[i].clone()
+        } else if a == "--slots" {
+            if opts.action != "run" { return .Err("'--slots' is only valid with 'bloodrun agent run'") }
+            if i + 1u64 >= args.len() { return .Err("missing value for '--slots'") }
             i += 1u64
-            if is_nonneg_int_str(args[i]) {
-                let p: Option<u64> = try std.num.parse_u64(args[i])
-                if p is .Some(v) { opts.slots = v }
-            }
+            if !is_nonneg_int_str(args[i]) { return .Err("invalid --slots '${args[i]}' (expected integer 1..32)") }
+            let p: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(v) = p else { return .Err("invalid --slots '${args[i]}'") }
+            if v < 1u64 || v > 32u64 { return .Err("invalid --slots '${args[i]}' (must be 1..32)") }
+            opts.slots = v
         }
-        else if a == "--once" { opts.once = true }
-        else if a == "--sandbox" { opts.sandbox = true }
-        else if a == "--cache" { opts.use_cache = true }
-        else if a == "--json" { opts.json_out = true }
+        else if a == "--once" {
+            if opts.action != "run" { return .Err("'--once' is only valid with 'bloodrun agent run'") }
+            opts.once = true
+        }
+        else if a == "--sandbox" {
+            if opts.action != "run" { return .Err("'--sandbox' is only valid with 'bloodrun agent run'") }
+            opts.sandbox = true
+        }
+        else if a == "--cache" {
+            if opts.action != "run" { return .Err("'--cache' is only valid with 'bloodrun agent run'") }
+            opts.use_cache = true
+        }
+        else if a == "--cache-dir" {
+            if opts.action != "run" { return .Err("'--cache-dir' is only valid with 'bloodrun agent run'") }
+            if i + 1u64 >= args.len() { return .Err("missing value for '--cache-dir'") }
+            i += 1u64; opts.cache_dir = args[i].clone()
+        }
+        else if a == "--json" {
+            if opts.action != "run" { return .Err("'--json' is only valid with 'bloodrun agent run'") }
+            opts.json_out = true
+        }
+        else { return .Err("unknown agent option '${a}' (run 'bloodrun agent --help')") }
         i += 1u64
     }
-    opts
+    .Ok(opts)
 }
 
 priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str> {
@@ -309,6 +388,7 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         serve_cas: false,
         cas_token: "",
         ui_token: "",
+        agent_token: "",
         public_ui: false,
         public_url: "",
         api_base: "https://api.github.com",
@@ -329,17 +409,25 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
     let i = start_idx
     while i < args.len() {
         let a = args[i]
+        if a == "--help" || a == "-h" { return .Err("__HELP__") }
         if a == "--bind" && i + 1u64 < args.len() { i += 1u64; opts.bind_addr = args[i].clone() }
-        else if a == "--port" && i + 1u64 < args.len() { i += 1u64; opts.bind_addr = "127.0.0.1:${args[i]}" }
+        else if a == "--port" && i + 1u64 < args.len() {
+            i += 1u64
+            if !is_nonneg_int_str(args[i]) { return .Err("invalid --port '${args[i]}' (expected 1..65535)") }
+            let po: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(pv) = po else { return .Err("invalid --port '${args[i]}'") }
+            if pv < 1u64 || pv > 65535u64 { return .Err("invalid --port '${args[i]}' (must be 1..65535)") }
+            opts.bind_addr = "127.0.0.1:${args[i]}"
+        }
         else if a == "--repo" && i + 1u64 < args.len() { i += 1u64; opts.repos.push(args[i].clone()) }
         else if a == "--app-id" && i + 1u64 < args.len() { i += 1u64; opts.app_id = args[i].clone() }
         else if a == "--app-private-key" && i + 1u64 < args.len() { i += 1u64; opts.app_private_key_path = args[i].clone() }
         else if a == "--app-installation-id" && i + 1u64 < args.len() {
             i += 1u64
-            if is_nonneg_int_str(args[i]) {
-                let p: Option<u64> = try std.num.parse_u64(args[i])
-                if p is .Some(v) { opts.app_installation_id = v }
-            }
+            if !is_nonneg_int_str(args[i]) { return .Err("invalid --app-installation-id '${args[i]}'") }
+            let p: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(v) = p else { return .Err("invalid --app-installation-id '${args[i]}'") }
+            opts.app_installation_id = v
         }
         else if a == "--setup-app" { opts.setup_app = true }
         else if a == "--token" && i + 1u64 < args.len() { i += 1u64; opts.token = args[i].clone() }
@@ -348,10 +436,10 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         else if a == "--webhook-secret" && i + 1u64 < args.len() { i += 1u64; opts.webhook_secret = args[i].clone() }
         else if a == "--poll" && i + 1u64 < args.len() {
             i += 1u64
-            if is_nonneg_int_str(args[i]) {
-                let p: Option<u64> = try std.num.parse_u64(args[i])
-                if p is .Some(v) { opts.poll_sec = v }
-            }
+            if !is_nonneg_int_str(args[i]) { return .Err("invalid --poll '${args[i]}' (expected seconds)") }
+            let p: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(v) = p else { return .Err("invalid --poll '${args[i]}'") }
+            opts.poll_sec = v
         }
         else if a == "--run-initial" { opts.run_initial = true }
         else if a == "--cron" { opts.enable_cron = true }
@@ -364,6 +452,7 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         else if a == "--serve-cas" { opts.serve_cas = true }
         else if a == "--cas-token" && i + 1u64 < args.len() { i += 1u64; opts.cas_token = args[i].clone() }
         else if a == "--ui-token" && i + 1u64 < args.len() { i += 1u64; opts.ui_token = args[i].clone() }
+        else if a == "--agent-token" && i + 1u64 < args.len() { i += 1u64; opts.agent_token = args[i].clone() }
         else if a == "--public-ui" { opts.public_ui = true }
         else if a == "--public-url" && i + 1u64 < args.len() { i += 1u64; opts.public_url = args[i].clone() }
         else if a == "--api-base" && i + 1u64 < args.len() { i += 1u64; opts.api_base = args[i].clone() }
@@ -386,17 +475,20 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         }
         else if (a == "-W" || a == "--workers") && i + 1u64 < args.len() {
             i += 1u64
-            if is_nonneg_int_str(args[i]) {
-                let p: Option<i64> = try std.num.parse_i64(args[i])
-                if p is .Some(v) { opts.workers = v }
-            }
+            if !is_nonneg_int_str(args[i]) { return .Err("invalid ${a} '${args[i]}' (expected non-negative integer)") }
+            let p: Option<i64> = try std.num.parse_i64(args[i])
+            let .Some(v) = p else { return .Err("invalid ${a} '${args[i]}'") }
+            opts.workers = v
         }
         else if a == "--shard-tests" && i + 1u64 < args.len() {
             i += 1u64
             if args[i] == "auto" { opts.shard_tests = -1 }
             else if is_nonneg_int_str(args[i]) {
                 let p: Option<i64> = try std.num.parse_i64(args[i])
-                if p is .Some(v) { opts.shard_tests = v }
+                let .Some(v) = p else { return .Err("invalid --shard-tests '${args[i]}'") }
+                opts.shard_tests = v
+            } else {
+                return .Err("invalid --shard-tests '${args[i]}' (expected 'auto' or integer)")
             }
         }
         else if a == "--exec-workers" && i + 1u64 < args.len() {
@@ -422,6 +514,9 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
             let .Some(v) = p else {
                 return .Err("invalid --default-timeout-min '${args[i]}'")
             }
+            if v > 43200 {
+                return .Err("invalid --default-timeout-min '${args[i]}' (must be <= 43200)")
+            }
             opts.default_timeout_min = v
         }
         else if a == "--no-cache" { opts.use_cache = false }
@@ -431,13 +526,17 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
         else if (a == "-s" || a == "--secret") && i + 1u64 < args.len() {
             i += 1u64
             if find_eq(args[i]) is .Some(eq) {
-                kv_set(mut opts.secrets, kv_key(args[i], eq), kv_val(args[i], eq))
+                if eq == 0u64 { return .Err("invalid ${a} '${args[i]}' (empty key)") }
+                kv_set_ci(mut opts.secrets, kv_key(args[i], eq), kv_val(args[i], eq))
+            } else {
+                return .Err("invalid ${a} '${args[i]}' (expected KEY=VAL)")
             }
         }
         else if a == "--var" && i + 1u64 < args.len() {
             i += 1u64
             if find_eq(args[i]) is .Some(eq) {
-                kv_set(mut opts.vars, kv_key(args[i], eq), kv_val(args[i], eq))
+                if eq == 0u64 { return .Err("invalid --var '${args[i]}' (empty key)") }
+                kv_set_ci(mut opts.vars, kv_key(args[i], eq), kv_val(args[i], eq))
             } else {
                 return .Err("invalid --var '${args[i]}' (expected KEY=VAL)")
             }
@@ -450,11 +549,63 @@ priv fn parse_server_opts(args: [str], start_idx: u64) -> Result<ServerOpts, str
     .Ok(opts)
 }
 
+priv fn is_value_taking_flag(f: str) -> bool {
+    f == "-C" || f == "--workdir" || f == "-e" || f == "--event" || f == "-j" || f == "--job" ||
+    f == "-W" || f == "--workers" || f == "--cache-dir" || f == "--remote-cache" || f == "--remote-token" ||
+    f == "--shard-tests" || f == "-s" || f == "--secret" || f == "--var" || f == "--input" ||
+    f == "--bind" || f == "--port" || f == "--repo" || f == "--app-id" || f == "--app-private-key" ||
+    f == "--app-installation-id" || f == "--token" || f == "--job-token" || f == "--webhook-secret" ||
+    f == "--poll" || f == "--workflows-dir" || f == "--state-dir" || f == "--cas-token" ||
+    f == "--ui-token" || f == "--agent-token" || f == "--public-url" || f == "--api-base" ||
+    f == "--api-url" || f == "--git-base" || f == "--ssh-bind" || f == "--ssh-authorized-keys" ||
+    f == "--max-git-pack-mb" || f == "--exec-workers" || f == "--default-timeout-min" || f == "--url" ||
+    f == "--name" || f == "--labels" || f == "--slots" || f == "--config" || f == "--user" ||
+    f == "--repos" || f == "--run-id" || f == "--out" || f == "--max-mb" || f == "--iters" ||
+    f == "--store" || f == "--run" || f == "--dir" || f == "--query" || f == "--per-page" ||
+    f == "-n" || f == "-D"
+}
+
+priv fn expand_long_flag_eq(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let after_dd: bool = false
+    let next_is_val: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if after_dd || next_is_val {
+            out.push(a.clone())
+            next_is_val = false
+        } else if a == "--" {
+            after_dd = true
+            out.push(a.clone())
+        } else if a.starts_with("--") && a.len() > 2u64 {
+            if find_eq(a) is .Some(eq) {
+                let fl = str_own(a[0u64..eq])
+                if is_value_taking_flag(fl) {
+                    out.push(fl)
+                    out.push(str_own(a[eq + 1u64..a.len()]))
+                } else {
+                    // Never split boolean flags like `--cache=false` (let parser reject cleanly with exit 2!)
+                    out.push(a.clone())
+                }
+            } else {
+                if is_value_taking_flag(a) { next_is_val = true }
+                out.push(a.clone())
+            }
+        } else {
+            if is_value_taking_flag(a) { next_is_val = true }
+            out.push(a.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
 pub fn main() -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
 {
     provide { std.tasks.PoolTasks, BrCore } {
-        let raw_args = std.os.args()
+        let raw_args = expand_long_flag_eq(std.os.args().view_of())
         if raw_args.is_empty() {
             print_help()
             return 0u8
@@ -462,6 +613,10 @@ pub fn main() -> u8
 
         let cmd = raw_args[0u64]
         if cmd == "--version" || cmd == "-v" || cmd == "version" {
+            if raw_args.len() > 1u64 {
+                write_stderr_str("bloodrun ${cmd}: unexpected argument '${raw_args[1u64]}'")
+                return 2u8
+            }
             write_stdout_str("${APP_VERSION}\n")
             return 0u8
         }
@@ -470,22 +625,21 @@ pub fn main() -> u8
             return 0u8
         }
         if cmd == "run" {
-            let opts = parse_run_opts(raw_args.view_of(), 1u64)
-            return cmd_run(opts)
+            match parse_run_opts(raw_args.view_of(), 1u64) {
+                .Ok(opts) => return cmd_run(opts)
+                .Err(e) => {
+                    if e == "__HELP__" { print_help(); return 0u8 }
+                    write_stderr_str("bloodrun run: ${e}")
+                    return 2u8
+                }
+            }
         }
         if cmd == "server" || cmd == "serve" {
-            let si_h: u64 = 1u64
-            while si_h < raw_args.len() {
-                if raw_args[si_h] == "--help" || raw_args[si_h] == "-h" {
-                    print_help()
-                    return 0u8
-                }
-                si_h += 1u64
-            }
             let opts_r = parse_server_opts(raw_args.view_of(), 1u64)
             match move opts_r {
                 .Ok(opts) => return cmd_server(move opts)
                 .Err(e) => {
+                    if e == "__HELP__" { print_help(); return 0u8 }
                     write_stderr_str("bloodrun server: ${e}")
                     return 2u8
                 }
@@ -517,7 +671,11 @@ pub fn main() -> u8
                     dry_run = true
                 } else if a == "--copy" {
                     copy_mode = true
-                } else if (a == "-C" || a == "--workdir") && mi + 1u64 < raw_args.len() {
+                } else if a == "-C" || a == "--workdir" {
+                    if mi + 1u64 >= raw_args.len() {
+                        write_stderr_str("bloodrun migrate: missing value for '${a}'")
+                        return 2u8
+                    }
                     mi += 1u64
                     repo_arg = raw_args[mi].clone()
                 } else {
@@ -529,20 +687,38 @@ pub fn main() -> u8
             let repo_root = ffi_realpath(repo_arg)
             return cmd_migrate(repo_root, dry_run, copy_mode)
         }
-        if cmd == "list" || cmd == "ls" {
-            let opts = parse_run_opts(raw_args.view_of(), 1u64)
-            let repo_root = ffi_realpath(opts.repo_root)
-            return cmd_list(opts.workflow_path, repo_root, opts.json_out)
-        }
-        if cmd == "validate" {
-            let opts = parse_run_opts(raw_args.view_of(), 1u64)
-            let repo_root = ffi_realpath(opts.repo_root)
-            return cmd_validate(opts.workflow_path, repo_root)
-        }
-        if cmd == "graph" {
-            let opts = parse_run_opts(raw_args.view_of(), 1u64)
-            let repo_root = ffi_realpath(opts.repo_root)
-            return cmd_graph(opts.workflow_path, repo_root)
+        if cmd == "list" || cmd == "ls" || cmd == "validate" || cmd == "graph" {
+            let allow_json = (cmd == "list" || cmd == "ls")
+            let wf_arg: str = ""
+            let wd_arg: str = ""
+            let j_out: bool = false
+            let after_dd_l: bool = false
+            let li: u64 = 1u64
+            while li < raw_args.len() {
+                let a = raw_args[li]
+                if !after_dd_l && a == "--" { after_dd_l = true; li += 1u64; continue }
+                if !after_dd_l && (a == "--help" || a == "-h") { print_help(); return 0u8 }
+                else if !after_dd_l && (a == "-C" || a == "--workdir") {
+                    if li + 1u64 >= raw_args.len() { write_stderr_str("bloodrun ${cmd}: missing value for '${a}'"); return 2u8 }
+                    li += 1u64
+                    wd_arg = raw_args[li].clone()
+                } else if !after_dd_l && a == "--json" && allow_json {
+                    j_out = true
+                } else if !after_dd_l && a.starts_with("-") {
+                    write_stderr_str("bloodrun ${cmd}: unknown option '${a}' (run 'bloodrun --help')")
+                    return 2u8
+                } else if wf_arg.is_empty() {
+                    wf_arg = a.clone()
+                } else {
+                    write_stderr_str("bloodrun ${cmd}: unexpected extra argument '${a}'")
+                    return 2u8
+                }
+                li += 1u64
+            }
+            let repo_root = ffi_realpath(wd_arg)
+            if cmd == "list" || cmd == "ls" { return cmd_list(wf_arg, repo_root, j_out) }
+            if cmd == "validate" { return cmd_validate(wf_arg, repo_root) }
+            return cmd_graph(wf_arg, repo_root)
         }
         if cmd == "cache" {
             let action: str = "stats"
@@ -550,23 +726,45 @@ pub fn main() -> u8
             let bind_addr: str = "127.0.0.1:8787"
             let auth_token: str = ""
             let ci: u64 = 1u64
+            if ci < raw_args.len() && (raw_args[ci] == "--help" || raw_args[ci] == "-h") {
+                print_help()
+                return 0u8
+            }
             if ci < raw_args.len() && !raw_args[ci].starts_with("-") {
                 action = raw_args[ci].clone()
                 ci += 1u64
             }
             while ci < raw_args.len() {
-                if raw_args[ci] == "--cache-dir" && ci + 1u64 < raw_args.len() {
+                let ca = raw_args[ci]
+                if ca == "--help" || ca == "-h" {
+                    print_help()
+                    return 0u8
+                } else if ca == "--cache-dir" {
+                    if ci + 1u64 >= raw_args.len() { write_stderr_str("bloodrun cache: missing value for '--cache-dir'"); return 2u8 }
                     ci += 1u64
                     cache_dir = raw_args[ci].clone()
-                } else if raw_args[ci] == "--bind" && ci + 1u64 < raw_args.len() {
+                } else if ca == "--bind" {
+                    if action != "serve" { write_stderr_str("bloodrun cache: '--bind' is only valid with 'bloodrun cache serve'"); return 2u8 }
+                    if ci + 1u64 >= raw_args.len() { write_stderr_str("bloodrun cache: missing value for '--bind'"); return 2u8 }
                     ci += 1u64
                     bind_addr = raw_args[ci].clone()
-                } else if raw_args[ci] == "--port" && ci + 1u64 < raw_args.len() {
+                } else if ca == "--port" {
+                    if action != "serve" { write_stderr_str("bloodrun cache: '--port' is only valid with 'bloodrun cache serve'"); return 2u8 }
+                    if ci + 1u64 >= raw_args.len() { write_stderr_str("bloodrun cache: missing value for '--port'"); return 2u8 }
                     ci += 1u64
+                    if !is_nonneg_int_str(raw_args[ci]) { write_stderr_str("bloodrun cache: invalid --port '${raw_args[ci]}'"); return 2u8 }
+                    let po: Option<u64> = try std.num.parse_u64(raw_args[ci])
+                    let .Some(pv) = po else { write_stderr_str("bloodrun cache: invalid --port '${raw_args[ci]}'"); return 2u8 }
+                    if pv < 1u64 || pv > 65535u64 { write_stderr_str("bloodrun cache: --port must be 1..65535"); return 2u8 }
                     bind_addr = "127.0.0.1:${raw_args[ci]}"
-                } else if (raw_args[ci] == "--token" || raw_args[ci] == "--remote-token") && ci + 1u64 < raw_args.len() {
+                } else if ca == "--token" || ca == "--remote-token" {
+                    if action != "serve" { write_stderr_str("bloodrun cache: '${ca}' is only valid with 'bloodrun cache serve'"); return 2u8 }
+                    if ci + 1u64 >= raw_args.len() { write_stderr_str("bloodrun cache: missing value for '${ca}'"); return 2u8 }
                     ci += 1u64
                     auth_token = raw_args[ci].clone()
+                } else {
+                    write_stderr_str("bloodrun cache: unknown option '${ca}' (run 'bloodrun cache --help')")
+                    return 2u8
                 }
                 ci += 1u64
             }
@@ -578,8 +776,14 @@ pub fn main() -> u8
             return cmd_cache(action, cache_dir)
         }
         if cmd == "agent" {
-            let opts = parse_agent_opts(raw_args.view_of(), 1u64)
-            return cmd_agent(opts)
+            match parse_agent_opts(raw_args.view_of(), 1u64) {
+                .Ok(opts) => return cmd_agent(opts)
+                .Err(e) => {
+                    if e == "__HELP__" { print_help(); return 0u8 }
+                    write_stderr_str("bloodrun agent: ${e}")
+                    return 2u8
+                }
+            }
         }
         if cmd == "artifact" {
             let sub_args: Vec<str> = []
@@ -588,6 +792,13 @@ pub fn main() -> u8
             return cmd_artifact(sub_args.view_of())
         }
         if cmd == "bench" {
+            let bi: u64 = 1u64
+            while bi < raw_args.len() {
+                let ba = raw_args[bi]
+                if ba == "--help" || ba == "-h" { print_help(); return 0u8 }
+                write_stderr_str("bloodrun bench: unknown option '${ba}' (run 'bloodrun --help')")
+                return 2u8
+            }
             return cmd_bench()
         }
 
@@ -605,11 +816,16 @@ test "find_eq splits KEY=VALUE preserving extra equals" {
 
 test "parse_run_opts decodes flags, shard-tests auto, and secrets cleanly" {
     let args: Vec<str> = ["run", "ci.yml", "--cache", "--shard-tests", "auto", "-j", "build", "-W", "4", "-s", "TOKEN=abc=123"]
-    let opts = parse_run_opts(args.view_of(), 1u64)
+    let .Ok(opts) = parse_run_opts(args.view_of(), 1u64) else { assert false; return }
     assert opts.workflow_path == "ci.yml"
     assert opts.use_cache
     assert opts.shard_tests == -1
     assert opts.job_filter == "build"
     assert opts.workers == 4
     assert kv_get(opts.secrets, "TOKEN") == .Some("abc=123")
+    let help_args: Vec<str> = ["run", "--help"]
+    let hr = parse_run_opts(help_args.view_of(), 1u64)
+    assert hr is .Err(hm) && hm == "__HELP__"
+    let bad_args: Vec<str> = ["run", "--unknown-flag"]
+    assert parse_run_opts(bad_args.view_of(), 1u64).is_err()
 }

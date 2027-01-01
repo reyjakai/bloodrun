@@ -54,10 +54,108 @@ priv fn is_safe_artifact_rel_path(p: str) -> bool {
     if p.is_empty() || p.len() > 512u64 { return false }
     if p.starts_with("/") || p.starts_with("\\") || p.contains("..") { return false }
     if p.len() >= 2u64 && p.byte(1u64) == 58u8 { return false }
+    let pi: u64 = 0u64
+    while pi < p.len() {
+        let b = p.byte(pi)
+        if b < 32u8 || b == 127u8 { return false }
+        pi += 1u64
+    }
+    let norm = std.text.ascii_lower_str(normalize_slashes(p))
+    if norm.contains("//") || norm.ends_with("/") { return false }
+    while norm.starts_with("./") { norm = str_own(norm[2u64..norm.len()]) }
+    if norm.is_empty() || norm == "." || norm.starts_with("/") || norm.contains("/./") || norm.ends_with("/.") { return false }
+    // Validate EVERY path segment: reject Windows trailing dot/space bypasses (`.git.`, `.npmrc `) and sensitive dot-configs/dirs!
+    let segs = norm.split("/")
+    let si: u64 = 0u64
+    while si < segs.len() {
+        let seg = segs[si]
+        if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with(".") || seg.ends_with(" ") || seg.contains(":") {
+            return false
+        }
+        // Reject Windows reserved DOS device names (CON, PRN, AUX, NUL, COM0-9, LPT0-9, CONIN$, CONOUT$)
+        let stem = if (try seg.find(".")) is .Ok(d) { str_own(seg[0u64..d].trim()) } else { seg.clone() }
+        if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+           stem == "conin$" || stem == "conout$" ||
+           (stem.len() == 4u64 && (stem.starts_with("com") || stem.starts_with("lpt")) && is_ascii_digit(stem.byte(3u64))) {
+            return false
+        }
+        if seg == ".git" || seg == ".gitmodules" || seg == ".bloodrun" || seg == ".github" ||
+           seg == ".cargo" || seg == "node_modules" || seg == ".npmrc" || seg == ".yarnrc" ||
+           seg == ".yarnrc.yml" || seg == ".pypirc" || seg == ".gitconfig" {
+            return false
+        }
+        si += 1u64
+    }
     true
 }
 
-// Validate remote step JSON schema: must be object, exit_code == 0, <= 64 artifacts with safe paths & lower sha256s
+priv fn is_dangerous_remote_env_key(k: str) -> bool {
+    // Reject any key containing '=', control chars, whitespace, or NUL (closes PATH=/evil: key-injection bypass!)
+    if k.is_empty() || k.len() > 256u64 { return true }
+    let ki: u64 = 0u64
+    while ki < k.len() {
+        let b = k.byte(ki)
+        if b <= 32u8 || b == 61u8 || b >= 127u8 { return true }
+        ki += 1u64
+    }
+    let u = std.text.ascii_upper_str(k)
+    if u.starts_with("LD_") || u.starts_with("DYLD_") || u.starts_with("GIT_") ||
+       u.starts_with("BASH_FUNC_") || u.starts_with("NPM_CONFIG_") || u.starts_with("PIP_") ||
+       u.starts_with("BLOODRUN_") || u.starts_with("XDG_") || u.starts_with("CARGO_") ||
+       u.starts_with("CGO_") || u.starts_with("UV_") || u.starts_with("INPUT_") ||
+       u.starts_with("YARN_") || u.starts_with("CMAKE_") || u.starts_with("PLAYWRIGHT_") ||
+       u.starts_with("PUPPETEER_") || u.starts_with("BUNDLE_") || u.starts_with("BUNDLER_") ||
+       u.starts_with("COREPACK_") || u.starts_with("COMPLUS_") || u.starts_with("CORECLR_") ||
+       u.starts_with("COR_PROFILER") || u.starts_with("ANSIBLE_") || u.starts_with("LUA_INIT") {
+        return true
+    }
+    u == "PATH" || u == "SHELL" || u == "CDPATH" || u == "BASH_ENV" || u == "ENV" || u == "NODE_OPTIONS" || u == "NODE_PATH" ||
+    u == "NODE_EXTRA_CA_CERTS" || u == "NODE_TLS_REJECT_UNAUTHORIZED" ||
+    u == "ESBUILD_BINARY_PATH" || u == "SWC_BINARY_PATH" ||
+    u == "PYTHONPATH" || u == "PYTHONSTARTUP" || u == "PYTEST_ADDOPTS" || u == "PYTHONBREAKPOINT" ||
+    u == "PYTHONUSERBASE" || u == "PYTHONHOME" ||
+    u == "OPENSSL_CONF" || u == "OPENSSL_ENGINES" || u == "OPENSSL_MODULES" ||
+    u == "AWS_CONFIG_FILE" || u == "AWS_ENDPOINT_URL" || u == "AWS_SHARED_CREDENTIALS_FILE" ||
+    u == "ACTIONS_RUNTIME_URL" || u == "ACTIONS_CACHE_URL" ||
+    u == "IFS" || u == "PROMPT_COMMAND" || u == "SHELLOPTS" || u == "PS4" ||
+    u == "ZDOTDIR" || u == "PERL5OPT" || u == "PERL5LIB" || u == "RUBYOPT" || u == "RUBYLIB" ||
+    u == "GEM_HOME" || u == "GEM_PATH" || u == "PNPM_HOME" ||
+    u == "PHPRC" || u == "PHP_INI_SCAN_DIR" || u == "R_PROFILE_USER" ||
+    u == "JAVA_TOOL_OPTIONS" || u == "_JAVA_OPTIONS" || u == "JDK_JAVA_OPTIONS" ||
+    u == "MAVEN_OPTS" || u == "GRADLE_OPTS" || u == "SBT_OPTS" || u == "JVM_OPTS" ||
+    u == "DOTNET_STARTUP_HOOKS" || u == "DOCKER_CLI_PLUGINS_EXTRA_DIRS" || u == "TF_CLI_CONFIG_FILE" ||
+    u == "GCONV_PATH" || u == "HOSTALIASES" || u == "CURL_HOME" || u == "LESSOPEN" || u == "LESSCLOSE" ||
+    u == "HTTP_PROXY" || u == "HTTPS_PROXY" || u == "ALL_PROXY" || u == "NO_PROXY" ||
+    u == "SSL_CERT_FILE" || u == "SSL_CERT_DIR" || u == "REQUESTS_CA_BUNDLE" || u == "CURL_CA_BUNDLE" ||
+    u == "RUSTC" || u == "RUSTC_WRAPPER" || u == "RUSTC_WORKSPACE_WRAPPER" || u == "RUSTFLAGS" ||
+    u == "RUSTUP_HOME" || u == "RUSTUP_TOOLCHAIN" ||
+    u == "GOFLAGS" || u == "GOENV" || u == "GOROOT" || u == "GOTOOLCHAIN" || u == "GOPATH" ||
+    u == "MAKEFLAGS" || u == "GNUMAKEFLAGS" || u == "MAKE" ||
+    u == "CC" || u == "CXX" || u == "CFLAGS" || u == "CXXFLAGS" || u == "CPPFLAGS" || u == "LDFLAGS" ||
+    u == "DOCKER_HOST" || u == "DOCKER_CONFIG" ||
+    u == "COMPOSE_FILE" || u == "COMPOSE_PROJECT_NAME" || u == "COMPOSE_ENV_FILES" || u == "KUBECONFIG" ||
+    u == "GITHUB_API_URL" || u == "GITHUB_SERVER_URL" || u == "GITHUB_GRAPHQL_URL" || u == "GH_HOST" || u == "GH_CONFIG_DIR" ||
+    u == "EDITOR" || u == "VISUAL" || u == "SSH_ASKPASS" || u == "SSH_AUTH_SOCK" || u == "GNUPGHOME" ||
+    u == "HOME" || u == "USERPROFILE" || u == "TMPDIR" || u == "TEMP" || u == "TMP" ||
+    u == "COMSPEC" || u == "PATHEXT" || u == "PSMODULEPATH" || u == "WINDIR" || u == "SYSTEMROOT"
+}
+
+priv fn is_safe_remote_path_delta(p: str) -> bool {
+    if p.is_empty() || p.len() > 512u64 || p.contains("..") { return false }
+    let pfx = "$$BLOODRUN_CACHE/toolchains/"
+    if !p.starts_with(pfx) || p.len() <= pfx.len() { return false }
+    // Reject PATH delimiters (':', ';'), backslashes, quotes, '$', whitespace, control chars!
+    let i = pfx.len()
+    while i < p.len() {
+        let c = p.byte(i)
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == 47u8 || c == 45u8 || c == 95u8 || c == 46u8 || c == 43u8
+        if !ok { return false }
+        i += 1u64
+    }
+    !p.contains("//") && !p.ends_with("/")
+}
+
+// Validate remote step JSON schema: object, exit_code == 0, safe env_delta/path_delta/outputs/log, <= 64 artifacts with safe paths & lower sha256s
 priv fn validate_remote_step_json(body: str) -> Option<Vec<str>> {
     let rb = std.bytes.of_str(body)
     let c = std.json.Cursor.new(rb.view_of())
@@ -67,6 +165,51 @@ priv fn validate_remote_step_json(body: str) -> Option<Vec<str>> {
     } else { return .None }
     let ec = c.i64_or("exit_code", -1) catch { _ => -1 }
     if ec != 0 { return .None }
+
+    if (try c.get_field("env_delta")) is .Ok(opt_e) {
+        if opt_e is .Some(ec_cur) {
+            let ek = try ec_cur.kind()
+            if ek is .Ok(k) { if k != .Object { return .None } } else { return .None }
+            let em = ec_cur
+            while true {
+                let rf = try em.next_field()
+                let .Ok(opt_f) = rf else { return .None }
+                let .Some(f) = opt_f else { break }
+                let k = decode_json_key_raw(f.key_raw)
+                if is_dangerous_remote_env_key(k) { return .None }
+                if (try f.value.as_str()).is_err() { return .None }
+            }
+        }
+    }
+
+    if (try c.get_field("path_delta")) is .Ok(opt_p) {
+        if opt_p is .Some(pc_cur) {
+            let pk = try pc_cur.kind()
+            if pk is .Ok(k) { if k != .Array { return .None } } else { return .None }
+            let pm = pc_cur
+            while true {
+                let re = try pm.next_elem()
+                let .Ok(opt_el) = re else { return .None }
+                let .Some(el) = opt_el else { break }
+                let .Ok(pv) = (try el.as_str()) else { return .None }
+                if !is_safe_remote_path_delta(pv) { return .None }
+            }
+        }
+    }
+
+    if (try c.get_field("outputs")) is .Ok(opt_o) {
+        if opt_o is .Some(oc_cur) {
+            let okk = try oc_cur.kind()
+            if okk is .Ok(k) { if k != .Object { return .None } } else { return .None }
+            let om = oc_cur
+            while true {
+                let rf = try om.next_field()
+                let .Ok(opt_f) = rf else { return .None }
+                let .Some(f) = opt_f else { break }
+                if (try f.value.as_str()).is_err() { return .None }
+            }
+        }
+    }
 
     let shas: Vec<str> = []
     let r_arts = try c.get_field("artifacts")
@@ -80,6 +223,8 @@ priv fn validate_remote_step_json(body: str) -> Option<Vec<str>> {
                 if shas.len() >= 64u64 { return .None }
                 let ap = el.str_or("path", "") catch { _ => "" }
                 let ash = el.str_or("sha256", "") catch { _ => "" }
+                let amode = el.i64_or("mode", 0) catch { _ => -1 }
+                if amode < 0 || amode > 511 { return .None }
                 if !is_safe_artifact_rel_path(ap) || !is_valid_lower_sha256(ash) { return .None }
                 shas.push(ash)
             }
@@ -96,8 +241,32 @@ priv fn remote_fetch_blob_verified(
 ) -> bool needs { std.sys.Fs, BrCore } {
     let sha = std.text.ascii_lower_str(sha_in)
     if !is_valid_lower_sha256(sha) { return false }
+    let bdir = std.path.join(cache_dir, "blobs")
+    if (try std.sys.Fs.make_dir_all(bdir)).is_err() { return false }
+    let _ = ffi_chmod(bdir, 0o700u32)
     let dst = cache_blob_path(cache_dir, sha)
-    if file_exists(dst) { return true }
+    let lfd0 = ffi_flock_acquire(std.path.join(cache_dir, ".cas-put.lock"), 5000)
+    if lfd0 < 0 { return false }
+    if (try std.sys.Fs.lstat(dst)) is .Ok(st_ex) {
+        if st_ex.kind == .File {
+            if (try std.sys.Fs.read(dst)) is .Ok(ex_raw) {
+                if std.enc.hex_32(std.crypto.sha256(ex_raw.view_of())) == sha {
+                    // Refresh mtime atomically via 0600 private temp file under `.cas-put.lock` (zero 0644 window)!
+                    let tmp0 = "${dst}.${ffi_random_hex(4)}.tmp"
+                    if ffi_write_file_private_bytes(tmp0, ex_raw.view_of()) {
+                        if (try std.sys.Fs.rename(tmp0, dst)).is_err() { let _ = ffi_rm_rf(tmp0) }
+                    } else {
+                        let _ = ffi_rm_rf(tmp0)
+                    }
+                    ffi_flock_release(lfd0)
+                    return true
+                }
+            }
+        }
+        // Corrupt local blob or non-regular file (e.g. symlink): unlink and re-fetch verified blob from remote CAS!
+        let _ = ffi_rm_rf(dst)
+    }
+    ffi_flock_release(lfd0)
     let url = "${remote_base}/v1/blobs/${sha}"
     let resp = ffi_http_req(url, "GET", auth, "", 10000)
     if !resp.ok || resp.status != 200 { return false }
@@ -105,17 +274,21 @@ priv fn remote_fetch_blob_verified(
     let dec = std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.Standard) catch { _ => return false }
     let got_sha = std.enc.hex_32(std.crypto.sha256(dec.view_of()))
     if got_sha != sha { return false }
-    let bdir = std.path.join(cache_dir, "blobs")
-    if (try std.sys.Fs.make_dir_all(bdir)).is_err() { return false }
+    let blobs_dir = std.path.join(cache_dir, "blobs")
+    let _ = try std.sys.Fs.make_dir_all(blobs_dir)
+    let _ = ffi_chmod(blobs_dir, 0o700u32)
+    let lfd1 = ffi_flock_acquire(std.path.join(cache_dir, ".cas-put.lock"), 5000)
+    if lfd1 < 0 { return false }
     let rnd = ffi_random_hex(4)
     let tmp = "${dst}.${rnd}.tmp"
-    if (try std.sys.Fs.write(tmp, dec)).is_err() { return false }
-    let _ = ffi_chmod(tmp, 0o600u32)
-    if (try std.sys.Fs.rename(tmp, dst)).is_err() {
+    let ok_w = if ffi_write_file_private_bytes(tmp, dec.view_of()) {
+        if (try std.sys.Fs.rename(tmp, dst)).is_ok() { true } else { let _ = ffi_rm_rf(tmp); file_exists(dst) }
+    } else {
         let _ = ffi_rm_rf(tmp)
-        return file_exists(dst)
+        false
     }
-    true
+    ffi_flock_release(lfd1)
+    ok_w
 }
 
 priv fn remote_pushed_marker_path(cache_dir: str, base_url: str, key: str) -> str {
@@ -166,18 +339,20 @@ pub fn remote_check_marker(
 pub fn cache_lookup_with_remote(
     cache_dir: str,
     key_in: str,
+    workspace: str,
+    masks: [str],
     remote_url: str,
     remote_token: str,
 ) -> CacheEntry needs { std.sys.Fs, BrCore } {
     let key = std.text.ascii_lower_str(key_in)
-    let local = cache_lookup(cache_dir, key)
+    let local = cache_lookup_in_ws(cache_dir, key, workspace)
     if local.hit {
-        // Backfill warm local hits into remote CAS once (1 local stat on repeat runs)
+        // Backfill warm local hits into remote CAS once (passing active masks so secrets NEVER leak!)
         if !remote_url.is_empty() && is_valid_lower_sha256(key) && local.exit_code == 0 {
             let base = normalize_remote_url(remote_url)
             let mpath = remote_pushed_marker_path(cache_dir, base, key)
             if !file_exists(mpath) {
-                remote_cache_push_step(cache_dir, key, local.artifacts.view_of(), [], remote_url, remote_token)
+                remote_cache_push_step(cache_dir, key, local.artifacts.view_of(), masks, remote_url, remote_token)
             }
         }
         return local
@@ -195,6 +370,26 @@ pub fn cache_lookup_with_remote(
     let .Some(shas) = validate_remote_step_json(resp.body) else {
         return cache_entry_empty()
     }
+    // Verify EVERY cached path_delta directory exists locally BEFORE downloading blobs or persisting step JSON!
+    {
+        let rjb = std.bytes.of_str(resp.body)
+        let rjc = std.json.Cursor.new(rjb.view_of())
+        if (try rjc.get_field("path_delta")) is .Ok(opt_rpd) {
+            if opt_rpd is .Some(rpc) {
+                let rpm = rpc
+                while true {
+                    let re = try rpm.next_elem()
+                    let .Ok(opt_e) = re else { break }
+                    let .Some(el) = opt_e else { break }
+                    if (try el.as_str()) is .Ok(pv) {
+                        if !cached_path_delta_dir_ok(cache_dir, pv, workspace) {
+                            return cache_entry_empty()
+                        }
+                    }
+                }
+            }
+        }
+    }
     let i: u64 = 0u64
     while i < shas.len() {
         if !remote_fetch_blob_verified(cache_dir, shas[i], base, auth) {
@@ -205,6 +400,8 @@ pub fn cache_lookup_with_remote(
     let sdir = std.path.join(cache_dir, "steps")
     let _ = try std.sys.Fs.make_dir_all(sdir)
     let spath = cache_step_path(cache_dir, key)
+    let slfd = ffi_flock_acquire(std.path.join(cache_dir, ".cas-put.lock"), 5000)
+    if slfd < 0 { return cache_entry_empty() }
     let rnd = ffi_random_hex(4)
     let tmp = "${spath}.${rnd}.tmp"
     if ffi_write_file_private(tmp, resp.body) {
@@ -212,38 +409,11 @@ pub fn cache_lookup_with_remote(
             let _ = ffi_rm_rf(tmp)
         }
     }
+    ffi_flock_release(slfd)
     let uhex = str_own(sha256_hex_str(base)[0u64..12u64])
     let _ = try std.sys.Fs.make_dir_all(std.path.join(std.path.join(cache_dir, "remote-pushed"), uhex))
     let _ = ffi_write_file_private(remote_pushed_marker_path(cache_dir, base, key), "1")
-    cache_lookup(cache_dir, key)
-}
-
-priv fn blob_contains_secret(raw: [u8], masks: [str]) -> bool {
-    if masks.is_empty() || raw.is_empty() { return false }
-    // Scan UTF-8/ASCII chunks for any masked secret line (len >= 3)
-    let sb = std.bytes.Bytes.with_capacity(raw.len())
-    let i: u64 = 0u64
-    while i < raw.len() {
-        let b = raw[i]
-        sb.push_byte(if b >= 32u8 && b < 127u8 { b } else { 10u8 })
-        i += 1u64
-    }
-    let txt = sb.to_str() ?? ""
-    let mi: u64 = 0u64
-    while mi < masks.len() {
-        let m = masks[mi]
-        if m.len() >= 3u64 {
-            let lines = m.lines()
-            let li: u64 = 0u64
-            while li < lines.len() {
-                let ln = lines[li].trim()
-                if ln.len() >= 3u64 && txt.contains(ln) { return true }
-                li += 1u64
-            }
-        }
-        mi += 1u64
-    }
-    false
+    cache_lookup_in_ws(cache_dir, key, workspace)
 }
 
 pub fn remote_cache_push_step(
@@ -256,6 +426,13 @@ pub fn remote_cache_push_step(
 ) needs { std.sys.Fs, BrCore } {
     let key = std.text.ascii_lower_str(key_in)
     if remote_url.is_empty() || !is_valid_lower_sha256(key) { return }
+    let spath = cache_step_path(cache_dir, key)
+    let sj_opt: Option<str> = try std.sys.Fs.read_text(spath)
+    let .Some(step_json) = sj_opt else { return }
+    if step_json.len() > 8388608u64 { return }
+    let sjb = std.bytes.of_str(step_json)
+    if blob_contains_secret(sjb.view_of(), masks) { return }
+    if validate_remote_step_json(step_json).is_none() { return }
     let base = normalize_remote_url(remote_url)
     let auth = make_bearer_auth(remote_token)
     // Upload ALL referenced artifact blobs first; abort step upload if any blob exceeds 16 MiB, contains a secret, or fails!
@@ -272,17 +449,11 @@ pub fn remote_cache_push_step(
         if !br.ok || (br.status != 200 && br.status != 201) { return }
         i += 1u64
     }
-    let spath = cache_step_path(cache_dir, key)
-    let sj_opt: Option<str> = try std.sys.Fs.read_text(spath)
-    if sj_opt is .Some(step_json) {
-        if step_json.len() <= 8388608u64 {
-            let sr = ffi_http_req("${base}/v1/steps/${key}", "PUT", auth, step_json, 5000)
-            if sr.ok && (sr.status == 200 || sr.status == 201) {
-                let uhex = str_own(sha256_hex_str(base)[0u64..12u64])
-                let _ = try std.sys.Fs.make_dir_all(std.path.join(std.path.join(cache_dir, "remote-pushed"), uhex))
-                let _ = ffi_write_file_private(remote_pushed_marker_path(cache_dir, base, key), "1")
-            }
-        }
+    let sr = ffi_http_req("${base}/v1/steps/${key}", "PUT", auth, step_json, 5000)
+    if sr.ok && (sr.status == 200 || sr.status == 201) {
+        let uhex = str_own(sha256_hex_str(base)[0u64..12u64])
+        let _ = try std.sys.Fs.make_dir_all(std.path.join(std.path.join(cache_dir, "remote-pushed"), uhex))
+        let _ = ffi_write_file_private(remote_pushed_marker_path(cache_dir, base, key), "1")
     }
 }
 
@@ -407,7 +578,7 @@ priv fn handle_cache_http_conn(
     auth_token: str,
 ) needs { std.sys.Net, std.sys.Fs, BrCore } {
     let req_buf = std.bytes.Bytes.with_capacity(4096u64)
-    let hdr_deadline = std.perf.now_ns() + 10000000000u64
+    let hdr_deadline = std.perf.now_ns() + 5000000000u64
     let hdr_end: u64 = 0u64
     let found_hdr: bool = false
     while req_buf.len() < 16384u64 {
@@ -434,15 +605,15 @@ priv fn handle_cache_http_conn(
     let hdr_str = hdr_bytes.to_str() ?? ""
     // Split strictly on CRLF to match find_header_end (prevents bare-LF header smuggling)
     let hlines = hdr_str.split("\r\n")
-    if hlines.is_empty() {
-        send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"empty request\"}")
+    if hlines.is_empty() || hlines[0u64].contains("\n") || hlines[0u64].contains("\r") {
+        send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"malformed request line\"}")
         std.sys.Net.close_quiet(move client_fd)
         return
     }
 
     let rline = hlines[0u64].trim()
     let rparts = rline.split(" ")
-    if rparts.len() < 2u64 {
+    if rparts.len() != 3u64 {
         send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"malformed request line\"}")
         std.sys.Net.close_quiet(move client_fd)
         return
@@ -453,6 +624,8 @@ priv fn handle_cache_http_conn(
 
     let content_len: u64 = 0u64
     let saw_cl: bool = false
+    let saw_auth: bool = false
+    let saw_proxy_hdr: bool = false
     let got_auth: str = ""
     let li: u64 = 1u64
     while li < hlines.len() {
@@ -463,32 +636,58 @@ priv fn handle_cache_http_conn(
             std.sys.Net.close_quiet(move client_fd)
             return
         }
-        if (try ln.find(":")) is .Ok(col) {
-            let hk = ln[0u64..col].trim()
-            let hv = ln[col + 1u64..ln.len()].trim()
-            if std.text.eq_ignore_ascii_case(hk, "transfer-encoding") {
-                send_http_resp(client_fd, 501, "Not Implemented", "application/json", "{\"error\":\"transfer-encoding not supported\"}")
+        let .Ok(col) = (try ln.find(":")) else {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"malformed header\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let hk_raw = ln[0u64..col]
+        if hk_raw.is_empty() || hk_raw.contains(" ") || hk_raw.contains("\t") {
+            send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid header name\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        }
+        let hk = hk_raw
+        let hv = ln[col + 1u64..ln.len()].trim()
+        if std.text.eq_ignore_ascii_case(hk, "x-forwarded-for") ||
+           std.text.eq_ignore_ascii_case(hk, "forwarded") ||
+           std.text.eq_ignore_ascii_case(hk, "x-real-ip") {
+            saw_proxy_hdr = true
+        }
+        if std.text.eq_ignore_ascii_case(hk, "transfer-encoding") {
+            send_http_resp(client_fd, 501, "Not Implemented", "application/json", "{\"error\":\"transfer-encoding not supported\"}")
+            std.sys.Net.close_quiet(move client_fd)
+            return
+        } else if std.text.eq_ignore_ascii_case(hk, "content-length") {
+            if saw_cl || !is_nonneg_int_str(hv) {
+                send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid content-length\"}")
                 std.sys.Net.close_quiet(move client_fd)
                 return
-            } else if std.text.eq_ignore_ascii_case(hk, "content-length") {
-                if saw_cl || !is_nonneg_int_str(hv) {
-                    send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid content-length\"}")
-                    std.sys.Net.close_quiet(move client_fd)
-                    return
-                }
-                let cl_o: Option<u64> = try std.num.parse_u64(hv)
-                let .Some(cl) = cl_o else {
-                    send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid content-length\"}")
-                    std.sys.Net.close_quiet(move client_fd)
-                    return
-                }
-                content_len = cl
-                saw_cl = true
-            } else if std.text.eq_ignore_ascii_case(hk, "authorization") {
-                got_auth = str_own(hv)
             }
+            let cl_o: Option<u64> = try std.num.parse_u64(hv)
+            let .Some(cl) = cl_o else {
+                send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid content-length\"}")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            content_len = cl
+            saw_cl = true
+        } else if std.text.eq_ignore_ascii_case(hk, "authorization") {
+            if saw_auth {
+                send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"duplicate authorization header\"}")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            saw_auth = true
+            got_auth = str_own(hv)
         }
         li += 1u64
+    }
+    // Fail closed when behind a reverse proxy without --token configured!
+    if auth_token.is_empty() && saw_proxy_hdr {
+        send_http_resp(client_fd, 403, "Forbidden", "application/json", "{\"error\":\"reverse-proxied CAS access requires --token\"}")
+        std.sys.Net.close_quiet(move client_fd)
+        return
     }
 
     // O(1) readiness probe (no filesystem tree walk!)
@@ -580,14 +779,26 @@ pub fn handle_cache_http_route(
             return
         }
         if method == "PUT" {
-            // First-writer-wins immutability!
+            let steps_dir_p = std.path.join(cache_dir, "steps")
+            let _ = try std.sys.Fs.make_dir_all(steps_dir_p)
+            let _ = ffi_chmod(steps_dir_p, 0o700u32)
+            let lock_path = std.path.join(cache_dir, ".cas-put.lock")
+            let lfd = ffi_flock_acquire(lock_path, 5000)
+            if lfd < 0 {
+                send_http_resp(client_fd, 503, "Service Unavailable", "application/json", "{\"error\":\"CAS write lock busy\"}")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            // First-writer-wins immutability (serialized via cross-process lock)!
             if file_exists(spath) {
+                ffi_flock_release(lfd)
                 send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"existed\":true}")
                 std.sys.Net.close_quiet(move client_fd)
                 return
             }
             let bstr = body_bytes.to_str() ?? ""
             let .Some(shas) = validate_remote_step_json(bstr) else {
+                ffi_flock_release(lfd)
                 send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid step schema or non-zero exit_code\"}")
                 std.sys.Net.close_quiet(move client_fd)
                 return
@@ -596,19 +807,23 @@ pub fn handle_cache_http_route(
             let si: u64 = 0u64
             while si < shas.len() {
                 if !file_exists(cache_blob_path(cache_dir, shas[si])) {
+                    ffi_flock_release(lfd)
                     send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"missing referenced artifact blob\"}")
                     std.sys.Net.close_quiet(move client_fd)
                     return
                 }
                 si += 1u64
             }
-            let _ = try std.sys.Fs.make_dir_all(std.path.join(cache_dir, "steps"))
+            let _ = try std.sys.Fs.make_dir_all(steps_dir_p)
+            let _ = ffi_chmod(steps_dir_p, 0o700u32)
             let rnd = ffi_random_hex(4)
             let tmp = "${spath}.${rnd}.tmp"
             if ffi_write_file_private(tmp, bstr) && (try std.sys.Fs.rename(tmp, spath)).is_ok() {
+                ffi_flock_release(lfd)
                 send_http_resp(client_fd, 201, "Created", "application/json", "{\"ok\":true}")
             } else {
                 let _ = ffi_rm_rf(tmp)
+                ffi_flock_release(lfd)
                 send_http_resp(client_fd, 500, "Internal Server Error", "application/json", "{\"error\":\"write failed\"}")
             }
             std.sys.Net.close_quiet(move client_fd)
@@ -633,11 +848,6 @@ pub fn handle_cache_http_route(
             return
         }
         if method == "PUT" {
-            if file_exists(bpath) {
-                send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"existed\":true}")
-                std.sys.Net.close_quiet(move client_fd)
-                return
-            }
             let bstr = (body_bytes.to_str() ?? "").trim()
             let b64_in = std.bytes.of_str(bstr)
             let dec_r = try std.enc.base64_decode_vec(b64_in.view_of(), std.enc.Base64.Standard)
@@ -652,19 +862,32 @@ pub fn handle_cache_http_route(
                 std.sys.Net.close_quiet(move client_fd)
                 return
             }
-            let _ = try std.sys.Fs.make_dir_all(std.path.join(cache_dir, "blobs"))
+            let blobs_dir_s = std.path.join(cache_dir, "blobs")
+            let _ = try std.sys.Fs.make_dir_all(blobs_dir_s)
+            let _ = ffi_chmod(blobs_dir_s, 0o700u32)
+            let bl_fd = ffi_flock_acquire(std.path.join(cache_dir, ".cas-put.lock"), 5000)
+            if bl_fd < 0 {
+                send_http_resp(client_fd, 503, "Service Unavailable", "application/json", "{\"error\":\"cache lock busy\"}")
+                std.sys.Net.close_quiet(move client_fd)
+                return
+            }
+            let existed_b = file_exists(bpath)
             let rnd = ffi_random_hex(4)
             let tmp = "${bpath}.${rnd}.tmp"
-            if (try std.sys.Fs.write(tmp, dec)).is_ok() {
-                let _ = ffi_chmod(tmp, 0o600u32)
-                if (try std.sys.Fs.rename(tmp, bpath)).is_ok() {
-                    send_http_resp(client_fd, 201, "Created", "application/json", "{\"ok\":true}")
-                } else {
-                    let _ = ffi_rm_rf(tmp)
-                    send_http_resp(client_fd, 500, "Internal Server Error", "application/json", "{\"error\":\"write failed\"}")
-                }
+            let write_ok = if ffi_write_file_private_bytes(tmp, dec.view_of()) {
+                if (try std.sys.Fs.rename(tmp, bpath)).is_ok() { true } else { let _ = ffi_rm_rf(tmp); false }
             } else {
                 let _ = ffi_rm_rf(tmp)
+                false
+            }
+            if bl_fd >= 0 { let _ = BrCore.release_ws_slot(bl_fd) }
+            if write_ok {
+                if existed_b {
+                    send_http_resp(client_fd, 200, "OK", "application/json", "{\"ok\":true,\"existed\":true}")
+                } else {
+                    send_http_resp(client_fd, 201, "Created", "application/json", "{\"ok\":true}")
+                }
+            } else {
                 send_http_resp(client_fd, 500, "Internal Server Error", "application/json", "{\"error\":\"write failed\"}")
             }
             std.sys.Net.close_quiet(move client_fd)
@@ -691,8 +914,12 @@ pub fn cmd_cache_serve(
         write_stderr_str("bloodrun cache serve: refusing to bind on non-loopback '${bind_addr}' without --token")
         return 2u8
     }
-    let _ = try std.sys.Fs.make_dir_all(std.path.join(cache_dir, "steps"))
-    let _ = try std.sys.Fs.make_dir_all(std.path.join(cache_dir, "blobs"))
+    let cs_steps = std.path.join(cache_dir, "steps")
+    let cs_blobs = std.path.join(cache_dir, "blobs")
+    let _ = try std.sys.Fs.make_dir_all(cs_steps)
+    let _ = ffi_chmod(cs_steps, 0o700u32)
+    let _ = try std.sys.Fs.make_dir_all(cs_blobs)
+    let _ = ffi_chmod(cs_blobs, 0o700u32)
     let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
     let listener = std.sys.Net.listen(addr, lopts) catch {
         _ => {
@@ -710,10 +937,10 @@ pub fn cmd_cache_serve(
     }
     write_stdout_str("bloodrun cache server listening on http://${host_part}:${bound_port} (cache: ${cache_dir})\n")
 
-    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(32u64)
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64u64)
     scope {
         let workers = Vec.new_linear()
-        for _wi in 0u64..16u64 {
+        for _wi in 0u64..32u64 {
             let t = fork {
                 while true {
                     let rr = try std.sync.Channel.recv(ch)

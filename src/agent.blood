@@ -30,6 +30,7 @@ pub struct AgentCliOpts {
     pub once: bool
     pub sandbox: bool
     pub use_cache: bool
+    pub cache_dir: str
     pub json_out: bool
 }
 
@@ -50,26 +51,54 @@ priv fn is_safe_session_id(s: str) -> bool {
     true
 }
 
+priv fn agent_url_origin(u: str) -> str {
+    let tr = u.trim()
+    if !(starts_with_ascii_ci(tr, "http://") || starts_with_ascii_ci(tr, "https://")) { return "" }
+    let sl_c: u64 = 0u64
+    let h_end = tr.len()
+    let hi: u64 = 0u64
+    while hi < tr.len() {
+        if tr.byte(hi) == 47u8 {
+            sl_c += 1u64
+            if sl_c == 3u64 { h_end = hi; break }
+        }
+        hi += 1u64
+    }
+    str_own(tr[0u64..h_end])
+}
+
+priv fn agent_is_loopback_http(origin: str) -> bool {
+    if !starts_with_ascii_ci(origin, "http://") || origin.len() <= 7u64 { return false }
+    let rest = std.text.ascii_lower_str(str_own(origin[7u64..origin.len()]))
+    rest == "127.0.0.1" || rest.starts_with("127.0.0.1:") ||
+    rest == "localhost" || rest.starts_with("localhost:") ||
+    rest == "[::1]" || rest.starts_with("[::1]:")
+}
+
 priv fn load_agent_cfg(path: str) -> Result<AgentConfig, str> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(path) catch {
         _ => return .Err("agent config not found: ${path} (run 'bloodrun agent config ...' first)")
     }
-    let rb = std.bytes.of_str(raw)
-    let c = std.json.Cursor.new(rb.view_of())
-    let rk = try c.kind()
-    if rk is .Ok(k) {
-        if k != .Object { return .Err("invalid agent config JSON: ${path}") }
-    } else {
+    if !is_valid_json_object(raw) {
         return .Err("invalid agent config JSON: ${path}")
     }
+    let rb = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(rb.view_of())
+    let .Ok(name) = agent_json_step_str(c, "name", "bloodrun-agent") else { return .Err("invalid agent config 'name': ${path}") }
+    let .Ok(url) = agent_json_step_str(c, "url", "") else { return .Err("invalid agent config 'url': ${path}") }
+    let .Ok(broker_url) = agent_json_step_str(c, "broker_url", "") else { return .Err("invalid agent config 'broker_url': ${path}") }
+    let .Ok(run_service_url) = agent_json_step_str(c, "run_service_url", "") else { return .Err("invalid agent config 'run_service_url': ${path}") }
+    let .Ok(token) = agent_json_step_str(c, "token", "") else { return .Err("invalid agent config 'token': ${path}") }
+    let .Ok(labels) = agent_json_step_str(c, "labels", "self-hosted,bloodrun") else { return .Err("invalid agent config 'labels': ${path}") }
+    let .Ok(agent_id) = agent_json_step_str(c, "agent_id", "1") else { return .Err("invalid agent config 'agent_id': ${path}") }
     .Ok(AgentConfig {
-        name: c.str_or("name", "bloodrun-agent") catch { _ => "bloodrun-agent" },
-        url: c.str_or("url", "") catch { _ => "" },
-        broker_url: c.str_or("broker_url", "") catch { _ => "" },
-        run_service_url: c.str_or("run_service_url", "") catch { _ => "" },
-        token: c.str_or("token", "") catch { _ => "" },
-        labels: c.str_or("labels", "self-hosted,bloodrun") catch { _ => "self-hosted,bloodrun" },
-        agent_id: c.str_or("agent_id", "1") catch { _ => "1" },
+        name: name,
+        url: url,
+        broker_url: broker_url,
+        run_service_url: run_service_url,
+        token: token,
+        labels: labels,
+        agent_id: agent_id,
     })
 }
 
@@ -125,7 +154,8 @@ priv fn agent_cmd_config(opts: AgentCliOpts, cfg_path: str) -> u8 needs { std.sy
     }
     let name = if opts.name.is_empty() { "bloodrun-runner" } else { opts.name }
     let labels = if opts.labels.is_empty() { "self-hosted,bloodrun" } else { opts.labels }
-    let api_url = if opts.api_url.is_empty() { "https://api.github.com" } else { opts.api_url }
+    let api_url_raw = if opts.api_url.is_empty() { "https://api.github.com" } else { opts.api_url }
+    let api_url = normalize_remote_url(api_url_raw)
 
     let endpoint = "${api_url}/actions/runner-registration"
     let auth = "RemoteAuth ${opts.token}"
@@ -148,24 +178,33 @@ priv fn agent_cmd_config(opts: AgentCliOpts, cfg_path: str) -> u8 needs { std.sy
         return 1u8
     }
 
-    let rb = std.bytes.of_str(resp.body)
-    let c = std.json.Cursor.new(rb.view_of())
-    let rk = try c.kind()
-    if rk is .Ok(k) {
-        if k != .Object {
-            write_stderr_str("bloodrun agent config: invalid JSON response")
-            return 1u8
-        }
-    } else {
+    if !is_valid_json_object(resp.body) {
         write_stderr_str("bloodrun agent config: invalid JSON response")
         return 1u8
     }
+    let rb = std.bytes.of_str(resp.body)
+    let c = std.json.Cursor.new(rb.view_of())
 
-    let svc_url = c.str_or("url", api_url) catch { _ => api_url.clone() }
-    let broker_url = c.str_or("broker_url", svc_url) catch { _ => svc_url.clone() }
-    let run_url = c.str_or("run_service_url", svc_url) catch { _ => svc_url.clone() }
-    let tok = c.str_or("token", opts.token) catch { _ => opts.token.clone() }
-    let aid_raw = c.str_or("agent_id", "") catch { _ => "" }
+    let .Ok(svc_url) = agent_json_step_str(c, "url", api_url) else {
+        write_stderr_str("bloodrun agent config: invalid 'url' in JSON response")
+        return 1u8
+    }
+    let .Ok(broker_url) = agent_json_step_str(c, "broker_url", svc_url) else {
+        write_stderr_str("bloodrun agent config: invalid 'broker_url' in JSON response")
+        return 1u8
+    }
+    let .Ok(run_url) = agent_json_step_str(c, "run_service_url", svc_url) else {
+        write_stderr_str("bloodrun agent config: invalid 'run_service_url' in JSON response")
+        return 1u8
+    }
+    let .Ok(tok) = agent_json_step_str(c, "token", opts.token) else {
+        write_stderr_str("bloodrun agent config: invalid 'token' in JSON response")
+        return 1u8
+    }
+    let .Ok(aid_raw) = agent_json_step_str(c, "agent_id", "") else {
+        write_stderr_str("bloodrun agent config: invalid 'agent_id' in JSON response")
+        return 1u8
+    }
     let aid = if aid_raw.is_empty() { ffi_uuid_v4() } else { aid_raw }
 
     let cfg = AgentConfig {
@@ -192,11 +231,103 @@ priv struct AgentJobResult {
     pub elapsed_ms: f64
 }
 
+priv fn extract_http_origin(url: str) -> str {
+    let u = url.trim()
+    let scheme_end: u64 = if u.starts_with("https://") { 8u64 } else if u.starts_with("http://") { 7u64 } else { return "" }
+    let i = scheme_end
+    while i < u.len() {
+        let c = u.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 { break }
+        i += 1u64
+    }
+    if i <= scheme_end { return "" }
+    std.text.ascii_lower_str(str_own(u[0u64..i]))
+}
+
+priv fn same_http_origin(base_url: str, target_url: str) -> bool {
+    let o1 = extract_http_origin(base_url)
+    let o2 = extract_http_origin(target_url)
+    !o1.is_empty() && o1 == o2
+}
+
+priv fn agent_json_step_str(st: std.json.Cursor, key: str, def_val: str) -> Result<str, str> {
+    let rf = try st.get_field(key)
+    let .Ok(opt) = rf else { return .Err("failed reading step field '${key}'") }
+    let .Some(fc) = opt else { return .Ok(def_val.clone()) }
+    let rk = try fc.kind()
+    let .Ok(vk) = rk else { return .Err("step field '${key}' has invalid JSON value") }
+    if vk == .Str {
+        if (try fc.as_str()) is .Ok(v) { return .Ok(str_own(v)) }
+        return .Err("step field '${key}' string decode failed")
+    }
+    if vk == .Null { return .Ok(def_val.clone()) }
+    .Err("step field '${key}' must be a string")
+}
+
+priv fn agent_json_step_if(st: std.json.Cursor) -> Result<str, str> {
+    let rf = try st.get_field("if")
+    let .Ok(opt) = rf else { return .Err("failed reading step field 'if'") }
+    let .Some(fc) = opt else { return .Ok("") }
+    let rk = try fc.kind()
+    let .Ok(vk) = rk else { return .Err("step field 'if' has invalid JSON value") }
+    if vk == .Str {
+        if (try fc.as_str()) is .Ok(v) { return .Ok(str_own(v)) }
+        return .Err("step field 'if' string decode failed")
+    }
+    if vk == .Bool {
+        if (try fc.as_bool()) is .Ok(b) { return .Ok(if b { "true" } else { "false" }) }
+        return .Err("step field 'if' bool decode failed")
+    }
+    if vk == .Null { return .Ok("false") }
+    if vk == .Number {
+        if (try fc.as_i64()) is .Ok(iv) { return .Ok("${iv}") }
+        if (try fc.as_f64()) is .Ok(fv) { return .Ok("${fv}") }
+        return .Err("step field 'if' number decode failed")
+    }
+    .Err("step field 'if' must be a string, boolean, number, or null")
+}
+
+priv fn agent_json_kv_field_checked(c: std.json.Cursor, field_name: str) -> Result<KvMap, str> {
+    let rf = try c.get_field(field_name)
+    let .Ok(opt) = rf else { return .Err("failed reading '${field_name}' JSON field") }
+    let .Some(fc) = opt else { return .Ok(kv_new()) }
+    let rk = try fc.kind()
+    let .Ok(vk) = rk else { return .Err("invalid JSON value for '${field_name}'") }
+    if vk == .Null { return .Ok(kv_new()) }
+    if vk != .Object { return .Err("field '${field_name}' must be a JSON object") }
+    let out = kv_new()
+    let fcm = fc
+    while true {
+        let rn = try fcm.next_field()
+        let .Ok(opt_f) = rn else { return .Err("malformed entry in '${field_name}' JSON object") }
+        let .Some(f) = opt_f else { break }
+        let k = decode_json_key_raw(f.key_raw)
+        let rfk = try f.value.kind()
+        let .Ok(fvk) = rfk else { return .Err("invalid value for '${field_name}.${k}'") }
+        if fvk == .Str {
+            if (try f.value.as_str()) is .Ok(v) { kv_set(mut out, k, v) } else { return .Err("string decode failed for '${field_name}.${k}'") }
+        } else if fvk == .Bool {
+            if (try f.value.as_bool()) is .Ok(b) { kv_set(mut out, k, if b { "true" } else { "false" }) } else { return .Err("bool decode failed for '${field_name}.${k}'") }
+        } else if fvk == .Number {
+            if (try f.value.as_i64()) is .Ok(iv) { kv_set(mut out, k, "${iv}") }
+            else if (try f.value.as_f64()) is .Ok(fv) { kv_set(mut out, k, "${fv}") }
+            else { return .Err("number decode failed for '${field_name}.${k}'") }
+        } else if fvk == .Null {
+            kv_set(mut out, k, "")
+        } else {
+            return .Err("field '${field_name}.${k}' must be a scalar JSON value")
+        }
+    }
+    .Ok(out)
+}
+
 priv fn execute_acquired_job(
     cfg: AgentConfig,
+    sess_id: str,
     manifest_json: str,
     auth: str,
     cache_dir: str,
+    use_cache: bool,
     sandbox: bool,
     json_out: bool,
     host_path: str,
@@ -208,64 +339,539 @@ priv fn execute_acquired_job(
     let job_ws = std.path.join(tmp_root, "br-agent-ws-${rnd}")
     let art_dir = std.path.join(tmp_root, "br-agent-art-${rnd}")
     let _ = try std.sys.Fs.make_dir_all(job_ws)
+    let _ = ffi_chmod(job_ws, 0o700u32)
     let _ = try std.sys.Fs.make_dir_all(art_dir)
+    let _ = ffi_chmod(art_dir, 0o700u32)
+
+    if !is_valid_json_object(manifest_json) {
+        let _ = ffi_rm_rf(job_ws)
+        let _ = ffi_rm_rf(art_dir)
+        return AgentJobResult {
+            ok: false,
+            conclusion: "failure",
+            outputs: kv_new(),
+            elapsed_ms: now_ms_f64() - jt0,
+        }
+    }
 
     let mb = std.bytes.of_str(manifest_json)
     let c = std.json.Cursor.new(mb.view_of())
 
-    let timeline_url = c.str_or("timeline_url", "") catch { _ => "" }
-    let logs_url = c.str_or("logs_url", "") catch { _ => "" }
-    let job_name_raw = c.str_or("job_name", "") catch { _ => "" }
-    let job_name: str = if !job_name_raw.is_empty() {
-        job_name_raw
-    } else {
+    let raw_timeline_url = c.str_or("timeline_url", "") catch { _ => "" }
+    let raw_logs_url = c.str_or("logs_url", "") catch { _ => "" }
+    // Security: NEVER forward Bearer token to a different origin than run_service_url / broker_url!
+    let timeline_url = if same_http_origin(cfg.run_service_url, raw_timeline_url) || same_http_origin(cfg.broker_url, raw_timeline_url) {
+        raw_timeline_url
+    } else { "" }
+    let logs_url = if same_http_origin(cfg.run_service_url, raw_logs_url) || same_http_origin(cfg.broker_url, raw_logs_url) {
+        raw_logs_url
+    } else { "" }
+    let plan_job_id: str = {
         let rp = try c.get_field("plan")
         if rp is .Ok(opt_p) {
-            if opt_p is .Some(pc) { pc.str_or("jobId", "job") catch { _ => "job" } } else { "job" }
-        } else { "job" }
+            if opt_p is .Some(pc) { pc.str_or("jobId", "") catch { _ => "" } } else { "" }
+        } else { "" }
     }
+    let raw_job_id = c.str_or("job_id", "") catch { _ => "" }
+    let raw_job_name = c.str_or("job_name", "") catch { _ => "" }
+    let raw_disp_name = c.str_or("name", "") catch { _ => "" }
+    let job_id_eff: str = if !raw_job_id.is_empty() {
+        raw_job_id.clone()
+    } else if !plan_job_id.is_empty() {
+        plan_job_id.clone()
+    } else if !raw_job_name.is_empty() {
+        raw_job_name.clone()
+    } else if !raw_disp_name.is_empty() {
+        raw_disp_name.clone()
+    } else {
+        "job".clone()
+    }
+    let job_disp_eff: str = if !raw_disp_name.is_empty() {
+        raw_disp_name.clone()
+    } else if !raw_job_name.is_empty() {
+        raw_job_name.clone()
+    } else {
+        job_id_eff.clone()
+    }
+    let job_name = job_id_eff.clone()
+    let plat = platform_tag_live()
+    let r_os = if std.os.target() is .Windows { "Windows" } else if std.os.target() is .MacOs { "macOS" } else { "Linux" }
+    let r_arch = if ffi_host_arch() == "arm64" { "ARM64" } else { "X64" }
 
     let ectx = expr_ctx_new()
     ectx.workspace = job_ws.clone()
     kv_set(mut ectx.github, "workspace", job_ws)
     kv_set(mut ectx.github, "job", job_name)
-    kv_set(mut ectx.runner, "name", cfg.name)
-    kv_set(mut ectx.runner, "os", if is_windows_target() { "Windows" } else { "Linux" })
-
-    let masks: Vec<str> = []
-    let secrets_kv = parse_json_kv_field(c, "secrets")
-    let si: u64 = 0u64
-    while si < secrets_kv.items.len() {
-        kv_set(mut ectx.secrets, secrets_kv.items[si].key, secrets_kv.items[si].val)
-        if secrets_kv.items[si].val.len() >= 3u64 { masks.push(secrets_kv.items[si].val.clone()) }
-        si += 1u64
+    let gh_repo_raw = c.str_or("repository", "") catch { _ => "" }
+    let gh_repo: str = if !gh_repo_raw.is_empty() {
+        gh_repo_raw
+    } else {
+        // Derive stable repo slug from cfg.url so `actions/cache@v4` restore & post-save share one consistent scope!
+        let u_tr = cfg.url.trim()
+        let sl_cnt: u64 = 0u64
+        let p_start: u64 = 0u64
+        let ui_r: u64 = 0u64
+        while ui_r < u_tr.len() {
+            if u_tr.byte(ui_r) == 47u8 {
+                sl_cnt += 1u64
+                if sl_cnt == 3u64 { p_start = ui_r + 1u64; break }
+            }
+            ui_r += 1u64
+        }
+        let derived = if p_start > 0u64 && p_start < u_tr.len() {
+            let tail = str_own(u_tr[p_start..u_tr.len()])
+            while tail.ends_with("/") { tail = str_own(tail[0u64..tail.len() - 1u64]) }
+            if tail.ends_with(".git") { str_own(tail[0u64..tail.len() - 4u64]) } else { tail }
+        } else { "" }
+        if !derived.is_empty() { derived } else if !u_tr.is_empty() { normalize_remote_url(str_own(u_tr)) } else { "agent".clone() }
     }
-    let vars_kv = parse_json_kv_field(c, "variables")
-    kv_copy(mut ectx.env, vars_kv)
+    let gh_ref = c.str_or("ref", "") catch { _ => "" }
+    let gh_sha = c.str_or("sha", "") catch { _ => "" }
+    let gh_actor = c.str_or("actor", "bloodrun-agent") catch { _ => "bloodrun-agent" }
+    let gh_event = c.str_or("event_name", "push") catch { _ => "push" }
+    if !gh_repo.is_empty() { kv_set(mut ectx.github, "repository", gh_repo) }
+    if !gh_ref.is_empty() { kv_set(mut ectx.github, "ref", gh_ref) }
+    if !gh_sha.is_empty() { kv_set(mut ectx.github, "sha", gh_sha) }
+    kv_set(mut ectx.github, "actor", gh_actor)
+    kv_set(mut ectx.github, "event_name", gh_event)
+    kv_set(mut ectx.job, "status", "success")
+    kv_set(mut ectx.runner, "name", cfg.name)
+    kv_set(mut ectx.runner, "os", r_os)
+    kv_set(mut ectx.runner, "arch", r_arch)
+    kv_set(mut ectx.runner, "temp", tmp_root)
+    kv_set(mut ectx.runner, "tool_cache", cache_dir)
 
-    let extra_path: Vec<str> = []
-    let agent_posts: Vec<DeferredNodePost> = []
     let all_logs = std.bytes.Bytes.new()
     let job_outputs = kv_new()
     let all_ok: bool = true
+    let tainted_ws: bool = false
+    let prior_step_ran: bool = false
+    let ws_state_sig: str = ""
+
+    let masks: Vec<str> = []
+    if cfg.token.len() >= 3u64 { masks.push(cfg.token.clone()) }
+    match agent_json_kv_field_checked(c, "secrets") {
+        .Ok(secrets_kv) => {
+            let si: u64 = 0u64
+            while si < secrets_kv.items.len() {
+                kv_set(mut ectx.secrets, secrets_kv.items[si].key, secrets_kv.items[si].val)
+                if secrets_kv.items[si].val.len() >= 3u64 { masks.push(secrets_kv.items[si].val.clone()) }
+                si += 1u64
+            }
+        }
+        .Err(em) => {
+            all_ok = false
+            ectx.job_failed = true
+            kv_set(mut ectx.job, "status", "failure")
+            all_logs.push_str("job ${em}\n")
+        }
+    }
+    match agent_json_kv_field_checked(c, "variables") {
+        .Ok(vars_kv) => { kv_copy(mut ectx.vars, vars_kv) }
+        .Err(em) => {
+            all_ok = false
+            ectx.job_failed = true
+            kv_set(mut ectx.job, "status", "failure")
+            all_logs.push_str("job ${em}\n")
+        }
+    }
+    if sandbox && is_windows_target() {
+        let _ = ffi_rm_rf(job_ws)
+        let _ = ffi_rm_rf(art_dir)
+        return AgentJobResult {
+            ok: false,
+            conclusion: "failure",
+            outputs: kv_new(),
+            elapsed_ms: now_ms_f64() - jt0,
+        }
+    }
+    kv_set(mut ectx.env, "GITHUB_WORKSPACE", job_ws)
+    kv_set(mut ectx.env, "GITHUB_JOB", job_name)
+    if !gh_repo.is_empty() { kv_set(mut ectx.env, "GITHUB_REPOSITORY", gh_repo) }
+    if !gh_ref.is_empty() { kv_set(mut ectx.env, "GITHUB_REF", gh_ref) }
+    if !gh_sha.is_empty() { kv_set(mut ectx.env, "GITHUB_SHA", gh_sha) }
+    kv_set(mut ectx.env, "RUNNER_OS", r_os)
+    kv_set(mut ectx.env, "RUNNER_ARCH", r_arch)
+
+    let extra_path: Vec<str> = []
+    let agent_posts: Vec<DeferredNodePost> = []
+    let agent_post_caches: Vec<PostCacheSave> = []
+
+    let eff_job_tmo_min: i64 = 60
+    let job_tmo_err: str = ""
+    let r_jtmo = try c.get_field("timeout-minutes")
+    if r_jtmo is .Ok(opt_jt) {
+        if opt_jt is .Some(jtc) {
+            let rjk = try jtc.kind()
+            if rjk is .Ok(jk) {
+                if jk == .Number {
+                    if (try jtc.as_i64()) is .Ok(iv) {
+                        if iv < 0 { job_tmo_err = "job timeout-minutes must be >= 0, got ${iv}" }
+                        else if iv > 0 { eff_job_tmo_min = if iv > 35000 { 35000 } else { iv } }
+                    } else if (try jtc.as_f64()) is .Ok(fv) {
+                        if !(fv == fv) || fv < 0.0 || fv > 1.0e18 {
+                            job_tmo_err = "invalid job timeout-minutes"
+                        } else if fv > 0.0 {
+                            let fi = fv.to_i64()
+                            let ci = if fi.to_f64() < fv { fi + 1 } else { fi }
+                            eff_job_tmo_min = if ci < 1 { 1 } else if ci > 35000 { 35000 } else { ci }
+                        }
+                    } else {
+                        job_tmo_err = "invalid numeric job timeout-minutes"
+                    }
+                } else if jk == .Str {
+                    if (try jtc.as_str()) is .Ok(sv) {
+                        if !sv.trim().is_empty() {
+                            let ev_jt_r = try expr_interpolate(sv, ectx)
+                            if ev_jt_r is .Ok(ev_jt) {
+                                match parse_timeout_minutes_strict(ev_jt) {
+                                    .Ok(v) => { if v > 0 { eff_job_tmo_min = v } }
+                                    .Err(em) => { job_tmo_err = "job timeout-minutes error: ${em}" }
+                                }
+                            } else {
+                                let em = if ev_jt_r is .Err(ExprError { message }) { message } else { "invalid expression" }
+                                job_tmo_err = "job timeout-minutes expression error: ${em}"
+                            }
+                        }
+                    }
+                } else if jk != .Null {
+                    job_tmo_err = "job timeout-minutes must be a number or string"
+                }
+            }
+        }
+    }
+    if !job_tmo_err.is_empty() {
+        all_ok = false
+        ectx.job_failed = true
+        kv_set(mut ectx.job, "status", "failure")
+        all_logs.push_str("${job_tmo_err}\n")
+    }
+    let job_deadline_ms: f64 = jt0 + (eff_job_tmo_min * 60000).to_f64()
+    let job_timed_out: bool = false
 
     let r_steps = try c.get_field("steps")
-    if r_steps is .Ok(opt_s) {
+    if all_ok {
+        if r_steps is .Err(_) {
+            all_ok = false
+            ectx.job_failed = true
+            kv_set(mut ectx.job, "status", "failure")
+            all_logs.push_str("failed parsing 'steps' field in job manifest\n")
+        }
+    }
+    if all_ok && r_steps is .Ok(opt_s) {
         if opt_s is .Some(sc) {
+            let rsk = try sc.kind()
+            let steps_valid_arr: bool = if rsk is .Ok(sk) {
+                if sk == .Array { true }
+                else if sk == .Null { false }
+                else {
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    all_logs.push_str("job 'steps' field must be a JSON array\n")
+                    false
+                }
+            } else {
+                all_ok = false
+                ectx.job_failed = true
+                kv_set(mut ectx.job, "status", "failure")
+                all_logs.push_str("job 'steps' field has invalid JSON\n")
+                false
+            }
             let scm = sc
-            while true {
+            while steps_valid_arr {
                 let re = try scm.next_elem()
-                let .Ok(opt_e) = re else { break }
+                let .Ok(opt_e) = re else {
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    all_logs.push_str("job 'steps' array contains malformed JSON element\n")
+                    break
+                }
                 let .Some(st) = opt_e else { break }
-                let sname = st.str_or("name", "step") catch { _ => "step" }
-                let sid = st.str_or("id", "") catch { _ => "" }
-                let srun = st.str_or("run", "") catch { _ => "" }
-                let suses = st.str_or("uses", "") catch { _ => "" }
-                let sshell = st.str_or("shell", "") catch { _ => "" }
-                let scond = st.str_or("if", "") catch { _ => "" }
+                let rstk = try st.kind()
+                let st_is_obj = if rstk is .Ok(stk) { stk == .Object } else { false }
+                if !st_is_obj {
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    all_logs.push_str("job step element must be a JSON object\n")
+                    continue
+                }
+                let sfield_err: str = ""
+                let sname_raw: str = match agent_json_step_str(st, "name", "step") {
+                    .Ok(v) => v
+                    .Err(e) => { sfield_err = e; "step" }
+                }
+                let sid: str = match agent_json_step_str(st, "id", "") {
+                    .Ok(v) => v
+                    .Err(e) => { if sfield_err.is_empty() { sfield_err = e }; "" }
+                }
+                let srun: str = match agent_json_step_str(st, "run", "") {
+                    .Ok(v) => v
+                    .Err(e) => { if sfield_err.is_empty() { sfield_err = e }; "" }
+                }
+                let suses: str = match agent_json_step_str(st, "uses", "") {
+                    .Ok(v) => v
+                    .Err(e) => { if sfield_err.is_empty() { sfield_err = e }; "" }
+                }
+                let sshell: str = match agent_json_step_str(st, "shell", "") {
+                    .Ok(v) => v
+                    .Err(e) => { if sfield_err.is_empty() { sfield_err = e }; "" }
+                }
+                let scond: str = match agent_json_step_if(st) {
+                    .Ok(v) => v
+                    .Err(e) => { if sfield_err.is_empty() { sfield_err = e }; "" }
+                }
+                let swd_raw: str = match agent_json_step_str(st, "working-directory", "") {
+                    .Ok(v) => v
+                    .Err(e) => { if sfield_err.is_empty() { sfield_err = e }; "" }
+                }
+                if !sfield_err.is_empty() {
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    if !sid.is_empty() {
+                        kv_set(mut ectx.steps, "${sid}.outcome", "failure")
+                        kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
+                    }
+                    all_logs.push_str("step '${sname_raw}': ${sfield_err}\n")
+                    continue
+                }
+                if !job_timed_out && now_ms_f64() >= job_deadline_ms {
+                    job_timed_out = true
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                }
+                let job_was_timed_out_pre = job_timed_out
 
-                let should = expr_eval_if(scond, ectx) catch { _ => false }
-                if !should { continue }
+                let should_r = try expr_eval_if(scond, ectx)
+                let .Ok(should) = should_r else {
+                    let em = if should_r is .Err(ExprError { message }) { message } else { "invalid if expression" }
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    if !sid.is_empty() {
+                        kv_set(mut ectx.steps, "${sid}.outcome", "failure")
+                        kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
+                    }
+                    all_logs.push_str("step '${sname_raw}' if: expression error: ${em}\n")
+                    continue
+                }
+                if !should {
+                    if !sid.is_empty() {
+                        kv_set(mut ectx.steps, "${sid}.outcome", "skipped")
+                        kv_set(mut ectx.steps, "${sid}.conclusion", "skipped")
+                    }
+                    continue
+                }
+
+                let sname_r = try expr_interpolate(sname_raw, ectx)
+                let .Ok(sname) = sname_r else {
+                    let em = if sname_r is .Err(ExprError { message }) { message } else { "invalid name expression" }
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    if !sid.is_empty() {
+                        kv_set(mut ectx.steps, "${sid}.outcome", "failure")
+                        kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
+                    }
+                    all_logs.push_str("step '${sname_raw}' name expression error: ${em}\n")
+                    continue
+                }
+
+                let scoe: bool = false
+                let scoe_err: str = ""
+                let r_scoe = try st.get_field("continue-on-error")
+                if r_scoe is .Ok(opt_coe) {
+                    if opt_coe is .Some(coec) {
+                        let rck = try coec.kind()
+                        if rck is .Ok(ck) {
+                            if ck == .Bool {
+                                if (try coec.as_bool()) is .Ok(bv) { scoe = bv }
+                            } else if ck == .Str {
+                                if (try coec.as_str()) is .Ok(scoe_s) {
+                                    if !scoe_s.trim().is_empty() {
+                                        let scoe_r = try expr_interpolate(scoe_s, ectx)
+                                        if scoe_r is .Ok(scoe_v) {
+                                            match parse_bool_strict(scoe_v) {
+                                                .Ok(scoe_bv) => { scoe = scoe_bv }
+                                                .Err(em) => { scoe_err = "step '${sname}' continue-on-error error: ${em}" }
+                                            }
+                                        } else {
+                                            let em = if scoe_r is .Err(ExprError { message }) { message } else { "invalid expression" }
+                                            scoe_err = "step '${sname}' continue-on-error expression error: ${em}"
+                                        }
+                                    }
+                                }
+                            } else if ck != .Null {
+                                scoe_err = "step '${sname}' continue-on-error must be a boolean or string"
+                            }
+                        }
+                    }
+                }
+                if !scoe_err.is_empty() {
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    if !sid.is_empty() {
+                        kv_set(mut ectx.steps, "${sid}.outcome", "failure")
+                        kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
+                    }
+                    all_logs.push_str("${scoe_err}\n")
+                    continue
+                }
+
+                let stmo_min: i64 = 0
+                let stmo_err: str = ""
+                let r_stmo = try st.get_field("timeout-minutes")
+                if r_stmo is .Ok(opt_tm) {
+                    if opt_tm is .Some(tmc) {
+                        let rtk = try tmc.kind()
+                        if rtk is .Ok(tk) {
+                            if tk == .Number {
+                                if (try tmc.as_i64()) is .Ok(iv) {
+                                    if iv < 0 { stmo_err = "step '${sname}' timeout-minutes must be >= 0, got ${iv}" }
+                                    else if iv > 0 { stmo_min = if iv > 35000 { 35000 } else { iv } }
+                                } else if (try tmc.as_f64()) is .Ok(fv) {
+                                    if !(fv == fv) || fv < 0.0 || fv > 1.0e18 {
+                                        stmo_err = "step '${sname}' invalid timeout-minutes"
+                                    } else if fv > 0.0 {
+                                        let f_i = fv.to_i64()
+                                        let c_i = if f_i.to_f64() < fv { f_i + 1 } else { f_i }
+                                        stmo_min = if c_i < 1 { 1 } else if c_i > 35000 { 35000 } else { c_i }
+                                    }
+                                } else {
+                                    stmo_err = "step '${sname}' invalid numeric timeout-minutes"
+                                }
+                            } else if tk == .Str {
+                                if (try tmc.as_str()) is .Ok(stmo_s) {
+                                    if !stmo_s.trim().is_empty() {
+                                        let ev_tm_r = try expr_interpolate(stmo_s, ectx)
+                                        if ev_tm_r is .Ok(ev_tm) {
+                                            match parse_timeout_minutes_strict(ev_tm) {
+                                                .Ok(tm_v) => { stmo_min = tm_v }
+                                                .Err(em) => { stmo_err = "step '${sname}' timeout-minutes error: ${em}" }
+                                            }
+                                        } else {
+                                            let em = if ev_tm_r is .Err(ExprError { message }) { message } else { "invalid expression" }
+                                            stmo_err = "step '${sname}' timeout-minutes expression error: ${em}"
+                                        }
+                                    }
+                                }
+                            } else if tk != .Null {
+                                stmo_err = "step '${sname}' timeout-minutes must be a number or string"
+                            }
+                        }
+                    }
+                }
+                if !stmo_err.is_empty() {
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    if !sid.is_empty() {
+                        kv_set(mut ectx.steps, "${sid}.outcome", "failure")
+                        kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
+                    }
+                    all_logs.push_str("${stmo_err}\n")
+                    continue
+                }
+                let raw_stms: i64 = if stmo_min > 0 { (if stmo_min > 35000 { 35000 } else { stmo_min }) * 60000 } else { eff_job_tmo_min * 60000 }
+                let clamped_by_deadline: bool = false
+                let stms: i64 = if job_timed_out {
+                    if raw_stms > 0 && raw_stms < 30000 { raw_stms } else { 30000 }
+                } else {
+                    let rem_a = job_deadline_ms - now_ms_f64()
+                    let rem_ms: i64 = if rem_a <= 0.0 { 1 } else { rem_a.to_i64() + 1 }
+                    if raw_stms > 0 && raw_stms < rem_ms {
+                        raw_stms
+                    } else {
+                        clamped_by_deadline = true
+                        rem_ms
+                    }
+                }
+
+                let step_env = kv_clone(ectx.env)
+                let step_own_env = kv_new()
+                let raw_senv_r = agent_json_kv_field_checked(st, "env")
+                let .Ok(raw_senv) = raw_senv_r else {
+                    let em = if raw_senv_r is .Err(m) { m } else { "invalid env field" }
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    if !sid.is_empty() {
+                        kv_set(mut ectx.steps, "${sid}.outcome", "failure")
+                        kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
+                    }
+                    all_logs.push_str("step '${sname}' ${em}\n")
+                    continue
+                }
+                let env_err: str = ""
+                let sei: u64 = 0u64
+                while sei < raw_senv.items.len() {
+                    let sv_r = try expr_interpolate(raw_senv.items[sei].val, ectx)
+                    let .Ok(sv) = sv_r else {
+                        env_err = if sv_r is .Err(ExprError { message }) { message } else { "invalid env expression" }
+                        break
+                    }
+                    kv_set(mut step_env, raw_senv.items[sei].key, sv)
+                    kv_set(mut step_own_env, raw_senv.items[sei].key, sv)
+                    sei += 1u64
+                }
+                if !env_err.is_empty() {
+                    all_ok = false
+                    ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
+                    if !sid.is_empty() {
+                        kv_set(mut ectx.steps, "${sid}.outcome", "failure")
+                        kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
+                    }
+                    all_logs.push_str("step '${sname}' env expression error: ${env_err}\n")
+                    continue
+                }
+                let step_ectx = expr_ctx_clone(ectx)
+                step_ectx.env = kv_clone(step_env)
+
+                let step_wd = job_ws.clone()
+                let logical_wd: str = "."
+                if suses.is_empty() && !swd_raw.is_empty() {
+                    let wdi_r = try expr_interpolate(swd_raw, step_ectx)
+                    let .Ok(wdi) = wdi_r else {
+                        let em = if wdi_r is .Err(ExprError { message }) { message } else { "invalid working-directory expression" }
+                        all_ok = false
+                        ectx.job_failed = true
+                        kv_set(mut ectx.job, "status", "failure")
+                        if !sid.is_empty() {
+                            kv_set(mut ectx.steps, "${sid}.outcome", "failure")
+                            kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
+                        }
+                        all_logs.push_str("step '${sname}' working-directory expression error: ${em}\n")
+                        continue
+                    }
+                    if !wdi.is_empty() {
+                        let rel_wd_opt = extract_rel_within_dir(job_ws, wdi)
+                        let wd_abs_opt: Option<str> = match rel_wd_opt {
+                            .Some(rel_wd) => {
+                                logical_wd = rel_wd.clone()
+                                ffi_resolve_confined(job_ws, rel_wd)
+                            }
+                            .None => Option<str>.None
+                        }
+                        let .Some(wd_abs) = wd_abs_opt else {
+                            all_ok = false
+                            ectx.job_failed = true
+                            kv_set(mut ectx.job, "status", "failure")
+                            if !sid.is_empty() {
+                                kv_set(mut ectx.steps, "${sid}.outcome", "failure")
+                                kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
+                            }
+                            all_logs.push_str("step '${sname}': working-directory escapes workspace\n")
+                            continue
+                        }
+                        step_wd = wd_abs
+                    }
+                }
 
                 if !timeline_url.is_empty() {
                     let tb = "{\"step\":${std.json.encode<str>(sname)},\"state\":\"in_progress\"}"
@@ -273,97 +879,358 @@ priv fn execute_acquired_job(
                 }
 
                 let step_ok: bool = true
+                let step_expr_err: bool = false
+                let step_timed_out_self: bool = false
                 let out_env = kv_new()
                 let out_outputs = kv_new()
-                let slog: str = ""
+                let slog: str = str_own("")
 
                 if !suses.is_empty() {
-                    let raw_with = parse_json_kv_field(st, "with")
+                    let raw_with_r = agent_json_kv_field_checked(st, "with")
+                    let raw_with = kv_new()
                     let with_m = kv_new()
+                    let with_err: str = ""
+                    match raw_with_r {
+                        .Ok(rw) => { raw_with = rw }
+                        .Err(m) => { with_err = m }
+                    }
                     let wk: u64 = 0u64
-                    while wk < raw_with.items.len() {
-                        let wv = expr_interpolate(raw_with.items[wk].val, ectx) catch { _ => raw_with.items[wk].val.clone() }
+                    while with_err.is_empty() && wk < raw_with.items.len() {
+                        let wv_r = try expr_interpolate(raw_with.items[wk].val, step_ectx)
+                        let .Ok(wv) = wv_r else {
+                            with_err = if wv_r is .Err(ExprError { message }) { message } else { "invalid with expression" }
+                            break
+                        }
                         kv_set(mut with_m, raw_with.items[wk].key, wv)
                         wk += 1u64
                     }
-                    let nr = action_try_native(suses, with_m, ectx.github, job_ws, job_ws, cache_dir, art_dir, true, false, sandbox, host_path, locks)
+                    if !with_err.is_empty() {
+                        step_ok = false
+                        step_expr_err = true
+                        slog = "step '${sname}' with expression error: ${with_err}\n"
+                    } else {
+                    let cfg_url_tr = cfg.url.trim()
+                    let cfg_origin = agent_url_origin(str_own(cfg_url_tr))
+                    let base_host: str = if !cfg_origin.is_empty() { cfg_origin } else { "https://github.com" }
+                    let target_repo: str = if !gh_repo.is_empty() {
+                        gh_repo.clone()
+                    } else {
+                        let sl_cnt: u64 = 0u64
+                        let p_start: u64 = 0u64
+                        let ui: u64 = 0u64
+                        while ui < cfg_url_tr.len() {
+                            if cfg_url_tr.byte(ui) == 47u8 {
+                                sl_cnt += 1u64
+                                if sl_cnt == 3u64 { p_start = ui + 1u64; break }
+                            }
+                            ui += 1u64
+                        }
+                        if p_start > 0u64 && p_start < cfg_url_tr.len() {
+                            let tail = str_own(cfg_url_tr[p_start..cfg_url_tr.len()])
+                            while tail.ends_with("/") { tail = str_own(tail[0u64..tail.len() - 1u64]) }
+                            if tail.ends_with(".git") { str_own(tail[0u64..tail.len() - 4u64]) } else { tail }
+                        } else { "" }
+                    }
+                    let is_br_srv_agent = cfg.run_service_url.contains("/api/agent") || cfg.broker_url.contains("/api/agent")
+                    let srv_origin = agent_url_origin(cfg.run_service_url)
+                    let brk_origin = agent_url_origin(cfg.broker_url)
+                    let git_host: str = if is_br_srv_agent {
+                        if !srv_origin.is_empty() { srv_origin }
+                        else if !brk_origin.is_empty() { brk_origin }
+                        else { base_host.clone() }
+                    } else {
+                        base_host.clone()
+                    }
+                    let fallback_co_tok: str = if is_br_srv_agent && !cfg.token.trim().is_empty() {
+                        str_own(cfg.token.trim())
+                    } else {
+                        str_own((kv_get(ectx.secrets, "GITHUB_TOKEN") ?? "").trim())
+                    }
+                    let agent_rco = RemoteCheckoutCfg {
+                        enabled: true,
+                        git_host: git_host,
+                        repo_host: base_host,
+                        target_repo: target_repo,
+                        is_br_srv: is_br_srv_agent,
+                        fallback_tok: fallback_co_tok,
+                    }
+                    let nr = action_try_native_with_remote(suses, with_m, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, false, stms, "", host_path, locks, agent_rco, masks.view_of(), !json_out, "[agent] ")
                     if nr.handled {
                         step_ok = nr.ok
+                        if !nr.ok && str_contains_ci(nr.err, "timed out") { step_timed_out_self = true }
                         kv_copy(mut out_env, nr.out_env)
                         kv_copy(mut out_outputs, nr.out_outputs)
                         let pi: u64 = 0u64
                         while pi < nr.out_path.len() { extra_path.push(nr.out_path[pi].clone()); pi += 1u64 }
-                        slog = nr.out_log
+                        slog = if !nr.ok && !nr.err.is_empty() {
+                            if nr.out_log.is_empty() { "${nr.err}\n" } else { "${nr.out_log}\n${nr.err}\n" }
+                        } else {
+                            nr.out_log.clone()
+                        }
+                        if step_ok && starts_with_ascii_ci(suses, "actions/cache@") && agent_post_caches.len() < 16u64 {
+                            let hit = kv_get_ci(out_outputs, "cache-hit") ?? ""
+                            let lookup_only = std.text.eq_ignore_ascii_case((kv_get_ci(with_m, "lookup-only") ?? "").trim(), "true")
+                            let cp = kv_get_ci(with_m, "path") ?? ""
+                            let ck = kv_get_ci(with_m, "key") ?? ""
+                            if !lookup_only && hit != "true" && !cp.is_empty() && !ck.is_empty() {
+                                agent_post_caches.push(PostCacheSave { path: cp, key: ck })
+                            }
+                        }
+                        if uses_matches(suses, "actions/checkout") {
+                            let sub_co = (kv_get_ci(with_m, "path") ?? "").trim()
+                            let submod_co = std.text.ascii_lower_str((kv_get_ci(with_m, "submodules") ?? "").trim())
+                            if !step_ok || prior_step_ran || (!sub_co.is_empty() && sub_co != ".") || submod_co == "true" || submod_co == "recursive" {
+                                tainted_ws = true
+                            }
+                        } else {
+                            // Any mutating native action (cache restore, download-artifact) taints downstream step cache!
+                            let is_ro_native = uses_matches(suses, "actions/setup-node") || uses_matches(suses, "actions/setup-python")
+                            if !is_ro_native || !step_ok { tainted_ws = true }
+                        }
                     } else {
-                        let xr = action_run_external(
-                            suses, with_m, ectx.env, ectx, extra_path.view_of(), masks.view_of(),
-                            job_ws, job_ws, cache_dir, art_dir, 0, 0, false, sandbox, !json_out, "[agent] ", host_path, "", locks, mut agent_posts,
+                        tainted_ws = true
+                        let xr = action_run_external_with_remote(
+                            suses, with_m, step_env, step_own_env, step_ectx, extra_path.view_of(), masks.view_of(),
+                            "", job_ws, cache_dir, art_dir, "", stms, 0, use_cache, true, sandbox, false, "", !json_out, "[agent] ", host_path, "", locks, mut agent_posts, mut agent_post_caches, agent_rco,
                         )
                         if xr.handled {
                             step_ok = xr.ok
+                            if !xr.ok && kv_get(xr.out_state, "__BLOODRUN_EXPR_ERR").is_some() { step_expr_err = true }
+                            if !xr.ok && str_contains_ci(xr.err, "timed out") { step_timed_out_self = true }
                             kv_copy(mut out_env, xr.out_env)
                             kv_copy(mut out_outputs, xr.out_outputs)
                             let pi: u64 = 0u64
                             while pi < xr.out_path.len() { extra_path.push(xr.out_path[pi].clone()); pi += 1u64 }
                             let mi: u64 = 0u64
                             while mi < xr.out_masks.len() { masks.push(xr.out_masks[mi].clone()); mi += 1u64 }
-                            slog = xr.out_log
+                            slog = if !xr.ok && !xr.err.is_empty() {
+                                if xr.out_log.is_empty() { "${xr.err}\n" } else { "${xr.out_log}\n${xr.err}\n" }
+                            } else {
+                                xr.out_log.clone()
+                            }
                         } else {
                             step_ok = false
                             slog = "unsupported action '${suses}': ${xr.err}\n"
                         }
                     }
+                    }
                 } else if !srun.is_empty() {
-                    let cmd = expr_interpolate(srun, ectx) catch { _ => srun.clone() }
-                    let er = ffi_exec_run(cmd, sshell, job_ws, ectx.env, extra_path.view_of(), masks.view_of(), 0, sandbox, !json_out, "[agent] ")
-                    if !er.ran || er.exit_code != 0 { step_ok = false }
-                    kv_copy(mut out_env, er.out_env)
-                    kv_copy(mut out_outputs, er.out_outputs)
-                    let pi: u64 = 0u64
-                    while pi < er.out_path.len() { extra_path.push(er.out_path[pi].clone()); pi += 1u64 }
-                    let mi: u64 = 0u64
-                    while mi < er.out_masks.len() { masks.push(er.out_masks[mi].clone()); mi += 1u64 }
-                    slog = er.out_log
+                    let sh_r = try expr_interpolate(sshell, step_ectx)
+                    let cmd_r = try expr_interpolate(srun, step_ectx)
+                    if sh_r is .Err(ExprError { message }) {
+                        step_ok = false
+                        step_expr_err = true
+                        slog = "step '${sname}' shell expression error: ${message}\n"
+                    } else if cmd_r is .Err(ExprError { message }) {
+                        step_ok = false
+                        step_expr_err = true
+                        slog = "step '${sname}' run expression error: ${message}\n"
+                    } else {
+                    let eff_shell = if sh_r is .Ok(v) { v } else { "" }
+                    let cmd = if cmd_r is .Ok(v) { v } else { "" }
+                    let ckey: str = ""
+                    let ce = cache_entry_empty()
+                    // Hash actual live workspace contents (never a constant fallback string!)
+                    let ws_idx = build_repo_index(job_ws)
+                    let tree_h = ws_idx.full_hash
+                    let eff_tree_h = if ws_state_sig.is_empty() { tree_h.clone() } else { sha256_hex_str("${tree_h}\nWS:${ws_state_sig}") }
+                    let wd_exists_for_cache = dir_exists(step_wd)
+                    let is_dep_job = is_deploy_named(job_id_eff, job_disp_eff, sname) ||
+                        (!raw_job_name.is_empty() && is_deploy_named(raw_job_name, raw_job_name, sname))
+                    let is_side_eff = is_external_api_side_effect_cmd(cmd) || is_dep_job
+                    let cache_job_key = if job_disp_eff != job_id_eff { "${job_id_eff}::${job_disp_eff}" } else { job_id_eff.clone() }
+                    if !tainted_ws && use_cache && wd_exists_for_cache && !cache_dir.is_empty() && !tree_h.is_empty() && !is_side_eff {
+                        ckey = cache_compute_key(plat, cache_job_key, sname, cmd, eff_shell, logical_wd, step_env, extra_path.view_of(), false, eff_tree_h)
+                        ce = cache_lookup_in_ws(cache_dir, ckey, job_ws)
+                    }
+                    if ce.hit {
+                        step_ok = ce.exit_code == 0
+                        // Restore ALL artifacts relative to job_ws BEFORE committing env/path/outputs so a failed restore never leaks stale deltas!
+                        let ai_c: u64 = 0u64
+                        while step_ok && ai_c < ce.artifacts.len() {
+                            if ffi_resolve_confined(job_ws, ce.artifacts[ai_c].path) is .Some(dst_a) {
+                                if !ffi_cache_restore_blob(cache_dir, ce.artifacts[ai_c].sha256, dst_a, ce.artifacts[ai_c].mode) {
+                                    step_ok = false
+                                    slog = "cached artifact restore failed for '${ce.artifacts[ai_c].path}'\n"
+                                    break
+                                }
+                            } else {
+                                step_ok = false
+                                slog = "cached artifact path escapes workspace: '${ce.artifacts[ai_c].path}'\n"
+                                break
+                            }
+                            ai_c += 1u64
+                        }
+                        if step_ok {
+                            if !ce.artifacts.is_empty() {
+                                ws_state_sig = fold_artifacts_into_ws_sig(ws_state_sig, ".", ce.artifacts.view_of())
+                            }
+                            kv_copy(mut out_env, ce.env_delta)
+                            kv_copy(mut out_outputs, ce.outputs)
+                            let pi: u64 = 0u64
+                            while pi < ce.path_delta.len() { extra_path.push(expand_cached_path_delta(cache_dir, ce.path_delta[pi])); pi += 1u64 }
+                            slog = ce.log.clone()
+                        } else {
+                            tainted_ws = true
+                        }
+                    } else {
+                        let pre_s: Vec<SnapFile> = []
+                        let pre_inc: bool = true
+                        let nm_pre: Option<str> = .Some("")
+                        let git_pre: Option<str> = .Some("")
+                        if !tainted_ws && use_cache && !ckey.is_empty() {
+                            let (ps_v, ps_i) = take_dir_snap_checked(job_ws)
+                            pre_s = ps_v
+                            pre_inc = ps_i
+                            nm_pre = node_modules_sig_checked(job_ws)
+                            git_pre = git_meta_sig(job_ws)
+                        }
+                        let masks_before = masks.len()
+                        let er = ffi_exec_run_ws(cmd, eff_shell, step_wd, job_ws, step_env, extra_path.view_of(), masks.view_of(), stms, sandbox, false, !json_out, "[agent] ", "")
+                        if er.timed_out { step_timed_out_self = true }
+                        if !er.ran || er.exit_code != 0 { step_ok = false }
+                        kv_copy(mut out_env, er.out_env)
+                        kv_copy(mut out_outputs, er.out_outputs)
+                        let pi: u64 = 0u64
+                        while pi < er.out_path.len() { extra_path.push(er.out_path[pi].clone()); pi += 1u64 }
+                        let mi: u64 = 0u64
+                        while mi < er.out_masks.len() { masks.push(er.out_masks[mi].clone()); mi += 1u64 }
+                        slog = if !step_ok && !er.err.is_empty() {
+                            if er.out_log.is_empty() { "${er.err}\n" } else { "${er.out_log}\n${er.err}\n" }
+                        } else {
+                            er.out_log.clone()
+                        }
+                        if !step_ok || is_side_eff {
+                            tainted_ws = true
+                        } else if !tainted_ws && use_cache && !ckey.is_empty() {
+                            let nm_chg = match (nm_pre, node_modules_sig_checked(job_ws)) {
+                                (.Some(a), .Some(b)) => a != b
+                                _ => true
+                            }
+                            let git_chg = match (git_pre, git_meta_sig(job_ws)) {
+                                (.Some(a), .Some(b)) => a != b
+                                _ => true
+                            }
+                            if !pre_inc && !nm_chg && !git_chg {
+                                if capture_changed_artifacts(job_ws, pre_s.view_of(), cache_dir, masks.view_of()) is .Some(arts) {
+                                    if !arts.is_empty() {
+                                        ws_state_sig = fold_artifacts_into_ws_sig(ws_state_sig, ".", arts.view_of())
+                                    }
+                                    if masks.len() == masks_before {
+                                        safe_cache_store(cache_dir, "", "", ckey, job_ws, masks.view_of(), out_env, er.out_path.view_of(), out_outputs, arts.view_of(), er.out_log)
+                                    }
+                                } else {
+                                    tainted_ws = true
+                                }
+                            } else {
+                                tainted_ws = true
+                            }
+                        }
+                    }
+                    }
                 }
 
                 kv_copy(mut ectx.env, out_env)
+                let hit_job_timeout = !step_ok && (if job_was_timed_out_pre {
+                    step_timed_out_self
+                } else {
+                    (step_timed_out_self && clamped_by_deadline) || now_ms_f64() >= job_deadline_ms
+                })
+                if hit_job_timeout && !job_timed_out {
+                    job_timed_out = true
+                }
+                let eff_ok = step_ok || (scoe && !step_expr_err && !hit_job_timeout)
                 if !sid.is_empty() {
                     let oi: u64 = 0u64
                     while oi < out_outputs.items.len() {
                         kv_set(mut ectx.steps, "${sid}.outputs.${out_outputs.items[oi].key}", out_outputs.items[oi].val)
-                        kv_set(mut job_outputs, out_outputs.items[oi].key, out_outputs.items[oi].val)
+                        kv_set(mut job_outputs, out_outputs.items[oi].key, mask_text_with(out_outputs.items[oi].val, masks.view_of()))
                         oi += 1u64
                     }
+                    kv_set(mut ectx.steps, "${sid}.outcome", if step_ok { "success" } else { "failure" })
+                    kv_set(mut ectx.steps, "${sid}.conclusion", if eff_ok { "success" } else { "failure" })
                 }
                 if !slog.is_empty() {
                     all_logs.push_str(mask_text_with(slog, masks.view_of()))
                 }
+                prior_step_ran = true
                 if !timeline_url.is_empty() {
-                    let res_s = if step_ok { "succeeded" } else { "failed" }
+                    let res_s = if eff_ok { "succeeded" } else { "failed" }
                     let tb = "{\"step\":${std.json.encode<str>(sname)},\"state\":\"completed\",\"result\":\"${res_s}\"}"
                     let _ = ffi_http_req(timeline_url, "PATCH", auth, tb, 5000)
                 }
-                if !step_ok {
+                if !eff_ok {
                     all_ok = false
                     ectx.job_failed = true
+                    kv_set(mut ectx.job, "status", "failure")
                 }
             }
         }
     }
 
+    if !job_timed_out && now_ms_f64() >= job_deadline_ms {
+        job_timed_out = true
+        all_ok = false
+        ectx.job_failed = true
+        kv_set(mut ectx.job, "status", "failure")
+        all_logs.push_str("job '${job_name}' timed out after ${eff_job_tmo_min}m\n")
+    }
+
     let pi_post = agent_posts.len()
     while pi_post > 0u64 {
         pi_post -= 1u64
-        let pr = run_deferred_node_post(agent_posts[pi_post], ectx, job_ws, masks.view_of(), sandbox, !json_out, "[agent] ")
+        if !job_timed_out && now_ms_f64() >= job_deadline_ms {
+            job_timed_out = true
+            all_ok = false
+            ectx.job_failed = true
+            kv_set(mut ectx.job, "status", "failure")
+        }
+        let pn = agent_posts[pi_post]
+        pn.timeout_ms = if job_timed_out {
+            if pn.timeout_ms > 0 && pn.timeout_ms < 30000 { pn.timeout_ms } else { 30000 }
+        } else {
+            let rem_p = job_deadline_ms - now_ms_f64()
+            let rem_ms_p: i64 = if rem_p <= 0.0 { 1 } else { rem_p.to_i64() + 1 }
+            if pn.timeout_ms > 0 && pn.timeout_ms < rem_ms_p { pn.timeout_ms } else { rem_ms_p }
+        }
+        let pr = run_deferred_node_post(pn, ectx, extra_path.view_of(), job_timed_out, job_ws, masks.view_of(), sandbox, false, "", !json_out, "[agent] ")
         let pmi: u64 = 0u64
         while pmi < pr.out_masks.len() { masks.push(pr.out_masks[pmi].clone()); pmi += 1u64 }
         if !pr.out_log.is_empty() { all_logs.push_str(mask_text_with(pr.out_log, masks.view_of())) }
-        if !pr.ok { all_ok = false }
+        if !pr.ok && !pr.err.is_empty() { all_logs.push_str(mask_text_with("${pr.err}\n", masks.view_of())) }
+        if !pr.ok {
+            all_ok = false
+            ectx.job_failed = true
+            kv_set(mut ectx.job, "status", "failure")
+        }
+    }
+
+    if all_ok && !agent_post_caches.is_empty() {
+        let pci: u64 = 0u64
+        while pci < agent_post_caches.len() {
+            let sw = kv_new()
+            kv_set(mut sw, "path", agent_post_caches[pci].path)
+            kv_set(mut sw, "key", agent_post_caches[pci].key)
+            let _ = action_try_native("actions/cache/save@v4", sw, ectx.github, "", job_ws, cache_dir, art_dir, true, false, sandbox, false, 30000, "", host_path, locks)
+            pci += 1u64
+        }
     }
 
     let logs_str = all_logs.to_str() ?? ""
     if !logs_url.is_empty() && !logs_str.is_empty() {
-        let lb = "{\"log\":${std.json.encode<str>(logs_str)}}"
+        // Bound JSON payload under server's 2 MiB POST /api/agent/logs/<id> limit so large logs truncate cleanly instead of HTTP 413 loss!
+        let send_log = if logs_str.len() > 1600000u64 {
+            let cut = logs_str.floor_char_boundary(1600000u64)
+            "${logs_str[0u64..cut]}\n... [truncated]"
+        } else {
+            logs_str.clone()
+        }
+        let lb = "{\"sessionId\":${std.json.encode<str>(sess_id)},\"log\":${std.json.encode<str>(send_log)}}"
+        while lb.len() > 2000000u64 && send_log.len() > 1024u64 {
+            let next_len = send_log.floor_char_boundary(send_log.len() / 2u64)
+            send_log = "${send_log[0u64..next_len]}\n... [truncated]"
+            lb = "{\"sessionId\":${std.json.encode<str>(sess_id)},\"log\":${std.json.encode<str>(send_log)}}"
+        }
         let _ = ffi_http_req(logs_url, "POST", auth, lb, 5000)
     }
 
@@ -381,6 +1248,7 @@ priv fn run_agent_slot(
     cfg: AgentConfig,
     slot_id: u64,
     once: bool,
+    use_cache: bool,
     sandbox: bool,
     json_out: bool,
     cache_dir: str,
@@ -390,11 +1258,11 @@ priv fn run_agent_slot(
     let auth = "Bearer ${cfg.token}"
     let sess_id = ffi_uuid_v4()
 
-    let sess_url = "${cfg.broker_url}/sessions"
-    let sp = "{\"sessionId\":\"${sess_id}\",\"agent\":{\"name\":${std.json.encode<str>(cfg.name)},\"slot\":${slot_id},\"version\":\"${APP_VERSION}\"}}"
+    let sess_url = "${normalize_remote_url(cfg.broker_url)}/sessions"
+    let sp = "{\"sessionId\":\"${sess_id}\",\"agent\":{\"name\":${std.json.encode<str>(cfg.name)},\"slot\":${slot_id},\"labels\":${std.json.encode<str>(cfg.labels)},\"version\":\"${APP_VERSION}\"}}"
     let sresp = ffi_http_req(sess_url, "POST", auth, sp, 15000)
-    if !sresp.ok {
-        write_stderr_str("[slot ${slot_id}] session create failed: ${sresp.err}")
+    if !sresp.ok || sresp.status < 200 || sresp.status >= 300 {
+        write_stderr_str("[slot ${slot_id}] session create failed (status=${sresp.status}): ${sresp.err}")
         return SlotOutcome { completed: 0, failed: 1 }
     }
     if !sresp.body.is_empty() {
@@ -406,18 +1274,63 @@ priv fn run_agent_slot(
 
     let completed: i64 = 0
     let failed: i64 = 0
+    let conflict_retries: i64 = 0
 
     while true {
-        let poll_url = "${cfg.broker_url}/message?sessionId=${sess_id}&status=Online&runnerVersion=${APP_VERSION}"
+        let poll_url = "${normalize_remote_url(cfg.broker_url)}/message?sessionId=${sess_id}&status=Online&runnerVersion=${APP_VERSION}"
         let presp = ffi_http_req(poll_url, "GET", auth, "", 55000)
         if !presp.ok {
             write_stderr_str("[slot ${slot_id}] broker poll error: ${presp.err}")
-            if once { break }
+            if once { failed += 1; break }
             let _ = BrCore.sleep_ms(1000)
+            continue
+        }
+        if presp.status == 401 {
+            write_stderr_str("[slot ${slot_id}] broker authentication rejected (HTTP 401)")
+            failed += 1
+            break
+        }
+        if presp.status == 403 {
+            // Session expired (idle >10m or broker restarted) — attempt to re-register via POST /sessions!
+            if once {
+                write_stderr_str("[slot ${slot_id}] broker session rejected (HTTP 403)")
+                failed += 1
+                break
+            }
+            let new_sid = ffi_uuid_v4()
+            let sp_re = "{\"sessionId\":\"${new_sid}\",\"agent\":{\"name\":${std.json.encode<str>(cfg.name)},\"slot\":${slot_id},\"labels\":${std.json.encode<str>(cfg.labels)},\"version\":\"${APP_VERSION}\"}}"
+            let sr_re = ffi_http_req(sess_url, "POST", auth, sp_re, 15000)
+            if sr_re.ok && sr_re.status >= 200 && sr_re.status < 300 {
+                sess_id = new_sid
+                if !sr_re.body.is_empty() {
+                    let sb_r = std.bytes.of_str(sr_re.body)
+                    let sc_r = std.json.Cursor.new(sb_r.view_of())
+                    let got_sid = sc_r.str_or("sessionId", "") catch { _ => "" }
+                    if is_safe_session_id(got_sid) { sess_id = got_sid }
+                }
+                write_stderr_str("[slot ${slot_id}] re-registered agent session after HTTP 403")
+                let _ = BrCore.sleep_ms(200)
+                continue
+            }
+            write_stderr_str("[slot ${slot_id}] broker session re-registration failed (HTTP ${sr_re.status})")
+            failed += 1
+            break
+        }
+        if presp.status == 429 || presp.status >= 500 {
+            let wait_s = if presp.retry_after_s > 0 { presp.retry_after_s } else { 2 }
+            let wait_ms = (if wait_s > 60 { 60 } else { wait_s }) * 1000
+            if once { failed += 1; break }
+            let _ = BrCore.sleep_ms(wait_ms.to_i32())
             continue
         }
         if presp.status == 204 || presp.status == 202 || presp.body.is_empty() {
             if once { break }
+            let _ = BrCore.sleep_ms(200)
+            continue
+        }
+        if presp.status != 200 {
+            if once { failed += 1; break }
+            let _ = BrCore.sleep_ms(1000)
             continue
         }
 
@@ -427,15 +1340,53 @@ priv fn run_agent_slot(
         let jmid = if !jmid_1.is_empty() { jmid_1 } else { pc.str_or("runnerRequestId", "") catch { _ => "" } }
         if jmid.is_empty() {
             if once { break }
+            let _ = BrCore.sleep_ms(200)
             continue
         }
 
-        let acq_url = "${cfg.run_service_url}/acquirejob"
-        let ros = if is_windows_target() { "Windows" } else { "Linux" }
-        let ap = "{\"jobMessageId\":${std.json.encode<str>(jmid)},\"runnerOS\":\"${ros}\"}"
+        let acq_url = "${normalize_remote_url(cfg.run_service_url)}/acquirejob"
+        let ros = if std.os.target() is .Windows { "Windows" } else if std.os.target() is .MacOs { "macOS" } else { "Linux" }
+        let ap = "{\"jobMessageId\":${std.json.encode<str>(jmid)},\"sessionId\":${std.json.encode<str>(sess_id)},\"runnerOS\":\"${ros}\"}"
         let aresp = ffi_http_req(acq_url, "POST", auth, ap, 15000)
-        if !aresp.ok || aresp.status == 409 || aresp.body.is_empty() {
-            if once { break }
+        if aresp.ok && aresp.status == 401 {
+            write_stderr_str("[slot ${slot_id}] acquirejob authentication rejected (HTTP 401)")
+            failed += 1
+            break
+        }
+        if aresp.ok && aresp.status == 403 {
+            if once {
+                write_stderr_str("[slot ${slot_id}] acquirejob session rejected (HTTP 403)")
+                failed += 1
+                break
+            }
+            let new_sid2 = ffi_uuid_v4()
+            let sp_re2 = "{\"sessionId\":\"${new_sid2}\",\"agent\":{\"name\":${std.json.encode<str>(cfg.name)},\"slot\":${slot_id},\"labels\":${std.json.encode<str>(cfg.labels)},\"version\":\"${APP_VERSION}\"}}"
+            let sr_re2 = ffi_http_req(sess_url, "POST", auth, sp_re2, 15000)
+            if sr_re2.ok && sr_re2.status >= 200 && sr_re2.status < 300 {
+                sess_id = new_sid2
+                if !sr_re2.body.is_empty() {
+                    let sb_r2 = std.bytes.of_str(sr_re2.body)
+                    let sc_r2 = std.json.Cursor.new(sb_r2.view_of())
+                    let got_sid2 = sc_r2.str_or("sessionId", "") catch { _ => "" }
+                    if is_safe_session_id(got_sid2) { sess_id = got_sid2 }
+                }
+                let _ = BrCore.sleep_ms(100)
+                continue
+            }
+            write_stderr_str("[slot ${slot_id}] acquirejob session re-registration failed (HTTP ${sr_re2.status})")
+            failed += 1
+            break
+        }
+        if aresp.ok && aresp.status == 409 {
+            // Another concurrent slot claimed this job between GET /message and POST /acquirejob -> re-poll!
+            conflict_retries += 1
+            if once && conflict_retries >= 8 { break }
+            let _ = BrCore.sleep_ms(50)
+            continue
+        }
+        if !aresp.ok || aresp.status < 200 || aresp.status >= 300 || aresp.body.is_empty() {
+            if once { failed += 1; break }
+            let _ = BrCore.sleep_ms(500)
             continue
         }
 
@@ -443,13 +1394,14 @@ priv fn run_agent_slot(
         let ac = std.json.Cursor.new(ab.view_of())
         let rk = try ac.kind()
         if rk is .Ok(k) {
-            if k != .Object { if once { break }; continue }
+            if k != .Object { if once { failed += 1; break }; let _ = BrCore.sleep_ms(500); continue }
         } else {
-            if once { break }
+            if once { failed += 1; break }
+            let _ = BrCore.sleep_ms(500)
             continue
         }
 
-        let jres = execute_acquired_job(cfg, aresp.body, auth, cache_dir, sandbox, json_out, host_path, locks)
+        let jres = execute_acquired_job(cfg, sess_id, aresp.body, auth, cache_dir, use_cache, sandbox, json_out, host_path, locks)
 
         let plan_id: str = ""
         let job_id: str = ""
@@ -461,15 +1413,19 @@ priv fn run_agent_slot(
             }
         }
 
-        let comp_url = "${cfg.run_service_url}/completejob"
-        let cp = "{\"planId\":${std.json.encode<str>(plan_id)},\"jobId\":${std.json.encode<str>(job_id)},\"conclusion\":${std.json.encode<str>(jres.conclusion)},\"outputs\":${kv_to_json(jres.outputs)},\"elapsed_ms\":${fmt_f64_2(jres.elapsed_ms)}}"
-        let _ = ffi_http_req(comp_url, "POST", auth, cp, 15000)
+        let comp_url = "${normalize_remote_url(cfg.run_service_url)}/completejob"
+        let cp = "{\"planId\":${std.json.encode<str>(plan_id)},\"jobId\":${std.json.encode<str>(job_id)},\"jobMessageId\":${std.json.encode<str>(jmid)},\"sessionId\":${std.json.encode<str>(sess_id)},\"conclusion\":${std.json.encode<str>(jres.conclusion)},\"outputs\":${kv_to_json(jres.outputs)},\"elapsed_ms\":${fmt_f64_2(jres.elapsed_ms)}}"
+        let cresp = ffi_http_req(comp_url, "POST", auth, cp, 15000)
+        let comp_ok = cresp.ok && cresp.status >= 200 && cresp.status < 300
+        if !comp_ok {
+            write_stderr_str("[slot ${slot_id}] completejob failed (status=${cresp.status}): ${cresp.err}")
+        }
 
-        if jres.ok { completed += 1 } else { failed += 1 }
+        if jres.ok && comp_ok { completed += 1 } else { failed += 1 }
         if once { break }
     }
 
-    let del_url = "${cfg.broker_url}/sessions/${sess_id}"
+    let del_url = "${normalize_remote_url(cfg.broker_url)}/sessions/${sess_id}"
     let _ = ffi_http_req(del_url, "DELETE", auth, "", 5000)
     SlotOutcome { completed: completed, failed: failed }
 }
@@ -498,19 +1454,27 @@ pub fn cmd_agent(opts: AgentCliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.
         return 0u8
     }
     if opts.action == "run" {
+        if opts.sandbox && is_windows_target() {
+            write_stderr_str("bloodrun agent: --sandbox is not supported on Windows (exit 126, fail-closed)\n")
+            return 126u8
+        }
+        let _ = ffi_set_non_dumpable()
+        let abs_cfg = ffi_realpath(cfg_path)
+        if !abs_cfg.is_empty() { let _ = ffi_set_sandbox_mask_file(abs_cfg) }
         let r = load_agent_cfg(cfg_path)
         let .Ok(cfg) = r else {
             if r is .Err(e) { write_stderr_str(e) }
             return 1u8
         }
         let slots: u64 = if opts.slots < 1u64 { 1u64 } else if opts.slots > 32u64 { 32u64 } else { opts.slots }
-        let cdir = default_cache_dir()
+        let cdir = if !opts.cache_dir.is_empty() { opts.cache_dir.clone() } else { default_cache_dir() }
+        if opts.sandbox && !cdir.is_empty() { let _ = ffi_set_sandbox_cache_dir(cdir) }
         let host_path = std.sys.Env.var("PATH") ?? ""
         let t0 = now_ms_f64()
 
         if !opts.json_out {
             let pl = if slots > 1u64 { "s" } else { "" }
-            write_stdout_str("bloodrun agent ${APP_VERSION} started (${slots} concurrent slot${pl}, broker=${cfg.broker_url})\n")
+            write_stdout_str("bloodrun agent ${APP_VERSION} started (${slots} concurrent slot${pl}, broker=${cfg.broker_url}, cache=${opts.use_cache})\n")
         }
 
         let locks = std.sync.Shared.new_mutex(runtime_locks_new())
@@ -523,11 +1487,12 @@ pub fn cmd_agent(opts: AgentCliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.
             while si < slots {
                 let s_id = si + 1u64
                 let s_once = opts.once
+                let s_cache = opts.use_cache
                 let s_sbx = opts.sandbox
                 let s_json = opts.json_out
                 let t = fork {
                     let s_locks = locks.share()
-                    let res = run_agent_slot(cfg, s_id, s_once, s_sbx, s_json, cdir, host_path, s_locks)
+                    let res = run_agent_slot(cfg, s_id, s_once, s_cache, s_sbx, s_json, cdir, host_path, s_locks)
                     std.sync.Shared.release_mutex(move s_locks)
                     res
                 }

@@ -15,6 +15,8 @@ pub struct SshKeyEntry {
     pub key_type: str
     pub key_b64: str
     pub comment: str
+    pub read_only: bool
+    pub repos: Vec<str>
 }
 
 pub fn is_safe_ssh_user(u: str) -> bool {
@@ -199,8 +201,23 @@ pub fn ssh_load_keys(state_dir: str) -> Vec<SshKeyEntry> needs { std.sys.Fs } {
         let kt = el.str_or("key_type", "") catch { _ => "" }
         let kb = el.str_or("key_b64", "") catch { _ => "" }
         let cm_s = el.str_or("comment", "") catch { _ => "" }
+        let ro_b = el.bool_or("read_only", false) catch { _ => false }
+        let krepos: Vec<str> = []
+        if (try el.get_field("repos")) is .Ok(opt_r) {
+            if opt_r is .Some(rc) {
+                let rm = rc
+                while true {
+                    let rr = try rm.next_elem()
+                    let .Ok(opt_re) = rr else { break }
+                    let .Some(rel) = opt_re else { break }
+                    if (try rel.as_str()) is .Ok(rs) {
+                        if is_safe_repo_slug(rs) { krepos.push(rs) }
+                    }
+                }
+            }
+        }
         if is_safe_ssh_user(u) && is_valid_ssh_key_type(kt) && is_valid_b64_blob(kb) {
-            out.push(SshKeyEntry { user: u, key_type: kt, key_b64: kb, comment: sanitize_ssh_comment(cm_s) })
+            out.push(SshKeyEntry { user: u, key_type: kt, key_b64: kb, comment: sanitize_ssh_comment(cm_s), read_only: ro_b, repos: krepos })
         }
     }
     out
@@ -216,7 +233,15 @@ priv fn ssh_save_keys(state_dir: str, keys: [SshKeyEntry]) -> bool needs { std.s
     while i < keys.len() {
         if i > 0u64 { sb.push_byte(44u8) }
         let k = keys[i]
-        sb.push_str("{\"user\":${std.json.encode<str>(k.user)},\"key_type\":${std.json.encode<str>(k.key_type)},\"key_b64\":${std.json.encode<str>(k.key_b64)},\"comment\":${std.json.encode<str>(k.comment)}}")
+        let ro_s = if k.read_only { "true" } else { "false" }
+        sb.push_str("{\"user\":${std.json.encode<str>(k.user)},\"key_type\":${std.json.encode<str>(k.key_type)},\"key_b64\":${std.json.encode<str>(k.key_b64)},\"comment\":${std.json.encode<str>(k.comment)},\"read_only\":${ro_s},\"repos\":[")
+        let ri: u64 = 0u64
+        while ri < k.repos.len() {
+            if ri > 0u64 { sb.push_byte(44u8) }
+            sb.push_str(std.json.encode<str>(k.repos[ri]))
+            ri += 1u64
+        }
+        sb.push_str("]}")
         i += 1u64
     }
     sb.push_str("]\n")
@@ -252,7 +277,21 @@ pub fn ssh_write_authorized_keys_file(
     while i < keys.len() {
         let k = keys[i]
         if is_safe_ssh_user(k.user) && is_valid_ssh_key_type(k.key_type) && is_valid_b64_blob(k.key_b64) {
-            sb.push_str("restrict,command=\"${self_exe} ssh-serve --state-dir ${eff_state} --user ${k.user}\" ${k.key_type} ${k.key_b64}")
+            let acl_flags = std.bytes.Bytes.new()
+            if k.read_only { acl_flags.push_str(" --read-only") }
+            if !k.repos.is_empty() {
+                acl_flags.push_str(" --repos ")
+                let ri: u64 = 0u64
+                while ri < k.repos.len() {
+                    if is_safe_repo_slug(k.repos[ri]) {
+                        if ri > 0u64 { acl_flags.push_byte(44u8) }
+                        acl_flags.push_str(k.repos[ri])
+                    }
+                    ri += 1u64
+                }
+            }
+            let af_s = acl_flags.to_str() ?? ""
+            sb.push_str("restrict,command=\"${self_exe} ssh-serve --state-dir ${eff_state} --user ${k.user}${af_s}\" ${k.key_type} ${k.key_b64}")
             if !k.comment.is_empty() { sb.push_str(" ${k.comment}") }
             sb.push_byte(10u8)
         }
@@ -400,11 +439,15 @@ pub fn prepare_managed_sshd(
         return .Err(if ak_main_r is .Err(e) { e } else { "failed to write authorized_keys" })
     }
     let ak_spec = ak_main.clone()
-    if !extra_pub_file.is_empty() && file_exists(extra_pub_file) {
+    if !extra_pub_file.is_empty() {
+        if !file_exists(extra_pub_file) {
+            return .Err("--ssh-authorized-keys file not found: '${extra_pub_file}'")
+        }
         let empty_ks: Vec<SshKeyEntry> = []
         let ak_ex_r = ssh_write_authorized_keys_file(eff_state, self_exe, empty_ks.view_of(), extra_pub_file, "authorized_keys.extra")
-        if ak_ex_r is .Ok(ak_ex) {
-            ak_spec = "${ak_main} ${ak_ex}"
+        match ak_ex_r {
+            .Ok(ak_ex) => { ak_spec = "${ak_main} ${ak_ex}" }
+            .Err(e) => return .Err(e)
         }
     }
 
@@ -441,6 +484,8 @@ pub fn prepare_managed_sshd(
     cfg.push_str("PermitTunnel no\n")
     cfg.push_str("PermitTTY no\n")
     cfg.push_str("PermitUserEnvironment no\n")
+    cfg.push_str("ClientAliveInterval 30\n")
+    cfg.push_str("ClientAliveCountMax 3\n")
     cfg.push_str("LogLevel ERROR\n")
     cfg.push_str("Subsystem sftp /bin/false\n")
     let cfg_tmp = "${cfg_path}.${ffi_random_hex(4)}.tmp"
@@ -475,7 +520,7 @@ pub fn cmd_ssh_key(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" {
         write_stdout_str("bloodrun ssh-key — Manage SSH public keys for `git@` Git mirror access\n\n")
         write_stdout_str("USAGE:\n")
-        write_stdout_str("  bloodrun ssh-key add <pubkey_file|pubkey_str> --user <name> [--state-dir <dir>]\n")
+        write_stdout_str("  bloodrun ssh-key add <pubkey_file|pubkey_str> --user <name> [--read-only] [--repos owner/repo,...] [--state-dir <dir>]\n")
         write_stdout_str("  bloodrun ssh-key list [--state-dir <dir>]\n")
         write_stdout_str("  bloodrun ssh-key remove <user> [--state-dir <dir>]\n")
         return 0u8
@@ -484,12 +529,41 @@ pub fn cmd_ssh_key(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     let state_dir: str = ""
     let user: str = "dev"
     let saw_user: bool = false
+    let read_only: bool = false
+    let key_repos: Vec<str> = []
     let target: str = ""
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
         if a == "--state-dir" && i + 1u64 < args.len() { i += 1u64; state_dir = args[i].clone() }
         else if a == "--user" && i + 1u64 < args.len() { i += 1u64; user = args[i].clone(); saw_user = true }
+        else if a == "--read-only" { read_only = true }
+        else if a == "--repos" && i + 1u64 < args.len() {
+            i += 1u64
+            let rparts = args[i].split(",")
+            let added_r: u64 = 0u64
+            let ri: u64 = 0u64
+            while ri < rparts.len() {
+                let rp = rparts[ri].trim()
+                if !rp.is_empty() {
+                    if !is_safe_repo_slug(rp) {
+                        write_stderr_str("bloodrun ssh-key: invalid repo slug '${rp}' (expected owner/repo)")
+                        return 2u8
+                    }
+                    key_repos.push(str_own(rp))
+                    added_r += 1u64
+                }
+                ri += 1u64
+            }
+            if added_r == 0u64 {
+                write_stderr_str("bloodrun ssh-key: --repos requires at least one valid owner/repo slug (refusing fail-open wildcard)")
+                return 2u8
+            }
+        }
+        else if a.starts_with("-") {
+            write_stderr_str("bloodrun ssh-key: unknown flag '${a}'")
+            return 2u8
+        }
         else if target.is_empty() { target = a.clone() }
         else {
             write_stderr_str("bloodrun ssh-key: unknown argument '${a}'")
@@ -516,7 +590,9 @@ pub fn cmd_ssh_key(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         while ki < keys.len() {
             let k = keys[ki]
             let tail = if k.key_b64.len() > 16u64 { str_own(k.key_b64[0u64..16u64]) } else { k.key_b64.clone() }
-            write_stdout_str("${ki + 1u64}. user=${k.user}  ${k.key_type}  ${tail}...  ${k.comment}\n")
+            let ro_tag = if k.read_only { " [read-only]" } else { " [rw]" }
+            let rep_tag = if k.repos.is_empty() { " repos=*" } else { " repos=${std.text.join(k.repos, ",")}" }
+            write_stdout_str("${ki + 1u64}. user=${k.user}${ro_tag}${rep_tag}  ${k.key_type}  ${tail}...  ${k.comment}\n")
             ki += 1u64
         }
         return 0u8
@@ -563,13 +639,18 @@ pub fn cmd_ssh_key(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
             if keys[ki].key_b64 == kb {
                 keys[ki].user = eff_user.clone()
                 keys[ki].comment = cmt.clone()
+                keys[ki].read_only = read_only
+                let rc: Vec<str> = []
+                let rci: u64 = 0u64
+                while rci < key_repos.len() { rc.push(key_repos[rci].clone()); rci += 1u64 }
+                keys[ki].repos = rc
                 updated = true
                 break
             }
             ki += 1u64
         }
         if !updated {
-            keys.push(SshKeyEntry { user: eff_user.clone(), key_type: kt.clone(), key_b64: kb.clone(), comment: cmt })
+            keys.push(SshKeyEntry { user: eff_user.clone(), key_type: kt.clone(), key_b64: kb.clone(), comment: cmt, read_only: read_only, repos: key_repos })
         }
         if !ssh_save_keys(state_dir, keys.view_of()) {
             ffi_flock_release(klfd)
@@ -605,11 +686,16 @@ pub fn cmd_ssh_key(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         while ki < keys.len() {
             if keys[ki].user == rm_user { removed += 1u64 }
             else {
+                let rcp: Vec<str> = []
+                let rci: u64 = 0u64
+                while rci < keys[ki].repos.len() { rcp.push(keys[ki].repos[rci].clone()); rci += 1u64 }
                 kept.push(SshKeyEntry {
                     user: keys[ki].user.clone(),
                     key_type: keys[ki].key_type.clone(),
                     key_b64: keys[ki].key_b64.clone(),
                     comment: keys[ki].comment.clone(),
+                    read_only: keys[ki].read_only,
+                    repos: rcp,
                 })
             }
             ki += 1u64
@@ -645,11 +731,43 @@ pub fn cmd_ssh_key(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
 pub fn cmd_ssh_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, BrCore } {
     let state_dir: str = ""
     let user: str = "git-ssh"
+    let read_only: bool = false
+    let key_repos: Vec<str> = []
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--state-dir" && i + 1u64 < args.len() { i += 1u64; state_dir = args[i].clone() }
         else if a == "--user" && i + 1u64 < args.len() { i += 1u64; user = args[i].clone() }
+        else if a == "--read-only" { read_only = true }
+        else if a == "--repos" {
+            if i + 1u64 >= args.len() {
+                write_stderr_str("bloodrun ssh-serve: missing value for --repos")
+                return 2u8
+            }
+            i += 1u64
+            let rparts = args[i].split(",")
+            let added_r: u64 = 0u64
+            let ri: u64 = 0u64
+            while ri < rparts.len() {
+                let rp = rparts[ri].trim()
+                if !rp.is_empty() {
+                    if !is_safe_repo_slug(rp) {
+                        write_stderr_str("bloodrun ssh-serve: invalid --repos slug '${rp}' (fail closed)")
+                        return 2u8
+                    }
+                    key_repos.push(str_own(rp))
+                    added_r += 1u64
+                }
+                ri += 1u64
+            }
+            if added_r == 0u64 {
+                write_stderr_str("bloodrun ssh-serve: empty --repos ACL (fail closed)")
+                return 2u8
+            }
+        } else {
+            write_stderr_str("bloodrun ssh-serve: unknown argument '${a}'")
+            return 2u8
+        }
         i += 1u64
     }
     if state_dir.is_empty() { state_dir = default_state_dir() }
@@ -662,6 +780,14 @@ pub fn cmd_ssh_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
     let .Some((svc, repo)) = parse_ssh_git_command(orig_cmd) else {
         write_stderr_str("bloodrun ssh-serve: command rejected (only git-upload-pack / git-receive-pack on owner/repo.git are allowed)")
+        return 1u8
+    }
+    if read_only && svc == "git-receive-pack" {
+        write_stderr_str("bloodrun ssh-serve: SSH key for '${user}' is read-only (push to '${repo}' denied)")
+        return 1u8
+    }
+    if !key_repos.is_empty() && !repo_is_allowed(key_repos.view_of(), repo) {
+        write_stderr_str("bloodrun ssh-serve: SSH key for '${user}' is not authorized for repository '${repo}'")
         return 1u8
     }
 
@@ -726,12 +852,17 @@ pub fn cmd_ssh_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let before_refs = if is_receive { list_mirror_refs(mirror_dir) } else { kv_new() }
 
     // True zero-copy streaming: inherit stdin/stdout/stderr directly from sshd!
+    // Bound git-receive-pack at 10 min so a stalled TCP pusher cannot deadlock `${slug}.git.lock` forever!
     let gcmd = std.sys.command("git")
+    if !is_receive {
+        gcmd.args.push("-c")
+        gcmd.args.push("uploadpack.allowReachableSHA1InWant=true")
+    }
     gcmd.args.push(if is_receive { "receive-pack" } else { "upload-pack" })
     gcmd.args.push(mirror_dir.clone())
     gcmd.stdout = std.sys.Stream.Inherit
     gcmd.stderr = std.sys.Stream.Inherit
-    gcmd.timeout_ns = 0u64
+    gcmd.timeout_ns = if is_receive { 600000000000u64 } else { 0u64 }
     let sopts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Inherit,
         stdout: std.sys.Stream.Inherit,
@@ -748,12 +879,9 @@ pub fn cmd_ssh_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
     let ex_r = try child.close_exit()
     let exit_ok = if ex_r is .Ok(ex) { ex == (std.sys.Exit.Code { code: 0u8 }) } else { false }
-    if !exit_ok {
-        if lfd >= 0 { ffi_flock_release(lfd) }
-        return 1u8
-    }
 
     if is_receive {
+        // ALWAYS diff before_refs vs after_refs EVEN if git-receive-pack exited non-zero after updating refs on disk!
         let after_refs = list_mirror_refs(mirror_dir)
         ensure_bare_mirror_head(mirror_dir, after_refs)
         // Enqueue pushback entries WHILE STILL HOLDING mirror flock so multi-push order is strictly preserved!
@@ -785,6 +913,12 @@ pub fn cmd_ssh_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
                 let auth = make_bearer_auth(notify_token)
                 let payload = "{\"repo\":${std.json.encode<str>(repo)},\"ref\":${std.json.encode<str>(rname)},\"before\":${std.json.encode<str>(old_sha)},\"after\":${std.json.encode<str>(ci_sha)},\"actor\":${std.json.encode<str>(user)}}"
                 let nresp = ffi_http_req(nurl, "POST", auth, payload, 5000)
+                let retry_i: u64 = 0u64
+                while retry_i < 2u64 && (!nresp.ok || nresp.status == 503 || nresp.status == 429) {
+                    let _ = BrCore.sleep_ms(if retry_i == 0u64 { 200 } else { 500 })
+                    nresp = ffi_http_req(nurl, "POST", auth, payload, 5000)
+                    retry_i += 1u64
+                }
                 let short_s = str_own(ci_sha[0u64..8u64])
                 if nresp.ok && (nresp.status == 200 || nresp.status == 202) {
                     write_stderr_str("bloodrun: queued offline CI + upstream push-back for ${repo}@${short_s} (${rname})")
@@ -794,11 +928,11 @@ pub fn cmd_ssh_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             }
             ci += 1u64
         }
-        return 0u8
+        return if exit_ok { 0u8 } else { 1u8 }
     }
 
     if lfd >= 0 { ffi_flock_release(lfd) }
-    0u8
+    if exit_ok { 0u8 } else { 1u8 }
 }
 
 // ============================================================================

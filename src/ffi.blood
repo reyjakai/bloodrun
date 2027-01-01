@@ -22,13 +22,17 @@ pub shareable extern service BrCore {
     fn rm_rf(path: [u8]) -> i32 = "br_ffi_rm_rf"
     fn chmod(path: [u8], mode: u32) -> i32 = "br_ffi_chmod"
     fn write_file_private(path: [u8], data: [u8]) -> i32 = "br_ffi_write_file_private"
+    fn read_file_safe_regular(path: [u8], max_bytes: u64) -> u64 = "br_ffi_read_file_safe_regular"
+    fn sha256_file_raw_bounded(path: [u8], max_bytes: u64, mut out: [u8]) -> i64 = "br_ffi_sha256_file_raw_bounded"
     fn resolve_confined(base: [u8], rel: [u8]) -> u64 = "br_ffi_resolve_confined"
     fn realpath(path: [u8]) -> u64 = "br_ffi_realpath"
     fn temp_dir() -> u64 = "br_ffi_temp_dir"
+    fn home_dir() -> u64 = "br_ffi_home_dir"
     fn cpu_count() -> i32 = "br_ffi_cpu_count"
     fn acquire_ws_slot(repo: [u8], job_id: [u8]) -> u64 = "br_ffi_acquire_ws_slot"
     fn release_ws_slot(lock_fd: i32) -> i32 = "br_ffi_release_ws_slot"
     fn flock_open(path: [u8], timeout_ms: i32) -> i32 = "br_ffi_flock_open"
+    fn flock_open_ro(path: [u8], timeout_ms: i32) -> i32 = "br_ffi_flock_open_ro"
     fn current_username() -> u64 = "br_ffi_current_username"
     fn run_sshd_pdeath(bin: [u8], cfg: [u8]) -> i32 = "br_ffi_run_sshd_pdeath"
     fn uuid_v4() -> u64 = "br_ffi_uuid_v4"
@@ -38,6 +42,7 @@ pub shareable extern service BrCore {
     fn set_sandbox_mask_file(path: [u8]) -> i32 = "br_ffi_set_sandbox_mask_file"
     fn set_sandbox_cache_dir(dir: [u8]) -> i32 = "br_ffi_set_sandbox_cache_dir"
     fn set_non_dumpable() -> i32 = "br_ffi_set_non_dumpable"
+    fn host_arch() -> u64 = "br_ffi_host_arch"
 }
 
 pub fn ffi_take_str(h: u64) -> str needs { BrCore } {
@@ -60,7 +65,39 @@ pub fn ffi_resolve_confined(base: str, rel: str) -> Option<str> needs { BrCore }
     let rb = std.bytes.of_str(rel)
     let h = BrCore.resolve_confined(bb.view_of(), rb.view_of())
     if h == 0u64 { return .None }
-    .Some(ffi_take_str(h))
+    let s = ffi_take_str(h)
+    if s.is_empty() { return .None }
+    .Some(s)
+}
+
+priv fn ffi_take_str_strict(h: u64, max_bytes: u64) -> Option<str> needs { BrCore } {
+    if h == 0u64 { return .None }
+    let n = BrCore.res_len(h)
+    if n == 0u64 {
+        let empty: Vec<u8> = []
+        let _ = BrCore.res_copy_free(h, mut empty.items.slice_mut(0u64, 0u64))
+        return .Some("")
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = BrCore.res_copy_free(h, mut buf.items.slice_mut(0u64, n))
+    if max_bytes > 0u64 && n > max_bytes { return .None }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(buf.view_of())
+    let .Ok(s) = (try b.to_str()) else { return .None }
+    .Some(s)
+}
+
+pub fn ffi_read_file_safe_regular(path: str, max_bytes: u64) -> Option<str> needs { BrCore } {
+    let pb = std.bytes.of_str(path)
+    let h = BrCore.read_file_safe_regular(pb.view_of(), max_bytes)
+    ffi_take_str_strict(h, 0u64)
+}
+
+// Streaming O_NOFOLLOW + O_NONBLOCK + S_ISREG + bounded raw SHA-256 into a 32-byte digest.
+// Returns bytes hashed (>= 0) on success, -2 if file exceeds max_bytes, or -1 on open/read/non-regular error.
+pub fn ffi_sha256_file_raw_bounded(path: str, max_bytes: u64, mut out: [u8]) -> i64 needs { BrCore } {
+    let pb = std.bytes.of_str(path)
+    BrCore.sha256_file_raw_bounded(pb.view_of(), max_bytes, mut out)
 }
 
 pub fn ffi_realpath(path: str) -> str needs { BrCore } {
@@ -70,6 +107,10 @@ pub fn ffi_realpath(path: str) -> str needs { BrCore } {
 
 pub fn ffi_temp_dir() -> str needs { BrCore } {
     ffi_take_str(BrCore.temp_dir())
+}
+
+pub fn ffi_home_dir() -> str needs { BrCore } {
+    ffi_take_str(BrCore.home_dir())
 }
 
 pub fn ffi_uuid_v4() -> str needs { BrCore } {
@@ -119,6 +160,11 @@ pub fn ffi_write_file_private(path: str, data: str) -> bool needs { BrCore } {
     BrCore.write_file_private(pb.view_of(), db.view_of()) != 0
 }
 
+pub fn ffi_write_file_private_bytes(path: str, data: [u8]) -> bool needs { BrCore } {
+    let pb = std.bytes.of_str(path)
+    BrCore.write_file_private(pb.view_of(), data) != 0
+}
+
 pub fn ffi_accel_is_tsc(cmd: str, wd: str) -> bool needs { BrCore } {
     let cb = std.bytes.of_str(cmd)
     let wb = std.bytes.of_str(wd)
@@ -165,6 +211,7 @@ pub struct AccelOutput {
 pub struct HttpOutput {
     pub ok: bool
     pub status: i64
+    pub retry_after_s: i64
     pub body: str
     pub err: str
 }
@@ -185,6 +232,23 @@ priv fn json_push_str_arr(mut sb: std.bytes.Bytes, xs: [str]) {
     sb.push_byte(93u8)
 }
 
+pub fn decode_json_key_raw(key_raw: [u8]) -> str {
+    let kb = std.bytes.Bytes.with_capacity(key_raw.len() + 2u64)
+    kb.push_byte(34u8)
+    kb.push_bytes(key_raw)
+    kb.push_byte(34u8)
+    let kc = std.json.Cursor.new(kb.view_of())
+    let rk = try kc.as_str()
+    match rk {
+        .Ok(ks) => ks,
+        .Err(_) => {
+            let fb = std.bytes.Bytes.with_capacity(key_raw.len())
+            fb.push_bytes(key_raw)
+            fb.to_str() ?? ""
+        }
+    }
+}
+
 priv fn parse_json_kv_field(c: std.json.Cursor, field_name: str) -> KvMap {
     let out = kv_new()
     let rf = try c.get_field(field_name)
@@ -195,11 +259,29 @@ priv fn parse_json_kv_field(c: std.json.Cursor, field_name: str) -> KvMap {
                 let rn = try fcm.next_field()
                 let .Ok(opt_f) = rn else { break }
                 let .Some(f) = opt_f else { break }
-                let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
-                kb.push_bytes(f.key_raw)
-                let k = kb.to_str() ?? ""
-                let rv = try f.value.as_str()
-                if rv is .Ok(v) { kv_set(mut out, k, v) }
+                let k = decode_json_key_raw(f.key_raw)
+                let rk = try f.value.kind()
+                if rk is .Ok(vk) {
+                    if vk == .Str {
+                        if (try f.value.as_str()) is .Ok(v) { kv_set(mut out, k, v) }
+                    } else if vk == .Bool {
+                        if (try f.value.as_bool()) is .Ok(b) { kv_set(mut out, k, if b { "true" } else { "false" }) }
+                    } else if vk == .Number {
+                        if (try f.value.as_i64()) is .Ok(iv) {
+                            kv_set(mut out, k, "${iv}")
+                        } else if (try f.value.as_f64()) is .Ok(fv) {
+                            kv_set(mut out, k, "${fv}")
+                        }
+                    } else if vk == .Null {
+                        kv_set(mut out, k, "")
+                    } else {
+                        if (try f.value.raw()) is .Ok(rb) {
+                            let sb = std.bytes.Bytes.with_capacity(rb.len())
+                            sb.push_bytes(rb)
+                            kv_set(mut out, k, sb.to_str() ?? "")
+                        }
+                    }
+                }
             }
         }
     }
@@ -243,6 +325,11 @@ pub fn ffi_set_non_dumpable() -> bool needs { BrCore } {
     BrCore.set_non_dumpable() != 0
 }
 
+pub fn ffi_host_arch() -> str needs { BrCore } {
+    let a = ffi_take_str(BrCore.host_arch())
+    if a == "arm64" { "arm64" } else { "x64" }
+}
+
 pub fn ffi_exec_run(
     command: str,
     shell: str,
@@ -272,6 +359,82 @@ pub fn ffi_exec_run_ex(
     log_prefix: str,
     cancel_file: str,
 ) -> ExecOutput needs { BrCore } {
+    ffi_exec_run_ws(command, shell, workdir, "", env, extra_path, masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
+}
+
+pub fn ffi_exec_run_ws(
+    command: str,
+    shell: str,
+    workdir: str,
+    workspace: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    sandbox_strict: bool,
+    stream_live: bool,
+    log_prefix: str,
+    cancel_file: str,
+) -> ExecOutput needs { BrCore } {
+    ffi_exec_run_ws_rw_ev(command, shell, workdir, workspace, "", "", env, extra_path, masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
+}
+
+pub fn ffi_exec_run_ws_ev(
+    command: str,
+    shell: str,
+    workdir: str,
+    workspace: str,
+    event_path: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    sandbox_strict: bool,
+    stream_live: bool,
+    log_prefix: str,
+    cancel_file: str,
+) -> ExecOutput needs { BrCore } {
+    ffi_exec_run_ws_rw_ev(command, shell, workdir, workspace, "", event_path, env, extra_path, masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
+}
+
+pub fn ffi_exec_run_ws_rw(
+    command: str,
+    shell: str,
+    workdir: str,
+    workspace: str,
+    extra_rw_dir: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    sandbox_strict: bool,
+    stream_live: bool,
+    log_prefix: str,
+    cancel_file: str,
+) -> ExecOutput needs { BrCore } {
+    ffi_exec_run_ws_rw_ev(command, shell, workdir, workspace, extra_rw_dir, "", env, extra_path, masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
+}
+
+pub fn ffi_exec_run_ws_rw_ev(
+    command: str,
+    shell: str,
+    workdir: str,
+    workspace: str,
+    extra_rw_dir: str,
+    event_path: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    sandbox_strict: bool,
+    stream_live: bool,
+    log_prefix: str,
+    cancel_file: str,
+) -> ExecOutput needs { BrCore } {
     let sb = std.bytes.Bytes.new()
     sb.push_str("{\"command\":")
     sb.push_str(std.json.encode<str>(command))
@@ -279,6 +442,18 @@ pub fn ffi_exec_run_ex(
     sb.push_str(std.json.encode<str>(shell))
     sb.push_str(",\"workdir\":")
     sb.push_str(std.json.encode<str>(workdir))
+    if !workspace.is_empty() {
+        sb.push_str(",\"workspace\":")
+        sb.push_str(std.json.encode<str>(workspace))
+    }
+    if !extra_rw_dir.is_empty() {
+        sb.push_str(",\"extra_rw_dir\":")
+        sb.push_str(std.json.encode<str>(extra_rw_dir))
+    }
+    if !event_path.is_empty() {
+        sb.push_str(",\"event_path\":")
+        sb.push_str(std.json.encode<str>(event_path))
+    }
     sb.push_str(",\"env\":")
     sb.push_str(kv_to_json(env))
     sb.push_str(",\"extra_path\":")
@@ -332,8 +507,11 @@ priv fn ffi_accel_call(
     shard_tests: i64,
     no_subshard: bool,
     sandbox: bool,
+    sandbox_strict: bool,
     stream_live: bool,
     log_prefix: str,
+    cancel_file: str,
+    event_path: str,
 ) -> AccelOutput needs { BrCore } {
     let sb = std.bytes.Bytes.new()
     sb.push_str("{\"job_id\":")
@@ -359,9 +537,18 @@ priv fn ffi_accel_call(
     let uc = if use_cache { "true" } else { "false" }
     let ns = if no_subshard { "true" } else { "false" }
     let sbx = if sandbox { "true" } else { "false" }
+    let sbs = if sandbox_strict { "true" } else { "false" }
     let sl = if stream_live { "true" } else { "false" }
-    sb.push_str(",\"timeout_ms\":${timeout_ms},\"use_cache\":${uc},\"shard_tests\":${shard_tests},\"no_subshard\":${ns},\"sandbox\":${sbx},\"stream_live\":${sl},\"log_prefix\":")
+    sb.push_str(",\"timeout_ms\":${timeout_ms},\"use_cache\":${uc},\"shard_tests\":${shard_tests},\"no_subshard\":${ns},\"sandbox\":${sbx},\"sandbox_strict\":${sbs},\"stream_live\":${sl},\"log_prefix\":")
     sb.push_str(std.json.encode<str>(log_prefix))
+    if !cancel_file.is_empty() {
+        sb.push_str(",\"cancel_file\":")
+        sb.push_str(std.json.encode<str>(cancel_file))
+    }
+    if !event_path.is_empty() {
+        sb.push_str(",\"event_path\":")
+        sb.push_str(std.json.encode<str>(event_path))
+    }
     sb.push_byte(125u8)
 
     let h = if is_tsc { BrCore.accel_tsc(sb.view_of()) } else { BrCore.accel_node_test(sb.view_of()) }
@@ -386,19 +573,21 @@ priv fn ffi_accel_call(
 pub fn ffi_accel_tsc(
     job_id: str, cmd: str, shell: str, workspace: str, workdir: str, logical_wd: str,
     cache_dir: str, env: KvMap, extra_path: [str], masks: [str], timeout_ms: i64,
-    use_cache: bool, shard_tests: i64, no_subshard: bool, sandbox: bool, stream_live: bool, log_prefix: str,
+    use_cache: bool, shard_tests: i64, no_subshard: bool, sandbox: bool, sandbox_strict: bool,
+    stream_live: bool, log_prefix: str, cancel_file: str, event_path: str,
 ) -> AccelOutput needs { BrCore } {
     ffi_accel_call(true, job_id, cmd, shell, workspace, workdir, logical_wd, cache_dir, env, extra_path, masks,
-                   timeout_ms, use_cache, shard_tests, no_subshard, sandbox, stream_live, log_prefix)
+                   timeout_ms, use_cache, shard_tests, no_subshard, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file, event_path)
 }
 
 pub fn ffi_accel_node_test(
     job_id: str, cmd: str, shell: str, workspace: str, workdir: str, logical_wd: str,
     cache_dir: str, env: KvMap, extra_path: [str], masks: [str], timeout_ms: i64,
-    use_cache: bool, shard_tests: i64, no_subshard: bool, sandbox: bool, stream_live: bool, log_prefix: str,
+    use_cache: bool, shard_tests: i64, no_subshard: bool, sandbox: bool, sandbox_strict: bool,
+    stream_live: bool, log_prefix: str, cancel_file: str, event_path: str,
 ) -> AccelOutput needs { BrCore } {
     ffi_accel_call(false, job_id, cmd, shell, workspace, workdir, logical_wd, cache_dir, env, extra_path, masks,
-                   timeout_ms, use_cache, shard_tests, no_subshard, sandbox, stream_live, log_prefix)
+                   timeout_ms, use_cache, shard_tests, no_subshard, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file, event_path)
 }
 
 pub fn ffi_http_req(url: str, method: str, auth: str, body: str, timeout_ms: i64) -> HttpOutput needs { BrCore } {
@@ -419,6 +608,7 @@ pub fn ffi_http_req(url: str, method: str, auth: str, body: str, timeout_ms: i64
     HttpOutput {
         ok: c.bool_or("ok", false) catch { _ => false },
         status: c.i64_or("status", 0) catch { _ => 0 },
+        retry_after_s: c.i64_or("retry_after_s", -1) catch { _ => -1 },
         body: c.str_or("body", "") catch { _ => "" },
         err: c.str_or("err", "") catch { _ => "" },
     }
@@ -427,6 +617,11 @@ pub fn ffi_http_req(url: str, method: str, auth: str, body: str, timeout_ms: i64
 pub fn ffi_flock_acquire(path: str, timeout_ms: i32) -> i32 needs { BrCore } {
     let pb = std.bytes.of_str(path)
     BrCore.flock_open(pb.view_of(), timeout_ms)
+}
+
+pub fn ffi_flock_acquire_ro(path: str, timeout_ms: i32) -> i32 needs { BrCore } {
+    let pb = std.bytes.of_str(path)
+    BrCore.flock_open_ro(pb.view_of(), timeout_ms)
 }
 
 pub fn ffi_flock_release(fd: i32) needs { BrCore } {
@@ -467,8 +662,23 @@ pub fn ffi_cache_restore_blob(cache_dir: str, sha: str, dst_path: str, mode: u32
         }
     }
     if !ffi_copy_file_fast(src, dst_path, false) { return false }
-    if mode != 0u32 {
-        let _ = ffi_chmod(dst_path, mode)
+    let safe_mode = mode & 0o777u32
+    if safe_mode != 0u32 {
+        let _ = ffi_chmod(dst_path, safe_mode)
     }
     true
+}
+
+// Strict O_NOFOLLOW + O_NONBLOCK + S_ISREG + size-capped + valid-UTF8 reader (fails closed on symlinks, FIFOs, devices, invalid UTF-8, or > max_bytes!)
+pub fn read_safe_regular_text_capped(path: str, max_bytes: u64) -> Option<str> needs { BrCore } {
+    if max_bytes == 0u64 || max_bytes > 67108864u64 { return .None }
+    let pb = std.bytes.of_str(path)
+    let h = BrCore.read_file_safe_regular(pb.view_of(), max_bytes + 1u64)
+    ffi_take_str_strict(h, max_bytes)
+}
+
+// Confined O_NOFOLLOW + O_NONBLOCK + S_ISREG + size-capped reader under `root`.
+pub fn read_confined_regular_text(root: str, rel: str, max_bytes: u64) -> Option<str> needs { BrCore } {
+    let .Some(full) = ffi_resolve_confined(root, rel) else { return .None }
+    read_safe_regular_text_capped(full, max_bytes)
 }

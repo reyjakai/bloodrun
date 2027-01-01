@@ -168,6 +168,58 @@ priv fn gh_app_resolve_installation_id(
     .Some(iid)
 }
 
+priv fn parse_iso8601_utc_unix(s: str) -> Option<i64> {
+    // Parse `YYYY-MM-DDTHH:MM:SSZ` (or with fractional seconds)
+    let t = s.trim()
+    if t.len() < 20u64 { return .None }
+    let bi: u64 = 0u64
+    while bi < 19u64 {
+        if t.byte(bi) >= 128u8 { return .None }
+        bi += 1u64
+    }
+    if t.byte(4u64) != 45u8 || t.byte(7u64) != 45u8 || (t.byte(10u64) != 84u8 && t.byte(10u64) != 32u8) ||
+       t.byte(13u64) != 58u8 || t.byte(16u64) != 58u8 {
+        return .None
+    }
+    let y_o: Option<i64> = try std.num.parse_i64(t[0u64..4u64])
+    let mo_o: Option<i64> = try std.num.parse_i64(t[5u64..7u64])
+    let d_o: Option<i64> = try std.num.parse_i64(t[8u64..10u64])
+    let h_o: Option<i64> = try std.num.parse_i64(t[11u64..13u64])
+    let mi_o: Option<i64> = try std.num.parse_i64(t[14u64..16u64])
+    let sc_o: Option<i64> = try std.num.parse_i64(t[17u64..19u64])
+    let .Some(yr) = y_o else { return .None }
+    let .Some(mo) = mo_o else { return .None }
+    let .Some(dy) = d_o else { return .None }
+    let .Some(hr) = h_o else { return .None }
+    let .Some(mn) = mi_o else { return .None }
+    let .Some(sc) = sc_o else { return .None }
+    if yr < 1970 || yr > 2200 || mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60 {
+        return .None
+    }
+    // Civil date to days since 1970-01-01 (Howard Hinnant algorithm)
+    let y = if mo <= 2 { yr - 1 } else { yr }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if mo > 2 { mo - 3 } else { mo + 9 }
+    let doy = (153 * m_adj + 2) / 5 + dy - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    .Some(days * 86400 + hr * 3600 + mn * 60 + sc)
+}
+
+pub fn check_unsupported_job_permissions(perms: KvMap) -> Option<str> {
+    let i: u64 = 0u64
+    while i < perms.items.len() {
+        let low = std.text.ascii_lower_str(perms.items[i].key.trim())
+        let v = std.text.ascii_lower_str(perms.items[i].val.trim())
+        if low == "id-token" && v == "write" {
+            return .Some("job requests 'permissions: id-token: write' (OIDC federation is not supported by bloodrun)")
+        }
+        i += 1u64
+    }
+    .None
+}
+
 pub fn map_yaml_perm_key_to_rest(k: str) -> Option<str> {
     let low = std.text.ascii_lower_str(k.trim())
     if low == "contents" { return .Some("contents") }
@@ -271,12 +323,13 @@ pub fn gh_app_get_repo_token(
     let base = normalize_remote_url(cfg.api_base)
     let url = "${base}/app/installations/${iid}/access_tokens"
     let resp = ffi_http_req(url, "POST", "Bearer ${jwt}", body, 10000)
-    // If App was reinstalled on this repo while running in --poll mode, evict stale install_id on 404 & rediscover once!
+    // If App was reinstalled on this repo while running in --poll mode, evict stale install_id AND all cached repo tokens on 404 & rediscover once!
     if resp.ok && resp.status == 404 && cfg.installation_id == 0u64 {
         let rkey = std.text.ascii_lower_str(repo)
         std.sync.Shared.with_mutex(cache) { mut st =>
             let _ = st.install_ids.remove(rkey)
         }
+        gh_app_invalidate_repo_tokens(cache, repo)
         if gh_app_resolve_installation_id(cfg, cache, repo, jwt) is .Some(new_iid) {
             if new_iid != iid {
                 url = "${base}/app/installations/${new_iid}/access_tokens"
@@ -292,9 +345,15 @@ pub fn gh_app_get_repo_token(
     let c = std.json.Cursor.new(rb.view_of())
     let tok = c.str_or("token", "") catch { _ => "" }
     if tok.is_empty() { return .None }
-    // Cache strictly in memory for 55 min (GitHub tokens expire at 60 min; refresh 5 min early)
+    let exp_str = c.str_or("expires_at", "") catch { _ => "" }
+    let exp_unix = if parse_iso8601_utc_unix(exp_str) is .Some(eu) {
+        if eu > now_s + 60 { eu } else { now_s + 300 }
+    } else {
+        now_s + 3300
+    }
+    // Cache strictly in memory until 5 min before expires_at
     std.sync.Shared.with_mutex(cache) { mut st =>
-        st.tokens.insert(ckey, CachedInstallToken { token: tok.clone(), expires_unix: now_s + 3300 })
+        st.tokens.insert(ckey, CachedInstallToken { token: tok.clone(), expires_unix: exp_unix })
     }
     .Some(tok)
 }
@@ -307,55 +366,94 @@ pub struct CheckAnnotation {
     pub path: str
     pub start_line: i64
     pub end_line: i64
+    pub start_col: i64
+    pub end_col: i64
     pub level: str
     pub title: str
     pub message: str
+}
+
+priv fn unescape_gh_cmd_prop(s: str) -> str {
+    s.replace("%0D", "\r").replace("%0d", "\r")
+     .replace("%0A", "\n").replace("%0a", "\n")
+     .replace("%3A", ":").replace("%3a", ":")
+     .replace("%2C", ",").replace("%2c", ",")
+     .replace("%25", "%")
 }
 
 priv fn parse_annotation_line(line: str, masks: [str]) -> Option<CheckAnnotation> {
     let trimmed = line.trim()
     let level: str = ""
     let rest: str = ""
+    let has_meta: bool = false
     if trimmed.starts_with("::error ") {
         level = "failure"
         rest = str_own(trimmed[8u64..trimmed.len()])
+        has_meta = true
+    } else if trimmed.starts_with("::error::") {
+        level = "failure"
+        rest = str_own(trimmed[9u64..trimmed.len()])
     } else if trimmed.starts_with("::warning ") {
         level = "warning"
         rest = str_own(trimmed[10u64..trimmed.len()])
+        has_meta = true
+    } else if trimmed.starts_with("::warning::") {
+        level = "warning"
+        rest = str_own(trimmed[11u64..trimmed.len()])
     } else {
         return .None
     }
-    let sep_r = try rest.find("::")
-    let .Ok(si) = sep_r else { return .None }
-    let meta = str_own(rest[0u64..si])
-    let msg = mask_text_with(str_own(rest[si + 2u64..rest.len()].trim()), masks)
+
+    let meta: str = ""
+    let msg: str = ""
+    if has_meta {
+        let sep_r = try rest.find("::")
+        let .Ok(si) = sep_r else { return .None }
+        meta = str_own(rest[0u64..si])
+        msg = mask_text_with(unescape_gh_cmd_prop(str_own(rest[si + 2u64..rest.len()].trim())), masks)
+    } else {
+        msg = mask_text_with(unescape_gh_cmd_prop(str_own(rest.trim())), masks)
+    }
     if msg.is_empty() { return .None }
 
     let file_p: str = ""
     let line_n: i64 = 1
     let end_line_n: i64 = 0
+    let col_n: i64 = 0
+    let end_col_n: i64 = 0
     let title_s: str = ""
-    let parts = meta.split(",")
-    let i: u64 = 0u64
-    while i < parts.len() {
-        let p = parts[i].trim()
-        if (try p.find("=")) is .Ok(eq) {
-            let k = str_own(p[0u64..eq].trim())
-            let v = str_own(p[eq + 1u64..p.len()].trim())
-            if k == "file" { file_p = v }
-            else if k == "line" {
-                let lo: Option<i64> = try std.num.parse_i64(v)
-                if lo is .Some(n) && n >= 1 { line_n = n }
-            } else if k == "endLine" {
-                let eo: Option<i64> = try std.num.parse_i64(v)
-                if eo is .Some(n) && n >= 1 { end_line_n = n }
-            } else if k == "title" {
-                title_s = mask_text_with(v, masks)
+    if !meta.is_empty() {
+        let parts = meta.split(",")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let p = parts[i].trim()
+            if (try p.find("=")) is .Ok(eq) {
+                let k = str_own(p[0u64..eq].trim())
+                let v = unescape_gh_cmd_prop(str_own(p[eq + 1u64..p.len()].trim()))
+                if k == "file" { file_p = mask_text_with(v, masks) }
+                else if k == "line" {
+                    let lo: Option<i64> = try std.num.parse_i64(v)
+                    if lo is .Some(n) && n >= 1 { line_n = n }
+                } else if k == "endLine" {
+                    let eo: Option<i64> = try std.num.parse_i64(v)
+                    if eo is .Some(n) && n >= 1 { end_line_n = n }
+                } else if k == "col" {
+                    let co: Option<i64> = try std.num.parse_i64(v)
+                    if co is .Some(n) && n >= 1 { col_n = n }
+                } else if k == "endColumn" {
+                    let eco: Option<i64> = try std.num.parse_i64(v)
+                    if eco is .Some(n) && n >= 1 { end_col_n = n }
+                } else if k == "title" {
+                    title_s = mask_text_with(v, masks)
+                }
             }
+            i += 1u64
         }
-        i += 1u64
     }
-    if file_p.is_empty() || file_p.starts_with("/") || file_p.contains("..") || file_p.contains("\\") || file_p.contains(":") {
+    if file_p.is_empty() {
+        file_p = ".github"
+    }
+    if file_p.starts_with("/") || file_p.contains("..") || file_p.contains("\\") || file_p.contains(":") {
         return .None
     }
     let fbi: u64 = 0u64
@@ -365,10 +463,13 @@ priv fn parse_annotation_line(line: str, masks: [str]) -> Option<CheckAnnotation
         fbi += 1u64
     }
     if end_line_n < line_n { end_line_n = line_n }
+    if line_n == end_line_n && col_n > 0 && end_col_n < col_n { end_col_n = col_n }
     .Some(CheckAnnotation {
         path: file_p,
         start_line: line_n,
         end_line: end_line_n,
+        start_col: col_n,
+        end_col: end_col_n,
         level: level,
         title: title_s,
         message: msg,
@@ -400,7 +501,7 @@ pub fn format_check_run_output(jr: JobRunResult, masks: [str]) -> (str, str) {
     let i: u64 = 0u64
     while i < jr.steps.len() {
         let s = jr.steps[i]
-        let icon = if s.outcome == "success" { "pass" } else if s.outcome == "skipped" { "skip" } else { "fail" }
+        let icon = if s.outcome == "success" || s.outcome == "cached" { "pass" } else if s.outcome == "skipped" { "skip" } else if s.outcome == "cancelled" { "cancelled" } else if s.outcome == "unsupported" { "warn" } else { "fail" }
         let safe_n = mask_text_with(s.name, masks).replace("|", "\\|").replace("\n", " ")
         let ctag = if s.cached { "HIT" } else if s.native_action { "native" } else { "run" }
         sum.push_str("| `${safe_n}` | **${icon}** | ${fmt_f64_1(s.ms)} ms | ${ctag} |\n")
@@ -409,6 +510,11 @@ pub fn format_check_run_output(jr: JobRunResult, masks: [str]) -> (str, str) {
     if !jr.error.is_empty() {
         let safe_e = mask_text_with(jr.error, masks)
         sum.push_str("\n**Error:** `${safe_e}`\n")
+    }
+    if !jr.summary.trim().is_empty() {
+        sum.push_str("\n---\n\n")
+        sum.push_str(mask_text_with(jr.summary, masks))
+        sum.push_byte(10u8)
     }
     let sum_s = sum.to_str() ?? ""
     if sum_s.len() > 60000u64 {
@@ -425,7 +531,7 @@ pub fn format_check_run_output(jr: JobRunResult, masks: [str]) -> (str, str) {
         let si: u64 = 0u64
         while si < jr.steps.len() && txt.len() < max_bytes {
             let s = jr.steps[si]
-            let is_fail = s.outcome != "success" && s.outcome != "skipped"
+            let is_fail = s.outcome != "success" && s.outcome != "cached" && s.outcome != "skipped"
             let want = if pass_idx == 0u64 { is_fail } else { !is_fail }
             if want && !s.log.is_empty() {
                 let safe_n = mask_text_with(s.name, masks)
@@ -459,6 +565,12 @@ priv fn cap_check_title(s: str) -> str {
     "${t[0u64..cut]}..."
 }
 
+priv fn cap_check_ann_msg(s: str) -> str {
+    if s.len() <= 60000u64 { return s.clone() }
+    let cut = s.floor_char_boundary(59980u64)
+    "${s[0u64..cut]}... [truncated]"
+}
+
 pub fn encode_check_annotations_json(anns: [CheckAnnotation]) -> str {
     if anns.is_empty() { return "" }
     let sb = std.bytes.Bytes.with_capacity(512u64)
@@ -469,10 +581,15 @@ pub fn encode_check_annotations_json(anns: [CheckAnnotation]) -> str {
         let a = anns[ai]
         sb.push_str("{\"path\":")
         sb.push_str(std.json.encode<str>(a.path))
-        sb.push_str(",\"start_line\":${a.start_line},\"end_line\":${a.end_line},\"annotation_level\":")
+        sb.push_str(",\"start_line\":${a.start_line},\"end_line\":${a.end_line}")
+        if a.start_line == a.end_line && a.start_col > 0 {
+            let eff_end_col = if a.end_col >= a.start_col { a.end_col } else { a.start_col }
+            sb.push_str(",\"start_column\":${a.start_col},\"end_column\":${eff_end_col}")
+        }
+        sb.push_str(",\"annotation_level\":")
         sb.push_str(std.json.encode<str>(a.level))
         sb.push_str(",\"message\":")
-        sb.push_str(std.json.encode<str>(a.message))
+        sb.push_str(std.json.encode<str>(cap_check_ann_msg(a.message)))
         if !a.title.is_empty() {
             sb.push_str(",\"title\":")
             sb.push_str(std.json.encode<str>(cap_check_title(a.title)))
@@ -502,7 +619,7 @@ pub fn gh_check_run_create(
     let started = iso8601_utc_now()
     let sb = std.bytes.Bytes.new()
     sb.push_str("{\"name\":")
-    sb.push_str(std.json.encode<str>(mask_text_with(name, masks)))
+    sb.push_str(std.json.encode<str>(cap_check_title(mask_text_with(name, masks))))
     sb.push_str(",\"head_sha\":")
     sb.push_str(std.json.encode<str>(sha))
     sb.push_str(",\"status\":\"in_progress\",\"started_at\":")
@@ -614,12 +731,7 @@ pub fn gh_app_save_creds(state_dir: str, creds: SavedAppCreds) -> bool needs { s
     let _ = ffi_chmod(app_dir, 0o700u32)
 
     let rnd = ffi_random_hex(4)
-    let meta_p = std.path.join(app_dir, "app.json")
-    let meta_tmp = "${meta_p}.${rnd}.tmp"
-    let meta_json = "{\"app_id\":${std.json.encode<str>(creds.app_id)},\"slug\":${std.json.encode<str>(creds.slug)}}\n"
-    if !ffi_write_file_private(meta_tmp, meta_json) { return false }
-    if (try std.sys.Fs.rename(meta_tmp, meta_p)).is_err() { let _ = ffi_rm_rf(meta_tmp); return false }
-
+    // Write all credentials cleanly; keep key written before meta so partial crash never yields missing key!
     let key_p = std.path.join(app_dir, "private-key.pem")
     let key_tmp = "${key_p}.${rnd}.tmp"
     if !ffi_write_file_private(key_tmp, creds.private_key_pem) { return false }
@@ -631,6 +743,12 @@ pub fn gh_app_save_creds(state_dir: str, creds: SavedAppCreds) -> bool needs { s
         if !ffi_write_file_private(wh_tmp, creds.webhook_secret) { return false }
         if (try std.sys.Fs.rename(wh_tmp, wh_p)).is_err() { let _ = ffi_rm_rf(wh_tmp); return false }
     }
+
+    let meta_p = std.path.join(app_dir, "app.json")
+    let meta_tmp = "${meta_p}.${rnd}.tmp"
+    let meta_json = "{\"app_id\":${std.json.encode<str>(creds.app_id)},\"slug\":${std.json.encode<str>(creds.slug)}}\n"
+    if !ffi_write_file_private(meta_tmp, meta_json) { return false }
+    if (try std.sys.Fs.rename(meta_tmp, meta_p)).is_err() { let _ = ffi_rm_rf(meta_tmp); return false }
     true
 }
 
@@ -647,7 +765,7 @@ pub fn gh_app_manifest_json(base_url: str, app_name: str) -> str {
     sb.push_str(std.json.encode<str>(hook_url))
     sb.push_str(",\"active\":true},\"redirect_url\":")
     sb.push_str(std.json.encode<str>(redir_url))
-    sb.push_str(",\"public\":false,\"default_events\":[\"push\",\"pull_request\",\"deployment_status\",\"check_run\"]")
+    sb.push_str(",\"public\":false,\"default_events\":[\"push\",\"pull_request\",\"release\",\"create\",\"delete\",\"deployment_status\",\"check_run\"]")
     sb.push_str(",\"default_permissions\":{\"checks\":\"write\",\"statuses\":\"write\",\"contents\":\"write\",\"metadata\":\"read\",\"pull_requests\":\"write\",\"issues\":\"write\",\"deployments\":\"read\"}}")
     sb.to_str() ?? "{}"
 }
@@ -744,12 +862,12 @@ pub fn outbox_enqueue(
     let _ = try std.sys.Fs.make_dir_all(outbox_dir)
     let _ = ffi_chmod(outbox_dir, 0o700u32)
     let now_s = std.time.wall_ns() / 1000000000
-    let now_ms = std.time.wall_ns() / 1000000
+    let now_us = std.time.wall_ns() / 1000
     let rnd = ffi_random_hex(4)
-    let id = "${pad12_i64(now_ms)}-${rnd}"
+    let id = "${pad12_i64(now_us)}-${rnd}"
     let sb = std.bytes.Bytes.with_capacity(2048u64)
     sb.push_str("{\"id\":${std.json.encode<str>(id)},\"kind\":${std.json.encode<str>(kind)},\"repo\":${std.json.encode<str>(repo)},\"sha\":${std.json.encode<str>(sha)}")
-    sb.push_str(",\"name\":${std.json.encode<str>(mask_text_with(name, masks))}")
+    sb.push_str(",\"name\":${std.json.encode<str>(cap_check_title(mask_text_with(name, masks)))}")
     sb.push_str(",\"conclusion\":${std.json.encode<str>(conclusion)}")
     sb.push_str(",\"title\":${std.json.encode<str>(cap_check_title(mask_text_with(title, masks)))}")
     sb.push_str(",\"summary\":${std.json.encode<str>(mask_text_with(summary_md, masks))}")
@@ -784,9 +902,9 @@ pub fn pushback_enqueue(
     let _ = try std.sys.Fs.make_dir_all(pushback_dir)
     let _ = ffi_chmod(pushback_dir, 0o700u32)
     let now_s = std.time.wall_ns() / 1000000000
-    let now_ms = std.time.wall_ns() / 1000000
+    let now_us = std.time.wall_ns() / 1000
     let rnd = ffi_random_hex(4)
-    let id = "${pad12_i64(now_ms)}-${rnd}"
+    let id = "${pad12_i64(now_us)}-${rnd}"
     let body = "{\"id\":${std.json.encode<str>(id)},\"repo\":${std.json.encode<str>(repo)},\"git_ref\":${std.json.encode<str>(git_ref)},\"sha\":${std.json.encode<str>(sha)},\"peeled_sha\":${std.json.encode<str>(eff_peeled)},\"clone_url\":${std.json.encode<str>(clone_url)},\"created_unix\":${now_s},\"attempts\":0,\"next_retry_unix\":${now_s}}"
     let dst = std.path.join(pushback_dir, "${id}.json")
     let tmp = "${dst}.tmp"
@@ -852,6 +970,57 @@ pub fn pushback_has_pending_ref(pushback_dir: str, repo: str, git_ref: str) -> b
     false
 }
 
+pub fn gh_check_run_replay_raw_ex(
+    api_base: str,
+    token: str,
+    repo: str,
+    sha: str,
+    name: str,
+    conclusion: str,
+    title: str,
+    summary_md: str,
+    text_md: str,
+    details_url: str,
+    external_id: str,
+    check_run_id: u64,
+    annotations_json: str,
+) -> (bool, i64, i64) needs { std.sys.Clock, BrCore } {
+    if api_base.is_empty() || token.is_empty() || !is_safe_repo_slug(repo) || !is_valid_git_sha40(sha) {
+        return (false, 0, -1)
+    }
+    let base = normalize_remote_url(api_base)
+    let now_iso = iso8601_utc_now()
+    let has_anns = annotations_json.starts_with("[") && annotations_json.ends_with("]")
+    let safe_sum = cap_check_ann_msg(summary_md)
+    let safe_txt = cap_check_ann_msg(text_md)
+    let safe_name = cap_check_title(name)
+    if check_run_id > 0u64 {
+        let patch_url = "${base}/repos/${repo}/check-runs/${check_run_id}"
+        let pb = std.bytes.Bytes.with_capacity(2048u64)
+        pb.push_str("{\"status\":\"completed\",\"conclusion\":${std.json.encode<str>(conclusion)},\"completed_at\":${std.json.encode<str>(now_iso)}")
+        pb.push_str(",\"output\":{\"title\":${std.json.encode<str>(cap_check_title(title))},\"summary\":${std.json.encode<str>(safe_sum)}")
+        if !safe_txt.is_empty() { pb.push_str(",\"text\":${std.json.encode<str>(safe_txt)}") }
+        if has_anns { pb.push_str(",\"annotations\":${annotations_json}") }
+        pb.push_str("}}")
+        let pr = ffi_http_req(patch_url, "PATCH", make_bearer_auth(token), pb.to_str() ?? "{}", 10000)
+        if pr.ok && (pr.status == 200 || pr.status == 201) { return (true, pr.status, -1) }
+        if pr.status != 404 { return (false, pr.status, pr.retry_after_s) }
+    }
+    let url = "${base}/repos/${repo}/check-runs"
+    let sb = std.bytes.Bytes.with_capacity(2048u64)
+    sb.push_str("{\"name\":${std.json.encode<str>(safe_name)},\"head_sha\":${std.json.encode<str>(sha)},\"status\":\"completed\",\"conclusion\":${std.json.encode<str>(conclusion)},\"completed_at\":${std.json.encode<str>(now_iso)}")
+    if !external_id.is_empty() { sb.push_str(",\"external_id\":${std.json.encode<str>(external_id)}") }
+    if !details_url.is_empty() && (details_url.starts_with("https://") || details_url.starts_with("http://")) {
+        sb.push_str(",\"details_url\":${std.json.encode<str>(details_url)}")
+    }
+    sb.push_str(",\"output\":{\"title\":${std.json.encode<str>(cap_check_title(title))},\"summary\":${std.json.encode<str>(safe_sum)}")
+    if !safe_txt.is_empty() { sb.push_str(",\"text\":${std.json.encode<str>(safe_txt)}") }
+    if has_anns { sb.push_str(",\"annotations\":${annotations_json}") }
+    sb.push_str("}}")
+    let resp = ffi_http_req(url, "POST", make_bearer_auth(token), sb.to_str() ?? "{}", 10000)
+    (resp.ok && (resp.status == 200 || resp.status == 201), resp.status, resp.retry_after_s)
+}
+
 pub fn gh_check_run_replay_raw(
     api_base: str,
     token: str,
@@ -867,38 +1036,8 @@ pub fn gh_check_run_replay_raw(
     check_run_id: u64,
     annotations_json: str,
 ) -> (bool, i64) needs { std.sys.Clock, BrCore } {
-    if api_base.is_empty() || token.is_empty() || !is_safe_repo_slug(repo) || !is_valid_git_sha40(sha) {
-        return (false, 0)
-    }
-    let base = normalize_remote_url(api_base)
-    let now_iso = iso8601_utc_now()
-    let has_anns = annotations_json.starts_with("[") && annotations_json.ends_with("]")
-    // If an original `in_progress` Check Run ID exists, PATCH it first so it never stays stuck in_progress!
-    if check_run_id > 0u64 {
-        let patch_url = "${base}/repos/${repo}/check-runs/${check_run_id}"
-        let pb = std.bytes.Bytes.with_capacity(2048u64)
-        pb.push_str("{\"status\":\"completed\",\"conclusion\":${std.json.encode<str>(conclusion)},\"completed_at\":${std.json.encode<str>(now_iso)}")
-        pb.push_str(",\"output\":{\"title\":${std.json.encode<str>(cap_check_title(title))},\"summary\":${std.json.encode<str>(summary_md)}")
-        if !text_md.is_empty() { pb.push_str(",\"text\":${std.json.encode<str>(text_md)}") }
-        if has_anns { pb.push_str(",\"annotations\":${annotations_json}") }
-        pb.push_str("}}")
-        let pr = ffi_http_req(patch_url, "PATCH", make_bearer_auth(token), pb.to_str() ?? "{}", 10000)
-        if pr.ok && (pr.status == 200 || pr.status == 201) { return (true, pr.status) }
-        if pr.status != 404 { return (false, pr.status) }
-    }
-    let url = "${base}/repos/${repo}/check-runs"
-    let sb = std.bytes.Bytes.with_capacity(2048u64)
-    sb.push_str("{\"name\":${std.json.encode<str>(name)},\"head_sha\":${std.json.encode<str>(sha)},\"status\":\"completed\",\"conclusion\":${std.json.encode<str>(conclusion)},\"completed_at\":${std.json.encode<str>(now_iso)}")
-    if !external_id.is_empty() { sb.push_str(",\"external_id\":${std.json.encode<str>(external_id)}") }
-    if !details_url.is_empty() && (details_url.starts_with("https://") || details_url.starts_with("http://")) {
-        sb.push_str(",\"details_url\":${std.json.encode<str>(details_url)}")
-    }
-    sb.push_str(",\"output\":{\"title\":${std.json.encode<str>(cap_check_title(title))},\"summary\":${std.json.encode<str>(summary_md)}")
-    if !text_md.is_empty() { sb.push_str(",\"text\":${std.json.encode<str>(text_md)}") }
-    if has_anns { sb.push_str(",\"annotations\":${annotations_json}") }
-    sb.push_str("}}")
-    let resp = ffi_http_req(url, "POST", make_bearer_auth(token), sb.to_str() ?? "{}", 10000)
-    (resp.ok && (resp.status == 200 || resp.status == 201), resp.status)
+    let (ok, st, _) = gh_check_run_replay_raw_ex(api_base, token, repo, sha, name, conclusion, title, summary_md, text_md, details_url, external_id, check_run_id, annotations_json)
+    (ok, st)
 }
 
 // ============================================================================
@@ -958,19 +1097,26 @@ priv fn is_safe_git_protocol_hdr(v: str) -> bool {
     true
 }
 
-pub fn git_smart_info_refs(mirror_dir: str, service: str, git_protocol: str) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+pub fn git_smart_info_refs(mirror_dir: str, service: str, git_protocol: str, base_git_env: [str]) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
     let sub = if service == "git-upload-pack" { "upload-pack" }
         else if service == "git-receive-pack" { "receive-pack" }
         else { return .None }
     let cmd = std.sys.command("git")
+    if service == "git-upload-pack" {
+        cmd.args.push("-c")
+        cmd.args.push("uploadpack.allowReachableSHA1InWant=true")
+    }
     cmd.args.push(sub)
     cmd.args.push("--stateless-rpc")
     cmd.args.push("--advertise-refs")
     cmd.args.push(mirror_dir.clone())
+    let ev: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < base_git_env.len() { ev.push(base_git_env[ei].clone()); ei += 1u64 }
     if is_safe_git_protocol_hdr(git_protocol) {
-        let ev: Vec<str> = ["GIT_PROTOCOL=${git_protocol}"]
-        cmd.env = .Some(ev)
+        ev.push("GIT_PROTOCOL=${git_protocol}")
     }
+    cmd.env = .Some(ev)
     cmd.timeout_ns = 30000000000u64
     let res = try std.sys.run_bytes(cmd, 8388608u64)
     let .Ok(bo) = res else { return .None }
@@ -982,39 +1128,71 @@ pub fn git_smart_info_refs(mirror_dir: str, service: str, git_protocol: str) -> 
     .Some(out)
 }
 
-pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8], max_out: u64, git_protocol: str) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
-    let sub = if service == "git-upload-pack" { "upload-pack" }
-        else if service == "git-receive-pack" { "receive-pack" }
-        else { return .None }
-    let cmd = std.sys.command("git")
-    cmd.args.push(sub)
-    cmd.args.push("--stateless-rpc")
-    cmd.args.push(mirror_dir.clone())
-    if is_safe_git_protocol_hdr(git_protocol) {
-        let ev: Vec<str> = ["GIT_PROTOCOL=${git_protocol}"]
-        cmd.env = .Some(ev)
+// Full-duplex bounded stdin feeder & stdout reader: enforces `max_out` *during* stdin streaming so
+// expanding children (like `gzip -dc` on a gzip bomb or `git upload-pack`) abort immediately without OOM!
+pub fn io_child_feed_and_read_bounded(
+    move child_in: std.sys.IoChild,
+    input: [u8],
+    max_out: u64,
+    max_stalls: u64,
+) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    let child = move child_in
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let cap_out: u64 = if max_out == 0u64 { 268435456u64 } else { max_out }
+    let off: u64 = 0u64
+    let overflowed: bool = false
+    let failed_io: bool = false
+    let stalls: u64 = 0u64
+    while off < input.len() {
+        let end = if off + 8192u64 < input.len() { off + 8192u64 } else { input.len() }
+        let wr = try child.write_some(input[off..end])
+        match wr {
+            .Ok(nw) => {
+                if nw > 0u64 {
+                    off += nw
+                    stalls = 0u64
+                } else {
+                    stalls += 1u64
+                    if stalls > max_stalls { failed_io = true; break }
+                }
+                while true {
+                    let dr = try child.read_stdout_within(mut out, 0u64)
+                    if dr is .Ok(nr) {
+                        if nr == 0u64 { break }
+                        stalls = 0u64
+                        if out.len() > cap_out { overflowed = true; break }
+                    } else {
+                        break
+                    }
+                }
+                if overflowed { break }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let dr = try child.read_stdout_within(mut out, 10000000u64)
+                if dr is .Ok(nr) {
+                    if nr > 0u64 {
+                        stalls = 0u64
+                        if out.len() > cap_out { overflowed = true; break }
+                    } else {
+                        stalls += 1u64
+                        if stalls > max_stalls { failed_io = true; break }
+                    }
+                } else {
+                    stalls += 1u64
+                    if stalls > max_stalls { failed_io = true; break }
+                }
+            }
+            .Err(_) => {
+                failed_io = true
+                break
+            }
+        }
     }
-    cmd.timeout_ns = 180000000000u64
-    let sopts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Pipe,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Null,
-        own_group: true,
-        reset_sigpipe: false,
-        detached: false,
-    }
-    let ch_r = try std.sys.spawn_io(cmd, sopts)
-    let .Ok(child) = ch_r else { return .None }
-    // `IoChild.write_all` interleaves non-blocking drains of captured stdout so bidirectional RPC never deadlocks
-    let w_ok = (try child.write_all(req_body)).is_ok()
     child.close_stdin()
-    if !w_ok {
+    if failed_io || overflowed {
         std.sys.IoChild.abort(move child)
         return .None
     }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    let cap_out: u64 = if max_out == 0u64 { 268435456u64 } else { max_out }
-    let overflowed: bool = false
     while true {
         let rr = try child.read_stdout_some(mut out)
         let .Ok(n) = rr else { break }
@@ -1032,6 +1210,39 @@ pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8], max_out: u64
     let .Ok(ex) = ex_r else { return .None }
     if ex != (std.sys.Exit.Code { code: 0u8 }) { return .None }
     .Some(out)
+}
+
+pub fn git_smart_rpc(mirror_dir: str, service: str, req_body: [u8], max_out: u64, git_protocol: str, base_git_env: [str]) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    let sub = if service == "git-upload-pack" { "upload-pack" }
+        else if service == "git-receive-pack" { "receive-pack" }
+        else { return .None }
+    let cmd = std.sys.command("git")
+    if service == "git-upload-pack" {
+        cmd.args.push("-c")
+        cmd.args.push("uploadpack.allowReachableSHA1InWant=true")
+    }
+    cmd.args.push(sub)
+    cmd.args.push("--stateless-rpc")
+    cmd.args.push(mirror_dir.clone())
+    let ev: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < base_git_env.len() { ev.push(base_git_env[ei].clone()); ei += 1u64 }
+    if is_safe_git_protocol_hdr(git_protocol) {
+        ev.push("GIT_PROTOCOL=${git_protocol}")
+    }
+    cmd.env = .Some(ev)
+    cmd.timeout_ns = 180000000000u64
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let ch_r = try std.sys.spawn_io(cmd, sopts)
+    let .Ok(child) = ch_r else { return .None }
+    io_child_feed_and_read_bounded(move child, req_body, max_out, 18000u64)
 }
 
 test "b64url_nopad_str, permissions REST mapping & check annotation parsing" {
@@ -1056,6 +1267,7 @@ test "b64url_nopad_str, permissions REST mapping & check annotation parsing" {
             cached: false,
             native_action: false,
             log: "::error file=src/app.ts,line=42,title=NoUnused::Secret tok_123 leaked\n::warning file=src/b.ts,line=7::Check style\n::error file=../escape.ts,line=1::bad",
+            summary: "",
         }
     ]
     let anns = collect_check_annotations(steps.view_of(), ["tok_123"])
