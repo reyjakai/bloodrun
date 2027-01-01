@@ -8499,3 +8499,30 @@ jobs:
   const detail1 = await (await fetch(`${srvUrl}/api/runs/${d1.runs[0].run_id}`)).text();
   assert.doesNotMatch(detail1, /SRC_BUILT/);
 });
+
+test('120. GITHUB_STEP_SUMMARY decodes UTF-16LE/UTF-8 BOM before secret masking (KI-48)', async (t) => {
+  const dir = await mkWork(t);
+  const helper = join(dir, 'write_sum.mjs');
+  await writeFile(helper, `import fs from 'node:fs';
+const [enc, line] = process.argv.slice(2);
+const bom = enc === 'utf8bom' ? Buffer.from([0xEF, 0xBB, 0xBF]) : Buffer.from([0xFF, 0xFE]);
+const body = enc === 'utf8bom' ? Buffer.from(line + '\\n', 'utf8') : Buffer.from(line + '\\n', 'utf16le');
+fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, Buffer.concat([bom, body]));
+`);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: SumBomMask
+on: push
+jobs:
+  s:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node "${helper}" utf16le "tok=SUMSECRET_UTF16_48"
+`);
+  const r = await runBr(['run', wf, '-C', dir, '-s', 'MY_TOK=SUMSECRET_UTF16_48', '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.summary.includes('SUMSECRET_UTF16_48'), false, 'UTF-16LE secret in GITHUB_STEP_SUMMARY must be masked');
+  assert.equal(j.summary.includes('\0'), false, 'UTF-16LE GITHUB_STEP_SUMMARY must be decoded to UTF-8 without NUL bytes');
+  assert.match(j.summary, /tok=\*\*\*/);
+});

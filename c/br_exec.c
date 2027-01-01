@@ -2435,7 +2435,10 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     if (req->out_summary) {
         size_t sl = 0;
         char *sd = br_read_file_safe_regular(sum_file, BR_MAX_CMD_FILE_BYTES, &sl);
-        if (sd && sl > 0) br_mask_string(sd, sl, &lp.active_masks, req->out_summary);
+        if (sd && sl > 0) {
+            sd = decode_gh_cmd_file_utf8(sd, sl, &sl);
+            if (sd && sl > 0) br_mask_string(sd, sl, &lp.active_masks, req->out_summary);
+        }
         free(sd);
     }
 
