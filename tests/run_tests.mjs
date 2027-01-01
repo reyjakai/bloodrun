@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
+import { createHash, createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, rm, writeFile, mkdir, readFile, readdir, rename, stat, symlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -9067,4 +9067,53 @@ jobs:
   assert.equal(r2.stdout.includes(sec), false, `CLI stdout leaked secret in wf.env error: ${r2.stdout}`);
   assert.equal(r2.stderr.includes(sec), false, `CLI stderr leaked secret: ${r2.stderr}`);
   assert.match(r2.stdout, /\*\*\*/);
+});
+
+test('131. Linux --sandbox scopes artifacts/ RO mount strictly to current repo slug (KI-86)', async (t) => {
+  if (isWin) { t.skip('Linux/POSIX-only --sandbox test'); return; }
+  const work = await mkWork(t);
+  const stateDir = join(work, 'state');
+  const slugOf = (repo) => `${repo.toLowerCase().replace(/\//g, '__')}-${createHash('sha256').update(repo.toLowerCase()).digest('hex').slice(0, 8)}`;
+  const slugA = slugOf('acme/repo-a');
+  const slugB = slugOf('acme/repo-b');
+  await mkdir(join(stateDir, 'artifacts', slugA, '1'), { recursive: true });
+  await mkdir(join(stateDir, 'artifacts', slugB, '1'), { recursive: true });
+  await writeFile(join(stateDir, 'artifacts', slugA, '1', 'mine.txt'), 'MINE_OK');
+  await writeFile(join(stateDir, 'artifacts', slugB, '1', 'secret.txt'), 'OTHER_REPO_SECRET');
+
+  const repoDir = join(work, 'repo-a');
+  await mkdir(join(repoDir, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(repoDir, '.bloodrun', 'workflows', 'ci.yml'), `name: SbArtIso
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: |
+          test -f "$BLOODRUN_ARTIFACTS_DIR/1/mine.txt"
+          test ! -e "${stateDir}/artifacts/${slugB}/1/secret.txt"
+          ! ls "${stateDir}/artifacts" | grep -q "${slugB}"
+`);
+  await initGitRepo(repoDir);
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/repo-a', '--repo', 'acme/repo-b',
+    '--ui-token', 'UI_131', '--sandbox',
+    '--state-dir', stateDir, '--cache-dir', join(work, 'cache'), '--no-cache',
+  ]);
+  await execFileAsync('git', ['-C', repoDir, '-c', 'credential.helper=', 'push', `http://bloodrun:UI_131@127.0.0.1:${port}/git/acme/repo-a.git`, 'HEAD:refs/heads/main']);
+
+  let runDetail = null;
+  for (let i = 0; i < 80; i++) {
+    const list = await (await fetch(`http://127.0.0.1:${port}/api/runs`, { headers: { Authorization: 'Bearer UI_131' } })).json();
+    const runs = Array.isArray(list) ? list : (list.runs || []);
+    if (runs.length > 0 && runs[0].status && runs[0].status !== 'queued' && runs[0].status !== 'running') {
+      runDetail = runs[0];
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(runDetail, 'expected finished server run');
+  assert.equal(runDetail.status, 'success', `sandbox must expose own repo artifact and hide repo-b artifact: ${JSON.stringify(runDetail)}`);
 });

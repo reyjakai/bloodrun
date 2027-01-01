@@ -1845,6 +1845,9 @@ priv fn execute_server_trigger(
     let event_file = std.path.join(run_priv_dir, "event.json")
     let ev_body = if !trig.event_payload.is_empty() { trig.event_payload.clone() } else { "{}" }
     let _ = ffi_write_file_private(event_file, ev_body)
+    if !trig.is_fork_pr {
+        let _ = ffi_write_file_private(std.path.join(run_priv_dir, "artifacts_slug"), safe_repo_dir_slug(trig.repo))
+    }
     let sync_r: Result<(), str> = if is_run_cancelled(st_shared, opts.state_dir, trig.run_id) {
         .Err("cancelled")
     } else {

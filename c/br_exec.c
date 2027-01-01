@@ -1728,21 +1728,77 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                     }
                 }
                 if (!req->sandbox_strict) {
-                    /* Normal --sandbox: expose bin/ and artifacts/ strictly READ-ONLY so jobs cannot hijack PATH shims or tamper with other runs' artifacts! */
-                    static const char *keep_ro_subs[] = { "bin", "artifacts", NULL };
-                    for (int ki = 0; keep_ro_subs[ki] && sb_keep_n < 4; ki++) {
+                    /* Normal --sandbox: expose bin/ strictly READ-ONLY. Never expose all of artifacts/ across repos;
+                     * only bind-mount artifacts/<repo_slug> RO when trusted <run>.priv/artifacts_slug names one safe repo dir! */
+                    if (sb_keep_n < 4) {
                         char sp[4096];
-                        int sn = snprintf(sp, sizeof(sp), "%s/%s", sb_state_dir, keep_ro_subs[ki]);
+                        int sn = snprintf(sp, sizeof(sp), "%s/bin", sb_state_dir);
                         struct stat kst;
                         if (sn > 0 && (size_t)sn < sizeof(sp) && stat(sp, &kst) == 0 && S_ISDIR(kst.st_mode)) {
                             sb_keep_parent[sb_keep_n][0] = '\0';
                             int n2 = snprintf(sb_keep_src[sb_keep_n], sizeof(sb_keep_src[0]), "%s", sp);
-                            int n3 = snprintf(sb_keep_dst[sb_keep_n], sizeof(sb_keep_dst[0]), "%s/%s", sb_ns, keep_ro_subs[ki]);
+                            int n3 = snprintf(sb_keep_dst[sb_keep_n], sizeof(sb_keep_dst[0]), "%s/bin", sb_ns);
                             if (n2 > 0 && (size_t)n2 < sizeof(sb_keep_src[0]) &&
                                 n3 > 0 && (size_t)n3 < sizeof(sb_keep_dst[0])) {
                                 sb_keep_ro[sb_keep_n] = true;
                                 sb_keep_flags[sb_keep_n] = br_statvfs_remount_flags(sp, NULL);
                                 sb_keep_n++;
+                            }
+                        }
+                    }
+                    if (sb_keep_n < 4 && sb_ev_src[0] != '\0') {
+                        const char *ev_slash = strrchr(sb_ev_src, '/');
+                        if (ev_slash && strcmp(ev_slash + 1, "event.json") == 0) {
+                            char slug_file[4096];
+                            size_t dlen = (size_t)(ev_slash - sb_ev_src);
+                            int sfn = snprintf(slug_file, sizeof(slug_file), "%.*s/artifacts_slug", (int)dlen, sb_ev_src);
+                            if (sfn > 0 && (size_t)sfn < sizeof(slug_file)) {
+                                int sfd = open(slug_file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                                if (sfd >= 0) {
+                                    struct stat sst;
+                                    char slug[256] = {0};
+                                    ssize_t nr = 0;
+                                    if (fstat(sfd, &sst) == 0 && S_ISREG(sst.st_mode) && sst.st_uid == pre_uid &&
+                                        sst.st_size > 0 && sst.st_size < (off_t)sizeof(slug)) {
+                                        nr = read(sfd, slug, (size_t)sst.st_size);
+                                    }
+                                    close(sfd);
+                                    while (nr > 0 && (slug[nr - 1] == '\n' || slug[nr - 1] == '\r')) slug[--nr] = '\0';
+                                    bool slug_ok = (nr > 0 && strcmp(slug, ".") != 0 && strcmp(slug, "..") != 0);
+                                    for (ssize_t si = 0; slug_ok && si < nr; si++) {
+                                        unsigned char ch = (unsigned char)slug[si];
+                                        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                                              (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-')) {
+                                            slug_ok = false;
+                                        }
+                                    }
+                                    if (slug_ok) {
+                                        char art_root[4096], art_repo[4096], ar_real[4096], ap_real[4096];
+                                        int an1 = snprintf(art_root, sizeof(art_root), "%s/artifacts", sb_state_dir);
+                                        int an2 = snprintf(art_repo, sizeof(art_repo), "%s/artifacts/%s", sb_state_dir, slug);
+                                        struct stat ast;
+                                        if (an1 > 0 && (size_t)an1 < sizeof(art_root) &&
+                                            an2 > 0 && (size_t)an2 < sizeof(art_repo) &&
+                                            realpath(art_root, ar_real) && realpath(art_repo, ap_real) &&
+                                            stat(ap_real, &ast) == 0 && S_ISDIR(ast.st_mode)) {
+                                            size_t arl = strlen(ar_real);
+                                            while (arl > 1 && ar_real[arl - 1] == '/') ar_real[--arl] = '\0';
+                                            if (strncmp(ap_real, ar_real, arl) == 0 && ap_real[arl] == '/' &&
+                                                strchr(ap_real + arl + 1, '/') == NULL) {
+                                                int m1 = snprintf(sb_keep_parent[sb_keep_n], sizeof(sb_keep_parent[0]), "%s/artifacts", sb_ns);
+                                                int m2 = snprintf(sb_keep_src[sb_keep_n], sizeof(sb_keep_src[0]), "%s", ap_real);
+                                                int m3 = snprintf(sb_keep_dst[sb_keep_n], sizeof(sb_keep_dst[0]), "%s/artifacts/%s", sb_ns, slug);
+                                                if (m1 > 0 && (size_t)m1 < sizeof(sb_keep_parent[0]) &&
+                                                    m2 > 0 && (size_t)m2 < sizeof(sb_keep_src[0]) &&
+                                                    m3 > 0 && (size_t)m3 < sizeof(sb_keep_dst[0])) {
+                                                    sb_keep_ro[sb_keep_n] = true;
+                                                    sb_keep_flags[sb_keep_n] = br_statvfs_remount_flags(ap_real, NULL);
+                                                    sb_keep_n++;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
