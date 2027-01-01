@@ -1091,6 +1091,9 @@ priv fn ctx_leaf_to_json(ctx: ExprCtx, root: str, full_key: str, val: str) -> st
         b
     } else if std.text.eq_ignore_ascii_case(root, "github") && (
         std.text.eq_ignore_ascii_case(full_key, "event.pull_request.draft") ||
+        std.text.eq_ignore_ascii_case(full_key, "event.pull_request.merged") ||
+        std.text.eq_ignore_ascii_case(full_key, "event.release.draft") ||
+        std.text.eq_ignore_ascii_case(full_key, "event.release.prerelease") ||
         std.text.eq_ignore_ascii_case(full_key, "event.deleted") ||
         std.text.eq_ignore_ascii_case(full_key, "event.forced") ||
         std.text.eq_ignore_ascii_case(full_key, "event.created")

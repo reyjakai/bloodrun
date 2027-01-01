@@ -9251,3 +9251,78 @@ test('133. Windows actions/checkout fails loudly when git is missing from PATH (
   const detail = await (await fetch(`${brokerUrl}/jobs/${jid}`, { headers: { Authorization: 'Bearer UI_133' } })).json();
   assert.equal(detail.conclusion, 'failure', `actions/checkout MUST fail when git is missing, got: ${JSON.stringify(detail)}`);
 });
+
+test('134. toJSON(github.event.*) encodes pull_request.merged and release.draft/prerelease as JSON booleans (KI-115)', async (t) => {
+  const work = await mkWork(t);
+  const gitBase = join(work, 'gitbase');
+  const { bareDir, srcDir } = await initDemoBareRepo(gitBase, 'acme', 'ev134', {
+    '.bloodrun/workflows/pr.yml': `name: PrJson134
+on:
+  pull_request:
+    types: [closed]
+jobs:
+  pr:
+    runs-on: ${RUNS_ON}
+    if: fromJSON(toJSON(github.event.pull_request)).merged == true
+    steps:
+      - shell: ${SHELL}
+        run: echo PR_BOOL_OK
+`,
+    '.bloodrun/workflows/rel.yml': `name: RelJson134
+on: release
+jobs:
+  rl:
+    runs-on: ${RUNS_ON}
+    if: fromJSON(toJSON(github.event.release)).prerelease == true && fromJSON(toJSON(github.event.release)).draft == false
+    steps:
+      - shell: ${SHELL}
+        run: echo REL_BOOL_OK
+`,
+  });
+  const sha = (await execFileAsync('git', ['-C', srcDir, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', srcDir, 'tag', 'v1.0.0-b1']);
+  await execFileAsync('git', ['-C', srcDir, 'push', bareDir, 'v1.0.0-b1']);
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/ev134',
+    '--git-base', gitBase, '--ui-token', 'UI_134', '--webhook-secret', 'wh134',
+    '--state-dir', join(work, 'state'), '--cache-dir', join(work, 'cache'), '--no-cache',
+  ]);
+  const sendWh = async (ev, id, obj) => {
+    const body = JSON.stringify(obj);
+    const sig = 'sha256=' + createHmac('sha256', 'wh134').update(body).digest('hex');
+    const r = await fetch(`http://127.0.0.1:${port}/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': ev, 'X-GitHub-Delivery': id, 'X-Hub-Signature-256': sig },
+      body,
+    });
+    const txt = await r.text();
+    assert.equal(r.status, 202, txt);
+    return JSON.parse(txt).run_id;
+  };
+  const rPr = await sendWh('pull_request', 'd134-pr', {
+    action: 'closed',
+    pull_request: {
+      number: 134, title: 'PR 134', html_url: 'https://example/134', draft: false, merged: true,
+      user: { login: 'dev' },
+      head: { ref: 'feat', sha, repo: { full_name: 'acme/ev134' } },
+      base: { ref: 'main', sha },
+    },
+    repository: { full_name: 'acme/ev134', clone_url: bareDir },
+  });
+  const rRel = await sendWh('release', 'd134-rl', {
+    action: 'published',
+    release: { tag_name: 'v1.0.0-b1', name: 'B1', target_commitish: sha, prerelease: true, draft: false },
+    sender: { login: 'dev' },
+    repository: { full_name: 'acme/ev134', clone_url: bareDir },
+  });
+  const waitRun = async (id) => {
+    for (let i = 0; i < 100; i++) {
+      const d = await (await fetch(`http://127.0.0.1:${port}/api/runs/${id}`, { headers: { Authorization: 'Bearer UI_134' } })).json();
+      if (d.status && d.status !== 'queued' && d.status !== 'running') return d;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`timeout waiting for run ${id}`);
+  };
+  assert.equal((await waitRun(rPr)).workflows[0].passed, 1, 'PR merged must serialize as JSON boolean true');
+  assert.equal((await waitRun(rRel)).workflows[0].passed, 1, 'release prerelease/draft must serialize as JSON booleans');
+});
