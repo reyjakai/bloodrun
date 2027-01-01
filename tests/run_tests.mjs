@@ -3660,7 +3660,9 @@ jobs:
         run: |
           test -f out-sym/ok.txt
           test ! -e out-sym/escape && test ! -L out-sym/escape
-          test -f out-glob/dist/ok.txt
+          test -f out-glob/ok.txt
+          test ! -e out-glob/dist/ok.txt
+          test ! -e out-glob/skip.tmp
           test ! -e out-glob/dist/skip.tmp
           echo "ART_SEC_OK"
 `);
@@ -6390,13 +6392,14 @@ test('90. Distributed bloodrun server (--ui-token + --agent-token separation) + 
   assert.equal(cfg.code, 0, cfg.stderr + cfg.stdout);
 
   const outCmd = isWin
-    ? `Add-Content -Path ${JSON.stringify(counterFile)} -Value "RUN"; Write-Output "AGENT_LOG_LINE_90"; Add-Content -Path $env:GITHUB_OUTPUT -Value "greeting=$env:STEP_GREET"`
-    : `echo "RUN" >> ${JSON.stringify(counterFile)}; echo "AGENT_LOG_LINE_90"; echo "greeting=$STEP_GREET" >> "$GITHUB_OUTPUT"`;
+    ? `Add-Content -Path ${JSON.stringify(counterFile)} -Value "RUN"; Write-Output "AGENT_LOG_LINE_90"; Add-Content -Path $env:GITHUB_OUTPUT -Value "greeting=$env:STEP_GREET"; Add-Content -Path $env:GITHUB_OUTPUT -Value "unmapped=should-not-export"`
+    : `echo "RUN" >> ${JSON.stringify(counterFile)}; echo "AGENT_LOG_LINE_90"; echo "greeting=$STEP_GREET" >> "$GITHUB_OUTPUT"; echo "unmapped=should-not-export" >> "$GITHUB_OUTPUT"`;
   const manifest = {
     name: 'dist-build',
     repository: 'acme/dist',
     ref: 'refs/heads/main',
     sha: '1234567890abcdef1234567890abcdef12345678',
+    outputs: { greeting: '${{ steps.greet.outputs.greeting }}' },
     steps: [
       { id: 'greet', name: 'Greet', shell: SHELL, env: { STEP_GREET: 'hello-distributed' }, run: outCmd },
     ],
@@ -6425,6 +6428,7 @@ test('90. Distributed bloodrun server (--ui-token + --agent-token separation) + 
   assert.equal(jobRes1.status, 'completed');
   assert.equal(jobRes1.conclusion, 'success');
   assert.equal(jobRes1.outputs.greeting, 'hello-distributed');
+  assert.equal(jobRes1.outputs.unmapped, undefined, 'unmapped step outputs must not be exported (KI-65)');
   assert.match(jobRes1.logs || '', /AGENT_LOG_LINE_90/, `expected uploaded agent logs, got: ${JSON.stringify(jobRes1.logs)}`);
 
   // Run 2: identical job MUST hit --cache (counterFile remains 1 line, outputs & logs replayed!)
@@ -6463,12 +6467,12 @@ test('90. Distributed bloodrun server (--ui-token + --agent-token separation) + 
   const enqA = await fetch(`${brokerUrl}/jobs`, {
     method: 'POST',
     headers: { Authorization: 'Bearer UI_ADMIN_90', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: 'slot-a', steps: [{ id: 's', name: 'A', shell: SHELL, run: outCmd2('slot-A') }] }),
+    body: JSON.stringify({ name: 'slot-a', outputs: { tag: '${{ steps.s.outputs.tag }}' }, steps: [{ id: 's', name: 'A', shell: SHELL, run: outCmd2('slot-A') }] }),
   });
   const enqB = await fetch(`${brokerUrl}/jobs`, {
     method: 'POST',
     headers: { Authorization: 'Bearer UI_ADMIN_90', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: 'slot-b', steps: [{ id: 's', name: 'B', shell: SHELL, run: outCmd2('slot-B') }] }),
+    body: JSON.stringify({ name: 'slot-b', outputs: { tag: '${{ steps.s.outputs.tag }}' }, steps: [{ id: 's', name: 'B', shell: SHELL, run: outCmd2('slot-B') }] }),
   });
   assert.equal(enqA.status, 202);
   assert.equal(enqB.status, 202);

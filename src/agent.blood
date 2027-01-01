@@ -1495,13 +1495,8 @@ priv fn execute_acquired_job(
                 doi += 1u64
             }
         }
-    } else {
-        let joi: u64 = 0u64
-        while joi < job_outputs.items.len() {
-            kv_set(mut final_outputs, job_outputs.items[joi].key, mask_text_with(job_outputs.items[joi].val, masks.view_of()))
-            joi += 1u64
-        }
     }
+    // GHA semantics (KI-65): jobs without declared `outputs:` export `{}` (never raw step outputs).
 
     let logs_str = mask_text_with(all_logs.to_str() ?? "", masks.view_of())
     if !logs_url.is_empty() && !logs_str.is_empty() {

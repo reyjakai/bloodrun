@@ -1964,8 +1964,25 @@ pub fn action_try_native_with_remote(
                 while norm_pat.starts_with("./") { norm_pat = str_own(norm_pat[2u64..norm_pat.len()]) }
                 if norm_pat.starts_with("/") || norm_pat.contains("..") {
                     copy_err = "actions/upload-artifact: path escapes workspace: '${inc}'"
-                } else if !upload_artifact_glob_walk(workspace, "", norm_pat, excludes.view_of(), stage_u, "", 0, mut matched) {
-                    copy_err = "upload-artifact failed copying glob '${inc}'"
+                } else {
+                    // GHA actions/upload-artifact@v4 strips the directory prefix before the first wildcard.
+                    let spfx_glob: str = ""
+                    if !multi_inc {
+                        let gi: u64 = 0u64
+                        let last_sl: i64 = -1
+                        while gi < norm_pat.len() {
+                            let cb = norm_pat.byte(gi)
+                            if cb == 42u8 || cb == 63u8 { break }
+                            if cb == 47u8 { last_sl = gi.to_i64() }
+                            gi += 1u64
+                        }
+                        if last_sl >= 0 {
+                            spfx_glob = str_own(norm_pat[0u64..(last_sl + 1).to_u64()])
+                        }
+                    }
+                    if !upload_artifact_glob_walk(workspace, "", norm_pat, excludes.view_of(), stage_u, spfx_glob, 0, mut matched) {
+                        copy_err = "upload-artifact failed copying glob '${inc}'"
+                    }
                 }
             } else {
                 let .Some(src) = ffi_resolve_confined(workspace, rel_inc) else {
