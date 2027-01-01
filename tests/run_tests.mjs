@@ -10481,3 +10481,90 @@ jobs:
     assert.equal(JSON.parse(rE.stdout).workflows[0].passed, 1);
   }
 });
+
+test('156. Security Critic 2: POSIX // cache bypass, internal tmp prefixes, and --prefix --ignore-scripts', async (t) => {
+  // (a) Internal bloodrun tmpdir prefixes must be rejected by actions/cache.
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const brTmp = join(tmpdir(), `br-art-t156-${Date.now()}`);
+  t.after(async () => { await rm(brTmp, { recursive: true, force: true }); });
+  await mkdir(brTmp, { recursive: true });
+  await writeFile(join(brTmp, 'event.json'), '{}');
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't156a.yml'), `name: T156A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(brTmp)}
+          key: t156a
+`);
+  const rA = await runBr(['run', '.github/workflows/t156a.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rA.code, 0, `br-art-* tmpdir path must be rejected: ${rA.stdout}`);
+
+  // (b) On POSIX, `//<workspace>/sym-out` must NOT bypass workspace symlink-escape checks.
+  if (!isWin) {
+    const homeRoot = process.env.HOME;
+    const wH = await mkdtemp(join(homeRoot, '.br-t156-'));
+    const outH = join(homeRoot, `.br-t156-out-${Date.now()}`);
+    t.after(async () => {
+      await rm(wH, { recursive: true, force: true });
+      await rm(outH, { recursive: true, force: true });
+    });
+    await mkdir(outH, { recursive: true });
+    await writeFile(join(outH, 'secret.txt'), 'nope\n');
+    await symlink(outH, join(wH, 'sym-out'));
+    await writeFile(join(wH, 'seed.txt'), 'ok\n');
+    await initGitRepo(wH);
+    await mkdir(join(wH, '.github', 'workflows'), { recursive: true });
+    const dbl = `/${wH}/sym-out`;
+    await writeFile(join(wH, '.github', 'workflows', 't156b.yml'), `name: T156B
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(dbl)}
+          key: t156b
+`);
+    const rB = await runBr(['run', '.github/workflows/t156b.yml', '-C', wH, '--cache', '--cache-dir', join(wH, 'cache'), '--json']);
+    assert.notEqual(rB.code, 0, `POSIX //workspace/symlink escape must be rejected: ${rB.stdout}`);
+  }
+
+  // (c) `npm install --prefix --ignore-scripts` must NOT treat directory name `--ignore-scripts` as the flag.
+  const wP = await mkWork(t);
+  const cP = join(wP, 'cache');
+  const bP = await mkWork(t);
+  const pdir = join(wP, '--ignore-scripts');
+  await mkdir(pdir, { recursive: true });
+  await writeFile(join(pdir, 'package.json'), '{"name":"t156c","version":"1.0.0","scripts":{"postinstall":"echo hi"}}\n');
+  await writeFile(join(pdir, 'package-lock.json'), '{"name":"t156c","lockfileVersion":3,"packages":{}}\n');
+  if (isWin) {
+    await writeFile(join(bP, 'npm.cmd'), '@echo off\r\nif not exist --ignore-scripts\\node_modules\\ok mkdir --ignore-scripts\\node_modules\\ok\r\n');
+  } else {
+    await writeFile(join(bP, 'npm'), '#!/bin/sh\nmkdir -p -- "--ignore-scripts/node_modules/ok"\n', { mode: 0o755 });
+  }
+  await initGitRepo(wP);
+  await mkdir(join(wP, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wP, '.github', 'workflows', 't156c.yml'), `name: T156C
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_PATH -Value ${JSON.stringify(bP)}` : `echo ${JSON.stringify(bP)} >> "$GITHUB_PATH"`}
+      - shell: ${SHELL}
+        run: npm install --prefix --ignore-scripts
+`);
+  const rC = await runBr(['run', '.github/workflows/t156c.yml', '-C', wP, '--cache', '--cache-dir', cP, '--json']);
+  assert.equal(rC.code, 0, rC.stderr + rC.stdout);
+  assert.equal(existsSync(join(cP, 'npm-ci-v2')), false, '--prefix --ignore-scripts must NOT cache lifecycle-script package');
+});

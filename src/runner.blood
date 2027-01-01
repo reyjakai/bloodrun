@@ -4299,13 +4299,15 @@ priv fn execute_single_job(
                                 }
                             }
                             if art_mat_ok {
-                                let dst_pkg = if npm_pkg_rel == "." { workdir.clone() } else { ffi_resolve_confined(workdir, npm_pkg_rel) ?? workdir.clone() }
-                                let is_iso_ws = !isolated_ws.is_empty() && isolated_materialized
-                                if npm_ci_restore_slot(cache_dir, npm_key, dst_pkg, is_iso_ws) is .Some(nms) {
-                                    step_cached = true
-                                    step_ms = nms
-                                    step_ok = true
-                                    npm_hit_handled = true
+                                let dst_pkg_opt: Option<str> = if npm_pkg_rel == "." { .Some(workdir.clone()) } else { ffi_resolve_confined(workdir, npm_pkg_rel) }
+                                if dst_pkg_opt is .Some(dst_pkg) {
+                                    let is_iso_ws = !isolated_ws.is_empty() && isolated_materialized
+                                    if npm_ci_restore_slot(cache_dir, npm_key, dst_pkg, is_iso_ws) is .Some(nms) {
+                                        step_cached = true
+                                        step_ms = nms
+                                        step_ok = true
+                                        npm_hit_handled = true
+                                    }
                                 }
                             }
                         }
@@ -4373,14 +4375,16 @@ priv fn execute_single_job(
                         if step_ok && is_npm_ci && eff_use_cache && !npm_key.is_empty() {
                             npm_sf_leader = npm_ci_begin(cache_dir, npm_key, locks)
                             if !npm_sf_leader {
-                                let dst_pkg = if npm_pkg_rel == "." { workdir.clone() } else { ffi_resolve_confined(workdir, npm_pkg_rel) ?? workdir.clone() }
-                                let is_iso_ws2 = !isolated_ws.is_empty() && isolated_materialized
-                                if npm_ci_restore_slot(cache_dir, npm_key, dst_pkg, is_iso_ws2) is .Some(nms) {
-                                    ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${npm_full_norm}:${npm_key}")
-                                    step_cached = true
-                                    step_ms = nms
-                                    step_ok = true
-                                    npm_sf_restored = true
+                                let dst_pkg_opt2: Option<str> = if npm_pkg_rel == "." { .Some(workdir.clone()) } else { ffi_resolve_confined(workdir, npm_pkg_rel) }
+                                if dst_pkg_opt2 is .Some(dst_pkg) {
+                                    let is_iso_ws2 = !isolated_ws.is_empty() && isolated_materialized
+                                    if npm_ci_restore_slot(cache_dir, npm_key, dst_pkg, is_iso_ws2) is .Some(nms) {
+                                        ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${npm_full_norm}:${npm_key}")
+                                        step_cached = true
+                                        step_ms = nms
+                                        step_ok = true
+                                        npm_sf_restored = true
+                                    }
                                 }
                             }
                         }

@@ -577,6 +577,18 @@ priv fn detect_node_arch_suffix() -> Option<str> needs { std.sys.Process } {
     .None
 }
 
+priv fn ensure_trusted_tc_root(tc_root: str) -> bool needs { std.sys.Fs, BrCore } {
+    if tc_root.is_empty() { return false }
+    let _ = try std.sys.Fs.make_dir_all(tc_root)
+    ffi_path_owned_no_symlink(tc_root, true, true)
+}
+
+priv fn is_trusted_tc_ready(dest: str, ready: str, exe_path: str) -> bool needs { std.sys.Fs, BrCore } {
+    ffi_path_owned_no_symlink(dest, true, false) &&
+    ffi_path_owned_no_symlink(ready, false, false) &&
+    file_exists(exe_path)
+}
+
 priv fn node_tc_paths(cache_dir: str, tag_dir: str) -> (str, str, str, str) {
     let dest = std.path.join(std.path.join(cache_dir, "toolchains"), tag_dir)
     let ready = std.path.join(dest, ".bloodrun-tc-ready")
@@ -603,13 +615,13 @@ priv fn provision_node_toolchain(
     let want_prefix = if exact_opt is .Some(ex) { "node-v${ex}" } else { "node-v${major}." }
     let (dest, bin_dir, node_bin, ready) = node_tc_paths(cache_dir, tag_dir)
     let tc_root = std.path.join(cache_dir, "toolchains")
-    if file_exists(ready) && file_exists(node_bin) { return .Some((bin_dir, node_bin)) }
+    if is_trusted_tc_ready(dest, ready, node_bin) { return .Some((bin_dir, node_bin)) }
 
     let lk_key = "node-tc:${tag_dir}"
     let claim: i64 = 1
     while claim == 1 {
         claim = std.sync.Shared.with_mutex(locks) { mut st =>
-            if file_exists(ready) && file_exists(node_bin) {
+            if is_trusted_tc_ready(dest, ready, node_bin) {
                 0
             } else if st.cache_inflight.contains(lk_key) {
                 1
@@ -663,8 +675,7 @@ priv fn provision_node_toolchain(
     }
 
     let result_opt: Option<(str, str)> = .None
-    if !want_sha.is_empty() && !tar_name.is_empty() {
-        let _ = try std.sys.Fs.make_dir_all(tc_root)
+    if !want_sha.is_empty() && !tar_name.is_empty() && ensure_trusted_tc_root(tc_root) {
         let rnd = ffi_random_hex(4)
         let ext = if is_windows_target() { ".zip" } else { ".tar.gz" }
         let tmp_tar = std.path.join(tc_root, ".dl-${rnd}${ext}")
@@ -702,6 +713,14 @@ priv fn provision_node_toolchain(
             } else { false }
             if sha_ok {
                 let _ = try std.sys.Fs.make_dir_all(stage)
+                if !ffi_path_owned_no_symlink(stage, true, true) {
+                    let _ = ffi_rm_rf(stage)
+                    let _ = ffi_rm_rf(tmp_tar)
+                    std.sync.Shared.with_mutex(locks) { mut st =>
+                        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+                    }
+                    return .None
+                }
                 let tar_bin = if is_windows_target() { "tar.exe" } else { "tar" }
                 let tar_cmd = std.sys.command(tar_bin)
                 if is_windows_target() {
@@ -816,14 +835,14 @@ priv fn provision_python_toolchain(
     if minor < 10 || minor > 14 || cache_dir.is_empty() { return .None }
     let .Some(triple) = detect_python_target_triple() else { return .None }
     let (dest, bin_dir, py_exe, ready) = python_tc_paths(cache_dir, minor)
-    if file_exists(ready) && file_exists(py_exe) { return .Some((bin_dir, py_exe)) }
+    if is_trusted_tc_ready(dest, ready, py_exe) { return .Some((bin_dir, py_exe)) }
 
     let tc_root = std.path.join(cache_dir, "toolchains")
     let lk_key = "py-tc:3.${minor}"
     let claim: i64 = 1
     while claim == 1 {
         claim = std.sync.Shared.with_mutex(locks) { mut st =>
-            if file_exists(ready) && file_exists(py_exe) {
+            if is_trusted_tc_ready(dest, ready, py_exe) {
                 0
             } else if st.cache_inflight.contains(lk_key) {
                 1
@@ -883,8 +902,7 @@ priv fn provision_python_toolchain(
     }
 
     let result_opt: Option<(str, str)> = .None
-    if !want_sha.is_empty() && !tar_name.is_empty() {
-        let _ = try std.sys.Fs.make_dir_all(tc_root)
+    if !want_sha.is_empty() && !tar_name.is_empty() && ensure_trusted_tc_root(tc_root) {
         let rnd = ffi_random_hex(4)
         let tmp_tar = std.path.join(tc_root, ".py-dl-${rnd}.tar.gz")
         let stage = std.path.join(tc_root, ".py-stage-${rnd}")
@@ -920,6 +938,14 @@ priv fn provision_python_toolchain(
             } else { false }
             if sha_ok {
                 let _ = try std.sys.Fs.make_dir_all(stage)
+                if !ffi_path_owned_no_symlink(stage, true, true) {
+                    let _ = ffi_rm_rf(stage)
+                    let _ = ffi_rm_rf(tmp_tar)
+                    std.sync.Shared.with_mutex(locks) { mut st =>
+                        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+                    }
+                    return .None
+                }
                 let tar_bin = if is_windows_target() { "tar.exe" } else { "tar" }
                 let tar_cmd = std.sys.command(tar_bin)
                 tar_cmd.args.push("-xzf")
@@ -999,13 +1025,13 @@ priv fn provision_maven_toolchain(
     let mvn_name = if is_windows_target() { "mvn.cmd" } else { "mvn" }
     let mvn_exe = std.path.join(bin_dir, mvn_name)
     let ready = std.path.join(dest, ".bloodrun-tc-ready")
-    if file_exists(ready) && file_exists(mvn_exe) { return .Some(bin_dir) }
+    if is_trusted_tc_ready(dest, ready, mvn_exe) { return .Some(bin_dir) }
 
     let lk_key = "maven-tc:3.9.16"
     let claim: i64 = 1
     while claim == 1 {
         claim = std.sync.Shared.with_mutex(locks) { mut st =>
-            if file_exists(ready) && file_exists(mvn_exe) {
+            if is_trusted_tc_ready(dest, ready, mvn_exe) {
                 0
             } else if st.cache_inflight.contains(lk_key) {
                 1
@@ -1023,7 +1049,7 @@ priv fn provision_maven_toolchain(
     let want_sha = "80ffca22aed9e8b9713a232f3394fd81d7f20322df75efdb2b047dbd3e3a23bb"
     let tar_url = "https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz"
     let result_opt: Option<str> = .None
-    let _ = try std.sys.Fs.make_dir_all(tc_root)
+    if ensure_trusted_tc_root(tc_root) {
     let rnd = ffi_random_hex(4)
     let tmp_tar = std.path.join(tc_root, ".mvn-dl-${rnd}.tar.gz")
     let stage = std.path.join(tc_root, ".mvn-stage-${rnd}")
@@ -1058,27 +1084,31 @@ priv fn provision_maven_toolchain(
         } else { false }
         if sha_ok {
             let _ = try std.sys.Fs.make_dir_all(stage)
-            let tar_bin = if is_windows_target() { "tar.exe" } else { "tar" }
-            let tar_cmd = std.sys.command(tar_bin)
-            tar_cmd.args.push("-xzf")
-            tar_cmd.args.push(tmp_tar.clone())
-            if !is_windows_target() {
-                tar_cmd.args.push("--no-same-owner")
-                tar_cmd.args.push("--no-same-permissions")
-            }
-            tar_cmd.args.push("--strip-components=1")
-            tar_cmd.args.push("-C")
-            tar_cmd.args.push(stage.clone())
-            let ex_ok = if (try std.sys.Process.run_status(tar_cmd)) is .Ok(o) {
-                o.status == (std.sys.Exit.Code { code: 0u8 })
-            } else { false }
-            let stage_mvn = std.path.join(std.path.join(stage, "bin"), mvn_name)
-            if ex_ok && file_exists(stage_mvn) {
-                let one: Vec<u8> = [49u8]
-                let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
-                if (try std.sys.Fs.rename(stage, dest)).is_ok() || file_exists(ready) {
-                    let _ = ffi_rm_rf(stage)
-                    result_opt = .Some(bin_dir)
+            if ffi_path_owned_no_symlink(stage, true, true) {
+                let tar_bin = if is_windows_target() { "tar.exe" } else { "tar" }
+                let tar_cmd = std.sys.command(tar_bin)
+                tar_cmd.args.push("-xzf")
+                tar_cmd.args.push(tmp_tar.clone())
+                if !is_windows_target() {
+                    tar_cmd.args.push("--no-same-owner")
+                    tar_cmd.args.push("--no-same-permissions")
+                }
+                tar_cmd.args.push("--strip-components=1")
+                tar_cmd.args.push("-C")
+                tar_cmd.args.push(stage.clone())
+                let ex_ok = if (try std.sys.Process.run_status(tar_cmd)) is .Ok(o) {
+                    o.status == (std.sys.Exit.Code { code: 0u8 })
+                } else { false }
+                let stage_mvn = std.path.join(std.path.join(stage, "bin"), mvn_name)
+                if ex_ok && file_exists(stage_mvn) {
+                    let one: Vec<u8> = [49u8]
+                    let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
+                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || file_exists(ready) {
+                        let _ = ffi_rm_rf(stage)
+                        result_opt = .Some(bin_dir)
+                    } else {
+                        let _ = ffi_rm_rf(stage)
+                    }
                 } else {
                     let _ = ffi_rm_rf(stage)
                 }
@@ -1088,6 +1118,7 @@ priv fn provision_maven_toolchain(
         }
     }
     let _ = ffi_rm_rf(tmp_tar)
+    }
 
     std.sync.Shared.with_mutex(locks) { mut st =>
         st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
@@ -1249,7 +1280,7 @@ priv fn has_dotdot_segment(p: str) -> bool {
 
 priv fn norm_lex_cmp_path(p: str) -> str {
     let norm = normalize_slashes(p)
-    let is_unc = norm.starts_with("//")
+    let is_unc = is_windows_target() && norm.starts_with("//")
     let is_root = !is_unc && norm.starts_with("/")
     let segs = norm.split("/")
     let kept: Vec<str> = []
@@ -1264,6 +1295,68 @@ priv fn norm_lex_cmp_path(p: str) -> str {
     let joined = std.text.join(kept, "/")
     let s = if is_unc { "//${joined}" } else if is_root { "/${joined}" } else { joined }
     if is_windows_target() { std.text.ascii_lower_str(s) } else { s }
+}
+
+priv fn path_hits_dir_via_ancestors(p: str, ws_cmp: str, rr_cmp: str) -> bool needs { std.sys.Fs, BrCore } {
+    if ws_cmp.is_empty() && rr_cmp.is_empty() { return false }
+    let norm = normalize_slashes(p)
+    let is_root = norm.starts_with("/")
+    let segs = norm.split("/")
+    let cur: str = if is_root { "/" } else { "" }
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." { i += 1u64; continue }
+        cur = if cur.is_empty() { seg.clone() } else if cur == "/" { "/${seg}" } else { "${cur}/${seg}" }
+        // On Windows wait until after drive letter segment `C:` before calling realpath.
+        if is_windows_target() && cur.len() == 2u64 && cur.byte(1u64) == 58u8 {
+            i += 1u64
+            continue
+        }
+        let c_norm = norm_cmp_path(cur)
+        if (!ws_cmp.is_empty() && (c_norm == ws_cmp || c_norm.starts_with("${ws_cmp}/"))) ||
+           (!rr_cmp.is_empty() && (c_norm == rr_cmp || c_norm.starts_with("${rr_cmp}/"))) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_bloodrun_internal_temp_sub(sub_t: str) -> bool {
+    let norm = normalize_slashes(sub_t)
+    let segs = norm.split("/")
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let s = std.text.ascii_lower_str(segs[i].trim())
+        if !s.is_empty() && s != "." {
+            return s.starts_with("br-u") || s.starts_with("br-art-") || s.starts_with("br-ws-") ||
+                   s.starts_with("br-svc-env-") || s.starts_with("br-acc-") || s.starts_with("br-dfc-") ||
+                   s.starts_with("br-step-") || s.starts_with("bloodrun-")
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn verify_tmp_cache_ancestors_no_symlink(tmp_base: str, sub_t: str) -> bool needs { std.sys.Fs, BrCore } {
+    let norm = normalize_slashes(sub_t)
+    let segs = norm.split("/")
+    let cur = tmp_base.clone()
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." { i += 1u64; continue }
+        if seg == ".." { return false }
+        cur = std.path.join(cur, seg)
+        if (try std.sys.Fs.lstat(cur)) is .Ok(_) {
+            if !ffi_path_owned_no_symlink(cur, true, false) { return false }
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    true
 }
 
 priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p: str, sandbox: bool, sandbox_strict: bool) -> Option<str> needs { std.sys.Fs, BrCore } {
@@ -1296,22 +1389,26 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, raw_p
                 if (!ws_lex.is_empty() && (p_lex == ws_lex || p_lex.starts_with("${ws_lex}/"))) ||
                    (!ws_cmp.is_empty() && (p_lex == ws_cmp || p_lex.starts_with("${ws_cmp}/"))) ||
                    (!rr_lex.is_empty() && (p_lex == rr_lex || p_lex.starts_with("${rr_lex}/"))) ||
-                   (!rr_cmp.is_empty() && (p_lex == rr_cmp || p_lex.starts_with("${rr_cmp}/"))) {
+                   (!rr_cmp.is_empty() && (p_lex == rr_cmp || p_lex.starts_with("${rr_cmp}/"))) ||
+                   path_hits_dir_via_ancestors(p, ws_cmp, rr_cmp) {
                     return .None
                 }
                 let p_cmp = norm_cmp_path(p)
                 let h_cmp = if !home.is_empty() { norm_cmp_path(home) } else { "" }
                 let t_cmp = if !tmp_base.is_empty() { norm_cmp_path(tmp_base) } else { "" }
-                if !h_cmp.is_empty() && p_cmp.starts_with("${h_cmp}/") {
+                // Check tmp_base BEFORE home (on Windows %TEMP% is under %USERPROFILE%), so internal br-* prefixes
+                // and ancestor symlink/ownership checks are ALWAYS enforced for temp paths!
+                if !t_cmp.is_empty() && p_cmp.starts_with("${t_cmp}/") {
+                    let sub_t = str_own(p_cmp[(t_cmp.len() + 1u64)..p_cmp.len()])
+                    if sub_t.is_empty() || is_bloodrun_internal_temp_sub(sub_t) { return .None }
+                    if !verify_tmp_cache_ancestors_no_symlink(tmp_base, sub_t) { return .None }
+                    let .Some(rt) = ffi_resolve_confined(tmp_base, sub_t) else { return .None }
+                    rt
+                } else if !h_cmp.is_empty() && p_cmp.starts_with("${h_cmp}/") {
                     let sub_h = str_own(p_cmp[(h_cmp.len() + 1u64)..p_cmp.len()])
                     if sub_h.is_empty() { return .None }
                     let .Some(rh) = ffi_resolve_confined(home, sub_h) else { return .None }
                     rh
-                } else if !t_cmp.is_empty() && p_cmp.starts_with("${t_cmp}/") {
-                    let sub_t = str_own(p_cmp[(t_cmp.len() + 1u64)..p_cmp.len()])
-                    if sub_t.is_empty() { return .None }
-                    let .Some(rt) = ffi_resolve_confined(tmp_base, sub_t) else { return .None }
-                    rt
                 } else {
                     return .None
                 }
@@ -2159,8 +2256,8 @@ pub fn action_try_native_with_remote(
         if matched_dir.is_empty() && req_major >= 16 && !sandbox_strict {
             let exact_opt = parse_node_exact_version(ver)
             let tag_dir = if exact_opt is .Some(ex) { "node-v${ex}" } else { "node-v${req_major}" }
-            let (_, tc_bin, tc_exe, tc_ready) = node_tc_paths(cache_dir, tag_dir)
-            if file_exists(tc_ready) && file_exists(tc_exe) {
+            let (tc_dest, tc_bin, tc_exe, tc_ready) = node_tc_paths(cache_dir, tag_dir)
+            if is_trusted_tc_ready(tc_dest, tc_ready, tc_exe) {
                 let actual = probe_node_version(tc_exe)
                 if !actual.is_empty() && version_matches_spec(actual, ver) {
                     matched_dir = tc_bin
@@ -2310,7 +2407,7 @@ pub fn action_try_native_with_remote(
         if matched_dir.is_empty() && !sandbox_strict && !cache_dir.is_empty() {
             if parse_python_provision_minor(ver) is .Some(py_min) {
                 let (_, tc_bin, tc_exe, tc_ready) = python_tc_paths(cache_dir, py_min)
-                if file_exists(tc_ready) && file_exists(tc_exe) {
+                if is_trusted_tc_ready(std.path.join(std.path.join(cache_dir, "toolchains"), "python-3.${py_min}"), tc_ready, tc_exe) {
                     let actual = probe_python_version(tc_exe)
                     if !actual.is_empty() && version_matches_spec(actual, ver) {
                         matched_dir = tc_bin
@@ -4742,6 +4839,12 @@ pub fn cmd_ignores_scripts_strict(cmd: str) -> bool {
     while i < toks.len() {
         let tk = std.text.ascii_lower_str(toks[i].trim())
         if tk == "--" { break }
+        if tk == "--prefix" {
+            i += 1u64
+            while i < toks.len() && toks[i].trim().is_empty() { i += 1u64 }
+            i += 1u64
+            continue
+        }
         if tk == "--ignore-scripts" || tk == "--ignore-scripts=true" || tk == "--ignore-scripts=1" {
             ignored = true
         } else if tk == "--no-ignore-scripts" || tk == "--ignore-scripts=false" || tk == "--ignore-scripts=0" {
