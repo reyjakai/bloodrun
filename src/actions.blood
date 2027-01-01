@@ -243,10 +243,11 @@ priv fn parse_node_major_req(want_ver: str) -> i64 {
 
 priv fn read_python_version_file(workspace: str, ver_file: str) -> str needs { std.sys.Fs, BrCore } {
     if ver_file.is_empty() { return "" }
-    if std.text.ascii_lower_str(ver_file).ends_with(".tool-versions") || std.text.ascii_lower_str(ver_file).ends_with(".toml") {
+    let lo_vf = std.text.ascii_lower_str(ver_file)
+    if lo_vf.ends_with(".tool-versions") {
         return ""
     }
-    if std.text.ascii_lower_str(ver_file).ends_with("pyproject.toml") {
+    if lo_vf.ends_with("pyproject.toml") {
         let .Some(txt) = read_confined_regular_text(workspace, ver_file, 1048576u64) else { return "" }
         let lines = txt.lines()
         let i: u64 = 0u64
@@ -1211,9 +1212,10 @@ priv fn minimal_probe_env(exe_path: str, host_path: str) -> Vec<str> needs { std
     ev
 }
 
-priv fn probe_cmd_line_minimal(exe_path: str, arg: str, search_path: str, use_stderr: bool) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
+priv fn probe_cmd_args_minimal(exe_path: str, args: [str], search_path: str, use_stderr: bool, first_only: bool) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
     let cmd = std.sys.command(exe_path)
-    cmd.args.push(arg.clone())
+    let ai: u64 = 0u64
+    while ai < args.len() { cmd.args.push(args[ai].clone()); ai += 1u64 }
     cmd.env = .Some(minimal_probe_env(exe_path, search_path))
     cmd.timeout_ns = 5000000000u64
     let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return "" }
@@ -1221,16 +1223,34 @@ priv fn probe_cmd_line_minimal(exe_path: str, arg: str, search_path: str, use_st
     let raw = if use_stderr && out.stdout.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
     if raw.is_empty() { return "" }
     let lines = raw.lines()
-    if lines.is_empty() { "" } else { str_own(lines[0u64].trim()) }
+    if lines.is_empty() { return "" }
+    if first_only { return str_own(lines[0u64].trim()) }
+    let kept: Vec<str> = []
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let t = lines[li].trim()
+        if !t.is_empty() { kept.push(str_own(t)) }
+        li += 1u64
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn probe_cmd_line_minimal(exe_path: str, arg: str, search_path: str, use_stderr: bool) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let a: Vec<str> = [arg.clone()]
+    probe_cmd_args_minimal(exe_path, a.view_of(), search_path, use_stderr, true)
 }
 
 // Probes actual resolved toolchain versions after a known remote setup action completes,
 // using minimal non-secret env so parent secrets never leak. Returns "" to fail closed.
-pub fn probe_setup_toolchain_sig(uses: str, out_path: [str], host_path: str) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
+pub fn probe_setup_toolchain_sig(uses: str, with_map: KvMap, out_path: [str], host_path: str) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
     let sep = if is_windows_target() { ";" } else { ":" }
+    // Reverse out_path to match c/br_exec.c:build_merged_env (last GITHUB_PATH entry wins).
     let ep_v: Vec<str> = []
-    let i: u64 = 0u64
-    while i < out_path.len() { ep_v.push(out_path[i].clone()); i += 1u64 }
+    let i = out_path.len()
+    while i > 0u64 {
+        i -= 1u64
+        ep_v.push(out_path[i].clone())
+    }
     let search_p = if ep_v.is_empty() { host_path.clone() } else { "${std.text.join(ep_v, sep)}${sep}${host_path}" }
     let exe_ext = if is_windows_target() { ".exe" } else { "" }
     if uses_matches(uses, "actions/setup-go") {
@@ -1246,19 +1266,44 @@ pub fn probe_setup_toolchain_sig(uses: str, out_path: [str], host_path: str) -> 
         let .Some(cd) = find_exe_on_path(cn, search_p) else { return "" }
         let rv = probe_cmd_line_minimal(std.path.join(rd, rn), "--version", search_p, false)
         let cv = probe_cmd_line_minimal(std.path.join(cd, cn), "--version", search_p, false)
-        return if rv.is_empty() || cv.is_empty() { "" } else { "RUST:${rv}|${cv}" }
+        if rv.is_empty() || cv.is_empty() { return "" }
+        let need_ru = !(kv_get_ci(with_map, "targets") ?? "").trim().is_empty() || !(kv_get_ci(with_map, "components") ?? "").trim().is_empty()
+        let un = "rustup${exe_ext}"
+        let extra: str = ""
+        if find_exe_on_path(un, search_p) is .Some(ud) {
+            let up = std.path.join(ud, un)
+            let ta: Vec<str> = ["target", "list", "--installed"]
+            let ca: Vec<str> = ["component", "list", "--installed"]
+            let tv = probe_cmd_args_minimal(up, ta.view_of(), search_p, false, false)
+            let compv = probe_cmd_args_minimal(up, ca.view_of(), search_p, false, false)
+            if need_ru && (tv.is_empty() || compv.is_empty()) { return "" }
+            extra = "|T:${tv}|C:${compv}"
+        } else if need_ru {
+            return ""
+        }
+        return "RUST:${rv}|${cv}${extra}"
     }
     if uses_matches(uses, "actions/setup-java") {
         let jn = "java${exe_ext}"
         let .Some(jd) = find_exe_on_path(jn, search_p) else { return "" }
-        let jv = probe_cmd_line_minimal(std.path.join(jd, jn), "-version", search_p, true)
-        return if jv.is_empty() { "" } else { "JAVA:${jv}" }
+        let ja: Vec<str> = ["-version"]
+        let jv = probe_cmd_args_minimal(std.path.join(jd, jn), ja.view_of(), search_p, true, false)
+        if jv.is_empty() { return "" }
+        let jcn = "javac${exe_ext}"
+        let jcv = if find_exe_on_path(jcn, search_p) is .Some(jcd) {
+            probe_cmd_args_minimal(std.path.join(jcd, jcn), ja.view_of(), search_p, true, false)
+        } else { "" }
+        return "JAVA:${jv}|JC:${jcv}"
     }
     if uses_matches(uses, "actions/setup-dotnet") {
         let dn = "dotnet${exe_ext}"
         let .Some(dd) = find_exe_on_path(dn, search_p) else { return "" }
-        let sdks = probe_dotnet_sdks(std.path.join(dd, dn), search_p)
-        return if sdks.is_empty() { "" } else { "DOTNET:${std.text.join(sdks, ",")}" }
+        let dp = std.path.join(dd, dn)
+        let sdks = probe_dotnet_sdks(dp, search_p)
+        if sdks.is_empty() { return "" }
+        let ra: Vec<str> = ["--list-runtimes"]
+        let rts = probe_cmd_args_minimal(dp, ra.view_of(), search_p, false, false)
+        return "DOTNET:${std.text.join(sdks, ",")}|RT:${rts}"
     }
     if uses_matches(uses, "pnpm/action-setup") {
         let pn = if is_windows_target() { "pnpm.cmd" } else { "pnpm" }

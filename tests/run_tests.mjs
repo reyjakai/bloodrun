@@ -11381,16 +11381,14 @@ test('172. Clean setup action stays untainted across runs and still invalidates 
   await initGitRepo(work);
   await mkdir(join(work, '.github', 'workflows'), { recursive: true });
   const extraWith = isWin ? '        with:\n          global-json-file: global.json\n' : '';
-  const mkWf = (ver) => `name: T172
+  const mkWf = (ver, stepEnv = false) => `name: T172
 on: push
-jobs:
+${stepEnv ? '' : `env:\n  VER: '${ver}'\n`}jobs:
   j:
     runs-on: ${RUNS_ON}
     steps:
       - uses: ${usesRef}
-${extraWith}        env:
-          VER: '${ver}'
-      - shell: ${SHELL}
+${extraWith}${stepEnv ? `        env:\n          VER: '${ver}'\n` : ''}      - shell: ${SHELL}
         run: ${isWin ? `Write-Output "downstream-ok"` : `echo downstream-ok`}
 `;
   await writeFile(join(work, '.github', 'workflows', 't172.yml'), mkWf('1'));
@@ -11412,7 +11410,13 @@ ${extraWith}        env:
   await writeFile(join(work, '.github', 'workflows', 't172.yml'), mkWf('2'));
   const r4 = await runBr(['run', '.github/workflows/t172.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
   assert.equal(r4.code, 0, r4.stderr + r4.stdout);
-  assert.equal(JSON.parse(r4.stdout).workflows[0].jobs[0].steps[1].cached, false, 'must miss when setup outputs change');
+  assert.equal(JSON.parse(r4.stdout).workflows[0].jobs[0].steps[1].cached, false, 'must miss when setup outputs/env change');
+
+  // Step-level env on a setup action must taint downstream caching (SC5-1).
+  await writeFile(join(work, '.github', 'workflows', 't172.yml'), mkWf('1', true));
+  const r5 = await runBr(['run', '.github/workflows/t172.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r5.code, 0, r5.stderr + r5.stdout);
+  assert.equal(JSON.parse(r5.stdout).workflows[0].jobs[0].steps[1].cached, false, 'must miss when setup step has own env');
 });
 
 test('173. Cargo steps receive repo+ref+job-scoped persistent CARGO_TARGET_DIR unless user sets one or references target/', async (t) => {
@@ -11517,4 +11521,168 @@ jobs:
   const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
   assert.equal(j2.steps[0].cached, true, `step 0 should cache-hit: ${JSON.stringify(j2.steps)}`);
   assert.equal(j2.steps[2].cached, false, `step 2 must NOT serve stale cache after node_modules mutation: ${JSON.stringify(j2.steps)}`);
+});
+
+test('175. SC5: clean setup refuses cache:true / avoids blob leaks; CARGO_TARGET_DIR scopes by workflow and skips PR/config/unslashed target/non-cargo', async (t) => {
+  // 175a: setup action mutating workspace must NOT leak the file into cache_dir/blobs/.
+  const wA = await mkWork(t);
+  const cA = await mkWork(t);
+  const fakeRef = '0000000000000000000000000000000000000002';
+  const actionRepo = isWin ? 'actions/setup-dotnet' : 'actions/setup-go';
+  const usesRef = `${actionRepo}@${fakeRef}`;
+  const keyHex = createHash('sha256').update(usesRef).digest('hex');
+  const genDir = join(cA, 'actions', keyHex, 'g-t175');
+  await mkdir(genDir, { recursive: true });
+  await writeFile(join(cA, 'actions', keyHex, 'CURRENT'), 'g-t175\n');
+  await writeFile(join(genDir, '.bloodrun-ready'), '1\n');
+  await writeFile(join(genDir, 'action.yml'), 'name: setup-leak\nruns:\n  using: node20\n  main: index.js\n');
+  await writeFile(join(genDir, 'index.js'), 'const fs=require("node:fs"); fs.writeFileSync("derived-config.txt", "SENSITIVE_DERIVED_PAYLOAD_175");\n');
+  if (isWin) await writeFile(join(wA, 'global.json'), '{}');
+  await initGitRepo(wA);
+  await mkdir(join(wA, '.github', 'workflows'), { recursive: true });
+  const extraWith = isWin ? '        with:\n          global-json-file: global.json\n' : '';
+  await writeFile(join(wA, '.github', 'workflows', 't175a.yml'), `name: T175A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ${usesRef}
+${extraWith}      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "after"` : `echo after`}
+`);
+  const rA1 = await runBr(['run', '.github/workflows/t175a.yml', '-C', wA, '--cache', '--cache-dir', cA, '--json']);
+  assert.equal(rA1.code, 0, rA1.stderr + rA1.stdout);
+  const blobDir = join(cA, 'blobs');
+  const derivedHash = createHash('sha256').update('SENSITIVE_DERIVED_PAYLOAD_175').digest('hex');
+  if (existsSync(blobDir)) {
+    const blobs = await readdir(blobDir, { recursive: true });
+    assert.equal(blobs.some((b) => String(b).includes(derivedHash)), false, 'discarded clean-setup check must not persist blobs');
+  }
+  const rA2 = await runBr(['run', '.github/workflows/t175a.yml', '-C', wA, '--cache', '--cache-dir', cA, '--json']);
+  assert.equal(rA2.code, 0, rA2.stderr + rA2.stdout);
+  assert.equal(JSON.parse(rA2.stdout).workflows[0].jobs[0].steps[1].cached, false, 'mutated setup must taint downstream step');
+
+  // 175a-cache: setup action with cache: true must taint downstream step.
+  await writeFile(join(genDir, 'index.js'), '/* noop */\n');
+  await writeFile(join(wA, '.github', 'workflows', 't175a_cache.yml'), `name: T175AC
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ${usesRef}
+        with:
+          cache: 'true'
+${isWin ? '          global-json-file: global.json\n' : ''}      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "after-cache"` : `echo after-cache`}
+`);
+  const rAC1 = await runBr(['run', '.github/workflows/t175a_cache.yml', '-C', wA, '--cache', '--cache-dir', cA, '--json']);
+  assert.equal(rAC1.code, 0, rAC1.stderr + rAC1.stdout);
+  const rAC2 = await runBr(['run', '.github/workflows/t175a_cache.yml', '-C', wA, '--cache', '--cache-dir', cA, '--json']);
+  assert.equal(rAC2.code, 0, rAC2.stderr + rAC2.stdout);
+  assert.equal(JSON.parse(rAC2.stdout).workflows[0].jobs[0].steps[1].cached, false, 'setup with cache:true must taint downstream step');
+
+  // 175b: CARGO_TARGET_DIR skipped on pull_request, unslashed target, non-cargo substring, and .cargo/config.toml target-dir;
+  //       distinct scopes across two workflows with the same job id; injected cargo step is NOT cached.
+  const wB = await mkWork(t);
+  const cB = await mkWork(t);
+  await writeFile(join(wB, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n');
+  await initGitRepo(wB);
+  await mkdir(join(wB, '.github', 'workflows'), { recursive: true });
+  const checkEmpty = isWin
+    ? `if (-not [string]::IsNullOrEmpty($env:CARGO_TARGET_DIR)) { exit 1 }`
+    : `test -z "$CARGO_TARGET_DIR"`;
+  const tdOut1 = join(cB, 'td1.txt');
+  const tdOut2 = join(cB, 'td2.txt');
+  const writeTdTo = (outP) => isWin
+    ? `# cargo check\n          if ([string]::IsNullOrEmpty($env:CARGO_TARGET_DIR)) { exit 1 }\n          Set-Content -NoNewline -Path '${outP.replace(/'/g, "''")}' -Value $env:CARGO_TARGET_DIR`
+    : `# cargo check\n          test -n "$CARGO_TARGET_DIR"\n          printf '%s' "$CARGO_TARGET_DIR" > ${JSON.stringify(outP)}`;
+
+  await writeFile(join(wB, '.github', 'workflows', 't175_wf1.yml'), `name: WF
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${writeTdTo(tdOut1)}
+`);
+  await writeFile(join(wB, '.github', 'workflows', 't175_wf2.yml'), `name: WF
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${writeTdTo(tdOut2)}
+`);
+  await writeFile(join(wB, '.github', 'workflows', 't175_skip.yml'), `name: Skip
+on: push
+jobs:
+  j_unslashed:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # cargo check
+          ${checkEmpty}
+      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "rm -rf target"` : `echo "rm -rf target"`}
+  j_noncargo:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # escargot
+          ${checkEmpty}
+`);
+  const rw1 = await runBr(['run', '.github/workflows/t175_wf1.yml', '-C', wB, '--cache', '--cache-dir', cB, '--json']);
+  assert.equal(rw1.code, 0, rw1.stderr + rw1.stdout);
+  const td1 = (await readFile(tdOut1, 'utf8')).trim();
+  const rw1b = await runBr(['run', '.github/workflows/t175_wf1.yml', '-C', wB, '--cache', '--cache-dir', cB, '--json']);
+  assert.equal(rw1b.code, 0, rw1b.stderr + rw1b.stdout);
+  assert.equal(JSON.parse(rw1b.stdout).workflows[0].jobs[0].steps[0].cached, false, 'cargo step with injected CARGO_TARGET_DIR must not be step-cached');
+
+  const rw2 = await runBr(['run', '.github/workflows/t175_wf2.yml', '-C', wB, '--cache-dir', cB, '--json']);
+  assert.equal(rw2.code, 0, rw2.stderr + rw2.stdout);
+  const td2 = (await readFile(tdOut2, 'utf8')).trim();
+  assert.notEqual(td1, td2, 'distinct workflows with same job id must not share CARGO_TARGET_DIR');
+
+  const rskip = await runBr(['run', '.github/workflows/t175_skip.yml', '-C', wB, '--cache-dir', cB, '--json']);
+  assert.equal(rskip.code, 0, rskip.stderr + rskip.stdout);
+
+  // pull_request event must suppress injection.
+  await writeFile(join(wB, '.github', 'workflows', 't175_pr.yml'), `name: PR
+on: pull_request
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # cargo check
+          ${checkEmpty}
+`);
+  const rpr = await runBr(['run', '.github/workflows/t175_pr.yml', '-C', wB, '--event', 'pull_request', '--cache-dir', cB, '--json']);
+  assert.equal(rpr.code, 0, rpr.stderr + rpr.stdout);
+
+  // .cargo/config.toml target-dir must suppress injection.
+  await mkdir(join(wB, '.cargo'), { recursive: true });
+  await writeFile(join(wB, '.cargo', 'config.toml'), '[build]\ntarget-dir = "custom-out"\n');
+  await writeFile(join(wB, '.github', 'workflows', 't175_cfg.yml'), `name: Cfg
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # cargo check
+          ${checkEmpty}
+`);
+  const rcfg = await runBr(['run', '.github/workflows/t175_cfg.yml', '-C', wB, '--cache-dir', cB, '--json']);
+  assert.equal(rcfg.code, 0, rcfg.stderr + rcfg.stdout);
 });
