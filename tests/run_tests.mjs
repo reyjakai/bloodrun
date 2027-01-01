@@ -8103,3 +8103,48 @@ jobs:
   assert.equal(rFallback.code, 0, rFallback.stderr + rFallback.stdout);
   assert.match(rFallback.stdout, /FALLBACK_PS|PWSH_SELECTED/, 'default shell on Windows must succeed via pwsh or powershell fallback');
 });
+
+test('111. GITHUB_ENV/OUTPUT/PATH strip UTF-8 BOM and decode UTF-16LE BOM (KI-13)', async (t) => {
+  const dir = await mkWork(t);
+  const binDir = join(dir, 'bombin');
+  await mkdir(binDir, { recursive: true });
+  const helper = join(dir, 'write_bom.mjs');
+  await writeFile(helper, `import fs from 'node:fs';
+const [envVar, text, enc] = process.argv.slice(2);
+const p = process.env[envVar];
+const bom = enc === 'utf8bom' ? Buffer.from([0xEF, 0xBB, 0xBF]) : Buffer.from([0xFF, 0xFE]);
+const body = enc === 'utf8bom' ? Buffer.from(text + '\\n', 'utf8') : Buffer.from(text + '\\n', 'utf16le');
+fs.appendFileSync(p, Buffer.concat([bom, body]));
+`);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: GhCmdBom
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      u8: \${{ steps.s1.outputs.out8 }}
+      u16: \${{ steps.s2.outputs.out16 }}
+    steps:
+      - id: s1
+        shell: ${SHELL}
+        run: |
+          node "${helper}" GITHUB_ENV FOO8=bar8 utf8bom
+          node "${helper}" GITHUB_OUTPUT out8=val8 utf8bom
+          node "${helper}" GITHUB_PATH "${binDir}" utf8bom
+      - id: s2
+        shell: ${SHELL}
+        run: |
+          node "${helper}" GITHUB_ENV FOO16=bar16 utf16le
+          node "${helper}" GITHUB_OUTPUT out16=val16 utf16le
+      - id: s3
+        shell: ${SHELL}
+        run: |
+          ${isWin ? `if ($env:FOO8 -ne 'bar8' -or $env:FOO16 -ne 'bar16') { Write-Output "BAD:$env:FOO8:$env:FOO16"; exit 1 }; if (-not ($env:PATH -split ';' | Where-Object { $_ -eq '${binDir}' })) { Write-Output "BADPATH:$env:PATH"; exit 1 }; Write-Output "BOM_OK"` : `test "$FOO8" = "bar8" && test "$FOO16" = "bar16" && case ":$PATH:" in *":${binDir}:"*) echo "BOM_OK";; *) echo "BADPATH:$PATH"; exit 1;; esac`}
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.outputs.u8, 'val8', 'UTF-8 BOM must be stripped from GITHUB_OUTPUT');
+  assert.equal(j.outputs.u16, 'val16', 'UTF-16LE BOM must be decoded from GITHUB_OUTPUT');
+});

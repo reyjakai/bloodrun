@@ -185,12 +185,72 @@ void br_mask_string(const char *in, size_t in_len, const br_strlist *masks, br_s
     }
 }
 
+/* Normalize UTF-8 BOM and UTF-16LE BOM (PowerShell 5.1 `>>`) to UTF-8. Takes ownership of `raw`. */
+static char *decode_gh_cmd_file_utf8(char *raw, size_t len, size_t *out_len) {
+    if (!raw) { if (out_len) *out_len = 0; return NULL; }
+    const unsigned char *u = (const unsigned char *)raw;
+    if (len >= 3 && u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) {
+        size_t n = len - 3;
+        memmove(raw, raw + 3, n);
+        raw[n] = '\0';
+        if (out_len) *out_len = n;
+        return raw;
+    }
+    if (len >= 2 && u[0] == 0xFF && u[1] == 0xFE) {
+        br_strbuf sb; br_sb_init_cap(&sb, len);
+        size_t i = 2;
+        while (i + 1 < len) {
+            uint32_t cp = (uint32_t)u[i] | ((uint32_t)u[i + 1] << 8);
+            i += 2;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len) {
+                uint32_t lo = (uint32_t)u[i] | ((uint32_t)u[i + 1] << 8);
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    i += 2;
+                } else {
+                    cp = 0xFFFD;
+                }
+            } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                cp = 0xFFFD;
+            }
+            if (cp < 0x80) {
+                br_sb_append_char(&sb, (char)cp);
+            } else if (cp < 0x800) {
+                char buf[2] = { (char)(0xC0 | (cp >> 6)), (char)(0x80 | (cp & 0x3F)) };
+                br_sb_append(&sb, buf, 2);
+            } else if (cp < 0x10000) {
+                char buf[3] = {
+                    (char)(0xE0 | (cp >> 12)),
+                    (char)(0x80 | ((cp >> 6) & 0x3F)),
+                    (char)(0x80 | (cp & 0x3F))
+                };
+                br_sb_append(&sb, buf, 3);
+            } else {
+                char buf[4] = {
+                    (char)(0xF0 | (cp >> 18)),
+                    (char)(0x80 | ((cp >> 12) & 0x3F)),
+                    (char)(0x80 | ((cp >> 6) & 0x3F)),
+                    (char)(0x80 | (cp & 0x3F))
+                };
+                br_sb_append(&sb, buf, 4);
+            }
+        }
+        free(raw);
+        if (out_len) *out_len = sb.len;
+        return br_sb_take(&sb);
+    }
+    if (out_len) *out_len = len;
+    return raw;
+}
+
 /* Parse GitHub Actions key-value file (GITHUB_ENV / GITHUB_OUTPUT / GITHUB_STATE)
  * Uses safe regular-file O_NOFOLLOW reader to block sandbox symlink/FIFO/OOM escapes. */
 static void parse_gh_kv_file(const char *path, br_kvmap *dst) {
     if (!dst || !path || !*path) return;
     size_t len = 0;
     char *data = br_read_file_safe_regular(path, BR_MAX_CMD_FILE_BYTES, &len);
+    if (!data) return;
+    data = decode_gh_cmd_file_utf8(data, len, &len);
     if (!data) return;
     size_t pos = 0;
     while (pos < len) {
@@ -246,6 +306,8 @@ static void parse_gh_path_file(const char *path, br_strlist *dst) {
     if (!dst || !path || !*path) return;
     size_t len = 0;
     char *data = br_read_file_safe_regular(path, BR_MAX_CMD_FILE_BYTES, &len);
+    if (!data) return;
+    data = decode_gh_cmd_file_utf8(data, len, &len);
     if (!data) return;
     size_t pos = 0;
     while (pos < len) {
