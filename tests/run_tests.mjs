@@ -9326,3 +9326,64 @@ jobs:
   assert.equal((await waitRun(rPr)).workflows[0].passed, 1, 'PR merged must serialize as JSON boolean true');
   assert.equal((await waitRun(rRel)).workflows[0].passed, 1, 'release prerelease/draft must serialize as JSON booleans');
 });
+
+test('135. Server concurrency: sees extracted github.event.* fields from webhook payload (KI-116)', async (t) => {
+  const work = await mkWork(t);
+  const gitBase = join(work, 'gitbase');
+  const flagFile = join(work, 'run1_started.flag');
+  const { bareDir, srcDir } = await initDemoBareRepo(gitBase, 'acme', 'conc135', {
+    '.bloodrun/workflows/ci.yml': `name: Conc135
+on: push
+concurrency:
+  group: "grp-\${{ github.event.ref }}"
+  cancel-in-progress: true
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Set-Content -Path ${JSON.stringify(flagFile)} -Value "1" -NoNewline; Start-Sleep -Seconds 3` : `printf 1 > ${JSON.stringify(flagFile)}; sleep 3`}
+`,
+  });
+  const sha = (await execFileAsync('git', ['-C', srcDir, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', srcDir, 'checkout', '-b', 'feat135']);
+  await execFileAsync('git', ['-C', srcDir, 'push', bareDir, 'HEAD:refs/heads/feat135']);
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/conc135',
+    '--git-base', gitBase, '--ui-token', 'UI_135', '--webhook-secret', 'wh135',
+    '--state-dir', join(work, 'state'), '--cache-dir', join(work, 'cache'), '--no-cache',
+  ]);
+  const sendPush = async (id, ref) => {
+    const body = JSON.stringify({
+      ref, before: '0000000000000000000000000000000000000000', after: sha,
+      pusher: { name: 'dev' }, repository: { full_name: 'acme/conc135', clone_url: bareDir },
+    });
+    const sig = 'sha256=' + createHmac('sha256', 'wh135').update(body).digest('hex');
+    const r = await fetch(`http://127.0.0.1:${port}/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': id, 'X-Hub-Signature-256': sig },
+      body,
+    });
+    const txt = await r.text();
+    assert.equal(r.status, 202, txt);
+    return JSON.parse(txt).run_id;
+  };
+  const rMain = await sendPush('d135-main', 'refs/heads/main');
+  for (let i = 0; i < 60 && !existsSync(flagFile); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(existsSync(flagFile), 'main run must have started');
+  const rFeat = await sendPush('d135-feat', 'refs/heads/feat135');
+  const waitRun = async (id) => {
+    for (let i = 0; i < 120; i++) {
+      const d = await (await fetch(`http://127.0.0.1:${port}/api/runs/${id}`, { headers: { Authorization: 'Bearer UI_135' } })).json();
+      if (d.status && d.status !== 'queued' && d.status !== 'running') return d;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`timeout waiting for run ${id}`);
+  };
+  const dMain = await waitRun(rMain);
+  const dFeat = await waitRun(rFeat);
+  assert.equal(dMain.status, 'success', `push on feat135 must NOT cancel main when group uses github.event.ref: ${JSON.stringify(dMain)}`);
+  assert.equal(dFeat.status, 'success', `feat135 run must succeed: ${JSON.stringify(dFeat)}`);
+});

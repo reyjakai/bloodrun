@@ -2363,7 +2363,8 @@ priv fn execute_server_trigger(
                 kv_set(mut cctx.github, "sha", trig.sha)
                 kv_set(mut cctx.github, "event_name", trig.event)
                 kv_set(mut cctx.github, "actor", trig.actor)
-                kv_copy(mut cctx.github, trig.event_fields)
+                let c_ef = extract_event_fields_from_payload(trig.event, trig.event_payload, trig.event_fields)
+                kv_copy(mut cctx.github, c_ef)
                 if trig.event == "workflow_dispatch" {
                     let cini: u64 = 0u64
                     while cini < cctx.inputs.items.len() {
@@ -2374,8 +2375,8 @@ priv fn execute_server_trigger(
                         cini += 1u64
                     }
                 }
-                if kv_get(trig.event_fields, "event.pull_request.head.ref") is .Some(hr) { kv_set(mut cctx.github, "head_ref", hr) }
-                if kv_get(trig.event_fields, "event.pull_request.base.ref") is .Some(br) { kv_set(mut cctx.github, "base_ref", br) }
+                if kv_get(c_ef, "event.pull_request.head.ref") is .Some(hr) { kv_set(mut cctx.github, "head_ref", hr) }
+                if kv_get(c_ef, "event.pull_request.base.ref") is .Some(br) { kv_set(mut cctx.github, "base_ref", br) }
                 let cg_eval_r = try expr_interpolate(wf.concurrency_group, cctx)
                 let cg_eval: str = if cg_eval_r is .Ok(v) {
                     v
