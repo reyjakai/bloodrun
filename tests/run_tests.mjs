@@ -9691,3 +9691,68 @@ test('141. Agent --sandbox enforces sandbox_strict (cache_dir masking & /tmp iso
   assert.equal(completed[0].outputs.cache_read, 'BLOCKED', `expected cache_dir masked under agent --sandbox, got: ${JSON.stringify(completed[0].outputs)}`);
   assert.equal(completed[0].outputs.tmp_read, 'BLOCKED', `expected /tmp isolated under agent --sandbox, got: ${JSON.stringify(completed[0].outputs)}`);
 });
+
+test('142. Agent masks secrets in timeline PATCH, early step errors, and final re-masked logs (KI-147)', async (t) => {
+  const dir = await mkWork(t);
+  const cfgPath = join(dir, 'agent.json');
+  let baseUrl = '';
+  const pendingJobs = ['mask-job-1'];
+  const timelineUpdates = [];
+  const uploadedLogs = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', d => chunks.push(d));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const body = bodyStr ? JSON.parse(bodyStr) : {};
+      const u = new URL(req.url, baseUrl);
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'POST' && u.pathname === '/actions/runner-registration') {
+        res.end(JSON.stringify({ url: baseUrl, broker_url: baseUrl, run_service_url: baseUrl, token: 'MSK_TOK_142', agent_id: 'a142' }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/sessions') { res.end(JSON.stringify({ sessionId: body.sessionId })); return; }
+      if (req.method === 'DELETE' && u.pathname.startsWith('/sessions/')) { res.end('{"closed":true}'); return; }
+      if (req.method === 'GET' && u.pathname === '/message') {
+        const next = pendingJobs.shift();
+        if (!next) { res.statusCode = 204; res.end(); return; }
+        res.end(JSON.stringify({ jobMessageId: next }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/acquirejob') {
+        const id = body.jobMessageId;
+        res.end(JSON.stringify({
+          plan: { planId: 'p142', jobId: id },
+          job_name: id,
+          timeline_url: `${baseUrl}/timeline/${id}`,
+          logs_url: `${baseUrl}/logs/${id}`,
+          secrets: { S: 'AGENT_SEC_147' },
+          steps: [
+            { name: 'Step ${{ secrets.S }}', shell: SHELL, run: isWin ? 'Write-Output "VAL=LATE_TOK_147"' : 'echo "VAL=LATE_TOK_147"' },
+            { name: 'LateMask', shell: SHELL, run: isWin ? 'Write-Output "::add-mask::LATE_TOK_147"' : 'echo "::add-mask::LATE_TOK_147"' },
+            { name: 'BadCoe', 'continue-on-error': '${{ secrets.S }}', shell: SHELL, run: isWin ? 'Write-Output hi' : 'echo hi' },
+          ],
+        }));
+        return;
+      }
+      if (req.method === 'PATCH' && u.pathname.startsWith('/timeline/')) { timelineUpdates.push(JSON.stringify(body)); res.end('{}'); return; }
+      if (req.method === 'POST' && u.pathname.startsWith('/logs/')) { uploadedLogs.push(body.log || ''); res.end('{}'); return; }
+      if (req.method === 'POST' && u.pathname === '/completejob') { res.end('{"ok":true}'); return; }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const cfgRes = await runBr(['agent', 'config', '--url', 'https://github.com/acme/msk', '--token', 'REG_142', '--api-url', baseUrl, '--config', cfgPath]);
+  assert.equal(cfgRes.code, 0, cfgRes.stderr + cfgRes.stdout);
+  await runBr(['agent', 'run', '--slots', '1', '--once', '--config', cfgPath, '--json']);
+  const allTimeline = timelineUpdates.join('\n');
+  const allLogText = uploadedLogs.join('\n');
+  assert.ok(timelineUpdates.length >= 2, `expected timeline PATCHes, got ${timelineUpdates.length}`);
+  assert.ok(!allTimeline.includes('AGENT_SEC_147'), `timeline PATCH leaked secret: ${allTimeline}`);
+  assert.ok(!allLogText.includes('AGENT_SEC_147'), `uploaded logs leaked secret: ${allLogText}`);
+  assert.ok(!allLogText.includes('LATE_TOK_147'), `uploaded logs missed late ::add-mask:: re-mask: ${allLogText}`);
+});

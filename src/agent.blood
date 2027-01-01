@@ -839,7 +839,7 @@ priv fn execute_acquired_job(
                         kv_set(mut ectx.steps, "${sid}.outcome", "failure")
                         kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
                     }
-                    all_logs.push_str("step '${sname_raw}': ${sfield_err}\n")
+                    all_logs.push_str(mask_text_with("step '${sname_raw}': ${sfield_err}\n", masks.view_of()))
                     continue
                 }
                 if !job_timed_out && now_ms_f64() >= job_deadline_ms {
@@ -861,7 +861,7 @@ priv fn execute_acquired_job(
                         kv_set(mut ectx.steps, "${sid}.outcome", "failure")
                         kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
                     }
-                    all_logs.push_str("step '${sname_raw}' if: expression error: ${em}\n")
+                    all_logs.push_str(mask_text_with("step '${sname_raw}' if: expression error: ${em}\n", masks.view_of()))
                     continue
                 }
                 if !should {
@@ -882,7 +882,7 @@ priv fn execute_acquired_job(
                         kv_set(mut ectx.steps, "${sid}.outcome", "failure")
                         kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
                     }
-                    all_logs.push_str("step '${sname_raw}' name expression error: ${em}\n")
+                    all_logs.push_str(mask_text_with("step '${sname_raw}' name expression error: ${em}\n", masks.view_of()))
                     continue
                 }
 
@@ -924,7 +924,7 @@ priv fn execute_acquired_job(
                         kv_set(mut ectx.steps, "${sid}.outcome", "failure")
                         kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
                     }
-                    all_logs.push_str("${scoe_err}\n")
+                    all_logs.push_str(mask_text_with("${scoe_err}\n", masks.view_of()))
                     continue
                 }
 
@@ -979,7 +979,7 @@ priv fn execute_acquired_job(
                         kv_set(mut ectx.steps, "${sid}.outcome", "failure")
                         kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
                     }
-                    all_logs.push_str("${stmo_err}\n")
+                    all_logs.push_str(mask_text_with("${stmo_err}\n", masks.view_of()))
                     continue
                 }
                 let raw_stms: i64 = if stmo_min > 0 { (if stmo_min > 35000 { 35000 } else { stmo_min }) * 60000 } else { eff_job_tmo_min * 60000 }
@@ -1009,7 +1009,7 @@ priv fn execute_acquired_job(
                         kv_set(mut ectx.steps, "${sid}.outcome", "failure")
                         kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
                     }
-                    all_logs.push_str("step '${sname}' ${em}\n")
+                    all_logs.push_str(mask_text_with("step '${sname}' ${em}\n", masks.view_of()))
                     continue
                 }
                 let env_err: str = ""
@@ -1032,7 +1032,7 @@ priv fn execute_acquired_job(
                         kv_set(mut ectx.steps, "${sid}.outcome", "failure")
                         kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
                     }
-                    all_logs.push_str("step '${sname}' env expression error: ${env_err}\n")
+                    all_logs.push_str(mask_text_with("step '${sname}' env expression error: ${env_err}\n", masks.view_of()))
                     continue
                 }
                 let step_ectx = expr_ctx_clone(ectx)
@@ -1051,7 +1051,7 @@ priv fn execute_acquired_job(
                             kv_set(mut ectx.steps, "${sid}.outcome", "failure")
                             kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
                         }
-                        all_logs.push_str("step '${sname}' working-directory expression error: ${em}\n")
+                        all_logs.push_str(mask_text_with("step '${sname}' working-directory expression error: ${em}\n", masks.view_of()))
                         continue
                     }
                     if !wdi.is_empty() {
@@ -1071,7 +1071,7 @@ priv fn execute_acquired_job(
                                 kv_set(mut ectx.steps, "${sid}.outcome", "failure")
                                 kv_set(mut ectx.steps, "${sid}.conclusion", "failure")
                             }
-                            all_logs.push_str("step '${sname}': working-directory escapes workspace\n")
+                            all_logs.push_str(mask_text_with("step '${sname}': working-directory escapes workspace\n", masks.view_of()))
                             continue
                         }
                         step_wd = wd_abs
@@ -1079,7 +1079,7 @@ priv fn execute_acquired_job(
                 }
 
                 if !timeline_url.is_empty() {
-                    let tb = "{\"step\":${std.json.encode<str>(sname)},\"state\":\"in_progress\"}"
+                    let tb = "{\"step\":${std.json.encode<str>(mask_text_with(sname, masks.view_of()))},\"state\":\"in_progress\"}"
                     let _ = ffi_http_req(timeline_url, "PATCH", auth, tb, 5000)
                 }
 
@@ -1401,7 +1401,7 @@ priv fn execute_acquired_job(
                 prior_step_ran = true
                 if !timeline_url.is_empty() {
                     let res_s = if hit_job_timeout { "cancelled" } else if eff_ok { "succeeded" } else { "failed" }
-                    let tb = "{\"step\":${std.json.encode<str>(sname)},\"state\":\"completed\",\"result\":\"${res_s}\"}"
+                    let tb = "{\"step\":${std.json.encode<str>(mask_text_with(sname, masks.view_of()))},\"state\":\"completed\",\"result\":\"${res_s}\"}"
                     let _ = ffi_http_req(timeline_url, "PATCH", auth, tb, 5000)
                 }
                 if !eff_ok {
@@ -1433,7 +1433,7 @@ priv fn execute_acquired_job(
         ectx.job_cancelled = true
         ectx.job_failed = false
         kv_set(mut ectx.job, "status", "cancelled")
-        all_logs.push_str("job '${job_name}' timed out after ${eff_job_tmo_min}m\n")
+        all_logs.push_str(mask_text_with("job '${job_name}' timed out after ${eff_job_tmo_min}m\n", masks.view_of()))
     }
 
     let pi_post = agent_posts.len()
@@ -1503,7 +1503,7 @@ priv fn execute_acquired_job(
         }
     }
 
-    let logs_str = all_logs.to_str() ?? ""
+    let logs_str = mask_text_with(all_logs.to_str() ?? "", masks.view_of())
     if !logs_url.is_empty() && !logs_str.is_empty() {
         // Bound JSON payload under server's 2 MiB POST /api/agent/logs/<id> limit so large logs truncate cleanly instead of HTTP 413 loss!
         let send_log = if logs_str.len() > 1600000u64 {
