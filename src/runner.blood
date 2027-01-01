@@ -5131,7 +5131,7 @@ priv fn execute_single_job(
                                                         let ar_es = accel_try_eslint(plat, stable_repo_key, job.instance_id, e_cmd, e_sh, workspace, e_wd, e_lwd, cache_dir, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, opts.sandbox_strict, step_cancel_file, eff_event_path, false, log_pfx, es_nw)
                                                         if ar_es.handled { ar_es } else {
                                                             let fx = ffi_exec_run_ws_ev(e_cmd, e_sh, e_wd, workspace, eff_event_path, e_env, e_ep.view_of(), e_mk.view_of(), tms, opts.sandbox, opts.sandbox_strict, false, log_pfx, step_cancel_file)
-                                                            AccelOutput { handled: true, ok: fx.ran && fx.exit_code == 0, ms: fx.elapsed_ms, err: if fx.ran && fx.exit_code == 0 { "" } else { fx.err }, out_env: fx.out_env, out_path: fx.out_path, out_outputs: fx.out_outputs, out_state: fx.out_state, out_masks: fx.out_masks, out_summary: fx.out_summary, out_log: fx.out_log }
+                                                            AccelOutput { handled: true, ok: fx.ran && fx.exit_code == 0, timed_out: fx.timed_out, ms: fx.elapsed_ms, err: if fx.ran && fx.exit_code == 0 { "" } else if fx.timed_out { "eslint timed out" } else if !fx.err.is_empty() { fx.err } else { "eslint exited with code ${fx.exit_code}" }, out_env: fx.out_env, out_path: fx.out_path, out_outputs: fx.out_outputs, out_state: fx.out_state, out_masks: fx.out_masks, out_summary: fx.out_summary, out_log: fx.out_log }
                                                         }
                                                     }
                                                     let n_ce3 = cache_lookup_with_remote(cache_dir, n_ckey, workspace, masks.view_of(), opts.remote_cache, opts.remote_token)
@@ -5373,7 +5373,7 @@ priv fn execute_single_job(
                                 let step_path_delta: Vec<str> = []
                                 let step_log: str = ""
                                 if !is_npm_ci && (eff_use_cache || opts.shard_tests > 1) {
-                                    let empty_acc = AccelOutput { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
+                                    let empty_acc = AccelOutput { handled: false, ok: false, timed_out: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
                                     let ar = if eff_use_cache && opts.smart_cache {
                                         ffi_accel_tsc(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, true, opts.shard_tests, opts.no_subshard, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file, eff_event_path)
                                     } else { empty_acc }
@@ -5407,7 +5407,8 @@ priv fn execute_single_job(
                                         step_cap_summary = ar.out_summary.clone()
                                         if !ar.ok {
                                             job_err = if !ar.err.is_empty() { ar.err } else { "step '${sname}' failed" }
-                                            if str_contains_ci(job_err, "timed out") { step_timed_out_self = true }
+                                            if ar.timed_out || str_contains_ci(job_err, "timed out") { step_timed_out_self = true }
+                                            if ar.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms)) { job_timed_out = true }
                                         }
                                     }
                                 }

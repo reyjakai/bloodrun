@@ -197,6 +197,7 @@ pub struct ExecOutput {
 pub struct AccelOutput {
     pub handled: bool
     pub ok: bool
+    pub timed_out: bool
     pub ms: f64
     pub err: str
     pub out_env: KvMap
@@ -558,6 +559,7 @@ priv fn ffi_accel_call(
     AccelOutput {
         handled: c.bool_or("handled", false) catch { _ => false },
         ok: c.bool_or("ok", false) catch { _ => false },
+        timed_out: c.bool_or("timed_out", false) catch { _ => false },
         ms: c.f64_or("ms", 0.0) catch { _ => 0.0 },
         err: c.str_or("err", "") catch { _ => "" },
         out_env: parse_json_kv_field(c, "out_env"),

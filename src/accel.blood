@@ -418,7 +418,7 @@ pub fn accel_try_eslint(
     nworkers: u64,
 ) -> AccelOutput needs { std.sys.Fs, BrCore } {
     let unhandled = AccelOutput {
-        handled: false, ok: false, ms: 0.0, err: "",
+        handled: false, ok: false, timed_out: false, ms: 0.0, err: "",
         out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
         out_masks: [], out_summary: "", out_log: "",
     }
@@ -524,9 +524,9 @@ pub fn accel_try_eslint(
         let _ = ffi_rm_rf(local_dir)
     }
 
-    let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "eslint exited with code ${er.exit_code}" }
+    let err = if ok { "" } else if er.timed_out { "eslint timed out" } else if !er.err.is_empty() { er.err } else { "eslint exited with code ${er.exit_code}" }
     AccelOutput {
-        handled: true, ok: ok, ms: er.elapsed_ms, err: err,
+        handled: true, ok: ok, timed_out: er.timed_out, ms: er.elapsed_ms, err: err,
         out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: er.out_state,
         out_masks: er.out_masks, out_summary: er.out_summary, out_log: er.out_log,
     }
@@ -672,7 +672,7 @@ pub fn accel_try_prettier(
     log_prefix: str,
 ) -> AccelOutput needs { std.sys.Fs, BrCore } {
     let unhandled = AccelOutput {
-        handled: false, ok: false, ms: 0.0, err: "",
+        handled: false, ok: false, timed_out: false, ms: 0.0, err: "",
         out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
         out_masks: [], out_summary: "", out_log: "",
     }
@@ -778,9 +778,9 @@ pub fn accel_try_prettier(
     }
     let _ = ffi_rm_rf(local_dir)
 
-    let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "prettier exited with code ${er.exit_code}" }
+    let err = if ok { "" } else if er.timed_out { "prettier timed out" } else if !er.err.is_empty() { er.err } else { "prettier exited with code ${er.exit_code}" }
     AccelOutput {
-        handled: true, ok: ok, ms: er.elapsed_ms, err: err,
+        handled: true, ok: ok, timed_out: er.timed_out, ms: er.elapsed_ms, err: err,
         out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: er.out_state,
         out_masks: er.out_masks, out_summary: er.out_summary, out_log: er.out_log,
     }
@@ -927,7 +927,7 @@ pub fn accel_try_vitest_related(
     log_prefix: str,
 ) -> AccelOutput needs { std.sys.Fs, std.sys.Stdio, BrCore } {
     let unhandled = AccelOutput {
-        handled: false, ok: false, ms: 0.0, err: "",
+        handled: false, ok: false, timed_out: false, ms: 0.0, err: "",
         out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
         out_masks: [], out_summary: "", out_log: "",
     }
@@ -1107,7 +1107,7 @@ pub fn accel_try_vitest_related(
             let r = timeout_ms - used
             if r <= 0 {
                 return AccelOutput {
-                    handled: true, ok: false, ms: total_ms, err: "vitest timed out",
+                    handled: true, ok: false, timed_out: true, ms: total_ms, err: "vitest timed out",
                     out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: er.out_state,
                     out_masks: er.out_masks, out_summary: er.out_summary, out_log: log_out,
                 }
@@ -1124,14 +1124,14 @@ pub fn accel_try_vitest_related(
         total_ms += er2.elapsed_ms
         log_out.push(er2.out_log)
         if ok { save_vitest_base(base_path, repo_idx) }
-        let err2 = if ok { "" } else if !er2.err.is_empty() { er2.err } else { "vitest exited with code ${er2.exit_code}" }
+        let err2 = if ok { "" } else if er2.timed_out { "vitest timed out" } else if !er2.err.is_empty() { er2.err } else { "vitest exited with code ${er2.exit_code}" }
         let merged_masks: Vec<str> = []
         let mma: u64 = 0u64
         while mma < er.out_masks.len() { merged_masks.push(er.out_masks[mma].clone()); mma += 1u64 }
         let mmb: u64 = 0u64
         while mmb < er2.out_masks.len() { merged_masks.push(er2.out_masks[mmb].clone()); mmb += 1u64 }
         return AccelOutput {
-            handled: true, ok: ok, ms: total_ms, err: err2,
+            handled: true, ok: ok, timed_out: er2.timed_out, ms: total_ms, err: err2,
             out_env: er2.out_env, out_path: er2.out_path, out_outputs: er2.out_outputs, out_state: er2.out_state,
             out_masks: merged_masks, out_summary: er2.out_summary, out_log: log_out,
         }
@@ -1147,11 +1147,11 @@ pub fn accel_try_vitest_related(
         }
     }
 
-    let err = if ok { "" } else if !er.err.is_empty() { er.err } else { "vitest exited with code ${er.exit_code}" }
+    let err = if ok { "" } else if er.timed_out { "vitest timed out" } else if !er.err.is_empty() { er.err } else { "vitest exited with code ${er.exit_code}" }
     let out_st = kv_clone(er.out_state)
     if use_related { kv_set(mut out_st, "__BLOODRUN_PARTIAL_ACCEL", "1") }
     AccelOutput {
-        handled: true, ok: ok, ms: total_ms, err: err,
+        handled: true, ok: ok, timed_out: er.timed_out, ms: total_ms, err: err,
         out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs, out_state: out_st,
         out_masks: er.out_masks, out_summary: er.out_summary, out_log: log_out,
     }

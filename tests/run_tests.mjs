@@ -9423,3 +9423,41 @@ jobs:
     assert.equal(raw.includes(secTab), false, `cache blob ${b} leaked tab secret`);
   }
 });
+
+test('137. eslint accelerator propagates timed_out and reports timed out on job timeout-minutes (KI-118)', { timeout: 120000 }, async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const binDir = join(work, 'node_modules', '.bin');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(join(work, 'src'), { recursive: true });
+  await writeFile(join(work, 'src', 'a.js'), 'export const a = 1;\n');
+  await writeFile(join(work, 'package.json'), '{"name":"t137"}\n');
+  await mkdir(join(work, 'node_modules', 'eslint'), { recursive: true });
+  await writeFile(join(work, 'node_modules', 'eslint', 'package.json'), '{"name":"eslint","version":"9.0.0"}\n');
+  await writeFile(join(work, 'eslint.config.js'), 'export default [];\n');
+  if (isWin) {
+    await writeFile(join(binDir, 'eslint.cmd'), '@echo off\r\nnode -e "setTimeout(()=>{}, 120000)"\r\n');
+  } else {
+    const p = join(binDir, 'eslint');
+    await writeFile(p, '#!/bin/sh\nsleep 120\n');
+    await chmod(p, 0o755);
+  }
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't137.yml'), `name: EslintTmo137
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    timeout-minutes: 1
+    steps:
+      - shell: ${SHELL}
+        run: eslint src
+`);
+  const r = await runBr(['run', '.github/workflows/t137.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json'], { timeout: 110000 });
+  assert.notEqual(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.status, 'cancelled', `expected cancelled job, got: ${JSON.stringify(j)}`);
+  assert.equal(j.steps[0].outcome, 'cancelled', `expected cancelled step, got: ${JSON.stringify(j)}`);
+  assert.match(j.error, /timed out/i, `expected eslint timed out error, got: ${JSON.stringify(j)}`);
+});
