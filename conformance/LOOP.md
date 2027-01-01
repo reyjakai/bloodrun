@@ -16,7 +16,7 @@ GitHub Actions' actual behavior is the spec.
     `gh run watch <run-id> --exit-status`
 - **Real-workflow yardstick (`conformance/real/run.mjs`):**
   - Subset run locally after each fix: `node conformance/real/run.mjs --subset <id1,id2,...>`
-  - Full Linux corpus runs on Orthanc via `.github/workflows/compat.yml` (`workflow_dispatch` and nightly schedule, 90-minute timeout). Trigger a subset or full check from Reyjakai with:
+  - Full Linux corpus runs on Orthanc via `.github/workflows/compat.yml` on the dedicated `orthanc-bloodrun-compat` runner, pinned to CPUs 4-7 (`workflow_dispatch`, nightly schedule, and automatically after every 5th `compat:`/`speed:`/`security:` commit since `bcf192d`; 150-minute timeout). Without a subset it runs the full corpus. Trigger a subset or full check from Reyjakai with:
     `gh workflow run compat.yml --ref loop/conformance-gate -f subset=<id1,id2>`
 
 ## Roles
@@ -41,6 +41,7 @@ GitHub Actions' actual behavior is the spec.
    - Compatibility fix: `compat: <cluster> (+N workflows)`
    - Speed fix: `speed: <short description>`
    - Security fix: `security: <short description>`
+   - The "+N workflows" in a commit message must match the affected corpus entries actually flipping to match in a compat run. If they didn't flip, say so in the commit message or ledger, and don't claim them.
 5. Wait for the Linux push gate (`conformance-gate.yml`) with `gh run watch`. For Linux-only clusters, trigger `compat.yml` with `-f subset=<affected-ids>` and watch it to confirm the cluster actually flips to `match` on Linux.
 6. Both OSes must pass the regression gate. A pass on one OS only does not count.
 7. If the first Helium attempt fails the gate on either OS, Helium gets one more try on the same issue. If it still fails after 2 Helium tries, mark it `escalate: neon` in `conformance/KNOWN_ISSUES.md` with both failed attempts and gate output, and move on (or hand it to Neon).

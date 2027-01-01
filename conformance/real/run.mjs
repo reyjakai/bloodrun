@@ -221,6 +221,7 @@ try { commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root
 let report = {
   os: osName,
   cpu_cap: cpuCap,
+  full_corpus: !opts.subset && !opts.limit && !opts.noRealPush && !opts.noWarm,
   started: new Date().toISOString(),
   commit,
   build: buildStatus,
@@ -404,6 +405,9 @@ if (!opts.noRealPush) {
   }
 }
 
+saveReport();
+report.complete = true;
+report.cpu_cap = cpuCap;
 saveReport();
 const s = report.summary;
 console.log('');

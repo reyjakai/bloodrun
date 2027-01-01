@@ -7,13 +7,29 @@ export const CAP_CPUS = 4;
 const CAP_MEM = 16 * 1024 * 1024 * 1024;
 
 export function detectCap(isWin) {
-  if (isWin) return { method: 'Windows process affinity mask 0xF (4 cores) + 16 GB memory watchdog', cpus: 4, memory: 'watchdog' };
-  const t = spawnSync('taskset', ['-c', '0-3', 'true'], { encoding: 'utf8' });
-  if (t.status !== 0) return { method: 'none (taskset unavailable)', cpus: null, memory: null };
-  const sd = spawnSync('systemd-run', ['--user', '--scope', '-p', 'AllowedCPUs=0-3', '-p', 'MemoryMax=16G', '--quiet', 'true'], { encoding: 'utf8', timeout: 15000 });
-  if (sd.status === 0) return { method: 'systemd-run --user --scope -p AllowedCPUs=0-3 -p MemoryMax=16G', cpus: 4, memory: 'cgroup' };
-  const why = String(sd.stderr || (sd.error && sd.error.message) || '').trim().slice(0, 140);
-  return { method: 'taskset -c 0-3 + 16 GB memory watchdog (systemd-run --user not usable here: ' + why + ')', cpus: 4, memory: 'watchdog' };
+  if (isWin) return { method: 'Windows process affinity mask 0xF (4 cores) + 16 GB memory watchdog', cpus: 4, cpu_list: '0-3', memory: 'watchdog' };
+  // Default CPU list is 0-3; compat CI pins the corpus to 4-7.
+  const list = process.env.BLOODRUN_CAP_CPUS || '0-3';
+  if (!/^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$/.test(list)) throw new Error('invalid BLOODRUN_CAP_CPUS: ' + list);
+  const check = "grep Cpus_allowed_list /proc/self/status | awk '{print $2}'";
+  const probe = (cmd, args) => {
+    const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 15000 });
+    return { ok: r.status === 0, actual: (r.stdout || '').trim(), error: String(r.stderr || (r.error && r.error.message) || '').trim().slice(0, 140) };
+  };
+  const sd = probe('systemd-run', ['--user', '--scope', '-p', 'AllowedCPUs=' + list, '-p', 'MemoryMax=16G', '--quiet', 'sh', '-c', 'taskset -pc "$(cat /sys/devices/system/cpu/online)" $$ >/dev/null 2>&1; ' + check]);
+  if (sd.ok && sd.actual === list) {
+    return { method: 'systemd-run --user --scope -p AllowedCPUs=' + list + ' -p MemoryMax=16G', cpus: 4, cpu_list: list, actual_cpus: sd.actual, memory: 'cgroup', memory_max: '16G' };
+  }
+  const t = probe('systemd-run', ['--user', '--scope', '-p', 'MemoryMax=16G', '--quiet', 'taskset', '-c', list, 'sh', '-c', check]);
+  if (t.ok && t.actual === list) {
+    return { method: 'taskset -c ' + list + ' inside systemd-run --user --scope -p MemoryMax=16G (AllowedCPUs=' + list + ' did not pin: allowed ' + (sd.actual || sd.error) + ')', cpus: 4, cpu_list: list, actual_cpus: t.actual, memory: 'cgroup', memory_max: '16G' };
+  }
+  const t2 = probe('taskset', ['-c', list, 'sh', '-c', check]);
+  if (t2.ok && t2.actual === list) {
+    return { method: 'taskset -c ' + list + ' + 16 GB memory watchdog', cpus: 4, cpu_list: list, actual_cpus: t2.actual, memory: 'watchdog', memory_max: '16G' };
+  }
+  if (process.env.BLOODRUN_CAP_CPUS) throw new Error('cannot pin bloodrun to CPUs ' + list);
+  return { method: 'none (taskset unavailable)', cpus: null, memory: null };
 }
 
 function treeRss(pid, isWin) {
@@ -52,9 +68,11 @@ export function runCapped(bin, args, o, cap, isWin) {
       cmd = 'powershell'; cmdArgs = ['-NoProfile', '-Command', script];
       fs.writeFileSync(o.outFile, ''); fs.writeFileSync(o.errFile, '');
     } else if (cap.method.startsWith('systemd-run')) {
-      cmd = 'systemd-run'; cmdArgs = ['--user', '--scope', '-p', 'AllowedCPUs=0-3', '-p', 'MemoryMax=16G', '--quiet', bin, ...args];
+      cmd = 'systemd-run'; cmdArgs = ['--user', '--scope', '-p', 'AllowedCPUs=' + cap.cpu_list, '-p', 'MemoryMax=16G', '--quiet', bin, ...args];
+    } else if (cap.memory === 'cgroup' && cap.method.startsWith('taskset')) {
+      cmd = 'systemd-run'; cmdArgs = ['--user', '--scope', '-p', 'MemoryMax=16G', '--quiet', 'taskset', '-c', cap.cpu_list, bin, ...args];
     } else if (cap.method.startsWith('taskset')) {
-      cmd = 'taskset'; cmdArgs = ['-c', '0-3', bin, ...args];
+      cmd = 'taskset'; cmdArgs = ['-c', cap.cpu_list, bin, ...args];
     }
     const t0 = performance.now();
     const ch = spawn(cmd, cmdArgs, { cwd: o.cwd, env: o.env, stdio: isWin ? 'ignore' : ['ignore', 'pipe', 'pipe'] });

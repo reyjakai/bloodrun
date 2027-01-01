@@ -10,16 +10,19 @@ on:
       timeout:
         description: 'Per-job timeout in seconds'
         required: false
-        default: '180'
+        default: '300'
+      resume:
+        description: 'Resume an interrupted run of the same commit (default), or start fresh'
+        required: false
+        default: 'auto'
+        type: choice
+        options: [auto, fresh]
   schedule:
     - cron: '0 8 * * *'
-  push:
-    branches: [loop/conformance-gate]
-    paths: ['.github/workflows/compat.yml']
 
 concurrency:
-  group: compat-${{ github.ref }}
-  cancel-in-progress: true
+  group: compat-${github.ref}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -27,40 +30,52 @@ permissions:
 jobs:
   compat-linux:
     name: compat (linux)
-    runs-on: [self-hosted, linux, bloodrun-gate]
-    timeout-minutes: 90
+    runs-on: [self-hosted, linux, bloodrun-compat]
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
       - name: Run real-world compatibility corpus
+        id: run
         shell: bash
+        env:
+          SUBSET: ${inputs.subset}
+          TIMEOUT: ${inputs.timeout || '300'}
+          RESUME: ${inputs.resume || 'auto'}
+          BLOODRUN_CAP_CPUS: '4-7'
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
-          TIMEOUT="${{ inputs.timeout || '180' }}"
-          SUBSET="${{ inputs.subset }}"
-          if [ "${{ github.event_name }}" = "push" ] && [ -z "$SUBSET" ]; then
-            SUBSET="expressjs-express,chalk-chalk,burntsushi-walkdir"
-          fi
-          ARGS=(--timeout "$TIMEOUT")
+          STORE="$HOME/.cache/bloodrun-compat-ci/checkpoints"
+          mkdir -p "$STORE"
+          KEY=$(printf '%s|%s|%s' "$GITHUB_SHA" "$SUBSET" "$TIMEOUT" | sha256sum | cut -c1-16)
+          STATE="$STORE/$KEY.json"
+          if [ "$RESUME" = "fresh" ]; then rm -f "$STATE"; fi
+          if [ -f "$STATE" ] && node -e 'process.exit(require(process.argv[1]).complete ? 0 : 1)' "$STATE"; then rm -f "$STATE"; fi
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+          ARGS=(--timeout "$TIMEOUT" --resume "$STATE")
           if [ -n "$SUBSET" ]; then
             ARGS+=(--subset "$SUBSET")
           fi
           set +e
-          timeout 85m node conformance/real/run.mjs "${ARGS[@]}" 2>&1 | tee compat.log
-          code=${PIPESTATUS[0]}
-          set -e
-          line=$(grep -E '^COMPAT ' compat.log | tail -1 || true)
-          [ -n "$line" ] || line="COMPAT 0/0 (0%) | no summary line (exit $code)"
-          echo "$line" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          grep -A 15 '^Failure clusters:' compat.log >> "$GITHUB_STEP_SUMMARY" || true
-          exit $code
+          taskset -c 4-7 timeout -k 30 143m node conformance/real/run.mjs "${ARGS[@]}" 2>&1 | tee compat.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Write results and diff
+        id: report
+        if: always() && steps.run.outputs.state != ''
+        shell: bash
+        env:
+          STATE: ${steps.run.outputs.state}
+          SUBSET: ${inputs.subset}
+        run: |
+          if [ -z "$SUBSET" ]; then MODE=full; else MODE=subset; fi
+          node conformance/real/report.mjs "$STATE" "$MODE"
 
       - name: Upload results
-        if: always()
+        if: always() && steps.report.outputs.file != ''
         uses: actions/upload-artifact@v4
         with:
-          name: compat-results-linux-${{ github.sha }}
-          path: conformance/real/results/
+          name: compat-results-linux-${github.sha}-${github.run_id}
+          path: ${steps.report.outputs.file}
           if-no-files-found: warn

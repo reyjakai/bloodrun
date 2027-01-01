@@ -44,3 +44,22 @@ jobs:
           name: conformance-results-linux-${{ github.sha }}
           path: conformance/results/
           if-no-files-found: warn
+
+  trigger-full-compat:
+    name: trigger full compat every 5 fixes
+    runs-on: [self-hosted, linux, bloodrun-gate]
+    timeout-minutes: 5
+    if: github.event_name == 'push' && github.ref == 'refs/heads/loop/conformance-gate'
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Dispatch full corpus if another 5 fix commits landed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 60 node conformance/real/trigger.mjs
