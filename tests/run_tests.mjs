@@ -11191,6 +11191,17 @@ test('169. Security Critic 4 + review: golangci-lint-action@v6 empty version fal
   await initGitRepo(work);
   await mkdir(join(work, '.github', 'workflows'), { recursive: true });
 
+  // Plant offline stub actions so fallback checks never depend on GitHub network or hit 30s timeouts.
+  for (const ref of ['golangci/golangci-lint-action@v6', 'golangci/golangci-lint-action@v8.0.0']) {
+    const kh = createHash('sha256').update(ref).digest('hex');
+    const gd = join(cdir, 'actions', kh, 'g-t169');
+    await mkdir(gd, { recursive: true });
+    await writeFile(join(cdir, 'actions', kh, 'CURRENT'), 'g-t169\n');
+    await writeFile(join(gd, '.bloodrun-ready'), '1\n');
+    await writeFile(join(gd, 'action.yml'), 'name: stub-gcl\nruns:\n  using: node20\n  main: index.js\n');
+    await writeFile(join(gd, 'index.js'), 'process.exit(1);\n');
+  }
+
   // (a) golangci-lint-action@v6 with empty version MUST NOT be handled natively (v1 era).
   await writeFile(join(work, '.github', 'workflows', 't169a.yml'), `name: T169A
 on: push
@@ -11201,7 +11212,7 @@ jobs:
       - uses: golangci/golangci-lint-action@v6
 `);
   const rA = await runBr(['run', '.github/workflows/t169a.yml', '-C', work, '--cache-dir', cdir, '--json']);
-  assert.notEqual(rA.code, 0, `v6 empty version must fall back to real action: ${rA.stdout}`);
+  assert.notEqual(rA.code, 0, `v6 empty version must fall back to real action: ${rA.stderr + rA.stdout}`);
   assert.equal(JSON.parse(rA.stdout).workflows[0].jobs[0].steps[0].native, false);
 
   // (b) Absolute path flags in args must NOT be accepted natively.
@@ -11217,7 +11228,7 @@ jobs:
           args: --config=/etc/passwd
 `);
   const rB = await runBr(['run', '.github/workflows/t169b.yml', '-C', work, '--cache-dir', cdir, '--json']);
-  assert.notEqual(rB.code, 0, `absolute --config path must not run natively: ${rB.stdout}`);
+  assert.notEqual(rB.code, 0, `absolute --config path must not run natively: ${rB.stderr + rB.stdout}`);
   assert.equal(JSON.parse(rB.stdout).workflows[0].jobs[0].steps[0].native, false);
 
   // (c) Workflow-controlled extra_path binary must NEVER be probed for --version (secret leak protection).
