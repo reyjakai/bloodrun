@@ -8583,3 +8583,25 @@ jobs:
   assert.ok(done, 'server timeout run did not finish within 180s');
   assert.equal(done.runs[0].status, 'cancelled', `timed-out server run must be cancelled, not ${done.runs[0].status}`);
 });
+
+test('122. Secrets are masked in early job expression errors, display_name, and server run JSON (KI-68)', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'wf.yml');
+  const sec = 'sk_live_secret_leak_122';
+  await writeFile(wf, `name: EarlySecretMask
+on: push
+jobs:
+  t:
+    runs-on: ${RUNS_ON}
+    continue-on-error: \${{ secrets.API_KEY }}
+    name: "job-\${{ secrets.API_KEY }}"
+    steps:
+      - run: echo ok
+`);
+  const r = await runBr(['run', wf, '-C', dir, '-s', `API_KEY=${sec}`, '--json']);
+  assert.equal(r.code, 1, 'invalid continue-on-error expression must fail');
+  assert.equal(r.stdout.includes(sec), false, `CLI JSON must mask secret in early error/name: ${r.stdout}`);
+  assert.equal(r.stderr.includes(sec), false, `CLI stderr must mask secret: ${r.stderr}`);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.match(j.error, /\*\*\*/);
+});

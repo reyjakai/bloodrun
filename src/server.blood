@@ -336,12 +336,13 @@ pub fn github_post_status_ex(
     let base = normalize_remote_url(api_base)
     let url = "${base}/repos/${repo}/statuses/${sha}"
     let auth = make_bearer_auth(token)
+    let safe_ctx = mask_text_with(context, masks)
     let safe_desc = cap_gh_desc(mask_text_with(description, masks))
     let sb = std.bytes.Bytes.new()
     sb.push_str("{\"state\":")
     sb.push_str(std.json.encode<str>(state))
     sb.push_str(",\"context\":")
-    sb.push_str(std.json.encode<str>(context))
+    sb.push_str(std.json.encode<str>(safe_ctx))
     sb.push_str(",\"description\":")
     sb.push_str(std.json.encode<str>(safe_desc))
     if !target_url.is_empty() && (target_url.starts_with("https://") || target_url.starts_with("http://")) {
@@ -1098,9 +1099,9 @@ priv fn encode_run_detail_json(
             sb.push_str("{\"id\":")
             sb.push_str(std.json.encode<str>(rep.job_ids[ji]))
             sb.push_str(",\"name\":")
-            sb.push_str(std.json.encode<str>(rep.job_names[ji]))
+            sb.push_str(std.json.encode<str>(mask_text_with(rep.job_names[ji], masks)))
             sb.push_str(",\"status\":\"${jst}\",\"ms\":${fmt_f64_2(jr.ms)},\"error\":")
-            sb.push_str(std.json.encode<str>(jr.error))
+            sb.push_str(std.json.encode<str>(mask_text_with(jr.error, masks)))
             sb.push_str(",\"steps\":[")
             let si: u64 = 0u64
             while si < jr.steps.len() {

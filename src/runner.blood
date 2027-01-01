@@ -2960,6 +2960,20 @@ priv fn execute_single_job(
     let pre_mp = eval_i64_expr_or_default(job.max_parallel_expr, job.max_parallel, ectx)
     if pre_mp > 0 { kv_set(mut ectx.strategy, "max-parallel", "${pre_mp}") }
 
+    let masks: Vec<str> = []
+    let mki: u64 = 0u64
+    while mki < opts.secrets.items.len() {
+        if opts.secrets.items[mki].val.len() >= 3u64 { masks.push(opts.secrets.items[mki].val.clone()) }
+        mki += 1u64
+    }
+    if opts.remote_token.len() >= 3u64 { masks.push(opts.remote_token.clone()) }
+    if eff_gh_tok.len() >= 3u64 { masks.push(eff_gh_tok.clone()) }
+    let emi0: u64 = 0u64
+    while emi0 < opts.extra_masks.len() {
+        if opts.extra_masks[emi0].len() >= 3u64 { masks.push(opts.extra_masks[emi0].clone()) }
+        emi0 += 1u64
+    }
+
     // Evaluate job-level `if:` before fail-closed job display-name & strategy validation so skipped jobs
     // referencing skipped/failed `needs.*.outputs` skip cleanly instead of false-failing.
     let eff_job_name: str = job.name.clone()
@@ -2971,7 +2985,7 @@ priv fn execute_single_job(
         } else {
             let em = if ir is .Err(ExprError { message }) { message } else { "invalid expression" }
             let _ = BrCore.release_ws_slot(ws_lock_fd)
-            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job if error: ${em}", summary: "", display_name: eff_job_name }
+            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job if error: ${em}", masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
         }
     } else if dep_failed || dep_skipped || dep_cancelled {
         should_run = false
@@ -2983,7 +2997,7 @@ priv fn execute_single_job(
             if !jn_skip.trim().is_empty() { eff_job_name = jn_skip }
         }
         let _ = BrCore.release_ws_slot(ws_lock_fd)
-        return JobRunResult { state: .Skipped, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "", summary: "", display_name: eff_job_name }
+        return JobRunResult { state: .Skipped, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "", summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
     }
 
     // Fail-closed strategy.fail-fast & strategy.max-parallel validation with full needs.* & wf.env context
@@ -2991,14 +3005,14 @@ priv fn execute_single_job(
     let .Ok(job_ff) = job_ff_r else {
         let em = if job_ff_r is .Err(m) { m } else { "invalid expression" }
         let _ = BrCore.release_ws_slot(ws_lock_fd)
-        return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job '${job.id}' strategy.fail-fast expression error: ${em}", summary: "", display_name: job.name.clone() }
+        return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job '${job.id}' strategy.fail-fast expression error: ${em}", masks.view_of()), summary: "", display_name: mask_text_with(job.name.clone(), masks.view_of()) }
     }
     kv_set(mut ectx.strategy, "fail-fast", if job_ff { "true" } else { "false" })
     let job_mp_r = eval_i64_expr_checked(job.max_parallel_expr, job.max_parallel, ectx)
     let .Ok(job_mp) = job_mp_r else {
         let em = if job_mp_r is .Err(m) { m } else { "invalid expression" }
         let _ = BrCore.release_ws_slot(ws_lock_fd)
-        return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job '${job.id}' strategy.max-parallel expression error: ${em}", summary: "", display_name: job.name.clone() }
+        return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job '${job.id}' strategy.max-parallel expression error: ${em}", masks.view_of()), summary: "", display_name: mask_text_with(job.name.clone(), masks.view_of()) }
     }
     if job_mp > 0 { kv_set(mut ectx.strategy, "max-parallel", "${job_mp}") }
 
@@ -3008,7 +3022,7 @@ priv fn execute_single_job(
         let .Ok(jn_eval) = jn_r else {
             let em = if jn_r is .Err(ExprError { message }) { message } else { "invalid expression" }
             let _ = BrCore.release_ws_slot(ws_lock_fd)
-            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job '${job.id}' name expression error: ${em}", summary: "", display_name: job.name.clone() }
+            return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job '${job.id}' name expression error: ${em}", masks.view_of()), summary: "", display_name: mask_text_with(job.name.clone(), masks.view_of()) }
         }
         eff_job_name = if jn_eval.trim().is_empty() { job.instance_id.clone() } else { str_own(jn_eval) }
     }
@@ -3017,13 +3031,13 @@ priv fn execute_single_job(
     let .Ok(job_coe) = job_coe_r else {
         let em = if job_coe_r is .Err(m) { m } else { "invalid expression" }
         let _ = BrCore.release_ws_slot(ws_lock_fd)
-        return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job '${job.id}' continue-on-error expression error: ${em}", summary: "", display_name: eff_job_name }
+        return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job '${job.id}' continue-on-error expression error: ${em}", masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
     }
     let job_tmo_r = eval_timeout_minutes_expr_checked(job.timeout_minutes_expr, job.timeout_minutes, ectx)
     let .Ok(job_tmo_min) = job_tmo_r else {
         let em = if job_tmo_r is .Err(m) { m } else { "invalid expression" }
         let _ = BrCore.release_ws_slot(ws_lock_fd)
-        return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job '${job.id}' timeout-minutes expression error: ${em}", summary: "", display_name: eff_job_name }
+        return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job '${job.id}' timeout-minutes expression error: ${em}", masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
     }
     let eff_job_tmo_min = if job_tmo_min > 0 { job_tmo_min } else { opts.default_timeout_min }
     let job_deadline_ms: f64 = if eff_job_tmo_min > 0 {
@@ -3072,7 +3086,7 @@ priv fn execute_single_job(
             }
             if check_runs_on_host_os(ro_interp) is .Err(os_err) {
                 let _ = BrCore.release_ws_slot(ws_lock_fd)
-                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: os_err, summary: "", display_name: eff_job_name }
+                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with(os_err, masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
             }
         }
     }
@@ -3085,7 +3099,7 @@ priv fn execute_single_job(
             .Ok(jv) => kv_set(mut ectx.env, job.env.items[jei].key, jv)
             .Err(ExprError { message }) => {
                 let _ = BrCore.release_ws_slot(ws_lock_fd)
-                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "job '${job.id}' env '${job.env.items[jei].key}' expression error: ${message}", summary: "", display_name: eff_job_name }
+                return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with("job '${job.id}' env '${job.env.items[jei].key}' expression error: ${message}", masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
             }
         }
         jei += 1u64
@@ -3100,19 +3114,6 @@ priv fn execute_single_job(
     ectx.job_cancelled = false
     ectx.dep_skipped = false
     let event_name = if opts.event.is_empty() { "push" } else { opts.event.clone() }
-    let masks: Vec<str> = []
-    let mki: u64 = 0u64
-    while mki < opts.secrets.items.len() {
-        if opts.secrets.items[mki].val.len() >= 3u64 { masks.push(opts.secrets.items[mki].val.clone()) }
-        mki += 1u64
-    }
-    if opts.remote_token.len() >= 3u64 { masks.push(opts.remote_token.clone()) }
-    if eff_gh_tok.len() >= 3u64 { masks.push(eff_gh_tok.clone()) }
-    let emi0: u64 = 0u64
-    while emi0 < opts.extra_masks.len() {
-        if opts.extra_masks[emi0].len() >= 3u64 { masks.push(opts.extra_masks[emi0].clone()) }
-        emi0 += 1u64
-    }
     let extra_path: Vec<str> = []
     if !opts.server_bin_dir.is_empty() {
         extra_path.push(opts.server_bin_dir.clone())
@@ -5564,7 +5565,7 @@ priv fn execute_single_job(
         steps: step_reports,
         error: mask_text_with(job_err, masks.view_of()),
         summary: job_summary.to_str() ?? "",
-        display_name: eff_job_name,
+        display_name: mask_text_with(eff_job_name, masks.view_of()),
     }
 }
 

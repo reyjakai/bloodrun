@@ -52,7 +52,7 @@ Round found: `audit` means carried over from the 45-round review of Dec 30-31, 2
 | KI-44 | med | composite actions skip evaluating `outputs:` when any sub-step fails | open | r2 | `src/actions.blood:3585-3608` gates `outputs:` on `if all_ok {`. |
 | KI-45 | med | `runs.using: node*` skips `node20`/`node24` validation and runs bare `node` from `PATH` | open | r2 | `src/actions.blood:3626` accepts any `node*` prefix; `c/br_exec.c:1102-1105,1458-1462` spawns bare `node` from `PATH`. |
 | KI-46 | med | server mode `workflow_dispatch` omits `wf.dispatch_defaults` from `GITHUB_EVENT_PATH` | open | r2 | `src/server.blood:3474,1832-1834,2431` writes `event.json` before merging `wf.dispatch_defaults`. |
-| KI-47 | high | server mode reports `"success"` for runs whose jobs time out (`state == .Cancelled`) | open | r3 | `src/server.blood:2484-2488,2507-2515,2525,2531` only sets `any_wf_conc_cancelled` when a cancel file exists and only counts `.Failure` into `wf_real_fails`, so job `timeout-minutes` reports run status `"success"`. |
+| KI-47 | high | server mode reports `"success"` for runs whose jobs time out (`state == .Cancelled`) | fixed | r3 | Fixed in `a404b72` (`loop r3: KI-47`): `execute_server_trigger` (`src/server.blood`) tracks `any_job_cancelled_other` so timed-out/cancelled jobs mark the server run `"cancelled"` (when no jobs failed) instead of `"success"`. Added cross-OS server test 121. Verified green on Windows and Linux CI run 53084059555. |
 | KI-48 | high | `GITHUB_STEP_SUMMARY` skips `decode_gh_cmd_file_utf8` (corrupting PS 5.1 output & bypassing masking) | fixed | r3 | Fixed in `85e8b90` (`loop r3: KI-48`): `c/br_exec.c:2435-2443` now decodes `GITHUB_STEP_SUMMARY` via `decode_gh_cmd_file_utf8` before `br_mask_string`. Added cross-OS test 120. Verified green on Windows and Linux CI run 53083308197. |
 | KI-49 | med | `on: schedule` leaves `github.event.schedule` unset and writes UTC timestamp to `GITHUB_EVENT_PATH` | open | r3 | `src/server.blood:5798-5804` and `src/dag.blood:813-825` discard the matched cron expression. |
 | KI-50 | med | `on: deployment_status` prefixes non-`refs/` `deployment.ref` with `refs/heads/` | open | r3 | `src/server.blood:3084-3089,3100,700-713` breaks bare tag and SHA deployments. |
@@ -70,6 +70,24 @@ Round found: `audit` means carried over from the 45-round review of Dec 30-31, 2
 | KI-62 | med | `y_unquote_checked` rejects valid YAML 1.2 `\'` escapes inside double-quoted scalars | open | r3 | `src/yaml.blood:418-486`. |
 | KI-63 | low | `yaml_to_json_rec` quotes unquoted YAML hex (`0x10`) and octal (`0o10`) as strings | open | r3 | `src/yaml.blood:1558-1607`. |
 | KI-64 | low | `ep_primary` accepts uppercase `0X` hex literal prefix | open | r3 | `src/expr.blood:1697`. |
+| KI-65 | high | agent exports all step `GITHUB_OUTPUT` values without `jobs.<id>.outputs:` mapping or final re-masking | open | r4 | `src/agent.blood:447,1146-1151,1244,1419` and `src/server.blood:4991-5006,4692`. |
+| KI-66 | high | agent job-level `timeout-minutes` reports `failure` instead of `cancelled` and caps cleanup at 30s | open | r4 | KI-30 patched `src/runner.blood` only; `src/agent.blood:643-648,784-785,1141-1193,1243` still reports `failure`, skips `cancelled()`, and caps cleanup at 30s. |
+| KI-67 | high | agent config accepts non-loopback `http://` / cross-origin URLs; server downgrades proxy URLs to `http://` | open | r4 | `src/agent.blood:70-76,173-219` (`agent_is_loopback_http` is dead code); `src/server.blood:4103-4108,4553-4556,4962-4968` hardcodes `http://`. |
+| KI-68 | high | unmasked `secrets.*` leaked into `runs/<id>.json`, UI, API, and Commit Status `context` | open | r4 | `src/runner.blood:2701-2735,2990-3028,5569,6200-6203`, `src/expr.blood:1975-2002`, and `src/server.blood:339-340,1100-1104`. |
+| KI-69 | high | `actions/cache` single-path dir restore collides with `__file__` and wipes target dir | open | r4 | `src/actions.blood:811-820,847-848,893-907` confuses cached dir containing `__file__` with a single-file cache, causing silent data loss or restore failure. |
+| KI-70 | high | JS action lifecycle diverges: inline `pre:`, dropped `post:` env/path, non-LIFO cache save, empty `pre-if`/`post-if`, 30s `post:` cap | open | r4 | `src/actions.blood:3628-3698,4198,4220` and `src/runner.blood:5418-5484`. |
+| KI-71 | med | matrix `needs.<job>.outputs` resolves in static YAML order instead of last-to-finish | open | r4 | `src/runner.blood:163-168,5616-5624,5670-5687,6300-6301`. |
+| KI-72 | med | `strategy.fail-fast: true` does not cancel sibling matrix legs on `timeout-minutes` | open | r4 | `src/runner.blood:5556,6303` (KI-30 follow-up; timeout returns `.Cancelled` without triggering fail-fast). |
+| KI-73 | med | `strategy.matrix.exclude`/`include` compare mapping values by raw YAML key order | open | r4 | `src/yaml.blood:1620-1631`, `src/dag.blood:372,424`. |
+| KI-74 | med | live Check Runs report `"failure"` instead of `"skipped"` for jobs skipped by failed/cancelled `needs:` | open | r4 | `src/runner.blood:6186-6193`. |
+| KI-75 | low | composite sub-step `env: { KEY: null }` ignores `null` instead of clearing inherited var | open | r4 | `src/actions.blood:3279-3288`. |
+| KI-76 | low | `register_mask_lines` omits line trimming (unlike `mask_text_with`) | open | r4 | `c/br_exec.c:362-375` vs `src/agent.blood:135-142`. |
+| KI-77 | med | unsynchronized `deliveries.log` rewrite and unchecked out-of-lock `persist_queued_trigger` | open | r4 | `src/server.blood:1597-1626,2602-2610,2663-2691`. |
+| KI-78 | med | `remote_cache_push_step` misses JSON-escaped secrets; `is_dangerous_remote_env_key` omits auth/token keys | open | r4 | `src/remote_cache.blood:92-206,419-435`. |
+| KI-79 | med | `actions/cache` never sets `cache-primary-key` output and ignores `save-always: true` | open | r4 | `src/actions.blood:1467-1515`, `src/runner.blood:3683-3688,5475`. |
+| KI-80 | med | `actions/download-artifact` fails on 0-match `pattern:` and `merge-multiple` overwrites unsorted | open | r4 | `src/actions.blood:2042-2089`. |
+| KI-81 | med | `docker://` leaves `GITHUB_EVENT_PATH` unmounted, overrides `CI: "false"`, and `parse_docker_kv_file` accepts invalid heredocs | open | r4 | `src/actions.blood:2584-2620,2720-2795`. |
+| KI-82 | med | `actions/setup-node`/`setup-python` ignore `GITHUB_PATH`; composite native sub-steps drop masks/summary | open | r4 | `src/runner.blood:3652`, `src/actions.blood:3395-3406`. |
 
 Baseline gate, Dec 31, 2026:
 - Windows (Reyjakai): tests 54 passed / 0 failed / 53 skipped; conformance 12 passed / 0 failed / 1 skipped (13-services-linux, linux only).
