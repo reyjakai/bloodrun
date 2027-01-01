@@ -8966,3 +8966,67 @@ jobs:
   const existsBad = await readFile(badLog, 'utf8').then(() => true, () => false);
   assert.equal(existsBad, false, 'later pre: hook must NOT run after pre-job cancellation');
 });
+
+test('129. Agent hoists local JS action runs.pre before subsequent steps and runs post: even when an earlier step fails (KI-84)', async (t) => {
+  const work = await mkWork(t);
+  const repoDir = join(work, 'repo');
+  const orderFile = join(work, 'agent_order.log');
+  await mkdir(join(repoDir, 'act-a'), { recursive: true });
+  await writeFile(join(repoDir, 'act-a', 'action.yml'), `name: AgentPre
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+  post: post.js
+`);
+  await writeFile(join(repoDir, 'act-a', 'pre.js'), `
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(orderFile)}, 'a_pre\\n');
+fs.appendFileSync(process.env.GITHUB_STATE, 'S_PRE=from_agent_pre\\n');
+console.log('a_pre');
+`);
+  await writeFile(join(repoDir, 'act-a', 'main.js'), `
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(orderFile)}, 'BAD_MAIN\\n');
+`);
+  await writeFile(join(repoDir, 'act-a', 'post.js'), `
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(orderFile)}, 'a_post:' + (process.env.STATE_S_PRE || '') + '\\n');
+console.log('a_post');
+`);
+  await initGitRepo(repoDir);
+
+  const cfgPath = join(work, 'agent.json');
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/pre',
+    '--agent-token', 'AG_129', '--ui-token', 'UI_129',
+    '--state-dir', join(work, 'state'), '--cache-dir', join(work, 'cache'), '--no-cache',
+  ]);
+  await execFileAsync('git', ['-C', repoDir, '-c', 'credential.helper=', 'push', `http://bloodrun:UI_129@127.0.0.1:${port}/git/acme/pre.git`, 'HEAD:refs/heads/main']);
+
+  const brokerUrl = `http://127.0.0.1:${port}/api/agent`;
+  const cfg = await runBr([
+    'agent', 'config', '--url', 'https://github.com/acme/pre',
+    '--api-url', brokerUrl, '--token', 'AG_129',
+    '--name', 'w129', '--labels', 'self-hosted', '--config', cfgPath,
+  ]);
+  assert.equal(cfg.code, 0, cfg.stderr + cfg.stdout);
+  const sub = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_129', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      job_id: 'pre_hoist_129',
+      repository: 'acme/pre',
+      ref: 'refs/heads/main',
+      steps: [
+        { uses: 'actions/checkout@v4' },
+        { shell: SHELL, run: 'exit 1' },
+        { uses: './act-a' },
+      ],
+    }),
+  });
+  assert.equal(sub.status, 202);
+  await runBr(['agent', 'run', '--slots', '1', '--once', '--config', cfgPath, '--json']);
+  const order = (await readFile(orderFile, 'utf8')).trim().replace(/\r\n/g, '\n');
+  assert.equal(order, 'a_pre\na_post:from_agent_pre', 'agent must run pre: before failing step and post: afterwards with STATE_*');
+});
