@@ -9915,3 +9915,83 @@ jobs:
   const m = (await readFile(marker, 'utf8')).trim();
   assert.equal(m, 'LOCAL_RAN');
 });
+
+test('147. Linux --sandbox (sandbox_strict) isolates /dev/shm and /var/tmp (KI-184)', { skip: isWin ? 'linux only' : false, timeout: 60000 }, async (t) => {
+  const dir = await mkWork(t);
+  const cfgPath = join(dir, 'agent.json');
+  const shmCanary = `/dev/shm/br-t147-shm-${process.pid}-${Date.now()}.txt`;
+  const vtCanary = `/var/tmp/br-t147-vt-${process.pid}-${Date.now()}.txt`;
+  let wroteShm = false;
+  let wroteVt = false;
+  try { await writeFile(shmCanary, 'LEAKED_SHM_147\n'); wroteShm = true; } catch {}
+  try { await writeFile(vtCanary, 'LEAKED_VARTMP_147\n'); wroteVt = true; } catch {}
+  t.after(async () => {
+    if (wroteShm) await rm(shmCanary, { force: true }).catch(() => {});
+    if (wroteVt) await rm(vtCanary, { force: true }).catch(() => {});
+  });
+  if (!wroteShm && !wroteVt) { t.skip('neither /dev/shm nor /var/tmp writable'); return; }
+
+  let baseUrl = '';
+  const pendingJobs = ['shm-vt-job-1'];
+  const completed = [];
+  const uploadedLogs = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', d => chunks.push(d));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const body = bodyStr ? JSON.parse(bodyStr) : {};
+      const u = new URL(req.url, baseUrl);
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'POST' && u.pathname === '/actions/runner-registration') {
+        res.end(JSON.stringify({ url: baseUrl, broker_url: baseUrl, run_service_url: baseUrl, token: 'SHM_TOK_147', agent_id: 'a147' }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/sessions') { res.end(JSON.stringify({ sessionId: body.sessionId })); return; }
+      if (req.method === 'DELETE' && u.pathname.startsWith('/sessions/')) { res.end('{"closed":true}'); return; }
+      if (req.method === 'GET' && u.pathname === '/message') {
+        const next = pendingJobs.shift();
+        if (!next) { res.statusCode = 204; res.end(); return; }
+        res.end(JSON.stringify({ jobMessageId: next }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/acquirejob') {
+        const id = body.jobMessageId;
+        res.end(JSON.stringify({
+          plan: { planId: 'p147', jobId: id },
+          job_name: id,
+          timeline_url: `${baseUrl}/timeline/${id}`,
+          logs_url: `${baseUrl}/logs/${id}`,
+          outputs: {
+            shm_read: '${{ steps.probe.outputs.SHM_READ }}',
+            vt_read: '${{ steps.probe.outputs.VT_READ }}',
+          },
+          steps: [{
+            id: 'probe',
+            name: 'Probe /dev/shm and /var/tmp isolation',
+            shell: 'sh',
+            run: `SR=$(cat ${JSON.stringify(shmCanary)} 2>/dev/null || echo BLOCKED); VR=$(cat ${JSON.stringify(vtCanary)} 2>/dev/null || echo BLOCKED); echo "SHM_READ=$SR" >> "$GITHUB_OUTPUT"; echo "VT_READ=$VR" >> "$GITHUB_OUTPUT"`,
+          }],
+        }));
+        return;
+      }
+      if (req.method === 'PATCH' && u.pathname.startsWith('/timeline/')) { res.end('{}'); return; }
+      if (req.method === 'POST' && u.pathname.startsWith('/logs/')) { uploadedLogs.push(body.log || ''); res.end('{}'); return; }
+      if (req.method === 'POST' && u.pathname === '/completejob') { completed.push(body); res.end('{"ok":true}'); return; }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const cfgRes = await runBr(['agent', 'config', '--url', 'https://github.com/acme/shm', '--token', 'REG_147', '--api-url', baseUrl, '--config', cfgPath]);
+  assert.equal(cfgRes.code, 0, cfgRes.stderr + cfgRes.stdout);
+  const runRes = await runBr(['agent', 'run', '--slots', '1', '--once', '--sandbox', '--config', cfgPath, '--json']);
+  assert.equal(runRes.code, 0, runRes.stderr + runRes.stdout + uploadedLogs.join('\n'));
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0].conclusion, 'success', uploadedLogs.join('\n'));
+  if (wroteShm) assert.equal(completed[0].outputs.shm_read, 'BLOCKED', `expected /dev/shm isolated under sandbox_strict, got: ${JSON.stringify(completed[0].outputs)}`);
+  if (wroteVt) assert.equal(completed[0].outputs.vt_read, 'BLOCKED', `expected /var/tmp isolated under sandbox_strict, got: ${JSON.stringify(completed[0].outputs)}`);
+});

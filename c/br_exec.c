@@ -1557,6 +1557,14 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     char sb_slash_tmp_root[4096] = {0};
     bool sb_has_tmp_base = false;
     bool sb_also_mask_slash_tmp = false;
+    bool sb_mask_dev_shm = false;
+    bool sb_mask_var_tmp = false;
+    char sb_dev_shm_root[4096] = {0};
+    char sb_var_tmp_root[4096] = {0};
+    char sb_var_tmp_wd_rel[4096] = {0};
+    char sb_var_tmp_extra_rel[4096] = {0};
+    char sb_var_tmp_ev_rel[4096] = {0};
+    char sb_nt3[4096] = {0};
     char sb_step_rel[4096] = {0};
     char sb_wd_tmp_rel[4096] = {0};
     char sb_extra_tmp_rel[4096] = {0};
@@ -1639,6 +1647,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
         if (snprintf(sb_ns, sizeof(sb_ns), "%s/ns", sb_stg) >= (int)sizeof(sb_ns)) sb_ns[0] = '\0';
         if (snprintf(sb_nt, sizeof(sb_nt), "%s/nt", sb_stg) >= (int)sizeof(sb_nt)) sb_nt[0] = '\0';
         if (snprintf(sb_nt2, sizeof(sb_nt2), "%s/nt2", sb_stg) >= (int)sizeof(sb_nt2)) sb_nt2[0] = '\0';
+        if (snprintf(sb_nt3, sizeof(sb_nt3), "%s/nt3", sb_stg) >= (int)sizeof(sb_nt3)) sb_nt3[0] = '\0';
 
         /* 1) Prepare state_dir whole-directory tmpfs mount + ancestor RO bind-mounts (canonicalized, fail-closed!) */
         if (g_sandbox_mask_dir[0] != '\0') {
@@ -1972,6 +1981,61 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 }
                 if (sb_ev_src[0] && strncmp(sb_ev_src, slash_tmp_real, strl) == 0 && sb_ev_src[strl] == '/') {
                     snprintf(sb_slash_tmp_ev_rel, sizeof(sb_slash_tmp_ev_rel), "%s", sb_ev_src + strl + 1);
+                }
+            }
+            /* Also isolate /dev/shm and /var/tmp in sandbox_strict so concurrent jobs cannot share POSIX shm or /var/tmp state! */
+            {
+                struct stat st_ds;
+                if (stat("/dev/shm", &st_ds) == 0 && S_ISDIR(st_ds.st_mode)) {
+                    char ds_real[4096];
+                    const char *ds_p = realpath("/dev/shm", ds_real) ? ds_real : "/dev/shm";
+                    char ds_clean[4096];
+                    snprintf(ds_clean, sizeof(ds_clean), "%s", ds_p);
+                    size_t dsl = strlen(ds_clean);
+                    while (dsl > 1 && ds_clean[dsl - 1] == '/') ds_clean[--dsl] = '\0';
+                    if (ds_clean[0] == '/' && dsl > 1 &&
+                        strcmp(ds_clean, sb_tmp_root) != 0 &&
+                        (!sb_also_mask_slash_tmp || strcmp(ds_clean, sb_slash_tmp_root) != 0) &&
+                        !br_is_anc_path(ds_clean, step_cmp) &&
+                        !br_is_anc_path(ds_clean, sb_wd_expose) &&
+                        !(sb_extra_rw[0] && br_is_anc_path(ds_clean, sb_extra_rw)) &&
+                        !(sb_state_dir[0] && br_is_anc_path(ds_clean, sb_state_dir)) &&
+                        !(sb_cache_dir[0] && br_is_anc_path(ds_clean, sb_cache_dir)) &&
+                        !(sb_mask_file[0] && br_is_anc_path(ds_clean, sb_mask_file))) {
+                        sb_mask_dev_shm = true;
+                        snprintf(sb_dev_shm_root, sizeof(sb_dev_shm_root), "%s", ds_clean);
+                    }
+                }
+            }
+            {
+                struct stat st_vt;
+                if (stat("/var/tmp", &st_vt) == 0 && S_ISDIR(st_vt.st_mode)) {
+                    char vt_real[4096];
+                    const char *vt_p = realpath("/var/tmp", vt_real) ? vt_real : "/var/tmp";
+                    char vt_clean[4096];
+                    snprintf(vt_clean, sizeof(vt_clean), "%s", vt_p);
+                    size_t vtl = strlen(vt_clean);
+                    while (vtl > 1 && vt_clean[vtl - 1] == '/') vt_clean[--vtl] = '\0';
+                    if (vt_clean[0] == '/' && vtl > 1 &&
+                        strcmp(vt_clean, sb_tmp_root) != 0 &&
+                        (!sb_also_mask_slash_tmp || strcmp(vt_clean, sb_slash_tmp_root) != 0) &&
+                        (!sb_mask_dev_shm || strcmp(vt_clean, sb_dev_shm_root) != 0) &&
+                        !br_is_anc_path(vt_clean, step_cmp) &&
+                        !(sb_state_dir[0] && br_is_anc_path(vt_clean, sb_state_dir)) &&
+                        !(sb_cache_dir[0] && br_is_anc_path(vt_clean, sb_cache_dir)) &&
+                        !(sb_mask_file[0] && br_is_anc_path(vt_clean, sb_mask_file))) {
+                        sb_mask_var_tmp = true;
+                        snprintf(sb_var_tmp_root, sizeof(sb_var_tmp_root), "%s", vt_clean);
+                        if (sb_wd_expose[0] && strncmp(sb_wd_expose, vt_clean, vtl) == 0 && sb_wd_expose[vtl] == '/') {
+                            snprintf(sb_var_tmp_wd_rel, sizeof(sb_var_tmp_wd_rel), "%s", sb_wd_expose + vtl + 1);
+                        }
+                        if (sb_extra_rw[0] && strncmp(sb_extra_rw, vt_clean, vtl) == 0 && sb_extra_rw[vtl] == '/') {
+                            snprintf(sb_var_tmp_extra_rel, sizeof(sb_var_tmp_extra_rel), "%s", sb_extra_rw + vtl + 1);
+                        }
+                        if (sb_ev_src[0] && strncmp(sb_ev_src, vt_clean, vtl) == 0 && sb_ev_src[vtl] == '/') {
+                            snprintf(sb_var_tmp_ev_rel, sizeof(sb_var_tmp_ev_rel), "%s", sb_ev_src + vtl + 1);
+                        }
+                    }
                 }
             }
         }
@@ -2335,6 +2399,83 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                         if (mount(sb_nt2, sb_slash_tmp_root, NULL, MS_MOVE, NULL) != 0) _exit(126);
                     } else {
                         if (mount("tmpfs", sb_slash_tmp_root, "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=1777") != 0) _exit(126);
+                    }
+                }
+                if (sb_mask_dev_shm) {
+                    if (mount("tmpfs", sb_dev_shm_root, "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=1777") != 0) _exit(126);
+                }
+                if (sb_mask_var_tmp) {
+                    if (sb_var_tmp_wd_rel[0] != '\0' || sb_var_tmp_extra_rel[0] != '\0' || (sb_var_tmp_ev_rel[0] != '\0' && sb_ev_src[0] != '\0')) {
+                        if (mkdir(sb_nt3, 0755) != 0 || mount("tmpfs", sb_nt3, "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=1777") != 0) _exit(126);
+                        size_t nt3l = strlen(sb_nt3);
+                        if (nt3l >= sizeof(cur) - 2) _exit(126);
+                        if (sb_var_tmp_wd_rel[0] != '\0') {
+                            memcpy(cur, sb_nt3, nt3l + 1);
+                            p = sb_var_tmp_wd_rel;
+                            while (*p) {
+                                const char *sl = strchr(p, '/');
+                                size_t segl = sl ? (size_t)(sl - p) : strlen(p);
+                                if (segl > 0) {
+                                    size_t cl = strlen(cur);
+                                    if (cl + 1 + segl >= sizeof(cur)) _exit(126);
+                                    cur[cl] = '/';
+                                    memcpy(cur + cl + 1, p, segl);
+                                    cur[cl + 1 + segl] = '\0';
+                                    (void)mkdir(cur, 0700);
+                                }
+                                if (!sl) break;
+                                p = sl + 1;
+                            }
+                            if (mount(sb_wd_expose, cur, NULL, MS_BIND, NULL) != 0) _exit(126);
+                        }
+                        if (sb_var_tmp_extra_rel[0] != '\0') {
+                            memcpy(cur, sb_nt3, nt3l + 1);
+                            p = sb_var_tmp_extra_rel;
+                            while (*p) {
+                                const char *sl = strchr(p, '/');
+                                size_t segl = sl ? (size_t)(sl - p) : strlen(p);
+                                if (segl > 0) {
+                                    size_t cl = strlen(cur);
+                                    if (cl + 1 + segl >= sizeof(cur)) _exit(126);
+                                    cur[cl] = '/';
+                                    memcpy(cur + cl + 1, p, segl);
+                                    cur[cl + 1 + segl] = '\0';
+                                    (void)mkdir(cur, 0700);
+                                }
+                                if (!sl) break;
+                                p = sl + 1;
+                            }
+                            if (mount(sb_extra_rw, cur, NULL, MS_BIND, NULL) != 0) _exit(126);
+                        }
+                        if (sb_var_tmp_ev_rel[0] != '\0' && sb_ev_src[0] != '\0') {
+                            memcpy(cur, sb_nt3, nt3l + 1);
+                            p = sb_var_tmp_ev_rel;
+                            while (*p) {
+                                const char *sl = strchr(p, '/');
+                                size_t segl = sl ? (size_t)(sl - p) : strlen(p);
+                                if (segl > 0) {
+                                    size_t cl = strlen(cur);
+                                    if (cl + 1 + segl >= sizeof(cur)) _exit(126);
+                                    cur[cl] = '/';
+                                    memcpy(cur + cl + 1, p, segl);
+                                    cur[cl + 1 + segl] = '\0';
+                                    if (sl) {
+                                        (void)mkdir(cur, 0700);
+                                    } else {
+                                        int efd = open(cur, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
+                                        if (efd < 0) _exit(126);
+                                        close(efd);
+                                    }
+                                }
+                                if (!sl) break;
+                                p = sl + 1;
+                            }
+                            if (mount(sb_ev_src, cur, NULL, MS_BIND, NULL) != 0) _exit(126);
+                            if (mount(NULL, cur, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | sb_ev_flags, NULL) != 0) _exit(126);
+                        }
+                        if (mount(sb_nt3, sb_var_tmp_root, NULL, MS_MOVE, NULL) != 0) _exit(126);
+                    } else {
+                        if (mount("tmpfs", sb_var_tmp_root, "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=1777") != 0) _exit(126);
                     }
                 }
             }
