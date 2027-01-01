@@ -5490,8 +5490,21 @@ priv fn execute_single_job(
                                 }
 
                                 if step_ok && is_npm_ci && eff_use_cache && !npm_key.is_empty() {
-                                    npm_ci_save(cmd_str, workdir, cache_dir, npm_key, locks)
-                                    ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${npm_full_norm}:${npm_key}")
+                                    // For `npm install`, verify lockfile/manifest/.npmrc did not mutate during install before caching.
+                                    let npm_post_same = if cmd_str.trim().starts_with("npm install") {
+                                        let base_ws_p = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                                        let check_wd_p = if logical_wd != "." { ffi_resolve_confined(base_ws_p, logical_wd) ?? base_ws_p.clone() } else { base_ws_p.clone() }
+                                        match npm_ci_compute_key(cmd_str, check_wd_p, step_env, extra_path.view_of(), host_node_env) {
+                                            .Some(nk_post) => nk_post.key == npm_key
+                                            .None => false
+                                        }
+                                    } else { true }
+                                    if npm_post_same {
+                                        npm_ci_save(cmd_str, workdir, cache_dir, npm_key, locks)
+                                        ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${npm_full_norm}:${npm_key}")
+                                    } else {
+                                        tainted_ws = true
+                                    }
                                 }
                                 if npm_sf_leader {
                                     npm_ci_end(npm_key, locks)

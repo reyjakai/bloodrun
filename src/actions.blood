@@ -4228,11 +4228,13 @@ pub fn parse_npm_ci_target(cmd: str, workdir: str) -> Option<NpmCiTarget> needs 
         }
         i += 1u64
     }
-    if !s.starts_with("npm ci") { return .None }
-    if s.len() > 6u64 && !is_ws_byte(s.byte(6u64)) { return .None }
+    let is_ci = s.starts_with("npm ci") && (s.len() == 6u64 || is_ws_byte(s.byte(6u64)))
+    let is_inst = s.starts_with("npm install") && (s.len() == 11u64 || is_ws_byte(s.byte(11u64)))
+    if !is_ci && !is_inst { return .None }
+    let cmd_len: u64 = if is_ci { 6u64 } else { 11u64 }
 
     let prefix: str = ""
-    let rest = if s.len() > 6u64 { str_own(s[6u64..s.len()]).replace("\t", " ") } else { "" }
+    let rest = if s.len() > cmd_len { str_own(s[cmd_len..s.len()]).replace("\t", " ") } else { "" }
     let toks = rest.split(" ")
     let ti: u64 = 0u64
     while ti < toks.len() {
@@ -4241,6 +4243,15 @@ pub fn parse_npm_ci_target(cmd: str, workdir: str) -> Option<NpmCiTarget> needs 
         let tlow = std.text.ascii_lower_str(tok)
         if tok == "--" || tlow == "--userconfig" || tlow.starts_with("--userconfig=") || tlow == "--globalconfig" || tlow.starts_with("--globalconfig=") {
             return .None
+        }
+        if is_inst {
+            if tlow == "-g" || tlow == "--global" || tlow == "-f" || tlow == "--force" ||
+               tlow == "-w" || tlow == "--workspace" || tlow.starts_with("--workspace=") || tlow.starts_with("--workspaces") ||
+               tlow == "-d" || tlow == "-s" || tlow == "-p" || tlow == "-o" || tlow == "-e" ||
+               tlow == "--no-save" || tlow.starts_with("--save") ||
+               tlow == "--dry-run" || tlow == "--package-lock-only" || tlow == "--no-package-lock" {
+                return .None
+            }
         }
         if tok == "--prefix" {
             ti += 1u64

@@ -10071,3 +10071,83 @@ jobs:
   const rEsc = await runBr(['run', wfEsc, '-C', dir, '--cache-dir', cdir, '--json']);
   assert.notEqual(rEsc.code, 0, `relative ../ escape must remain rejected: ${rEsc.stdout}\n${rEsc.stderr}`);
 });
+
+test('150. Safe npm install uses lockfile cache (npm-ci-v2) when lockfile is unchanged and skips cache on mutation', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const binDir = await mkWork(t);
+  const countFile = join(binDir, 'runs.log');
+  await writeFile(join(work, 'package.json'), '{"name":"t150","version":"1.0.0"}\n');
+  await writeFile(join(work, 'package-lock.json'), '{"name":"t150","lockfileVersion":3,"packages":{}}\n');
+  if (isWin) {
+    await writeFile(join(binDir, 'npm.cmd'), `@echo off\r\necho RUN>>"${countFile}"\r\nif not exist node_modules\\ok mkdir node_modules\\ok\r\necho module.exports=1;>node_modules\\ok\\index.js\r\n`);
+  } else {
+    await writeFile(join(binDir, 'npm'), `#!/bin/sh\necho RUN >> "${countFile}"\nmkdir -p node_modules/ok\necho "module.exports=1;" > node_modules/ok/index.js\n`);
+    await chmod(join(binDir, 'npm'), 0o755);
+  }
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't150.yml'), `name: NpmInst150
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_PATH -Value ${JSON.stringify(binDir)}` : `echo ${JSON.stringify(binDir)} >> "$GITHUB_PATH"`}
+      - shell: ${SHELL}
+        run: npm install --ignore-scripts --include=dev
+      - shell: ${SHELL}
+        run: ${isWin ? `if (!(Test-Path node_modules\\ok\\index.js)) { exit 1 }` : `test -f node_modules/ok/index.js`}
+`);
+  const r1 = await runBr(['run', '.github/workflows/t150.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  // Modify an unrelated source file so step cache misses and ONLY lockfile npm install cache can hit!
+  await writeFile(join(work, 'app.js'), 'export const x = 2;\n');
+  const r2 = await runBr(['run', '.github/workflows/t150.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.steps[1].cached, true, `expected npm install to hit lockfile cache on unchanged lockfile, got: ${JSON.stringify(j2.steps[1])}`);
+  const lines = (await readFile(countFile, 'utf8')).trim().split(/\r?\n/).filter(Boolean);
+  assert.equal(lines.length, 1, `expected fake npm install to run only once, ran ${lines.length} times`);
+
+  // Mutation subcase: if npm install mutates package-lock.json, it must NOT be cached!
+  const workMut = await mkWork(t);
+  const cdirMut = join(workMut, 'cache');
+  const binMut = await mkWork(t);
+  const countMut = join(binMut, 'runs.log');
+  await writeFile(join(workMut, 'package.json'), '{"name":"t150m","version":"1.0.0"}\n');
+  await writeFile(join(workMut, 'package-lock.json'), '{"name":"t150m","lockfileVersion":3,"packages":{}}\n');
+  if (isWin) {
+    await writeFile(join(binMut, 'npm.cmd'), `@echo off\r\necho RUN>>"${countMut}"\r\necho {"name":"t150m","lockfileVersion":3,"packages":{"mut":{}}}>package-lock.json\r\nif not exist node_modules\\ok mkdir node_modules\\ok\r\necho module.exports=1;>node_modules\\ok\\index.js\r\n`);
+  } else {
+    await writeFile(join(binMut, 'npm'), `#!/bin/sh\necho RUN >> "${countMut}"\necho '{"name":"t150m","lockfileVersion":3,"packages":{"mut":{}}}' > package-lock.json\nmkdir -p node_modules/ok\necho "module.exports=1;" > node_modules/ok/index.js\n`);
+    await chmod(join(binMut, 'npm'), 0o755);
+  }
+  await initGitRepo(workMut);
+  await mkdir(join(workMut, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(workMut, '.github', 'workflows', 't150m.yml'), `name: NpmInst150Mut
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_PATH -Value ${JSON.stringify(binMut)}` : `echo ${JSON.stringify(binMut)} >> "$GITHUB_PATH"`}
+      - shell: ${SHELL}
+        run: npm install --ignore-scripts --include=dev
+      - shell: ${SHELL}
+        run: ${isWin ? `if (!(Test-Path node_modules\\ok\\index.js)) { exit 1 }` : `test -f node_modules/ok/index.js`}
+`);
+  const rm1 = await runBr(['run', '.github/workflows/t150m.yml', '-C', workMut, '--cache', '--cache-dir', cdirMut, '--json']);
+  assert.equal(rm1.code, 0, rm1.stderr + rm1.stdout);
+  // Restore original lockfile and modify an unrelated source file; run 2 must NOT hit lockfile cache.
+  await writeFile(join(workMut, 'package-lock.json'), '{"name":"t150m","lockfileVersion":3,"packages":{}}\n');
+  await writeFile(join(workMut, 'app.js'), 'export const x = 3;\n');
+  const rm2 = await runBr(['run', '.github/workflows/t150m.yml', '-C', workMut, '--cache', '--cache-dir', cdirMut, '--json']);
+  assert.equal(rm2.code, 0, rm2.stderr + rm2.stdout);
+  const jm2 = JSON.parse(rm2.stdout).workflows[0].jobs[0];
+  assert.equal(jm2.steps[1].cached, false, `expected mutating npm install to skip lockfile cache, got: ${JSON.stringify(jm2.steps[1])}`);
+  const linesMut = (await readFile(countMut, 'utf8')).trim().split(/\r?\n/).filter(Boolean);
+  assert.equal(linesMut.length, 2, `expected mutating npm install to run twice, ran ${linesMut.length} times`);
+});
