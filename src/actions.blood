@@ -1211,6 +1211,64 @@ priv fn minimal_probe_env(exe_path: str, host_path: str) -> Vec<str> needs { std
     ev
 }
 
+priv fn probe_cmd_line_minimal(exe_path: str, arg: str, search_path: str, use_stderr: bool) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let cmd = std.sys.command(exe_path)
+    cmd.args.push(arg.clone())
+    cmd.env = .Some(minimal_probe_env(exe_path, search_path))
+    cmd.timeout_ns = 5000000000u64
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return "" }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) { return "" }
+    let raw = if use_stderr && out.stdout.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+    if raw.is_empty() { return "" }
+    let lines = raw.lines()
+    if lines.is_empty() { "" } else { str_own(lines[0u64].trim()) }
+}
+
+// Probes actual resolved toolchain versions after a known remote setup action completes,
+// using minimal non-secret env so parent secrets never leak. Returns "" to fail closed.
+pub fn probe_setup_toolchain_sig(uses: str, out_path: [str], host_path: str) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let sep = if is_windows_target() { ";" } else { ":" }
+    let ep_v: Vec<str> = []
+    let i: u64 = 0u64
+    while i < out_path.len() { ep_v.push(out_path[i].clone()); i += 1u64 }
+    let search_p = if ep_v.is_empty() { host_path.clone() } else { "${std.text.join(ep_v, sep)}${sep}${host_path}" }
+    let exe_ext = if is_windows_target() { ".exe" } else { "" }
+    if uses_matches(uses, "actions/setup-go") {
+        let nm = "go${exe_ext}"
+        let .Some(d) = find_exe_on_path(nm, search_p) else { return "" }
+        let v = probe_cmd_line_minimal(std.path.join(d, nm), "version", search_p, false)
+        return if v.is_empty() { "" } else { "GO:${v}" }
+    }
+    if uses_matches(uses, "dtolnay/rust-toolchain") {
+        let rn = "rustc${exe_ext}"
+        let cn = "cargo${exe_ext}"
+        let .Some(rd) = find_exe_on_path(rn, search_p) else { return "" }
+        let .Some(cd) = find_exe_on_path(cn, search_p) else { return "" }
+        let rv = probe_cmd_line_minimal(std.path.join(rd, rn), "--version", search_p, false)
+        let cv = probe_cmd_line_minimal(std.path.join(cd, cn), "--version", search_p, false)
+        return if rv.is_empty() || cv.is_empty() { "" } else { "RUST:${rv}|${cv}" }
+    }
+    if uses_matches(uses, "actions/setup-java") {
+        let jn = "java${exe_ext}"
+        let .Some(jd) = find_exe_on_path(jn, search_p) else { return "" }
+        let jv = probe_cmd_line_minimal(std.path.join(jd, jn), "-version", search_p, true)
+        return if jv.is_empty() { "" } else { "JAVA:${jv}" }
+    }
+    if uses_matches(uses, "actions/setup-dotnet") {
+        let dn = "dotnet${exe_ext}"
+        let .Some(dd) = find_exe_on_path(dn, search_p) else { return "" }
+        let sdks = probe_dotnet_sdks(std.path.join(dd, dn), search_p)
+        return if sdks.is_empty() { "" } else { "DOTNET:${std.text.join(sdks, ",")}" }
+    }
+    if uses_matches(uses, "pnpm/action-setup") {
+        let pn = if is_windows_target() { "pnpm.cmd" } else { "pnpm" }
+        let .Some(pd) = find_exe_on_path(pn, search_p) else { return "" }
+        let pv = probe_cmd_line_minimal(std.path.join(pd, pn), "--version", search_p, false)
+        return if pv.is_empty() { "" } else { "PNPM:${pv}" }
+    }
+    ""
+}
+
 priv fn probe_uv_version(exe_path: str, host_path: str) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
     let cmd = std.sys.command(exe_path)
     cmd.args.push("--version")

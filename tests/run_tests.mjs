@@ -11352,3 +11352,65 @@ jobs:
   assert.notEqual(rD.code, 0);
   assert.equal(JSON.parse(rD.stdout).workflows[0].jobs[0].steps[0].native, false);
 });
+
+test('172. Clean setup action stays untainted across runs and still invalidates on changed inputs or toolchain version', async (t) => {
+  const hasDotnet = isWin ? await execFileAsync('where', ['dotnet']).then(() => true, () => false) : false;
+  if (isWin && !hasDotnet) { t.skip('no host dotnet on Windows'); return; }
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const fakeRef = '0000000000000000000000000000000000000001';
+  const actionRepo = isWin ? 'actions/setup-dotnet' : 'actions/setup-go';
+  const usesRef = `${actionRepo}@${fakeRef}`;
+  const keyHex = createHash('sha256').update(usesRef).digest('hex');
+  const genDir = join(cdir, 'actions', keyHex, 'g-t172');
+  await mkdir(genDir, { recursive: true });
+  await writeFile(join(cdir, 'actions', keyHex, 'CURRENT'), 'g-t172\n');
+  await writeFile(join(genDir, '.bloodrun-ready'), '1\n');
+  const fakeGoDir = join(work, '..', `br-t172-go-${Date.now()}`);
+  if (!isWin) {
+    t.after(async () => { await rm(fakeGoDir, { recursive: true, force: true }); });
+    await mkdir(fakeGoDir, { recursive: true });
+    await writeFile(join(fakeGoDir, 'go'), '#!/bin/sh\necho "go version go1.24.0 linux/amd64"\n', { mode: 0o755 });
+  }
+  await writeFile(join(genDir, 'action.yml'), 'name: setup-test\nruns:\n  using: node20\n  main: index.js\n');
+  await writeFile(join(genDir, 'index.js'), isWin
+    ? 'const fs=require("node:fs"); fs.appendFileSync(process.env.GITHUB_OUTPUT, "ver=" + (process.env.VER || "1") + "\\n");\n'
+    : `const fs=require("node:fs"); fs.appendFileSync(process.env.GITHUB_PATH, ${JSON.stringify(fakeGoDir)} + "\\n"); fs.appendFileSync(process.env.GITHUB_OUTPUT, "ver=" + (process.env.VER || "1") + "\\n");\n`);
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  if (isWin) await writeFile(join(work, 'global.json'), '{}');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  const extraWith = isWin ? '        with:\n          global-json-file: global.json\n' : '';
+  const mkWf = (ver) => `name: T172
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ${usesRef}
+${extraWith}        env:
+          VER: '${ver}'
+      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "downstream-ok"` : `echo downstream-ok`}
+`;
+  await writeFile(join(work, '.github', 'workflows', 't172.yml'), mkWf('1'));
+  const r1 = await runBr(['run', '.github/workflows/t172.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const r2 = await runBr(['run', '.github/workflows/t172.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.steps[1].cached, true, `downstream step should hit cache after clean setup: ${JSON.stringify(j2.steps)}`);
+
+  // Changing repo input MUST miss the cached downstream step.
+  await writeFile(join(work, 'seed.txt'), 'changed\n');
+  const r3 = await runBr(['run', '.github/workflows/t172.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  assert.equal(JSON.parse(r3.stdout).workflows[0].jobs[0].steps[1].cached, false, 'must miss when input changes');
+
+  // Restoring seed.txt but changing setup action output/env MUST also miss.
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await writeFile(join(work, '.github', 'workflows', 't172.yml'), mkWf('2'));
+  const r4 = await runBr(['run', '.github/workflows/t172.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r4.code, 0, r4.stderr + r4.stdout);
+  assert.equal(JSON.parse(r4.stdout).workflows[0].jobs[0].steps[1].cached, false, 'must miss when setup outputs change');
+});

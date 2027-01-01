@@ -136,6 +136,25 @@ priv struct SnapFile {
     pub is_dir: bool
 }
 
+priv fn is_known_clean_setup_action(uses: str) -> bool {
+    uses_matches(uses, "actions/setup-go") ||
+    uses_matches(uses, "dtolnay/rust-toolchain") ||
+    uses_matches(uses, "actions/setup-java") ||
+    uses_matches(uses, "actions/setup-dotnet") ||
+    uses_matches(uses, "pnpm/action-setup")
+}
+
+priv fn kv_sorted_digest(m: KvMap) -> str {
+    let lines: Vec<str> = []
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        lines.push("${m.items[i].key}=${m.items[i].val}")
+        i += 1u64
+    }
+    lines.sort()
+    sha256_hex_str(std.text.join(lines, "\n"))
+}
+
 priv fn extra_path_push(mut ep: Vec<str>, dir: str, pin_top: str) {
     if !pin_top.is_empty() && !ep.is_empty() && ep[ep.len() - 1u64] == pin_top {
         let _ = try ep.pop()
@@ -4210,7 +4229,8 @@ priv fn execute_single_job(
                     let raw_tms: i64 = effective_step_timeout_ms(step_tmo_min, job_tmo_min, opts.default_timeout_min)
                     let tms: i64 = clamp_timeout_to_deadline(raw_tms, job_deadline_ms, job_cancelled || job_timed_out)
                     let masks_before = masks.len()
-                    let take_loc_snap = is_local_act && eff_use_cache && !ckey.is_empty() && (isolate_this_run || nworkers <= 1u64)
+                    let is_clean_setup_cand = !is_local_act && is_known_clean_setup_action(st.uses) && !tainted_ws && !opts.sandbox && !opts.sandbox_strict
+                    let take_loc_snap = (is_local_act || is_clean_setup_cand) && eff_use_cache && (!ckey.is_empty() || is_clean_setup_cand) && (isolate_this_run || nworkers <= 1u64)
                     let loc_pre_snap: Vec<SnapFile> = []
                     let loc_pre_inc: bool = true
                     if take_loc_snap {
@@ -4265,7 +4285,10 @@ priv fn execute_single_job(
                     }
                     if xr.handled {
                         workspace_mutated = true
-                        if !is_local_act || local_action_has_side_effect(st.uses, repo_root) || kv_get(xr.out_state, "__BLOODRUN_TAINT_WS").is_some() { tainted_ws = true }
+                        let setup_taint_flag = kv_get(xr.out_state, "__BLOODRUN_TAINT_WS").is_some()
+                        if !is_local_act && !is_clean_setup_cand { tainted_ws = true }
+                        else if is_local_act && (local_action_has_side_effect(st.uses, repo_root) || setup_taint_flag) { tainted_ws = true }
+                        else if is_clean_setup_cand && setup_taint_flag { tainted_ws = true }
                         step_ok = xr.ok
                         step_ms = xr.ms
                         step_cap_log = xr.out_log.clone()
@@ -4280,6 +4303,33 @@ priv fn execute_single_job(
                             if kv_get(xr.out_state, "__BLOODRUN_EXPR_ERR").is_some() { step_expr_err = true }
                             job_err = if !xr.err.is_empty() { xr.err } else { "external action failed" }
                             if str_contains_ci(job_err, "timed out") { step_timed_out_self = true }
+                        } else if is_clean_setup_cand && eff_use_cache && !tainted_ws {
+                            let s_nm_post: Option<str> = if take_loc_snap { node_modules_sig_checked(xws) } else { .Some("") }
+                            let s_nm_chg = take_loc_snap && match (loc_nm_pre, s_nm_post) {
+                                (.Some(a), .Some(b)) => a != b
+                                _ => true
+                            }
+                            let s_git_post: Option<str> = if take_loc_snap { git_meta_sig(xws) } else { .Some("") }
+                            let s_git_chg = take_loc_snap && match (loc_git_pre, s_git_post) {
+                                (.Some(a), .Some(b)) => a != b
+                                _ => true
+                            }
+                            let ws_unchanged: bool = if take_loc_snap && !loc_pre_inc && !s_nm_chg && !s_git_chg {
+                                if capture_changed_artifacts(xws, loc_pre_snap.view_of(), cache_dir, masks.view_of()) is .Some(sarts) {
+                                    sarts.is_empty()
+                                } else { false }
+                            } else { false }
+                            if ws_unchanged {
+                                let tc_sig = probe_setup_toolchain_sig(st.uses, xr.out_path.view_of(), host_path)
+                                if !tc_sig.is_empty() {
+                                    let setup_sig = "SETUP:${st.uses}\nWITH:${kv_sorted_digest(with_res)}\nOUT:${kv_sorted_digest(xr.out_outputs)}\nENV:${kv_sorted_digest(xr.out_env)}\nPATH:${std.text.join(xr.out_path, ";")}\nTC:${tc_sig}"
+                                    ws_state_sig = sha256_hex_str("${ws_state_sig}\n${setup_sig}")
+                                } else {
+                                    tainted_ws = true
+                                }
+                            } else {
+                                tainted_ws = true
+                            }
                         } else if is_local_act && eff_use_cache && !tainted_ws && !ckey.is_empty() {
                             let loc_nm_post: Option<str> = if take_loc_snap { node_modules_sig_checked(xws) } else { .Some("") }
                             let loc_nm_chg = take_loc_snap && match (loc_nm_pre, loc_nm_post) {
