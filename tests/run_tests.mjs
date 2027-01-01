@@ -9117,3 +9117,102 @@ jobs:
   assert.ok(runDetail, 'expected finished server run');
   assert.equal(runDetail.status, 'success', `sandbox must expose own repo artifact and hide repo-b artifact: ${JSON.stringify(runDetail)}`);
 });
+
+test('132. Server populates github.event.* fields for push, pull_request, and release webhooks (KI-87)', async (t) => {
+  const work = await mkWork(t);
+  const gitBase = join(work, 'gitbase');
+  const { bareDir, srcDir } = await initDemoBareRepo(gitBase, 'acme', 'ev132', {
+    '.bloodrun/workflows/push.yml': `name: PushEv
+on: push
+jobs:
+  p:
+    runs-on: ${RUNS_ON}
+    if: github.event.forced == true && contains(github.event.head_commit.message, 'feat132') && contains(github.event.commits.*.id, 'deadbeef132')
+    steps:
+      - shell: ${SHELL}
+        run: echo PUSH_OK
+`,
+    '.bloodrun/workflows/pr.yml': `name: PrEv
+on:
+  pull_request:
+    types: [closed]
+jobs:
+  pr:
+    runs-on: ${RUNS_ON}
+    if: github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'deploy132')
+    steps:
+      - shell: ${SHELL}
+        run: echo PR_OK
+`,
+    '.bloodrun/workflows/rel.yml': `name: RelEv
+on: release
+jobs:
+  rl:
+    runs-on: ${RUNS_ON}
+    if: github.event.release.prerelease == true && github.event.release.name == 'Beta 132'
+    steps:
+      - shell: ${SHELL}
+        run: echo REL_OK
+`,
+  });
+  const sha = (await execFileAsync('git', ['-C', srcDir, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', srcDir, 'tag', 'v1.0.0-rc1']);
+  await execFileAsync('git', ['-C', srcDir, 'push', bareDir, 'v1.0.0-rc1']);
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/ev132',
+    '--git-base', gitBase, '--ui-token', 'UI_132', '--webhook-secret', 'wh132',
+    '--state-dir', join(work, 'state'), '--cache-dir', join(work, 'cache'), '--no-cache',
+  ]);
+  const sendWh = async (ev, id, bodyObj) => {
+    const body = JSON.stringify(bodyObj);
+    const sig = 'sha256=' + createHmac('sha256', 'wh132').update(body).digest('hex');
+    const r = await fetch(`http://127.0.0.1:${port}/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': ev, 'X-GitHub-Delivery': id, 'X-Hub-Signature-256': sig },
+      body,
+    });
+    const txt = await r.text();
+    assert.equal(r.status, 202, txt);
+    return JSON.parse(txt).run_id;
+  };
+  const rPush = await sendWh('push', 'd132-p', {
+    ref: 'refs/heads/main', before: '0000000000000000000000000000000000000000', after: sha,
+    forced: true, deleted: false, created: true,
+    head_commit: { id: sha, message: 'feat132: hello' },
+    commits: [{ id: 'deadbeef132', message: 'feat132: hello', added: ['a.txt'], modified: [], removed: [] }],
+    pusher: { name: 'dev' }, repository: { full_name: 'acme/ev132', clone_url: bareDir },
+  });
+  const rPr = await sendWh('pull_request', 'd132-pr', {
+    action: 'closed',
+    pull_request: {
+      number: 132, title: 'PR 132', html_url: 'https://example/132', draft: false, merged: true,
+      labels: [{ name: 'deploy132', color: '00ff00', description: 'go' }],
+      user: { login: 'dev' },
+      head: { ref: 'feat', sha, repo: { full_name: 'acme/ev132' } },
+      base: { ref: 'main', sha },
+    },
+    repository: { full_name: 'acme/ev132', clone_url: bareDir },
+  });
+  const rRel = await sendWh('release', 'd132-rl', {
+    action: 'published',
+    release: { tag_name: 'v1.0.0-rc1', name: 'Beta 132', target_commitish: sha, prerelease: true, draft: false },
+    sender: { login: 'dev' },
+    repository: { full_name: 'acme/ev132', clone_url: bareDir },
+  });
+
+  const waitRun = async (id) => {
+    for (let i = 0; i < 100; i++) {
+      const d = await (await fetch(`http://127.0.0.1:${port}/api/runs/${id}`, { headers: { Authorization: 'Bearer UI_132' } })).json();
+      if (d.status && d.status !== 'queued' && d.status !== 'running') return d;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`timeout waiting for run ${id}`);
+  };
+  const dPush = await waitRun(rPush);
+  const dPr = await waitRun(rPr);
+  const dRel = await waitRun(rRel);
+  assert.equal(dPush.workflows[0].passed, 1, `push if: must see forced/head_commit.message/commits: ${JSON.stringify(dPush)}`);
+  assert.equal(dPr.workflows[0].passed, 1, `pr if: must see merged/labels: ${JSON.stringify(dPr)}`);
+  assert.equal(dRel.workflows[0].passed, 1, `release if: must see prerelease/name: ${JSON.stringify(dRel)}`);
+});

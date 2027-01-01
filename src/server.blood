@@ -407,6 +407,268 @@ priv fn make_git_fetch_env(base_env: [str], git_base: str, token: str) -> Vec<st
     out
 }
 
+priv fn json_push_str_field(mut ef: KvMap, key: str, c: std.json.Cursor, field: str) {
+    if (try c.get_field(field)) is .Ok(opt_f) {
+        if opt_f is .Some(fc) {
+            if (try fc.as_str()) is .Ok(v) {
+                kv_set(mut ef, key, sanitize_event_field(v))
+            }
+        }
+    }
+}
+
+priv fn json_push_bool_field(mut ef: KvMap, key: str, c: std.json.Cursor, field: str) {
+    if (try c.get_field(field)) is .Ok(opt_f) {
+        if opt_f is .Some(fc) {
+            if (try fc.as_bool()) is .Ok(b) {
+                kv_set(mut ef, key, if b { "true" } else { "false" })
+            }
+        }
+    }
+}
+
+priv fn json_encode_str_arr(c: std.json.Cursor, field: str) -> str {
+    let sb = std.bytes.Bytes.new()
+    sb.push_byte(91u8)
+    let first: bool = true
+    let cnt: u64 = 0u64
+    if (try c.get_field(field)) is .Ok(opt_a) {
+        if opt_a is .Some(ac) {
+            let am = ac
+            while cnt < 128u64 {
+                let re = try am.next_elem()
+                let .Ok(opt_e) = re else { break }
+                let .Some(el) = opt_e else { break }
+                if (try el.as_str()) is .Ok(s) {
+                    if !first { sb.push_byte(44u8) }
+                    first = false
+                    sb.push_str(std.json.encode<str>(sanitize_event_field(s)))
+                    cnt += 1u64
+                }
+            }
+        }
+    }
+    sb.push_byte(93u8)
+    sb.to_str() ?? "[]"
+}
+
+priv fn extract_event_fields_from_payload(event: str, payload: str, base_ef: KvMap) -> KvMap {
+    let ef = kv_new()
+    if !payload.is_empty() {
+        let rb = std.bytes.of_str(payload)
+        let c = std.json.Cursor.new(rb.view_of())
+        if event == "push" {
+            json_push_str_field(mut ef, "event.ref", c, "ref")
+            json_push_str_field(mut ef, "event.before", c, "before")
+            json_push_str_field(mut ef, "event.after", c, "after")
+            json_push_str_field(mut ef, "event.compare", c, "compare")
+            json_push_bool_field(mut ef, "event.deleted", c, "deleted")
+            json_push_bool_field(mut ef, "event.forced", c, "forced")
+            json_push_bool_field(mut ef, "event.created", c, "created")
+            if (try c.get_field("head_commit")) is .Ok(opt_hc) {
+                if opt_hc is .Some(hc) {
+                    json_push_str_field(mut ef, "event.head_commit.id", hc, "id")
+                    json_push_str_field(mut ef, "event.head_commit.message", hc, "message")
+                    json_push_str_field(mut ef, "event.head_commit.timestamp", hc, "timestamp")
+                    json_push_str_field(mut ef, "event.head_commit.url", hc, "url")
+                    if (try hc.get_field("author")) is .Ok(opt_a) {
+                        if opt_a is .Some(ac) {
+                            json_push_str_field(mut ef, "event.head_commit.author.name", ac, "name")
+                            json_push_str_field(mut ef, "event.head_commit.author.email", ac, "email")
+                        }
+                    }
+                    if (try hc.get_field("committer")) is .Ok(opt_cm) {
+                        if opt_cm is .Some(cmc) {
+                            json_push_str_field(mut ef, "event.head_commit.committer.name", cmc, "name")
+                            json_push_str_field(mut ef, "event.head_commit.committer.email", cmc, "email")
+                        }
+                    }
+                }
+            }
+            if (try c.get_field("pusher")) is .Ok(opt_pu) {
+                if opt_pu is .Some(puc) {
+                    json_push_str_field(mut ef, "event.pusher.name", puc, "name")
+                    json_push_str_field(mut ef, "event.pusher.email", puc, "email")
+                }
+            }
+            if (try c.get_field("sender")) is .Ok(opt_sn) {
+                if opt_sn is .Some(snc) {
+                    json_push_str_field(mut ef, "event.sender.login", snc, "login")
+                }
+            }
+            if (try c.get_field("commits")) is .Ok(opt_cms) {
+                if opt_cms is .Some(cmsc) {
+                    let sb = std.bytes.Bytes.new()
+                    sb.push_byte(91u8)
+                    let first: bool = true
+                    let cnt: u64 = 0u64
+                    let cm_it = cmsc
+                    while cnt < 64u64 {
+                        let re = try cm_it.next_elem()
+                        let .Ok(opt_e) = re else { break }
+                        let .Some(el) = opt_e else { break }
+                        let cid = el.str_or("id", "") catch { _ => "" }
+                        let cmsg = el.str_or("message", "") catch { _ => "" }
+                        let curl = el.str_or("url", "") catch { _ => "" }
+                        let cts = el.str_or("timestamp", "") catch { _ => "" }
+                        let aname: str = ""
+                        let aemail: str = ""
+                        if (try el.get_field("author")) is .Ok(opt_ea) {
+                            if opt_ea is .Some(eac) {
+                                aname = eac.str_or("name", "") catch { _ => "" }
+                                aemail = eac.str_or("email", "") catch { _ => "" }
+                            }
+                        }
+                        if !first { sb.push_byte(44u8) }
+                        first = false
+                        sb.push_str("{\"id\":")
+                        sb.push_str(std.json.encode<str>(sanitize_event_field(cid)))
+                        sb.push_str(",\"message\":")
+                        sb.push_str(std.json.encode<str>(sanitize_event_field(cmsg)))
+                        sb.push_str(",\"url\":")
+                        sb.push_str(std.json.encode<str>(sanitize_event_field(curl)))
+                        sb.push_str(",\"timestamp\":")
+                        sb.push_str(std.json.encode<str>(sanitize_event_field(cts)))
+                        sb.push_str(",\"author\":{\"name\":")
+                        sb.push_str(std.json.encode<str>(sanitize_event_field(aname)))
+                        sb.push_str(",\"email\":")
+                        sb.push_str(std.json.encode<str>(sanitize_event_field(aemail)))
+                        sb.push_str("},\"added\":")
+                        sb.push_str(json_encode_str_arr(el, "added"))
+                        sb.push_str(",\"modified\":")
+                        sb.push_str(json_encode_str_arr(el, "modified"))
+                        sb.push_str(",\"removed\":")
+                        sb.push_str(json_encode_str_arr(el, "removed"))
+                        sb.push_byte(125u8)
+                        cnt += 1u64
+                    }
+                    sb.push_byte(93u8)
+                    kv_set(mut ef, "event.commits", sb.to_str() ?? "[]")
+                }
+            }
+        } else if event == "pull_request" || event == "pull_request_target" {
+            json_push_str_field(mut ef, "event.action", c, "action")
+            if (try c.get_field("pull_request")) is .Ok(opt_pr) {
+                if opt_pr is .Some(prc) {
+                    json_push_str_field(mut ef, "event.pull_request.body", prc, "body")
+                    json_push_str_field(mut ef, "event.pull_request.state", prc, "state")
+                    json_push_str_field(mut ef, "event.pull_request.merge_commit_sha", prc, "merge_commit_sha")
+                    json_push_str_field(mut ef, "event.pull_request.created_at", prc, "created_at")
+                    json_push_str_field(mut ef, "event.pull_request.updated_at", prc, "updated_at")
+                    json_push_str_field(mut ef, "event.pull_request.closed_at", prc, "closed_at")
+                    json_push_str_field(mut ef, "event.pull_request.merged_at", prc, "merged_at")
+                    json_push_bool_field(mut ef, "event.pull_request.merged", prc, "merged")
+                    json_push_bool_field(mut ef, "event.pull_request.draft", prc, "draft")
+                    if (try prc.get_field("merged_by")) is .Ok(opt_mb) {
+                        if opt_mb is .Some(mbc) {
+                            json_push_str_field(mut ef, "event.pull_request.merged_by.login", mbc, "login")
+                        }
+                    }
+                    if (try prc.get_field("labels")) is .Ok(opt_lb) {
+                        if opt_lb is .Some(lbc) {
+                            let sb = std.bytes.Bytes.new()
+                            sb.push_byte(91u8)
+                            let first: bool = true
+                            let cnt: u64 = 0u64
+                            let lb_it = lbc
+                            while cnt < 64u64 {
+                                let re = try lb_it.next_elem()
+                                let .Ok(opt_e) = re else { break }
+                                let .Some(el) = opt_e else { break }
+                                let lname = el.str_or("name", "") catch { _ => "" }
+                                let lcolor = el.str_or("color", "") catch { _ => "" }
+                                let ldesc = el.str_or("description", "") catch { _ => "" }
+                                if !first { sb.push_byte(44u8) }
+                                first = false
+                                sb.push_str("{\"name\":")
+                                sb.push_str(std.json.encode<str>(sanitize_event_field(lname)))
+                                sb.push_str(",\"color\":")
+                                sb.push_str(std.json.encode<str>(sanitize_event_field(lcolor)))
+                                sb.push_str(",\"description\":")
+                                sb.push_str(std.json.encode<str>(sanitize_event_field(ldesc)))
+                                sb.push_byte(125u8)
+                                cnt += 1u64
+                            }
+                            sb.push_byte(93u8)
+                            kv_set(mut ef, "event.pull_request.labels", sb.to_str() ?? "[]")
+                        }
+                    }
+                    if (try prc.get_field("assignees")) is .Ok(opt_as) {
+                        if opt_as is .Some(asc) {
+                            let sb = std.bytes.Bytes.new()
+                            sb.push_byte(91u8)
+                            let first: bool = true
+                            let cnt: u64 = 0u64
+                            let as_it = asc
+                            while cnt < 64u64 {
+                                let re = try as_it.next_elem()
+                                let .Ok(opt_e) = re else { break }
+                                let .Some(el) = opt_e else { break }
+                                let login = el.str_or("login", "") catch { _ => "" }
+                                let uid = el.u64_or("id", 0u64) catch { _ => 0u64 }
+                                if !first { sb.push_byte(44u8) }
+                                first = false
+                                sb.push_str("{\"login\":")
+                                sb.push_str(std.json.encode<str>(sanitize_event_field(login)))
+                                sb.push_str(",\"id\":${uid}}")
+                                cnt += 1u64
+                            }
+                            sb.push_byte(93u8)
+                            kv_set(mut ef, "event.pull_request.assignees", sb.to_str() ?? "[]")
+                        }
+                    }
+                    if (try prc.get_field("requested_reviewers")) is .Ok(opt_rr) {
+                        if opt_rr is .Some(rrc) {
+                            let sb = std.bytes.Bytes.new()
+                            sb.push_byte(91u8)
+                            let first: bool = true
+                            let cnt: u64 = 0u64
+                            let rr_it = rrc
+                            while cnt < 64u64 {
+                                let re = try rr_it.next_elem()
+                                let .Ok(opt_e) = re else { break }
+                                let .Some(el) = opt_e else { break }
+                                let login = el.str_or("login", "") catch { _ => "" }
+                                let uid = el.u64_or("id", 0u64) catch { _ => 0u64 }
+                                if !first { sb.push_byte(44u8) }
+                                first = false
+                                sb.push_str("{\"login\":")
+                                sb.push_str(std.json.encode<str>(sanitize_event_field(login)))
+                                sb.push_str(",\"id\":${uid}}")
+                                cnt += 1u64
+                            }
+                            sb.push_byte(93u8)
+                            kv_set(mut ef, "event.pull_request.requested_reviewers", sb.to_str() ?? "[]")
+                        }
+                    }
+                }
+            }
+        } else if event == "release" {
+            json_push_str_field(mut ef, "event.action", c, "action")
+            if (try c.get_field("release")) is .Ok(opt_rl) {
+                if opt_rl is .Some(rlc) {
+                    json_push_str_field(mut ef, "event.release.tag_name", rlc, "tag_name")
+                    json_push_str_field(mut ef, "event.release.name", rlc, "name")
+                    json_push_str_field(mut ef, "event.release.body", rlc, "body")
+                    json_push_str_field(mut ef, "event.release.target_commitish", rlc, "target_commitish")
+                    json_push_str_field(mut ef, "event.release.html_url", rlc, "html_url")
+                    json_push_bool_field(mut ef, "event.release.draft", rlc, "draft")
+                    json_push_bool_field(mut ef, "event.release.prerelease", rlc, "prerelease")
+                    json_push_str_field(mut ef, "event.release.published_at", rlc, "published_at")
+                    json_push_str_field(mut ef, "event.release.created_at", rlc, "created_at")
+                    if (try rlc.get_field("author")) is .Ok(opt_ra) {
+                        if opt_ra is .Some(rac) {
+                            json_push_str_field(mut ef, "event.release.author.login", rac, "login")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    kv_copy(mut ef, base_ef)
+    ef
+}
+
 priv fn sanitize_event_field(s: str) -> str {
     let clean = s.replace("\r", " ").replace("\n", " ")
     if clean.len() <= 2048u64 { return clean }
@@ -2455,7 +2717,7 @@ priv fn execute_server_trigger(
                 server_self_exe: server_self_exe.clone(),
                 server_real_gh: server_real_gh.clone(),
                 cache_scope: eff_cache_scope,
-                gh_event_fields: kv_clone(trig.event_fields),
+                gh_event_fields: extract_event_fields_from_payload(trig.event, trig.event_payload, trig.event_fields),
                 capture_logs: true,
                 extra_masks: step_masks,
                 default_timeout_min: opts.default_timeout_min,
