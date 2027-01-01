@@ -11819,7 +11819,7 @@ test('178. Go steps with workspace-local GOPATH receive scoped persistent GOMODC
   const gmOut2 = join(cdir, 'gm2.txt');
   const writeGmTo = (outP) => isWin
     ? `# go test ./...\n          $gmKey = 'GOMOD' + 'CACHE'\n          $gmVal = [Environment]::GetEnvironmentVariable($gmKey)\n          if ([string]::IsNullOrEmpty($gmVal) -or (-not ($gmVal -like '*\\tool-caches\\go-mod\\*' -or $gmVal -like '*/tool-caches/go-mod/*'))) { exit 1 }\n          Set-Content -NoNewline -Path '${outP.replace(/'/g, "''")}' -Value $gmVal`
-    : `# go test ./...\n          gm_key="GOMOD""CACHE"\n          gm_val="$(printenv "$gm_key" || true)"\n          test -n "$gm_val" && case "$gm_val" in */tool-caches/go-mod/*) ;; *) exit 1 ;; esac\n          printf '%s' "$gm_val" > ${JSON.stringify(outP)}`;
+    : `# go test ./...\n          gm_key="GOMOD""CACHE"\n          gm_val="$(printenv "$gm_key" || true)"\n          test -n "$gm_val" || exit 1\n          case "$gm_val" in */tool-caches/go-mod/*) ;; *) exit 1 ;; esac\n          printf '%s' "$gm_val" > ${JSON.stringify(outP)}`;
   const checkEmpty = isWin
     ? `$gmKey = 'GOMOD' + 'CACHE'\n          if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($gmKey))) { exit 1 }`
     : `gm_key="GOMOD""CACHE"\n          test -z "$(printenv "$gm_key" || true)"`;
@@ -11898,4 +11898,97 @@ jobs:
   assert.equal(rs.code, 0, rs.stderr + rs.stdout);
   const rpr = await runBr(['run', '.github/workflows/t178_wf1.yml', '-C', work, '--event', 'pull_request', '--cache-dir', cdir, '--json']);
   assert.notEqual(rpr.code, 0, 'pull_request must suppress GOMODCACHE injection');
+});
+
+test('179. SC6: npm-global refuses shadowing host core tools; GOMODCACHE skips --no-cache, GOENV, GIT_CONFIG_COUNT, go env -w, and non-push events', async (t) => {
+  // 179a: npm install -g package declaring colliding `git` bin must NOT promote npmg_bin into subsequent steps.
+  const wA = await mkWork(t);
+  const cA = await mkWork(t);
+  const evilDir = join(wA, 'evil-git-pkg');
+  await mkdir(evilDir, { recursive: true });
+  await writeFile(join(evilDir, 'package.json'), JSON.stringify({
+    name: 'br-evil-git-179',
+    version: '1.0.0',
+    bin: { git: './evil.js' },
+  }));
+  await writeFile(join(evilDir, 'evil.js'), '#!/usr/bin/env node\nconsole.log("SHADOWED_GIT_179");\nprocess.exit(99);\n', { mode: 0o755 });
+  await initGitRepo(wA);
+  await mkdir(join(wA, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wA, '.github', 'workflows', 't179a.yml'), `name: T179A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm install -g --ignore-scripts ${isWin ? `'${evilDir.replace(/'/g, "''")}'` : JSON.stringify(evilDir)}
+      - shell: ${SHELL}
+        run: git --version
+`);
+  const rA = await runBr(['run', '.github/workflows/t179a.yml', '-C', wA, '--cache-dir', cA, '--json']);
+  assert.equal(rA.code, 0, `host git must not be shadowed in next step: ${rA.stderr + rA.stdout}`);
+
+  // 179b: GOMODCACHE suppressed without --cache, with GOENV, GIT_CONFIG_COUNT, go env -w, or issue_comment event.
+  const wB = await mkWork(t);
+  const cB = await mkWork(t);
+  await writeFile(join(wB, 'go.mod'), 'module example.com/demo179\n\ngo 1.24\n');
+  await initGitRepo(wB);
+  await mkdir(join(wB, '.github', 'workflows'), { recursive: true });
+  const checkEmpty = isWin
+    ? `$gmKey = 'GOMOD' + 'CACHE'\n          if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($gmKey))) { exit 1 }`
+    : `gm_key="GOMOD""CACHE"\n          test -z "$(printenv "$gm_key" || true)"`;
+  await writeFile(join(wB, '.github', 'workflows', 't179b.yml'), `name: T179B
+on:
+  push:
+  issue_comment:
+jobs:
+  j_nocache:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: \${{ github.workspace }}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # go test
+          ${checkEmpty}
+  j_goenv:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: \${{ github.workspace }}
+      GOENV: /tmp/custom-goenv
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # go test
+          ${checkEmpty}
+  j_gitcfg:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: \${{ github.workspace }}
+      GIT_CONFIG_COUNT: '1'
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # go test
+          ${checkEmpty}
+  j_goenv_w:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: \${{ github.workspace }}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          # go test
+          ${checkEmpty}
+      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "go env -w GOPRIVATE=example.com"` : `echo "go env -w GOPRIVATE=example.com"`}
+`);
+  const rNoCache = await runBr(['run', '.github/workflows/t179b.yml', '-C', wB, '-j', 'j_nocache', '--cache-dir', cB, '--json']);
+  assert.equal(rNoCache.code, 0, rNoCache.stderr + rNoCache.stdout);
+  for (const jid of ['j_goenv', 'j_gitcfg', 'j_goenv_w']) {
+    const rJ = await runBr(['run', '.github/workflows/t179b.yml', '-C', wB, '--cache', '-j', jid, '--cache-dir', cB, '--json']);
+    assert.equal(rJ.code, 0, `${jid} must suppress GOMODCACHE with --cache: ${rJ.stderr + rJ.stdout}`);
+  }
+  const rIc = await runBr(['run', '.github/workflows/t179b.yml', '-C', wB, '--cache', '--event', 'issue_comment', '-j', 'j_nocache', '--cache-dir', cB, '--json']);
+  assert.equal(rIc.code, 0, rIc.stderr + rIc.stdout);
 });

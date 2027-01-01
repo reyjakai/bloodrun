@@ -4986,7 +4986,7 @@ pub fn action_run_external(
         repo_root, workspace, cache_dir, artifact_dir, persistent_artifacts_dir,
         timeout_ms, depth, use_cache, allow_native, sandbox, sandbox_strict,
         cancel_file, stream_live, log_prefix, host_path, host_node_env, locks,
-        mut post_hooks, mut job_post_caches, remote_checkout_cfg_none(), 0, kv_new(),
+        mut post_hooks, mut job_post_caches, remote_checkout_cfg_none(), 0, kv_new(), "",
     )
 }
 
@@ -5019,13 +5019,14 @@ pub fn action_run_external_with_pre(
     mut job_post_caches: Vec<PostCacheSave>,
     pre_mode: i64,
     pre_state: KvMap,
+    server_bin_dir: str,
 ) -> ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, BrCore } {
     action_run_external_with_remote(
         uses, with_map, step_env, step_own_env, parent_ctx, extra_path, masks,
         repo_root, workspace, cache_dir, artifact_dir, persistent_artifacts_dir,
         timeout_ms, depth, use_cache, allow_native, sandbox, sandbox_strict,
         cancel_file, stream_live, log_prefix, host_path, host_node_env, locks,
-        mut post_hooks, mut job_post_caches, remote_checkout_cfg_none(), pre_mode, pre_state,
+        mut post_hooks, mut job_post_caches, remote_checkout_cfg_none(), pre_mode, pre_state, server_bin_dir,
     )
 }
 
@@ -5241,6 +5242,7 @@ pub fn action_run_external_with_remote(
     remote_co: RemoteCheckoutCfg,
     pre_mode: i64,
     pre_state: KvMap,
+    server_bin_dir: str,
 ) -> ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, BrCore } {
     if uses.is_empty() { return action_result_unhandled("") }
     if depth >= 10 {
@@ -5414,6 +5416,7 @@ pub fn action_run_external_with_remote(
         let any_sub_failed: bool = false
         let any_sub_expr_err: bool = false
         let any_sub_tainted: bool = false
+        let comp_pinned_extra: Vec<str> = []
         let last_err: str = ""
 
         if yaml_get(doc, runs_id, "steps") is .Some(steps_id) {
@@ -5754,7 +5757,7 @@ pub fn action_run_external_with_remote(
                             let sr = action_run_external_with_remote(
                                 suses, swith, senv, sub_own_env, step_ctx_sub, cur_path.view_of(), cur_masks.view_of(),
                                 repo_root, workspace, cache_dir, artifact_dir, persistent_artifacts_dir, stms, depth + 1,
-                                use_cache, allow_native, sandbox, sandbox_strict, sub_cancel, stream_live, log_prefix, host_path, host_node_env, locks, mut post_hooks, mut job_post_caches, remote_co, 0, kv_new(),
+                                use_cache, allow_native, sandbox, sandbox_strict, sub_cancel, stream_live, log_prefix, host_path, host_node_env, locks, mut post_hooks, mut job_post_caches, remote_co, 0, kv_new(), server_bin_dir,
                             )
                             if !sr.handled || !sr.ok {
                                 step_ok = false
@@ -5837,7 +5840,13 @@ pub fn action_run_external_with_remote(
                                             kv_set(mut c_exec_env, "NPM_CONFIG_PREFIX", c_npmg_pfx)
                                             let cpi: u64 = 0u64
                                             while cpi < cur_path.len() { c_exec_ep.push(cur_path[cpi].clone()); cpi += 1u64 }
-                                            c_exec_ep.push(c_npmg_bin.clone())
+                                            if !server_bin_dir.is_empty() && !c_exec_ep.is_empty() && c_exec_ep[c_exec_ep.len() - 1u64] == server_bin_dir {
+                                                let _ = try c_exec_ep.pop()
+                                                c_exec_ep.push(c_npmg_bin.clone())
+                                                c_exec_ep.push(server_bin_dir.clone())
+                                            } else {
+                                                c_exec_ep.push(c_npmg_bin.clone())
+                                            }
                                             any_sub_tainted = true
                                         }
                                     }
@@ -5866,9 +5875,18 @@ pub fn action_run_external_with_remote(
                                     let epi: u64 = 0u64
                                     while epi < er.out_path.len() { cur_path.push(er.out_path[epi].clone()); epi += 1u64 }
                                     if er.ran && er.exit_code == 0 && !c_npmg_pfx.is_empty() {
-                                        cur_path.push(c_npmg_bin)
-                                        if kv_get_ci(step_env_out, "NPM_CONFIG_PREFIX").is_none() {
-                                            kv_set(mut step_env_out, "NPM_CONFIG_PREFIX", c_npmg_pfx)
+                                        if !npmg_bin_shadows_host(c_npmg_bin, host_path) {
+                                            if !server_bin_dir.is_empty() && !cur_path.is_empty() && cur_path[cur_path.len() - 1u64] == server_bin_dir {
+                                                let _ = try cur_path.pop()
+                                                cur_path.push(c_npmg_bin.clone())
+                                                cur_path.push(server_bin_dir.clone())
+                                                comp_pinned_extra.push(c_npmg_bin)
+                                            } else {
+                                                cur_path.push(c_npmg_bin)
+                                            }
+                                            if kv_get_ci(step_env_out, "NPM_CONFIG_PREFIX").is_none() {
+                                                kv_set(mut step_env_out, "NPM_CONFIG_PREFIX", c_npmg_pfx)
+                                            }
                                         }
                                     }
                                     let emi: u64 = 0u64
@@ -5966,8 +5984,15 @@ pub fn action_run_external_with_remote(
         if any_sub_expr_err { kv_set(mut total_out_state, "__BLOODRUN_EXPR_ERR", "1") }
 
         let new_paths: Vec<str> = []
+        let cei: u64 = 0u64
+        while cei < comp_pinned_extra.len() { new_paths.push(comp_pinned_extra[cei].clone()); cei += 1u64 }
         let npi = extra_path.len()
-        while npi < cur_path.len() { new_paths.push(cur_path[npi].clone()); npi += 1u64 }
+        while npi < cur_path.len() {
+            if server_bin_dir.is_empty() || cur_path[npi] != server_bin_dir {
+                new_paths.push(cur_path[npi].clone())
+            }
+            npi += 1u64
+        }
 
         return ActionResult {
             handled: true, ok: all_ok, ms: now_ms_f64() - t0, err: last_err,
@@ -6324,9 +6349,41 @@ pub fn npm_global_bin_dir(pfx: str) -> str {
     if is_windows_target() { pfx.clone() } else { std.path.join(pfx, "bin") }
 }
 
+pub fn npmg_bin_shadows_host(bin_dir: str, host_path: str) -> bool needs { std.sys.Fs, BrCore } {
+    let entries = std.sys.Fs.list(bin_dir) catch { _ => return true }
+    let core: Vec<str> = [
+        "git", "bash", "sh", "pwsh", "powershell", "curl", "gh",
+        "ssh", "gpg", "tar", "python", "python3", "node",
+    ]
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." { i += 1u64; continue }
+        let lo = std.text.ascii_lower_str(nm)
+        let base = if lo.ends_with(".cmd") || lo.ends_with(".exe") || lo.ends_with(".ps1") || lo.ends_with(".bat") {
+            str_own(lo[0u64..lo.len() - 4u64])
+        } else { lo.clone() }
+        if core.contains(base) {
+            if find_exe_on_path(nm, host_path).is_some() || find_exe_on_path(base, host_path).is_some() ||
+               (is_windows_target() && (find_exe_on_path("${base}.exe", host_path).is_some() || find_exe_on_path("${base}.cmd", host_path).is_some() || find_exe_on_path("${base}.bat", host_path).is_some())) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn ensure_job_npm_global_prefix(runner_temp: str, env: KvMap) -> Option<str> needs { std.sys.Fs, BrCore } {
     if runner_temp.is_empty() || kv_get_ci(env, "NPM_CONFIG_PREFIX").is_some() { return .None }
-    if !ffi_path_owned_no_symlink(runner_temp, true, true) { return .None }
+    let rt_cmp = norm_cmp_path(runner_temp)
+    let base_cmp = norm_cmp_path(ffi_temp_dir())
+    if rt_cmp.is_empty() || base_cmp.is_empty() ||
+       !rt_cmp.starts_with("${base_cmp}/br-step-rt-") ||
+       has_dotdot_segment(runner_temp) ||
+       !ffi_path_owned_no_symlink(runner_temp, true, true) {
+        return .None
+    }
     let pfx = std.path.join(runner_temp, "npm-global")
     let _ = try std.sys.Fs.make_dir_all(pfx)
     if !ffi_path_owned_no_symlink(pfx, true, true) { return .None }

@@ -507,14 +507,18 @@ priv fn execute_acquired_job(
     let rnd = ffi_random_hex(8)
     let job_ws = std.path.join(tmp_root, "br-agent-ws-${rnd}")
     let art_dir = std.path.join(tmp_root, "br-agent-art-${rnd}")
+    let job_rt_dir = std.path.join(tmp_root, "br-step-rt-${rnd}")
     let _ = try std.sys.Fs.make_dir_all(job_ws)
     let _ = ffi_chmod(job_ws, 0o700u32)
     let _ = try std.sys.Fs.make_dir_all(art_dir)
     let _ = ffi_chmod(art_dir, 0o700u32)
+    let _ = try std.sys.Fs.make_dir_all(job_rt_dir)
+    let _ = ffi_chmod(job_rt_dir, 0o700u32)
 
     if !is_valid_json_object(manifest_json) {
         let _ = ffi_rm_rf(job_ws)
         let _ = ffi_rm_rf(art_dir)
+        let _ = ffi_rm_rf(job_rt_dir)
         return AgentJobResult {
             ok: false,
             conclusion: "failure",
@@ -607,7 +611,7 @@ priv fn execute_acquired_job(
     kv_set(mut ectx.runner, "name", cfg.name)
     kv_set(mut ectx.runner, "os", r_os)
     kv_set(mut ectx.runner, "arch", r_arch)
-    kv_set(mut ectx.runner, "temp", tmp_root)
+    kv_set(mut ectx.runner, "temp", job_rt_dir)
     kv_set(mut ectx.runner, "tool_cache", cache_dir)
 
     let all_logs = std.bytes.Bytes.new()
@@ -663,6 +667,7 @@ priv fn execute_acquired_job(
     if sandbox && is_windows_target() {
         let _ = ffi_rm_rf(job_ws)
         let _ = ffi_rm_rf(art_dir)
+        let _ = ffi_rm_rf(job_rt_dir)
         return AgentJobResult {
             ok: false,
             conclusion: "failure",
@@ -1219,7 +1224,7 @@ priv fn execute_acquired_job(
                         } else {
                             action_run_external_with_remote(
                                 suses, with_m, step_env, step_own_env, step_ectx, extra_path.view_of(), masks.view_of(),
-                                "", job_ws, cache_dir, art_dir, "", stms, 0, eff_use_cache, true, sandbox, sandbox, "", !json_out, "[agent] ", host_path, "", locks, mut agent_posts, mut agent_post_caches, agent_rco, st_pre_mode, st_pre_state,
+                                "", job_ws, cache_dir, art_dir, "", stms, 0, eff_use_cache, true, sandbox, sandbox, "", !json_out, "[agent] ", host_path, "", locks, mut agent_posts, mut agent_post_caches, agent_rco, st_pre_mode, st_pre_state, "",
                             )
                         }
                         if st_pre_post_idx >= 0 && st_pre_post_idx.to_u64() < agent_posts.len() {
@@ -1518,6 +1523,7 @@ priv fn execute_acquired_job(
 
     let _ = ffi_rm_rf(job_ws)
     let _ = ffi_rm_rf(art_dir)
+    let _ = ffi_rm_rf(job_rt_dir)
     AgentJobResult {
         ok: all_ok,
         conclusion: if job_timed_out { "cancelled" } else if all_ok { "success" } else { "failure" },
