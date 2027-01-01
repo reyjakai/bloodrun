@@ -773,13 +773,24 @@ static const char *BR_DEP_TRACER_MJS =
     "        }\n"
         "        const inTestAls = new AsyncLocalStorage();\n"
         "        let callIdx = 0;\n"
+        "        let subSig1 = 2166136261 >>> 0;\n"
+        "        let subSig2 = 2166136261 >>> 0;\n"
         "        const wrapLeaf = (origFn) => {\n"
         "          const fn = function(...a) {\n"
         "            /* Never re-shard nested test() calls inside an already-selected test (sync, async/await, or callback!) */\n"
         "            if (inTestAls.getStore()) return origFn.apply(this, a);\n"
         "            for (const x of a) { if (x && typeof x === 'object' && x.concurrency) noteHook(); }\n"
         "            /* Hash deterministic registration index (not runtime-varying name!) so every test runs on exactly 1 shard! */\n"
-        "            const bucket = fnvHash('#' + (callIdx++)) % sTot;\n"
+        "            const regIdx = callIdx++;\n"
+        "            const tName = (typeof a[0] === 'string') ? a[0] : '';\n"
+        "            const stk = (new Error().stack || '').split('\\n')[2] || '';\n"
+        "            const sigEntry = regIdx + '\\0' + tName + '\\0' + stk + '\\n';\n"
+        "            for (let si = 0; si < sigEntry.length; si++) {\n"
+        "              const ch = sigEntry.charCodeAt(si);\n"
+        "              subSig1 = Math.imul((subSig1 ^ ch) >>> 0, 16777619) >>> 0;\n"
+        "              subSig2 = Math.imul((subSig2 ^ (ch + si)) >>> 0, 2246822519) >>> 0;\n"
+        "            }\n"
+        "            const bucket = fnvHash('#' + regIdx) % sTot;\n"
         "            if (bucket !== sIdx) return Promise.resolve();\n"
         "            const wrappedArgs = a.map(arg => {\n"
         "              if (typeof arg !== 'function') return arg;\n"
@@ -842,7 +853,7 @@ static const char *BR_DEP_TRACER_MJS =
     "        /* Emit INIT:1 ONLY after all CJS + ESM hooks are installed so any failure falls back safely! */\n"
     "        if (subMeta && wTest) {\n"
     "          origAppendGlobal(subMeta, 'INIT:1\\n');\n"
-    "          process.on('exit', () => { try { origAppendGlobal(subMeta, 'SUB_COUNT:' + callIdx + '\\n'); } catch {} });\n"
+    "          process.on('exit', () => { try { origAppendGlobal(subMeta, 'SUB_COUNT:' + callIdx + '\\nSUB_SIG:' + subSig1.toString(16) + '_' + subSig2.toString(16) + '\\n'); } catch {} });\n"
     "        }\n"
     "      } catch {}\n"
     "    }\n"
@@ -2113,6 +2124,7 @@ typedef struct {
     bool            ok;
     bool            has_hooks;
     long            sub_count;
+    char            sub_sig[64];
     bool            emitted_side_effects;
     double          run_ms;
     char           *log;
@@ -2322,18 +2334,30 @@ static void run_shard_task(const br_accel_req *req, const char *flags, const cha
         tk->emitted_side_effects = true;
     }
     tk->sub_count = -1;
+    tk->sub_sig[0] = '\0';
     if (meta_log[0]) {
         size_t mlen = 0;
         char *mraw = read_dep_log_safe(meta_log, &mlen);
-        /* Fail closed: if subMeta was unwritable/missing INIT:1, recorded HAS_HOOKS:1, or omitted SUB_COUNT:, force serial retry! */
+        /* Fail closed: if subMeta was unwritable/missing INIT:1, recorded HAS_HOOKS:1, or omitted/corrupted SUB_COUNT:/SUB_SIG:, force serial retry! */
         const char *scp = mraw ? strstr(mraw, "SUB_COUNT:") : NULL;
-        if (!mraw || strstr(mraw, "INIT:1") == NULL || strstr(mraw, "HAS_HOOKS:1") != NULL || !scp) {
+        const char *sgp = mraw ? strstr(mraw, "SUB_SIG:") : NULL;
+        if (!mraw || strstr(mraw, "INIT:1") == NULL || strstr(mraw, "HAS_HOOKS:1") != NULL || !scp || !sgp) {
             tk->has_hooks = true;
         } else {
             char *ep = NULL;
+            errno = 0;
             long cnt = strtol(scp + 10, &ep, 10);
-            if (ep == scp + 10 || cnt < 0) tk->has_hooks = true;
-            else tk->sub_count = cnt;
+            const char *sv = sgp + 8;
+            size_t slen = 0;
+            while (sv[slen] && sv[slen] != '\n' && sv[slen] != '\r' && slen < 63) slen++;
+            if (errno == ERANGE || ep == scp + 10 || cnt < 0 || (*ep != '\n' && *ep != '\r' && *ep != '\0') ||
+                slen == 0 || (sv[slen] != '\n' && sv[slen] != '\r' && sv[slen] != '\0')) {
+                tk->has_hooks = true;
+            } else {
+                tk->sub_count = cnt;
+                memcpy(tk->sub_sig, sv, slen);
+                tk->sub_sig[slen] = '\0';
+            }
         }
         free(mraw);
         br_rm_rf(meta_log);
@@ -2882,6 +2906,7 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
             test_file_item *it = missed[i];
             bool file_ok = true, any_hooks = false, any_side = false;
             long expected_sub = -1;
+            char expected_sig[64] = {0};
             double sum_ms = 0.0;
             const char *dlogs[16];
             size_t n_dlogs = 0;
@@ -2896,9 +2921,13 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
                 }
                 if (tasks[j].has_hooks) any_hooks = true;
                 if (it->sub_tot >= 2) {
-                    if (tasks[j].sub_count < 0) any_hooks = true;
-                    else if (expected_sub < 0) expected_sub = tasks[j].sub_count;
-                    else if (tasks[j].sub_count != expected_sub) any_hooks = true;
+                    if (tasks[j].sub_count < 0 || !tasks[j].sub_sig[0]) any_hooks = true;
+                    else if (expected_sub < 0) {
+                        expected_sub = tasks[j].sub_count;
+                        snprintf(expected_sig, sizeof(expected_sig), "%s", tasks[j].sub_sig);
+                    } else if (tasks[j].sub_count != expected_sub || strcmp(tasks[j].sub_sig, expected_sig) != 0) {
+                        any_hooks = true;
+                    }
                 }
                 if (tasks[j].emitted_side_effects) any_side = true;
                 if (tasks[j].dep_log[0] && n_dlogs < 16) dlogs[n_dlogs++] = tasks[j].dep_log;

@@ -9834,3 +9834,31 @@ jobs:
   const m = (await readFile(marker, 'utf8')).trim();
   assert.equal(m, 'LOCAL_RAN');
 });
+
+test('145. Tier 5 node --test sub-sharding falls back to serial on equal-count conditional branch swap (KI-182)', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const pad = '// ' + 'x'.repeat(200) + '\n';
+  const testSrc = `import test from 'node:test';
+import assert from 'node:assert/strict';
+let ranFirst = false;
+await test('first', () => { ranFirst = true; });
+if (ranFirst) test('check', () => { assert.fail('MUST_NOT_BE_SWAPPED'); });
+else test('check', () => { assert.ok(true); });
+${pad.repeat(100)}`;
+  await writeFile(join(work, 'swap.test.mjs'), testSrc);
+  await writeFile(join(work, 'ok.test.mjs'), `import test from 'node:test';\ntest('ok', () => {});\n`);
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't145.yml'), `name: SubSwap145
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node --test swap.test.mjs ok.test.mjs
+`);
+  const r = await runBr(['run', '.github/workflows/t145.yml', '-C', work, '--cache', '--cache-dir', cdir, '--shard-tests', '2', '--json']);
+  assert.notEqual(r.code, 0, `expected failure from branch-swapped test, got false green: ${r.stdout}\n${r.stderr}`);
+});
