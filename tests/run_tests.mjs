@@ -10948,3 +10948,39 @@ jobs:
   assert.equal(j.steps[0].outcome, 'success');
   assert.equal(existsSync(join(cdir, 'tool-caches', 'golangci-lint')), true);
 });
+
+test('165. Native actions/setup-dotnet resolves multi-version cached SDKs and exports DOTNET_ROOT', async (t) => {
+  if (isWin) { t.skip('Linux/POSIX-only test (fake dotnet executable script)'); return; }
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const tc = join(cdir, 'toolchains', 'dotnet');
+  await mkdir(join(tc, 'sdk', '10.0.405'), { recursive: true });
+  await mkdir(join(tc, 'sdk', '11.0.101'), { recursive: true });
+  await writeFile(join(tc, '.bloodrun-tc-ready-10'), '1');
+  await writeFile(join(tc, '.bloodrun-tc-ready-11'), '1');
+  const fakeDn = '#!/bin/sh\nif [ "$1" = "--list-sdks" ]; then\n  echo "10.0.405 [./sdk]"\n  echo "11.0.101 [./sdk]"\n  exit 0\nfi\necho "dotnet-stub"\n';
+  await writeFile(join(tc, 'dotnet'), fakeDn, { mode: 0o755 });
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't165.yml'), `name: T165
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - id: dn
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - shell: bash
+        run: test "$DOTNET_ROOT" = ${JSON.stringify(tc)} && test "\${{ steps.dn.outputs.dotnet-version }}" = "11.0.101"
+`);
+  const r = await runBr(['run', '.github/workflows/t165.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.steps[0].native, true, `expected native setup-dotnet, got: ${JSON.stringify(j.steps[0])}`);
+  assert.equal(j.steps[0].outcome, 'success');
+});

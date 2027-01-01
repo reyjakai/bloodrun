@@ -1223,7 +1223,7 @@ priv fn provision_uv_toolchain(
         dl_cmd.args.push("60")
         dl_cmd.args.push("-o")
         dl_cmd.args.push(tmp_arc.clone())
-        dl_cmd.args.push(url)
+        dl_cmd.args.push(url.clone())
         let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
             o.status == (std.sys.Exit.Code { code: 0u8 })
         } else { false }
@@ -1335,7 +1335,7 @@ priv fn provision_yarn_toolchain(
         dl_cmd.args.push("60")
         dl_cmd.args.push("-o")
         dl_cmd.args.push(tmp_arc.clone())
-        dl_cmd.args.push(url)
+        dl_cmd.args.push(url.clone())
         let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
             o.status == (std.sys.Exit.Code { code: 0u8 })
         } else { false }
@@ -1448,7 +1448,7 @@ pub fn provision_corepack_toolchain(
         dl_cmd.args.push("60")
         dl_cmd.args.push("-o")
         dl_cmd.args.push(tmp_arc.clone())
-        dl_cmd.args.push(url)
+        dl_cmd.args.push(url.clone())
         let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
             o.status == (std.sys.Exit.Code { code: 0u8 })
         } else { false }
@@ -1617,7 +1617,7 @@ pub fn provision_golangci_lint_toolchain(
         dl_cmd.args.push("60")
         dl_cmd.args.push("-o")
         dl_cmd.args.push(tmp_arc.clone())
-        dl_cmd.args.push(url)
+        dl_cmd.args.push(url.clone())
         let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
             o.status == (std.sys.Exit.Code { code: 0u8 })
         } else { false }
@@ -1680,6 +1680,313 @@ pub fn provision_golangci_lint_toolchain(
         st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
     }
     result_opt
+}
+
+priv fn dotnet_parse_specs(raw: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() {
+            out.push(str_own(ln))
+        }
+        i += 1u64
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn dotnet_ver_matches_spec(actual: str, spec: str) -> bool {
+    let s = spec.trim()
+    let a = actual.trim()
+    if s.is_empty() || a.is_empty() { return false }
+    if s == a { return true }
+    let parts = s.split(".")
+    if parts.len() == 1u64 {
+        return a.starts_with("${parts[0u64]}.")
+    }
+    if parts.len() == 2u64 {
+        let p1 = std.text.ascii_lower_str(parts[1u64])
+        if p1 == "x" || p1 == "*" {
+            return a.starts_with("${parts[0u64]}.")
+        }
+        return a.starts_with("${parts[0u64]}.${parts[1u64]}.")
+    }
+    if parts.len() == 3u64 {
+        let p2 = std.text.ascii_lower_str(parts[2u64])
+        if p2 == "x" || p2 == "*" || p2 == "xx" || p2 == "xxx" {
+            return a.starts_with("${parts[0u64]}.${parts[1u64]}.")
+        }
+    }
+    false
+}
+
+priv fn dotnet_channel_spec(spec: str, rid: str) -> Option<(str, str, str, str)> {
+    let s = spec.trim()
+    let lo = std.text.ascii_lower_str(s)
+    let maj: str = ""
+    let exact: str = ""
+    if lo == "8" || lo == "8.x" || lo == "8.*" || lo == "8.0" || lo == "8.0.x" || lo == "8.0.*" || lo == "8.0.428" {
+        maj = "8"
+        exact = "8.0.428"
+    } else if lo == "10" || lo == "10.x" || lo == "10.*" || lo == "10.0" || lo == "10.0.x" || lo == "10.0.*" || lo == "10.0.405" {
+        maj = "10"
+        exact = "10.0.405"
+    } else if lo == "11" || lo == "11.x" || lo == "11.*" || lo == "11.0" || lo == "11.0.x" || lo == "11.0.*" || lo == "11.0.101" {
+        maj = "11"
+        exact = "11.0.101"
+    } else {
+        return .None
+    }
+    let ext = if rid == "win-x64" { "zip" } else { "tar.gz" }
+    let url = "https://builds.dotnet.microsoft.com/dotnet/Sdk/${exact}/dotnet-sdk-${exact}-${rid}.${ext}"
+    let sha512: str = if exact == "8.0.428" {
+        if rid == "linux-x64" { "33212bb99a2bf003973d41106c7e8fe94208a12958ff601d4a476be379403c85a7dc9183a6ec64dfb44ded7102965be09f35add1758e68e9251bae7891d7b7bf" }
+        else if rid == "linux-arm64" { "bcc10091e404baaec01d538be8bd7125a33a8338594a6a795b1036128ace747a450d3f1482f16210b6a7ee937b911488676109156ec2c905ce31030badb1b0f2" }
+        else if rid == "win-x64" { "cce1dc5cfb2c5b73ddd9d3658f6009deb85be3a58dbec44a6dfe3910bb32b044ad2fc6bb28c77aded70c73270a204d207fe790dcb82ffca6c7b42c1335b51c21" }
+        else { return .None }
+    } else if exact == "10.0.405" {
+        if rid == "linux-x64" { "04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5" }
+        else if rid == "linux-arm64" { "edd11c67120c01ca567547f5eaf018fbff6dad7f3bf09b2528b81f4e52c99aec931be3a486552578b988937ef3fabf7a097e9d9fdc91473c79503ae3cee8d7bb" }
+        else if rid == "win-x64" { "0f6f74b00a3a610520f722ae54ef00fdd5039df797eae23f42ed705a0d7d156759ca4aedbf888f5039d60d75e9a547e330e03e3f73a567a06c519fb09237c282" }
+        else { return .None }
+    } else {
+        if rid == "linux-x64" { "295c0ef8402bc44557afca3ec502aae5cff0fd3b0311e3aa617b15b04d5346bec039012c109fc27f116ab4db2b96f3af0846d72b38dfc5fd7d1aa2c0fc2d6c06" }
+        else if rid == "linux-arm64" { "cb8d2352cd729ecfdbf77df0f4fcd35304913bf4a6ad446c07a83b88190a51ec95a643372deca51e5d5ae24a7e539f347daefb7f8b3a20daf7c84d7d6847de7e" }
+        else if rid == "win-x64" { "990af75124d50732a6a9455cef83ed6bdccb47e46a0aec558cddebcc7767efb7e2d84e1464dbf14f9343d00fbbee24ab43d3a82be0752e0736103a6be73d788f" }
+        else { return .None }
+    }
+    .Some((maj, exact, url, sha512))
+}
+
+priv fn dotnet_detect_rid() -> str needs { std.sys.Process } {
+    if is_windows_target() {
+        let cmd = std.sys.command("cmd.exe")
+        cmd.args.push("/c")
+        cmd.args.push("echo %PROCESSOR_ARCHITECTURE%")
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+            if std.text.ascii_upper_str(out.stdout.trim()) == "ARM64" { return "" }
+        }
+        return "win-x64"
+    }
+    if std.os.target() is .Linux {
+        let cmd = std.sys.command("uname")
+        cmd.args.push("-m")
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+            let m = out.stdout.trim()
+            if m == "x86_64" || m == "amd64" { return "linux-x64" }
+            if m == "aarch64" || m == "arm64" { return "linux-arm64" }
+        }
+    }
+    ""
+}
+
+priv fn probe_dotnet_sdks(exe_path: str) -> Vec<str> needs { std.sys.Process } {
+    let out_v: Vec<str> = []
+    let cmd = std.sys.command(exe_path)
+    cmd.args.push("--list-sdks")
+    cmd.timeout_ns = 5000000000u64
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return out_v }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) { return out_v }
+    let lines = out.stdout.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() {
+            let sp = if (try ln.find(" ")) is .Ok(pos) { pos } else { ln.len() }
+            let v = str_own(ln[0u64..sp].trim())
+            if !v.is_empty() && is_ascii_digit(v.byte(0u64)) {
+                out_v.push(v)
+            }
+        }
+        i += 1u64
+    }
+    out_v
+}
+
+priv fn dotnet_sdks_satisfy(installed: [str], specs: [str]) -> str {
+    let last_match: str = ""
+    let si: u64 = 0u64
+    while si < specs.len() {
+        let matched: str = ""
+        let ii: u64 = 0u64
+        while ii < installed.len() {
+            if dotnet_ver_matches_spec(installed[ii], specs[si]) {
+                matched = installed[ii].clone()
+            }
+            ii += 1u64
+        }
+        if matched.is_empty() { return "" }
+        last_match = matched
+        si += 1u64
+    }
+    last_match
+}
+
+priv fn verify_file_sha512(file_path: str, max_bytes: u64, want_sha512: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if want_sha512.len() != 128u64 { return false }
+    let .Ok(meta) = (try std.sys.Fs.lstat(file_path)) else { return false }
+    if meta.kind != .File || meta.len == 0u64 || meta.len > max_bytes { return false }
+    let got: str = ""
+    if is_windows_target() {
+        let cmd = std.sys.command("certutil.exe")
+        cmd.args.push("-hashfile")
+        cmd.args.push(file_path.clone())
+        cmd.args.push("SHA512")
+        cmd.timeout_ns = 30000000000u64
+        let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return false }
+        if out.status != (std.sys.Exit.Code { code: 0u8 }) { return false }
+        let lines = out.stdout.lines()
+        if lines.len() < 2u64 { return false }
+        got = std.text.join(lines[1u64].trim().split(" "), "")
+    } else {
+        let cmd = std.sys.command("sha512sum")
+        cmd.args.push(file_path.clone())
+        cmd.timeout_ns = 30000000000u64
+        let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return false }
+        if out.status != (std.sys.Exit.Code { code: 0u8 }) { return false }
+        let otrim = out.stdout.trim()
+        let sp = if (try otrim.find(" ")) is .Ok(pos) { pos } else { otrim.len() }
+        got = str_own(otrim[0u64..sp].trim())
+    }
+    got.len() == 128u64 && std.text.eq_ignore_ascii_case(got, want_sha512)
+}
+
+// Hermetic SHA-512-verified .NET SDK provisioning (8.0.428 / 10.0.405 / 11.0.101)
+// into shared <cache_dir>/toolchains/dotnet with per-channel ready markers.
+priv fn provision_dotnet_sdks(
+    specs: [str],
+    cache_dir: str,
+    no_download: bool,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if cache_dir.is_empty() { return .None }
+    let rid = dotnet_detect_rid()
+    if rid.is_empty() { return .None }
+    let tc_root = std.path.join(cache_dir, "toolchains")
+    let dest = std.path.join(tc_root, "dotnet")
+    let dn_name = if is_windows_target() { "dotnet.exe" } else { "dotnet" }
+    let dn_exe = std.path.join(dest, dn_name)
+
+    // Validate all requested specs upfront before downloading anything.
+    let need_maj: Vec<str> = []
+    let need_exact: Vec<str> = []
+    let need_url: Vec<str> = []
+    let need_sha: Vec<str> = []
+    let si: u64 = 0u64
+    while si < specs.len() {
+        let .Some((maj, exact, url, sha)) = dotnet_channel_spec(specs[si], rid) else { return .None }
+        if !need_maj.contains(maj) {
+            need_maj.push(maj)
+            need_exact.push(exact)
+            need_url.push(url)
+            need_sha.push(sha)
+        }
+        si += 1u64
+    }
+
+    // Fast path: all requested channels already marked ready in trusted cache dir.
+    let all_ready: bool = true
+    let ri: u64 = 0u64
+    while ri < need_maj.len() {
+        let rm = std.path.join(dest, ".bloodrun-tc-ready-${need_maj[ri]}")
+        if !is_trusted_tc_ready(dest, rm, dn_exe) { all_ready = false; break }
+        ri += 1u64
+    }
+    if all_ready {
+        let installed = probe_dotnet_sdks(dn_exe)
+        let last_v = dotnet_sdks_satisfy(installed.view_of(), specs)
+        if !last_v.is_empty() { return .Some((dest, last_v)) }
+    }
+    if no_download { return .None }
+
+    let lk_key = "dotnet-tc:install"
+    let claim: i64 = 1
+    while claim == 1 {
+        claim = std.sync.Shared.with_mutex(locks) { mut st =>
+            if st.cache_inflight.contains(lk_key) { 1 }
+            else { st.cache_inflight.push(lk_key.clone()); 2 }
+        }
+        if claim == 1 { let _ = BrCore.sleep_ms(50) }
+    }
+
+    let ok_all: bool = ensure_trusted_tc_root(tc_root)
+    if ok_all {
+        let _ = try std.sys.Fs.make_dir_all(dest)
+        ok_all = ffi_path_owned_no_symlink(dest, true, true)
+    }
+    let ci: u64 = 0u64
+    while ok_all && ci < need_maj.len() {
+        let maj = need_maj[ci]
+        let exact = need_exact[ci]
+        let url = need_url[ci]
+        let want_sha = need_sha[ci]
+        let ready_m = std.path.join(dest, ".bloodrun-tc-ready-${maj}")
+        if is_trusted_tc_ready(dest, ready_m, dn_exe) && dir_exists(std.path.join(std.path.join(dest, "sdk"), exact)) {
+            ci += 1u64
+            continue
+        }
+        let rnd = ffi_random_hex(4)
+        let ext = if rid == "win-x64" { ".zip" } else { ".tar.gz" }
+        let tmp_arc = std.path.join(tc_root, ".dotnet-${maj}-dl-${rnd}${ext}")
+        let _ = ffi_rm_rf(tmp_arc)
+        let curl_bin = if is_windows_target() { "curl.exe" } else { "curl" }
+        let dl_cmd = std.sys.command(curl_bin)
+        dl_cmd.args.push("-fsSLg")
+        dl_cmd.args.push("--proto")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--proto-redir")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--max-filesize")
+        dl_cmd.args.push("419430400")
+        dl_cmd.args.push("--max-time")
+        dl_cmd.args.push("180")
+        dl_cmd.args.push("-o")
+        dl_cmd.args.push(tmp_arc.clone())
+        dl_cmd.args.push(url.clone())
+        let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
+            o.status == (std.sys.Exit.Code { code: 0u8 })
+        } else { false }
+        let ch_ok: bool = false
+        if dl_ok && verify_file_sha512(tmp_arc, 419430400u64, want_sha) && ffi_path_owned_no_symlink(dest, true, true) {
+            let tar_bin = if is_windows_target() { "tar.exe" } else { "tar" }
+            let tar_cmd = std.sys.command(tar_bin)
+            if is_windows_target() {
+                tar_cmd.args.push("-xf")
+            } else {
+                tar_cmd.args.push("-xzf")
+            }
+            tar_cmd.args.push(tmp_arc.clone())
+            if !is_windows_target() {
+                tar_cmd.args.push("--no-same-owner")
+                tar_cmd.args.push("--no-same-permissions")
+            }
+            tar_cmd.args.push("-C")
+            tar_cmd.args.push(dest.clone())
+            let ex_ok = if (try std.sys.Process.run_status(tar_cmd)) is .Ok(o) {
+                o.status == (std.sys.Exit.Code { code: 0u8 })
+            } else { false }
+            if ex_ok && file_exists(dn_exe) && dir_exists(std.path.join(std.path.join(dest, "sdk"), exact)) {
+                if !is_windows_target() {
+                    let _ = ffi_chmod(dn_exe, 0o755u32)
+                }
+                let one: Vec<u8> = [49u8]
+                let _ = try std.sys.Fs.write(ready_m, one)
+                ch_ok = true
+            }
+        }
+        let _ = ffi_rm_rf(tmp_arc)
+        if !ch_ok { ok_all = false }
+        ci += 1u64
+    }
+    std.sync.Shared.with_mutex(locks) { mut st =>
+        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+    }
+    if !ok_all { return .None }
+    let installed2 = probe_dotnet_sdks(dn_exe)
+    let last_v2 = dotnet_sdks_satisfy(installed2.view_of(), specs)
+    if last_v2.is_empty() { return .None }
+    .Some((dest, last_v2))
 }
 
 priv fn maybe_yarn_dir_for_node(
@@ -3583,6 +3890,47 @@ pub fn action_try_native_with_remote(
                         handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
                         out_env: out_env, out_path: out_path, out_outputs: out_outputs,
                         out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                    }
+                }
+            }
+        }
+    }
+
+    if uses_matches(uses, "actions/setup-dotnet") {
+        let gjson = (kv_get_ci(with_map, "global-json-file") ?? "").trim()
+        let src_url = (kv_get_ci(with_map, "source-url") ?? "").trim()
+        let cfg_file = (kv_get_ci(with_map, "config-file") ?? "").trim()
+        let dn_cache = (kv_get_ci(with_map, "cache") ?? "").trim()
+        let ver_raw = kv_get_ci(with_map, "dotnet-version") ?? ""
+        if gjson.is_empty() && src_url.is_empty() && cfg_file.is_empty() && dn_cache.is_empty() {
+            if dotnet_parse_specs(ver_raw) is .Some(specs) {
+                let dn_name = if is_windows_target() { "dotnet.exe" } else { "dotnet" }
+                if find_exe_on_path(dn_name, host_path) is .Some(hdir) {
+                    let hsdks = probe_dotnet_sdks(std.path.join(hdir, dn_name))
+                    let hmatch = dotnet_sdks_satisfy(hsdks.view_of(), specs.view_of())
+                    if !hmatch.is_empty() {
+                        out_path.push(hdir.clone())
+                        kv_set(mut out_env, "DOTNET_ROOT", hdir)
+                        kv_set(mut out_outputs, "dotnet-version", hmatch)
+                        log.push_str("[bloodrun/setup-dotnet] resolved host dotnet ${hmatch} at ${hdir}\n")
+                        return ActionResult {
+                            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                        }
+                    }
+                }
+                if !(sandbox || sandbox_strict) && !cache_dir.is_empty() {
+                    if provision_dotnet_sdks(specs.view_of(), cache_dir, no_download, locks) is .Some((pdir, pver)) {
+                        out_path.push(pdir.clone())
+                        kv_set(mut out_env, "DOTNET_ROOT", pdir)
+                        kv_set(mut out_outputs, "dotnet-version", pver)
+                        log.push_str("[bloodrun/setup-dotnet] resolved cached dotnet ${pver} at ${pdir}\n")
+                        return ActionResult {
+                            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                        }
                     }
                 }
             }
