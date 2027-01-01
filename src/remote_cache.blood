@@ -107,7 +107,10 @@ priv fn is_dangerous_remote_env_key(k: str) -> bool {
        u.starts_with("PUPPETEER_") || u.starts_with("BUNDLE_") || u.starts_with("BUNDLER_") ||
        u.starts_with("COREPACK_") || u.starts_with("COMPLUS_") || u.starts_with("CORECLR_") ||
        u.starts_with("COR_PROFILER") || u.starts_with("ANSIBLE_") || u.starts_with("LUA_INIT") ||
-       u.starts_with("GITHUB_") || u.starts_with("ACTIONS_") || u.starts_with("PNPM_CONFIG_") || u.starts_with("BUN_CONFIG_") {
+       u.starts_with("GITHUB_") || u.starts_with("ACTIONS_") || u.starts_with("PNPM_CONFIG_") || u.starts_with("BUN_CONFIG_") ||
+       u.starts_with("RUNNER_") || u.starts_with("TARGET_") || u.starts_with("HOST_") ||
+       u.starts_with("CC_") || u.starts_with("CXX_") || u.starts_with("AR_") ||
+       u.starts_with("CFLAGS_") || u.starts_with("CXXFLAGS_") || u.starts_with("LDFLAGS_") {
         return true
     }
     u == "PATH" || u == "SHELL" || u == "CDPATH" || u == "BASH_ENV" || u == "ENV" || u == "NODE_OPTIONS" || u == "NODE_PATH" ||
@@ -152,7 +155,19 @@ priv fn is_dangerous_remote_env_key(k: str) -> bool {
     u == "RSYNC_RSH" || u == "CVS_RSH" || u == "RSH" || u == "SSH_COMMAND" || u == "SUDO_ASKPASS" ||
     u == "GLIBC_TUNABLES" || u == "LOCPATH" || u == "NLSPATH" ||
     u == "APPDATA" || u == "LOCALAPPDATA" || u == "PROGRAMDATA" || u == "PROGRAMFILES" ||
-    u == "PROGRAMFILES(X86)" || u == "CLR_PROFILER"
+    u == "PROGRAMFILES(X86)" || u == "CLR_PROFILER" ||
+    u == "NPM_EXECPATH" || u == "NPM_NODE_EXECPATH" || u == "NODE_REPL_EXTERNAL_MODULE" || u == "PNPM_STORE_DIR" ||
+    u == "NM" || u == "OBJCOPY" || u == "STRIP" || u == "WINDRES" || u == "NINJAFLAGS" ||
+    u == "GCCGO" || u == "GOARCH" || u == "GOOS" ||
+    u == "MAVEN_CONFIG" || u == "GRADLE_INIT_SCRIPT" || u == "IBM_JAVA_OPTIONS" ||
+    u == "ANT_OPTS" || u == "ANT_ARGS" || u == "GROOVY_OPTS" || u == "SCALA_OPTS" ||
+    u == "DOTNET_CLI_HOME" || u == "DOTNET_ADDITIONAL_DEPS" || u == "NUGET_CONFIG_FILE" ||
+    u == "NUGET_PACKAGES" || u == "MSBUILDSDKSPATH" ||
+    u == "VIRTUAL_ENV" || u == "PERLLIB" || u == "PERL_MM_OPT" || u == "PERL_MB_OPT" ||
+    u == "RUBYPATH" || u == "RUBYSHELL" || u == "RAKEOPT" ||
+    u == "DOCKER_CONTEXT" || u == "DOCKER_CERT_PATH" || u == "DOCKER_TLS_VERIFY" ||
+    u == "COMPOSE_PATH_SEPARATOR" || u == "SSLKEYLOGFILE" || u == "NETRC" || u == "WGETRC" ||
+    u == "HGRCPATH" || u == "HGEDITOR" || u == "EXINIT" || u == "VIMINIT" || u == "INPUTRC" || u == "BASH"
 }
 
 priv fn is_safe_remote_path_delta(p: str) -> bool {
