@@ -1285,6 +1285,273 @@ priv fn provision_uv_toolchain(
     result_opt
 }
 
+// Hermetic SHA-256-verified Yarn 1.22.22 auto-provisioning (cross-OS npm tarball).
+priv fn provision_yarn_toolchain(
+    cache_dir: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if cache_dir.is_empty() { return .None }
+    let tc_root = std.path.join(cache_dir, "toolchains")
+    let dest = std.path.join(tc_root, "yarn-1.22.22")
+    let bin_dir = std.path.join(dest, "bin")
+    let yarn_name = if is_windows_target() { "yarn.cmd" } else { "yarn" }
+    let yarn_exe = std.path.join(bin_dir, yarn_name)
+    let ready = std.path.join(dest, ".bloodrun-tc-ready")
+    if is_trusted_tc_ready(dest, ready, yarn_exe) { return .Some(bin_dir) }
+
+    let lk_key = "yarn-tc:1.22.22"
+    let claim: i64 = 1
+    while claim == 1 {
+        claim = std.sync.Shared.with_mutex(locks) { mut st =>
+            if is_trusted_tc_ready(dest, ready, yarn_exe) { 0 }
+            else if st.cache_inflight.contains(lk_key) { 1 }
+            else { st.cache_inflight.push(lk_key.clone()); 2 }
+        }
+        if claim == 1 { let _ = BrCore.sleep_ms(30) }
+    }
+    if claim == 0 {
+        return if is_trusted_tc_ready(dest, ready, yarn_exe) { .Some(bin_dir) } else { .None }
+    }
+
+    let result_opt: Option<str> = .None
+    if ensure_trusted_tc_root(tc_root) {
+        let rnd = ffi_random_hex(4)
+        let tmp_arc = std.path.join(tc_root, ".yarn-dl-${rnd}.tgz")
+        let stage = std.path.join(tc_root, ".yarn-stage-${rnd}")
+        let _ = ffi_rm_rf(tmp_arc)
+        let _ = ffi_rm_rf(stage)
+        let url = "https://registry.npmjs.org/yarn/-/yarn-1.22.22.tgz"
+        let want_sha = "c17d3797fb9a9115bf375e31bfd30058cac6bc9c3b8807a3d8cb2094794b51ca"
+        let curl_bin = if is_windows_target() { "curl.exe" } else { "curl" }
+        let dl_cmd = std.sys.command(curl_bin)
+        dl_cmd.args.push("-fsSLg")
+        dl_cmd.args.push("--proto")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--proto-redir")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--max-filesize")
+        dl_cmd.args.push("4194304")
+        dl_cmd.args.push("--max-time")
+        dl_cmd.args.push("60")
+        dl_cmd.args.push("-o")
+        dl_cmd.args.push(tmp_arc.clone())
+        dl_cmd.args.push(url)
+        let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
+            o.status == (std.sys.Exit.Code { code: 0u8 })
+        } else { false }
+        if dl_ok && file_exists(tmp_arc) {
+            let sz_ok = if (try std.sys.Fs.lstat(tmp_arc)) is .Ok(meta) {
+                meta.kind == .File && meta.len > 0u64 && meta.len <= 4194304u64
+            } else { false }
+            let sha_ok: bool = if sz_ok {
+                if (try std.sys.Fs.read(tmp_arc)) is .Ok(raw) {
+                    let got_sha = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+                    std.text.eq_ignore_ascii_case(got_sha, want_sha)
+                } else { false }
+            } else { false }
+            if sha_ok {
+                let _ = try std.sys.Fs.make_dir_all(stage)
+                if ffi_path_owned_no_symlink(stage, true, true) {
+                    let tar_bin = if is_windows_target() { "tar.exe" } else { "tar" }
+                    let tar_cmd = std.sys.command(tar_bin)
+                    tar_cmd.args.push("-xzf")
+                    tar_cmd.args.push(tmp_arc.clone())
+                    if !is_windows_target() {
+                        tar_cmd.args.push("--no-same-owner")
+                        tar_cmd.args.push("--no-same-permissions")
+                    }
+                    tar_cmd.args.push("--strip-components=1")
+                    tar_cmd.args.push("-C")
+                    tar_cmd.args.push(stage.clone())
+                    let ex_ok = if (try std.sys.Process.run_status(tar_cmd)) is .Ok(o) {
+                        o.status == (std.sys.Exit.Code { code: 0u8 })
+                    } else { false }
+                    let stage_bin = std.path.join(stage, "bin")
+                    let stage_yarn = std.path.join(stage_bin, yarn_name)
+                    if ex_ok && file_exists(stage_yarn) && file_exists(std.path.join(stage_bin, "yarn.js")) {
+                        if !is_windows_target() {
+                            let _ = ffi_chmod(std.path.join(stage_bin, "yarn"), 0o755u32)
+                            let _ = ffi_chmod(std.path.join(stage_bin, "yarnpkg"), 0o755u32)
+                        }
+                        let one: Vec<u8> = [49u8]
+                        let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
+                        if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, yarn_exe) {
+                            let _ = ffi_rm_rf(stage)
+                            result_opt = .Some(bin_dir)
+                        } else {
+                            let _ = ffi_rm_rf(stage)
+                        }
+                    } else {
+                        let _ = ffi_rm_rf(stage)
+                    }
+                } else {
+                    let _ = ffi_rm_rf(stage)
+                }
+            }
+        }
+        let _ = ffi_rm_rf(tmp_arc)
+    }
+
+    std.sync.Shared.with_mutex(locks) { mut st =>
+        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+    }
+    result_opt
+}
+
+// Hermetic SHA-256-verified Corepack 0.35.0 auto-provisioning (cross-OS npm tarball).
+pub fn provision_corepack_toolchain(
+    cache_dir: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if cache_dir.is_empty() { return .None }
+    let tc_root = std.path.join(cache_dir, "toolchains")
+    let dest = std.path.join(tc_root, "corepack-0.35.0")
+    let bin_dir = std.path.join(dest, "bin")
+    let cp_name = if is_windows_target() { "corepack.cmd" } else { "corepack" }
+    let cp_exe = std.path.join(bin_dir, cp_name)
+    let ready = std.path.join(dest, ".bloodrun-tc-ready")
+    if is_trusted_tc_ready(dest, ready, cp_exe) { return .Some(bin_dir) }
+
+    let lk_key = "corepack-tc:0.35.0"
+    let claim: i64 = 1
+    while claim == 1 {
+        claim = std.sync.Shared.with_mutex(locks) { mut st =>
+            if is_trusted_tc_ready(dest, ready, cp_exe) { 0 }
+            else if st.cache_inflight.contains(lk_key) { 1 }
+            else { st.cache_inflight.push(lk_key.clone()); 2 }
+        }
+        if claim == 1 { let _ = BrCore.sleep_ms(30) }
+    }
+    if claim == 0 {
+        return if is_trusted_tc_ready(dest, ready, cp_exe) { .Some(bin_dir) } else { .None }
+    }
+
+    let result_opt: Option<str> = .None
+    if ensure_trusted_tc_root(tc_root) {
+        let rnd = ffi_random_hex(4)
+        let tmp_arc = std.path.join(tc_root, ".corepack-dl-${rnd}.tgz")
+        let stage = std.path.join(tc_root, ".corepack-stage-${rnd}")
+        let _ = ffi_rm_rf(tmp_arc)
+        let _ = ffi_rm_rf(stage)
+        let url = "https://registry.npmjs.org/corepack/-/corepack-0.35.0.tgz"
+        let want_sha = "f62535fc7be1f77e4b12cd1e420b8542b8e895cbb14178926963a41a9232a4fe"
+        let curl_bin = if is_windows_target() { "curl.exe" } else { "curl" }
+        let dl_cmd = std.sys.command(curl_bin)
+        dl_cmd.args.push("-fsSLg")
+        dl_cmd.args.push("--proto")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--proto-redir")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--max-filesize")
+        dl_cmd.args.push("2097152")
+        dl_cmd.args.push("--max-time")
+        dl_cmd.args.push("60")
+        dl_cmd.args.push("-o")
+        dl_cmd.args.push(tmp_arc.clone())
+        dl_cmd.args.push(url)
+        let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
+            o.status == (std.sys.Exit.Code { code: 0u8 })
+        } else { false }
+        if dl_ok && file_exists(tmp_arc) {
+            let sz_ok = if (try std.sys.Fs.lstat(tmp_arc)) is .Ok(meta) {
+                meta.kind == .File && meta.len > 0u64 && meta.len <= 2097152u64
+            } else { false }
+            let sha_ok: bool = if sz_ok {
+                if (try std.sys.Fs.read(tmp_arc)) is .Ok(raw) {
+                    let got_sha = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+                    std.text.eq_ignore_ascii_case(got_sha, want_sha)
+                } else { false }
+            } else { false }
+            if sha_ok {
+                let _ = try std.sys.Fs.make_dir_all(stage)
+                if ffi_path_owned_no_symlink(stage, true, true) {
+                    let tar_bin = if is_windows_target() { "tar.exe" } else { "tar" }
+                    let tar_cmd = std.sys.command(tar_bin)
+                    tar_cmd.args.push("-xzf")
+                    tar_cmd.args.push(tmp_arc.clone())
+                    if !is_windows_target() {
+                        tar_cmd.args.push("--no-same-owner")
+                        tar_cmd.args.push("--no-same-permissions")
+                    }
+                    tar_cmd.args.push("--strip-components=1")
+                    tar_cmd.args.push("-C")
+                    tar_cmd.args.push(stage.clone())
+                    let ex_ok = if (try std.sys.Process.run_status(tar_cmd)) is .Ok(o) {
+                        o.status == (std.sys.Exit.Code { code: 0u8 })
+                    } else { false }
+                    let stage_js = std.path.join(std.path.join(stage, "dist"), "corepack.js")
+                    if ex_ok && file_exists(stage_js) {
+                        let stage_bin = std.path.join(stage, "bin")
+                        let _ = try std.sys.Fs.make_dir_all(stage_bin)
+                        let sh_body = "#!/bin/sh\nexec node \"$$(dirname \"$$0\")/../dist/corepack.js\" \"$$@\"\n"
+                        let cmd_body = "@echo off\r\nnode \"%~dp0..\\dist\\corepack.js\" %*\r\n"
+                        let stage_sh = std.path.join(stage_bin, "corepack")
+                        let stage_cmd = std.path.join(stage_bin, "corepack.cmd")
+                        let wr_sh = ffi_write_file_private(stage_sh, sh_body)
+                        let wr_cmd = ffi_write_file_private(stage_cmd, cmd_body)
+                        if wr_sh && wr_cmd {
+                            if !is_windows_target() {
+                                let _ = ffi_chmod(stage_sh, 0o755u32)
+                            }
+                            let one: Vec<u8> = [49u8]
+                            let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
+                            if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, cp_exe) {
+                                let _ = ffi_rm_rf(stage)
+                                result_opt = .Some(bin_dir)
+                            } else {
+                                let _ = ffi_rm_rf(stage)
+                            }
+                        } else {
+                            let _ = ffi_rm_rf(stage)
+                        }
+                    } else {
+                        let _ = ffi_rm_rf(stage)
+                    }
+                } else {
+                    let _ = ffi_rm_rf(stage)
+                }
+            }
+        }
+        let _ = ffi_rm_rf(tmp_arc)
+    }
+
+    std.sync.Shared.with_mutex(locks) { mut st =>
+        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+    }
+    result_opt
+}
+
+priv fn maybe_yarn_dir_for_node(
+    workspace: str,
+    node_dir: str,
+    host_path: str,
+    cache_dir: str,
+    no_download: bool,
+    sandbox: bool,
+    sandbox_strict: bool,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if sandbox || sandbox_strict || cache_dir.is_empty() || workspace.is_empty() { return .None }
+    if !file_exists(std.path.join(workspace, "yarn.lock")) { return .None }
+    let sep = if is_windows_target() { ";" } else { ":" }
+    let yarn_name = if is_windows_target() { "yarn.cmd" } else { "yarn" }
+    let search_path = if !node_dir.is_empty() && !host_path.is_empty() {
+        "${node_dir}${sep}${host_path}"
+    } else if !node_dir.is_empty() {
+        node_dir.clone()
+    } else {
+        host_path.clone()
+    }
+    if find_exe_on_path(yarn_name, search_path).is_some() { return .None }
+    let tc_dest = std.path.join(std.path.join(cache_dir, "toolchains"), "yarn-1.22.22")
+    let tc_bin = std.path.join(tc_dest, "bin")
+    let tc_exe = std.path.join(tc_bin, yarn_name)
+    let tc_ready = std.path.join(tc_dest, ".bloodrun-tc-ready")
+    if is_trusted_tc_ready(tc_dest, tc_ready, tc_exe) { return .Some(tc_bin) }
+    if !no_download { return provision_yarn_toolchain(cache_dir, locks) }
+    .None
+}
+
 priv fn upload_artifact_glob_walk(
     root: str,
     rel: str,
@@ -2399,6 +2666,10 @@ pub fn action_try_native_with_remote(
             let (mver, dir) = memo_decode_pair(enc)
             if !dir.is_empty() && dir_exists(dir) && file_exists(std.path.join(dir, exe_name)) {
                 out_path.push(dir.clone())
+                if maybe_yarn_dir_for_node(workspace, dir, host_path, cache_dir, no_download, sandbox, sandbox_strict, locks) is .Some(yb) {
+                    out_path.push(yb.clone())
+                    log.push_str("[bloodrun/setup-node] resolved yarn 1.22.22 at ${yb}\n")
+                }
                 kv_set(mut out_outputs, "node-version", if mver.is_empty() { "host" } else { mver })
                 log.push_str("[bloodrun/setup-node] resolved node ${mver} at ${dir} (requested=${ver}, memo)\n")
                 return ActionResult {
@@ -2476,6 +2747,10 @@ pub fn action_try_native_with_remote(
             st.tool_memo.insert(mkey.clone(), enc_val)
         }
         out_path.push(matched_dir.clone())
+        if maybe_yarn_dir_for_node(workspace, matched_dir, host_path, cache_dir, no_download, sandbox, sandbox_strict, locks) is .Some(yb) {
+            out_path.push(yb.clone())
+            log.push_str("[bloodrun/setup-node] resolved yarn 1.22.22 at ${yb}\n")
+        }
         kv_set(mut out_outputs, "node-version", matched_ver)
         log.push_str("[bloodrun/setup-node] resolved node ${matched_ver} at ${matched_dir}\n")
         return ActionResult {

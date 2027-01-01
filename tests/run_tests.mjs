@@ -10852,3 +10852,68 @@ jobs:
   assert.equal(rN.code, 0, rN.stderr + rN.stdout);
   assert.equal(existsSync(join(cN, 'npm-ci-v2')), false, 'npm ci -C --ignore-scripts must NOT cache lifecycle-script package');
 });
+
+test('162. setup-node attaches cached yarn when yarn.lock exists and corepack enable uses repo-scoped shim dir', async (t) => {
+  // (a) actions/setup-node attaches cached yarn-1.22.22/bin when yarn.lock exists and yarn is absent from PATH.
+  const wY = await mkWork(t);
+  const cY = join(wY, 'cache');
+  const yBin = join(cY, 'toolchains', 'yarn-1.22.22', 'bin');
+  await mkdir(yBin, { recursive: true });
+  await writeFile(join(cY, 'toolchains', 'yarn-1.22.22', '.bloodrun-tc-ready'), '1');
+  if (isWin) {
+    await writeFile(join(yBin, 'yarn.cmd'), '@echo off\r\necho 1.22.22-cached\r\n');
+    await writeFile(join(yBin, 'yarn.js'), '// stub\n');
+  } else {
+    await writeFile(join(yBin, 'yarn'), '#!/bin/sh\necho "1.22.22-cached"\n', { mode: 0o755 });
+    await writeFile(join(yBin, 'yarn.js'), '// stub\n');
+  }
+  await writeFile(join(wY, 'yarn.lock'), '# yarn lockfile v1\n');
+  await initGitRepo(wY);
+  await mkdir(join(wY, '.github', 'workflows'), { recursive: true });
+  const hasHostYarn = await execFileAsync(isWin ? 'where' : 'which', ['yarn']).then(() => true, () => false);
+  if (!hasHostYarn) {
+    await writeFile(join(wY, '.github', 'workflows', 't162a.yml'), `name: T162A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-node@v4
+      - shell: ${SHELL}
+        run: ${isWin ? `if ((yarn --version) -ne '1.22.22-cached') { exit 1 }` : `test "$(yarn --version)" = "1.22.22-cached"`}
+`);
+    const rY = await runBr(['run', '.github/workflows/t162a.yml', '-C', wY, '--cache-dir', cY, '--json']);
+    assert.equal(rY.code, 0, rY.stderr + rY.stdout);
+  }
+
+  // (b) `corepack enable` is rewritten to a repo-scoped writable --install-directory under cache_dir/tool-caches/corepack-shims
+  // and sets COREPACK_HOME under cache_dir/tool-caches/corepack-home, exposing generated shims to subsequent steps.
+  const wC = await mkWork(t);
+  const cC = join(wC, 'cache');
+  const fakeCpBin = await mkWork(t);
+  if (isWin) {
+    await writeFile(join(fakeCpBin, 'corepack.cmd'), `@echo off\r\nif not "%1"=="enable" exit /b 9\r\nif not "%2"=="--install-directory" exit /b 8\r\nif "%3"=="" exit /b 7\r\nif not exist "%~3" mkdir "%~3"\r\necho @echo off> "%~3\\pnpm.cmd"\r\necho echo pnpm-shim-ok>> "%~3\\pnpm.cmd"\r\n`);
+  } else {
+    await writeFile(join(fakeCpBin, 'corepack'), `#!/bin/sh\n[ "$1" = "enable" ] || exit 9\n[ "$2" = "--install-directory" ] || exit 8\n[ -n "$3" ] || exit 7\nmkdir -p "$3"\nprintf '#!/bin/sh\\necho pnpm-shim-ok\\n' > "$3/pnpm"\nchmod 755 "$3/pnpm"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(wC, 'seed.txt'), 'ok\n');
+  await initGitRepo(wC);
+  await mkdir(join(wC, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wC, '.github', 'workflows', 't162b.yml'), `name: T162B
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_PATH -Value ${JSON.stringify(fakeCpBin)}` : `echo ${JSON.stringify(fakeCpBin)} >> "$GITHUB_PATH"`}
+      - shell: ${SHELL}
+        run: corepack enable
+      - shell: ${SHELL}
+        run: ${isWin ? `if ((pnpm --version) -ne 'pnpm-shim-ok') { exit 1 }; if ([string]::IsNullOrEmpty($env:COREPACK_HOME)) { exit 2 }` : `test "$(pnpm --version)" = "pnpm-shim-ok" && test -n "$COREPACK_HOME"`}
+`);
+  const rC = await runBr(['run', '.github/workflows/t162b.yml', '-C', wC, '--cache-dir', cC, '--json']);
+  assert.equal(rC.code, 0, rC.stderr + rC.stdout);
+  assert.equal(existsSync(join(cC, 'tool-caches', 'corepack-shims')), true);
+  assert.equal(existsSync(join(cC, 'tool-caches', 'corepack-home')), true);
+});

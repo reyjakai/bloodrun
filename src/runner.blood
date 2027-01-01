@@ -146,6 +146,58 @@ priv fn extra_path_push(mut ep: Vec<str>, dir: str, pin_top: str) {
     }
 }
 
+priv fn is_simple_corepack_pm(tok: str) -> bool {
+    tok == "npm" || tok == "npx" || tok == "pnpm" || tok == "pnpx" || tok == "yarn" || tok == "yarnpkg"
+}
+
+// Rewrites standalone `corepack enable [pm...]` lines (without `--install-directory`)
+// to install shims into a repo-scoped writable directory referenced via env var.
+priv fn rewrite_corepack_enable_cmd(cmd: str, shell: str) -> Option<str> {
+    if !cmd.contains("corepack") { return .None }
+    let is_ps = std.text.eq_ignore_ascii_case(shell, "pwsh") || std.text.eq_ignore_ascii_case(shell, "powershell") || (shell.is_empty() && is_windows_target())
+    let is_cmd = std.text.eq_ignore_ascii_case(shell, "cmd")
+    let dir_ref = if is_ps {
+        "\"$$env:BLOODRUN_COREPACK_SHIM_DIR\""
+    } else if is_cmd {
+        "\"%BLOODRUN_COREPACK_SHIM_DIR%\""
+    } else {
+        "\"$$BLOODRUN_COREPACK_SHIM_DIR\""
+    }
+    let lines = cmd.split("\n")
+    let out: Vec<str> = []
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let raw_ln = lines[i]
+        let no_cr = if raw_ln.ends_with("\r") { raw_ln[0u64..raw_ln.len() - 1u64] } else { raw_ln }
+        let trimmed = no_cr.trim()
+        let toks_raw = trimmed.split(" ")
+        let toks: Vec<str> = []
+        let ti: u64 = 0u64
+        while ti < toks_raw.len() {
+            let tk = toks_raw[ti].trim()
+            if !tk.is_empty() { toks.push(str_own(tk)) }
+            ti += 1u64
+        }
+        let match_ln: bool = toks.len() >= 2u64 && toks[0u64] == "corepack" && toks[1u64] == "enable"
+        if match_ln {
+            let pj: u64 = 2u64
+            while pj < toks.len() {
+                if !is_simple_corepack_pm(toks[pj]) { match_ln = false; break }
+                pj += 1u64
+            }
+        }
+        if match_ln {
+            out.push("${no_cr} --install-directory ${dir_ref}")
+            changed = true
+        } else {
+            out.push(str_own(no_cr))
+        }
+        i += 1u64
+    }
+    if changed { .Some(std.text.join(out, "\n")) } else { .None }
+}
+
 priv struct DeferredNpm {
     pub step_idx: u64
     pub pkg_rel: str
@@ -5473,13 +5525,88 @@ priv fn execute_single_job(
                                     if is_dc_up && !opts.sandbox_strict {
                                         record_started_compose(mut started_compose, workdir, cmd_str, step_env, extra_path.view_of())
                                     }
-                                    let er = ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
+                                    let exec_cmd = cmd_str.clone()
+                                    let exec_env = kv_new()
+                                    let cp_applied: bool = false
+                                    let exec_ep: Vec<str> = []
+                                    let epx_i: u64 = 0u64
+                                    while epx_i < extra_path.len() { exec_ep.push(extra_path[epx_i].clone()); epx_i += 1u64 }
+                                    let cp_shim_dir: str = ""
+                                    let cp_home_dir: str = ""
+                                    let cp_bin_added: str = ""
+                                    let cp_set_prompt: bool = false
+                                    if !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() {
+                                        if rewrite_corepack_enable_cmd(cmd_str, shell) is .Some(cp_cmd) {
+                                            let raw_cp_repo = kv_get(ectx.github, "repository") ?? ""
+                                            let cp_repo_scope = if !raw_cp_repo.is_empty() && raw_cp_repo != "local/repo" {
+                                                std.text.ascii_lower_str(raw_cp_repo.trim())
+                                            } else {
+                                                repo_root.clone()
+                                            }
+                                            let cp_scope16 = str_own(sha256_hex_str("corepack:${cp_repo_scope}")[0u64..16u64])
+                                            let tc_parent = std.path.join(cache_dir, "tool-caches")
+                                            let shims_root = std.path.join(tc_parent, "corepack-shims")
+                                            let cand_shim = std.path.join(shims_root, cp_scope16)
+                                            let home_root = std.path.join(tc_parent, "corepack-home")
+                                            let cand_home = std.path.join(home_root, cp_scope16)
+                                            let _ = try std.sys.Fs.make_dir_all(tc_parent)
+                                            let _ = try std.sys.Fs.make_dir_all(shims_root)
+                                            let _ = try std.sys.Fs.make_dir_all(cand_shim)
+                                            let _ = try std.sys.Fs.make_dir_all(home_root)
+                                            let _ = try std.sys.Fs.make_dir_all(cand_home)
+                                            if ffi_path_owned_no_symlink(tc_parent, true, true) &&
+                                               ffi_path_owned_no_symlink(shims_root, true, true) &&
+                                               ffi_path_owned_no_symlink(cand_shim, true, true) &&
+                                               ffi_path_owned_no_symlink(home_root, true, true) &&
+                                               ffi_path_owned_no_symlink(cand_home, true, true) {
+                                                exec_cmd = cp_cmd
+                                                cp_shim_dir = cand_shim
+                                                cp_home_dir = cand_home
+                                                kv_copy(mut exec_env, step_env)
+                                                kv_set(mut exec_env, "BLOODRUN_COREPACK_SHIM_DIR", cp_shim_dir)
+                                                if kv_get_ci(exec_env, "COREPACK_HOME").is_none() {
+                                                    kv_set(mut exec_env, "COREPACK_HOME", cp_home_dir)
+                                                }
+                                                if kv_get_ci(exec_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT").is_none() {
+                                                    kv_set(mut exec_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+                                                    cp_set_prompt = true
+                                                }
+                                                cp_applied = true
+                                                let cp_sep = if is_windows_target() { ";" } else { ":" }
+                                                let cp_name = if is_windows_target() { "corepack.cmd" } else { "corepack" }
+                                                let cp_search = if exec_ep.is_empty() { host_path.clone() } else { "${std.text.join(exec_ep, cp_sep)}${cp_sep}${host_path}" }
+                                                if find_exe_on_path(cp_name, cp_search).is_none() {
+                                                    if provision_corepack_toolchain(cache_dir, locks) is .Some(cp_bin) {
+                                                        extra_path_push(mut exec_ep, cp_bin, opts.server_bin_dir)
+                                                        cp_bin_added = cp_bin
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let er = if cp_applied {
+                                        ffi_exec_run_ws_ev(exec_cmd, shell, workdir, workspace, eff_event_path, exec_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
+                                    } else {
+                                        ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
+                                    }
                                     if !is_npm_ci { workspace_mutated = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
                                     kv_copy(mut out_outputs, er.out_outputs)
                                     step_path_delta = er.out_path
+                                    if !cp_bin_added.is_empty() {
+                                        step_path_delta.push(cp_bin_added.clone())
+                                    }
+                                    if !cp_shim_dir.is_empty() {
+                                        step_path_delta.push(cp_shim_dir.clone())
+                                        if kv_get_ci(out_env, "COREPACK_HOME").is_none() && kv_get_ci(step_env, "COREPACK_HOME").is_none() {
+                                            kv_set(mut out_env, "COREPACK_HOME", cp_home_dir)
+                                        }
+                                        if cp_set_prompt && kv_get_ci(out_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT").is_none() {
+                                            kv_set(mut out_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+                                        }
+                                    }
                                     let pi: u64 = 0u64
                                     while pi < step_path_delta.len() { extra_path_push(mut extra_path, step_path_delta[pi], opts.server_bin_dir); pi += 1u64 }
                                     let mi: u64 = 0u64
