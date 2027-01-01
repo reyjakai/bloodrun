@@ -10432,3 +10432,52 @@ jobs:
   const rEsc = await runBr(['run', '.github/workflows/t154esc.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
   assert.notEqual(rEsc.code, 0, `tmpdir traversal must remain rejected: ${rEsc.stdout}`);
 });
+
+test('155. actions/setup-node reads volta.node from package.json and resolves exact patch toolchain', async (t) => {
+  // (a) Cross-OS: volta.node in package.json is read when engines.node is absent.
+  const wV = await mkWork(t);
+  const cV = join(wV, 'cache');
+  await writeFile(join(wV, 'package.json'), JSON.stringify({ name: 't155', volta: { node: '99.88.77' } }) + '\n');
+  await initGitRepo(wV);
+  await mkdir(join(wV, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wV, '.github', 'workflows', 't155v.yml'), `name: VoltaNode155
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: package.json
+`);
+  const rV = await runBr(['run', '.github/workflows/t155v.yml', '-C', wV, '--cache-dir', cV, '--json']);
+  assert.notEqual(rV.code, 0);
+  assert.match(rV.stdout + rV.stderr, /requested Node '99\.88\.77' not found/);
+
+  // (b) Exact patch toolchain dir lookup (`toolchains/node-v26.14.0`).
+  if (!isWin) {
+    const wE = await mkWork(t);
+    const cE = join(wE, 'cache');
+    const tcBin = join(cE, 'toolchains', 'node-v26.14.0', 'bin');
+    await mkdir(tcBin, { recursive: true });
+    await writeFile(join(cE, 'toolchains', 'node-v26.14.0', '.bloodrun-tc-ready'), '1');
+    await writeFile(join(tcBin, 'node'), '#!/bin/sh\necho v26.14.0\n', { mode: 0o755 });
+    await initGitRepo(wE);
+    await mkdir(join(wE, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(wE, '.github', 'workflows', 't155e.yml'), `name: ExactNode155
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.14.0'
+      - shell: bash
+        run: test "$(node -v)" = "v26.14.0"
+`);
+    const rE = await runBr(['run', '.github/workflows/t155e.yml', '-C', wE, '--cache-dir', cE, '--json']);
+    assert.equal(rE.code, 0, rE.stderr + rE.stdout);
+    assert.equal(JSON.parse(rE.stdout).workflows[0].passed, 1);
+  }
+});
