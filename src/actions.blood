@@ -243,6 +243,9 @@ priv fn parse_node_major_req(want_ver: str) -> i64 {
 
 priv fn read_python_version_file(workspace: str, ver_file: str) -> str needs { std.sys.Fs, BrCore } {
     if ver_file.is_empty() { return "" }
+    if std.text.ascii_lower_str(ver_file).ends_with(".tool-versions") || std.text.ascii_lower_str(ver_file).ends_with(".toml") {
+        return ""
+    }
     if std.text.ascii_lower_str(ver_file).ends_with("pyproject.toml") {
         let .Some(txt) = read_confined_regular_text(workspace, ver_file, 1048576u64) else { return "" }
         let lines = txt.lines()
@@ -280,7 +283,11 @@ priv fn read_text_version_file(workspace: str, ver_file: str) -> str needs { std
 
 priv fn read_node_version_file(workspace: str, ver_file: str) -> str needs { std.sys.Fs, BrCore } {
     if ver_file.is_empty() { return "" }
-    if std.text.ascii_lower_str(ver_file).ends_with("package.json") {
+    let vf_lo = std.text.ascii_lower_str(ver_file)
+    if vf_lo.ends_with(".tool-versions") || vf_lo.ends_with(".toml") {
+        return ""
+    }
+    if vf_lo.ends_with("package.json") {
         let .Some(txt) = read_confined_regular_text(workspace, ver_file, 1048576u64) else { return "" }
         let raw = std.bytes.of_str(txt)
         let c = std.json.Cursor.new(raw.view_of())
@@ -3188,6 +3195,18 @@ pub fn action_try_native_with_remote(
     }
 
     if uses_matches(uses, "actions/setup-node") {
+        let sn_unsupported: bool = false
+        let sni: u64 = 0u64
+        while sni < with_map.items.len() {
+            let snk = std.text.ascii_lower_str(with_map.items[sni].key)
+            let snv = with_map.items[sni].val.trim()
+            if (snk == "registry-url" || snk == "scope" || snk == "always-auth" || snk == "architecture" || snk == "check-latest" || (snk == "node-version-file" && (std.text.ascii_lower_str(snv).ends_with(".tool-versions") || std.text.ascii_lower_str(snv).ends_with(".toml")))) && !snv.is_empty() && std.text.ascii_lower_str(snv) != "false" {
+                sn_unsupported = true
+                break
+            }
+            sni += 1u64
+        }
+        if !sn_unsupported {
         let ver = (kv_get_ci(with_map, "node-version") ?? "").trim()
         if ver.is_empty() {
             let vfile = (kv_get_ci(with_map, "node-version-file") ?? "").trim()
@@ -3306,9 +3325,30 @@ pub fn action_try_native_with_remote(
             out_env: out_env, out_path: out_path, out_outputs: out_outputs,
             out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
         }
+        }
     }
 
     if uses_matches(uses, "actions/setup-python") {
+        let sp_unsupported: bool = false
+        let spi: u64 = 0u64
+        while spi < with_map.items.len() {
+            let spk = std.text.ascii_lower_str(with_map.items[spi].key)
+            let spv = std.text.ascii_lower_str(with_map.items[spi].val.trim())
+            if (spk == "architecture" || spk == "check-latest" || spk == "allow-prereleases" || spk == "freethreaded") && !spv.is_empty() && spv != "false" {
+                sp_unsupported = true
+                break
+            }
+            if spk == "update-environment" && spv == "false" {
+                sp_unsupported = true
+                break
+            }
+            if spk == "python-version-file" && (spv.ends_with(".tool-versions") || (spv.ends_with(".toml") && !spv.ends_with("pyproject.toml"))) {
+                sp_unsupported = true
+                break
+            }
+            spi += 1u64
+        }
+        if !sp_unsupported {
         let ver = (kv_get_ci(with_map, "python-version") ?? "").trim()
         if ver.is_empty() {
             let vfile = (kv_get_ci(with_map, "python-version-file") ?? "").trim()
@@ -3521,6 +3561,7 @@ pub fn action_try_native_with_remote(
             handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
             out_env: out_env, out_path: out_path, out_outputs: out_outputs,
             out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+        }
         }
     }
 
@@ -3907,6 +3948,16 @@ pub fn action_try_native_with_remote(
     }
 
     if uses_matches(uses, "astral-sh/setup-uv") {
+        let uv_keys_ok: bool = true
+        let uki: u64 = 0u64
+        while uki < with_map.items.len() {
+            let uk = std.text.ascii_lower_str(with_map.items[uki].key)
+            if uk != "version" && uk != "enable-cache" && uk != "activate-environment" && uk != "working-directory" {
+                uv_keys_ok = false
+                break
+            }
+            uki += 1u64
+        }
         let req_ver = std.text.ascii_lower_str((kv_get_ci(with_map, "version") ?? "").trim())
         let ver_file = (kv_get_ci(with_map, "version-file") ?? "").trim()
         let py_ver = (kv_get_ci(with_map, "python-version") ?? "").trim()
@@ -3916,7 +3967,7 @@ pub fn action_try_native_with_remote(
         let en_cache = std.text.ascii_lower_str((kv_get_ci(with_map, "enable-cache") ?? "").trim())
         let act_env_off = act_env.is_empty() || act_env == "false"
         let wd_root = wd_uv.is_empty() || wd_uv == "."
-        if (req_ver.is_empty() || req_ver == "latest") && ver_file.is_empty() && py_ver.is_empty() && cache_local.is_empty() && act_env_off && wd_root && !workspace_has_uv_required_version(workspace) {
+        if uv_keys_ok && (req_ver.is_empty() || req_ver == "latest") && ver_file.is_empty() && py_ver.is_empty() && cache_local.is_empty() && act_env_off && wd_root && !workspace_has_uv_required_version(workspace) {
             let uv_name = if is_windows_target() { "uv.exe" } else { "uv" }
             let uvx_name = if is_windows_target() { "uvx.exe" } else { "uvx" }
             let uv_dir: str = ""
@@ -3982,12 +4033,20 @@ pub fn action_try_native_with_remote(
     }
 
     if uses_matches(uses, "actions/setup-dotnet") {
-        let gjson = (kv_get_ci(with_map, "global-json-file") ?? "").trim()
-        let src_url = (kv_get_ci(with_map, "source-url") ?? "").trim()
-        let cfg_file = (kv_get_ci(with_map, "config-file") ?? "").trim()
-        let dn_cache = (kv_get_ci(with_map, "cache") ?? "").trim()
+        let dn_keys_ok: bool = true
+        let dki: u64 = 0u64
+        while dki < with_map.items.len() {
+            let dk = std.text.ascii_lower_str(with_map.items[dki].key)
+            if dk != "dotnet-version" && dk != "dotnet-quality" {
+                dn_keys_ok = false
+                break
+            }
+            dki += 1u64
+        }
+        let dn_qual = std.text.ascii_lower_str((kv_get_ci(with_map, "dotnet-quality") ?? "").trim())
+        let dn_qual_ok = dn_qual.is_empty() || dn_qual == "ga" || dn_qual == "preview"
         let ver_raw = kv_get_ci(with_map, "dotnet-version") ?? ""
-        if gjson.is_empty() && src_url.is_empty() && cfg_file.is_empty() && dn_cache.is_empty() {
+        if dn_keys_ok && dn_qual_ok {
             if dotnet_parse_specs(ver_raw) is .Some(specs) {
                 let dn_name = if is_windows_target() { "dotnet.exe" } else { "dotnet" }
                 if find_exe_on_path(dn_name, host_path) is .Some(hdir) {

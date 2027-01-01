@@ -153,7 +153,10 @@ for (const f of files) {
   for (const s of exp.logNotContains || []) if (log.includes(s)) entry.problems.push(`log contains ${JSON.stringify(s)}`);
   entry.status = entry.problems.length ? 'fail' : 'pass';
   if (process.env.CONF_KEEP) entry.work = work; else fs.rmSync(work, { recursive: true, force: true });
-  if (entry.status === 'fail') entry.log = log.slice(-3000);
+  if (entry.status === 'fail') {
+    entry.log = log.slice(-3000);
+    entry.jobErrors = Object.fromEntries(Object.entries(jobs).filter(([, j]) => j && j.error).map(([k, j]) => [k, j.error]));
+  }
 }
 
 // 4. write results
@@ -173,7 +176,10 @@ const testsPart = t.skippedRun ? 'tests skipped' : `tests ${t.pass} passed/${t.f
 console.log(`${ok ? 'GATE PASS' : 'GATE FAIL'} [${osName}] ${testsPart}; conformance ${cPass} passed/${cFail.length} failed/${cSkip.length} skipped` +
   (cFail.length ? `; failing: ${cFail.map((e) => e.name).join(', ')}` : '') +
   (cSkip.length ? `; skipped: ${cSkip.map((e) => `${e.name} (${e.reason})`).join(', ')}` : ''));
-for (const e of cFail) for (const p of e.problems) console.log(`  ${e.name}: ${p}`);
+for (const e of cFail) {
+  for (const p of e.problems) console.log(`  ${e.name}: ${p}`);
+  if (e.jobErrors) for (const [k, v] of Object.entries(e.jobErrors)) console.log(`  ${e.name} job ${k} error: ${v}`);
+}
 if (t.failedNames && t.failedNames.length) console.log(`  failing tests: ${t.failedNames.join(' | ')}`);
 console.log(`results: ${path.relative(root, outFile)}`);
 process.exit(ok ? 0 : 1);

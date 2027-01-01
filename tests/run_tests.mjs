@@ -11275,3 +11275,80 @@ jobs:
   assert.equal(r.code, 0, r.stderr + r.stdout);
   assert.equal(existsSync(join(cC, 'tool-caches', 'corepack-shims')), false);
 });
+
+test('171. Native setup-* handlers fall back on unrecognized inputs or .tool-versions files', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const hasHostUv = await execFileAsync(isWin ? 'where' : 'which', ['uv']).then(() => true, () => false);
+  if (!isWin && !hasHostUv) {
+    const tcUv = join(cdir, 'toolchains', 'uv-0.14.0');
+    await mkdir(tcUv, { recursive: true });
+    await writeFile(join(tcUv, '.bloodrun-tc-ready'), '1');
+    await writeFile(join(tcUv, 'uv'), '#!/bin/sh\necho "uv 0.14.0"\n', { mode: 0o755 });
+  }
+  await writeFile(join(work, '.tool-versions'), 'nodejs 22.0.0\npython 3.12.0\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+
+  // (a) setup-uv with unrecognized input (`checksum`) must fall back.
+  await writeFile(join(work, '.github', 'workflows', 't171a.yml'), `name: T171A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: astral-sh/setup-uv@0000000000000000000000000000000000000000
+        with:
+          checksum: abcdef
+`);
+  const rA = await runBr(['run', '.github/workflows/t171a.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rA.code, 0);
+  assert.equal(JSON.parse(rA.stdout).workflows[0].jobs[0].steps[0].native, false);
+
+  // (b) setup-dotnet with unsupported `dotnet-quality: daily` must fall back.
+  await writeFile(join(work, '.github', 'workflows', 't171b.yml'), `name: T171B
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-dotnet@0000000000000000000000000000000000000000
+        with:
+          dotnet-version: '10.0.x'
+          dotnet-quality: daily
+`);
+  const rB = await runBr(['run', '.github/workflows/t171b.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rB.code, 0);
+  assert.equal(JSON.parse(rB.stdout).workflows[0].jobs[0].steps[0].native, false);
+
+  // (c) setup-node with `.tool-versions` must fall back instead of mis-parsing it as plain version text.
+  await writeFile(join(work, '.github', 'workflows', 't171c.yml'), `name: T171C
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-node@0000000000000000000000000000000000000000
+        with:
+          node-version-file: .tool-versions
+`);
+  const rC = await runBr(['run', '.github/workflows/t171c.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rC.code, 0);
+  assert.equal(JSON.parse(rC.stdout).workflows[0].jobs[0].steps[0].native, false);
+
+  // (d) setup-python with `architecture: x86` must fall back.
+  await writeFile(join(work, '.github', 'workflows', 't171d.yml'), `name: T171D
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-python@0000000000000000000000000000000000000000
+        with:
+          python-version: '3.12'
+          architecture: x86
+`);
+  const rD = await runBr(['run', '.github/workflows/t171d.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rD.code, 0);
+  assert.equal(JSON.parse(rD.stdout).workflows[0].jobs[0].steps[0].native, false);
+});
