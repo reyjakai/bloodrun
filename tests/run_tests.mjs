@@ -8017,3 +8017,42 @@ jobs:
   assert.equal(rSc2.code, 0, rSc2.stderr + rSc2.stdout);
   assert.equal(JSON.parse(rSc2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'editing root .ruff.toml MUST invalidate subdir --cache!');
 });
+
+test('108. Local composite action step-cache hits across runs despite ephemeral event_path (KI-02)', async (t) => {
+  const dir = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(dir, '.github', 'actions', 'prep'), { recursive: true });
+  await writeFile(join(dir, '.github', 'actions', 'prep', 'action.yml'), `name: Prep
+runs:
+  using: composite
+  steps:
+    - shell: ${SHELL}
+      run: ${isWin ? 'New-Item -ItemType Directory -Force generated_deps | Out-Null; Set-Content -Path generated_deps/ok.txt -Value DEP_READY -NoNewline' : 'mkdir -p generated_deps && printf DEP_READY > generated_deps/ok.txt'}
+`);
+  await writeFile(join(dir, 'app.txt'), 'v1\n');
+  await writeFile(join(dir, '.gitignore'), 'generated_deps/\n');
+  await initGitRepo(dir);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: LocalCompCache
+on: push
+jobs:
+  a:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: $/.github/actions/prep
+      - shell: ${SHELL}
+        run: ${isWin ? 'if ((Get-Content generated_deps/ok.txt -Raw) -ne "DEP_READY") { exit 1 }; Get-Content app.txt' : 'test "$(cat generated_deps/ok.txt)" = "DEP_READY" && cat app.txt'}
+  b:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo sibling
+`);
+  const r1 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const r2 = await runBr(['run', wf, '-C', dir, '-W', '2', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const ja2 = JSON.parse(r2.stdout).workflows[0].jobs.find(j => j.id === 'a');
+  assert.equal(ja2.steps[0].cached, true, 'local composite action must HIT cache across runs when event payload is unchanged');
+  assert.equal(ja2.steps[1].cached, true, 'downstream step must HIT cache on warm run');
+});

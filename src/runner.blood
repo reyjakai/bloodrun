@@ -385,7 +385,7 @@ priv fn append_github_ctx_for_local_action_cache(gh: KvMap, mut dst: std.bytes.B
         let k = gh.items[i].key
         if std.text.eq_ignore_ascii_case(k, "token") {
             tok_val = gh.items[i].val.clone()
-        } else if !std.text.eq_ignore_ascii_case(k, "workspace") {
+        } else if !std.text.eq_ignore_ascii_case(k, "workspace") && !std.text.eq_ignore_ascii_case(k, "event_path") {
             keys.push(k.clone())
         }
         i += 1u64
