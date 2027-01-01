@@ -813,6 +813,30 @@ priv fn detect_python_target_triple() -> Option<str> needs { std.sys.Process } {
     .None
 }
 
+// Strictly match an exact numeric stable CPython spec (e.g. "3.13", "3.13.18") in 3.10..3.15.
+priv fn is_exact_stable_python_spec(req_ver: str) -> bool {
+    let s = req_ver.trim()
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    let dots: u64 = 0u64
+    let prev_dot: bool = true
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 46u8 {
+            if prev_dot { return false }
+            dots += 1u64
+            prev_dot = true
+        } else if is_ascii_digit(c) {
+            prev_dot = false
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    if prev_dot || dots == 0u64 || dots > 2u64 { return false }
+    parse_python_provision_minor(s).is_some()
+}
+
 // Parse requested CPython minor (3.10..3.14) eligible for python-build-standalone provisioning.
 priv fn parse_python_provision_minor(req_ver: str) -> Option<i64> {
     let lo = std.text.ascii_lower_str(req_ver.trim())
@@ -3482,7 +3506,9 @@ pub fn action_try_native_with_remote(
             if spk == "allow-prereleases" {
                 if spv == "true" {
                     allow_pre = true
-                } else if !spv.is_empty() && spv != "false" {
+                } else if spv.is_empty() || spv == "false" {
+                    allow_pre = false
+                } else {
                     sp_unsupported = true
                     break
                 }
@@ -3490,7 +3516,9 @@ pub fn action_try_native_with_remote(
             if spk == "update-environment" {
                 if spv == "false" {
                     upd_env = false
-                } else if !spv.is_empty() && spv != "true" {
+                } else if spv.is_empty() || spv == "true" {
+                    upd_env = true
+                } else {
                     sp_unsupported = true
                     break
                 }
@@ -3517,9 +3545,9 @@ pub fn action_try_native_with_remote(
                 }
             }
         }
-        // Only handle allow-prereleases: true natively for stable 3.10..3.15 specs (no prerelease/range tokens);
+        // Only handle allow-prereleases: true natively for exact numeric stable 3.10..3.15 specs;
         // prerelease specs like 3.15-dev/3.16-dev and ranges fall back to the real JS action.
-        if allow_pre && parse_python_provision_minor(ver).is_none() {
+        if allow_pre && !is_exact_stable_python_spec(ver) {
             return ActionResult {
                 handled: false, ok: false, ms: 0.0, err: "",
                 out_env: kv_new(), out_path: [], out_outputs: kv_new(),

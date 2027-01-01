@@ -12212,3 +12212,222 @@ jobs:
   assert.equal(rc2.code, 0, rc2.stderr + rc2.stdout);
   assert.equal(JSON.parse(rc2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'repo with readdir must fail closed');
 });
+
+test('184. Terminal step >64-file output caches under domain-separated key; non-terminal and deleting steps do not hit it', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, 'docs'), { recursive: true });
+  await writeFile(join(work, 'docs', 'note.md'), 'v1\n');
+  await writeFile(join(work, 'seed.txt'), 'keep\n');
+  const genCmd = `node -e "const fs=require('fs'); fs.mkdirSync('out',{recursive:true}); for(let i=0;i<70;i++) fs.writeFileSync('out/f'+i+'.dat','x');"`;
+  await writeFile(join(work, '.github', 'workflows', 't184_term.yml'), `name: T184
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: big-gen
+        shell: ${SHELL}
+        run: ${genCmd}
+`);
+  await writeFile(join(work, '.github', 'workflows', 't184_nonterm.yml'), `name: T184
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: big-gen
+        shell: ${SHELL}
+        run: ${genCmd}
+      - name: verify-out
+        shell: ${SHELL}
+        run: node -e "const fs=require('fs'); if(!fs.existsSync('out/f69.dat')) process.exit(1);"
+`);
+  await initGitRepo(work);
+
+  // Run 1: terminal >64-file step stores term_ckey.
+  const r1 = await runBr(['run', '.github/workflows/t184_term.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal(JSON.parse(r1.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // Clean out/ and edit unreferenced docs/note.md -> Run 2 hits term_ckey!
+  await rm(join(work, 'out'), { recursive: true, force: true });
+  await writeFile(join(work, 'docs', 'note.md'), 'v2\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: work });
+  await execFileAsync('git', ['commit', '-m', 'docs v2'], { cwd: work });
+  const r2 = await runBr(['run', '.github/workflows/t184_term.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.equal(JSON.parse(r2.stdout).workflows[0].jobs[0].steps[0].cached, true, 'terminal >64-file step should hit term_ckey');
+
+  // Non-terminal workflow with identical job id, step name, command, and env must NOT hit term_ckey!
+  const rNt = await runBr(['run', '.github/workflows/t184_nonterm.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rNt.code, 0, rNt.stderr + rNt.stdout);
+  assert.equal(JSON.parse(rNt.stdout).workflows[0].jobs[0].steps[0].cached, false, 'non-terminal step must never hit term_ckey');
+
+  // Deleting a pre-existing file must NOT be cached even on a terminal step.
+  const wDel = await mkWork(t);
+  const cDel = await mkWork(t);
+  await mkdir(join(wDel, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wDel, 'drop.txt'), 'bye\n');
+  const delGenCmd = `node -e "const fs=require('fs'); fs.rmSync('drop.txt',{force:true}); fs.mkdirSync('out',{recursive:true}); for(let i=0;i<70;i++) fs.writeFileSync('out/f'+i+'.txt','x');"`;
+  await writeFile(join(wDel, '.github', 'workflows', 't184_del.yml'), `name: T184D
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: big-del
+        shell: ${SHELL}
+        run: ${delGenCmd}
+`);
+  await initGitRepo(wDel);
+  const rd1 = await runBr(['run', '.github/workflows/t184_del.yml', '-C', wDel, '--cache', '--cache-dir', cDel, '--json']);
+  assert.equal(rd1.code, 0, rd1.stderr + rd1.stdout);
+  await writeFile(join(wDel, 'drop.txt'), 'bye\n');
+  const rd2 = await runBr(['run', '.github/workflows/t184_del.yml', '-C', wDel, '--cache', '--cache-dir', cDel, '--json']);
+  assert.equal(rd2.code, 0, rd2.stderr + rd2.stdout);
+  assert.equal(JSON.parse(rd2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'step that deletes pre-existing file must not cache');
+});
+
+test('185. SC7: excl-v1 fails closed on non-root wd, inline dir-walk, archive/bin files, GITHUB_SHA; term_ckey skips hashFiles job outputs; setup-python rejects range with allow-prereleases', async (t) => {
+  // 185a: working-directory: docs reading policy.txt must invalidate when policy.txt changes.
+  const wA = await mkWork(t);
+  const cA = await mkWork(t);
+  await mkdir(join(wA, 'docs'), { recursive: true });
+  await mkdir(join(wA, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wA, 'docs', 'policy.txt'), 'OK\n');
+  await writeFile(join(wA, '.github', 'workflows', 'ci.yml'), `name: T185A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - working-directory: docs
+        shell: ${SHELL}
+        run: node -e "if(require('fs').readFileSync('policy.txt','utf8').trim()!=='OK') process.exit(1);"
+`);
+  await initGitRepo(wA);
+  assert.equal((await runBr(['run', '.github/workflows/ci.yml', '-C', wA, '--cache', '--cache-dir', cA, '--json'])).code, 0);
+  await writeFile(join(wA, 'docs', 'policy.txt'), 'FAIL\n');
+  assert.notEqual((await runBr(['run', '.github/workflows/ci.yml', '-C', wA, '--cache', '--cache-dir', cA, '--json'])).code, 0);
+
+  // 185b: inline readdirSync in run: must fail closed on sibling workflow edit.
+  const wB = await mkWork(t);
+  const cB = await mkWork(t);
+  await mkdir(join(wB, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wB, '.github', 'workflows', 'other.yml'), 'name: O1\n');
+  await writeFile(join(wB, '.github', 'workflows', 'ci.yml'), `name: T185B
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node -e "require('fs').readdirSync('.');"
+`);
+  await initGitRepo(wB);
+  assert.equal((await runBr(['run', '.github/workflows/ci.yml', '-C', wB, '--cache', '--cache-dir', cB, '--json'])).code, 0);
+  await writeFile(join(wB, '.github', 'workflows', 'other.yml'), 'name: O2\n');
+  const rb2 = await runBr(['run', '.github/workflows/ci.yml', '-C', wB, '--cache', '--cache-dir', cB, '--json']);
+  assert.equal(rb2.code, 0, rb2.stderr + rb2.stdout);
+  assert.equal(JSON.parse(rb2.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // 185c: binary/archive (.zip) in repo must fail closed on docs/ edit.
+  const wC = await mkWork(t);
+  const cC = await mkWork(t);
+  await mkdir(join(wC, 'docs'), { recursive: true });
+  await mkdir(join(wC, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wC, 'docs', 'note.md'), 'v1\n');
+  await writeFile(join(wC, 'tool.zip'), Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+  await writeFile(join(wC, '.github', 'workflows', 'ci.yml'), `name: T185C
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node -e "console.log('ok');"
+`);
+  await initGitRepo(wC);
+  assert.equal((await runBr(['run', '.github/workflows/ci.yml', '-C', wC, '--cache', '--cache-dir', cC, '--json'])).code, 0);
+  await writeFile(join(wC, 'docs', 'note.md'), 'v2\n');
+  const rc2 = await runBr(['run', '.github/workflows/ci.yml', '-C', wC, '--cache', '--cache-dir', cC, '--json']);
+  assert.equal(rc2.code, 0, rc2.stderr + rc2.stdout);
+  assert.equal(JSON.parse(rc2.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // 185d: repo script reading GITHUB_SHA must fail closed when a docs/ commit advances HEAD.
+  const wD = await mkWork(t);
+  const cD = await mkWork(t);
+  await mkdir(join(wD, 'docs'), { recursive: true });
+  await mkdir(join(wD, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wD, 'docs', 'note.md'), 'v1\n');
+  await writeFile(join(wD, 'sha.js'), "const fs=require('fs'); const s=process.env.GITHUB_SHA||''; console.log(s);\n");
+  await writeFile(join(wD, '.github', 'workflows', 'ci.yml'), `name: T185D
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node sha.js
+`);
+  await initGitRepo(wD);
+  assert.equal((await runBr(['run', '.github/workflows/ci.yml', '-C', wD, '--cache', '--cache-dir', cD, '--json'])).code, 0);
+  await writeFile(join(wD, 'docs', 'note.md'), 'v2\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: wD });
+  await execFileAsync('git', ['commit', '-m', 'docs v2'], { cwd: wD });
+  const rd2 = await runBr(['run', '.github/workflows/ci.yml', '-C', wD, '--cache', '--cache-dir', cD, '--json']);
+  assert.equal(rd2.code, 0, rd2.stderr + rd2.stdout);
+  assert.equal(JSON.parse(rd2.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // 185e: job.outputs using hashFiles(...) must NOT hit artifact-less term_ckey.
+  const wE = await mkWork(t);
+  const cE = await mkWork(t);
+  await mkdir(join(wE, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wE, 'seed.txt'), 'ok\n');
+  const genCmd = `node -e "const fs=require('fs'); fs.mkdirSync('out',{recursive:true}); for(let i=0;i<70;i++) fs.writeFileSync('out/f'+i+'.txt','x');"`;
+  await writeFile(join(wE, '.github', 'workflows', 'ci.yml'), `name: T185E
+on: push
+jobs:
+  build:
+    runs-on: ${RUNS_ON}
+    outputs:
+      digest: \${{ hashFiles('out/**') }}
+    steps:
+      - shell: ${SHELL}
+        run: ${genCmd}
+`);
+  await initGitRepo(wE);
+  const re1 = await runBr(['run', '.github/workflows/ci.yml', '-C', wE, '--cache', '--cache-dir', cE, '--json']);
+  assert.equal(re1.code, 0, re1.stderr + re1.stdout);
+  const d1 = JSON.parse(re1.stdout).workflows[0].jobs[0].outputs.digest;
+  assert.ok(d1 && d1.length === 64, `expected hashFiles digest, got '${d1}'`);
+  await rm(join(wE, 'out'), { recursive: true, force: true });
+  const re2 = await runBr(['run', '.github/workflows/ci.yml', '-C', wE, '--cache', '--cache-dir', cE, '--json']);
+  assert.equal(re2.code, 0, re2.stderr + re2.stdout);
+  const j2 = JSON.parse(re2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.steps[0].cached, false, 'job with hashFiles output must not hit term_ckey');
+  assert.equal(j2.outputs.digest, d1);
+
+  // 185f: setup-python allow-prereleases:true with range spec `>=3.12` must fall back to real action.
+  const wF = await mkWork(t);
+  const cF = await mkWork(t);
+  await writeFile(join(wF, 'seed.txt'), 'ok\n');
+  await initGitRepo(wF);
+  await mkdir(join(wF, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wF, '.github', 'workflows', 't185f.yml'), `name: T185F
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-python@0000000000000000000000000000000000000000
+        with:
+          python-version: '>=3.12'
+          allow-prereleases: true
+`);
+  const rf = await runBr(['run', '.github/workflows/t185f.yml', '-C', wF, '--cache-dir', cF, '--json']);
+  assert.notEqual(rf.code, 0);
+  assert.equal(JSON.parse(rf.stdout).workflows[0].jobs[0].steps[0].native, false);
+});

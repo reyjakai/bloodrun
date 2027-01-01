@@ -1134,6 +1134,28 @@ pub fn workspace_is_unchanged(root: str, pre: [SnapFile]) -> bool needs { std.sy
     true
 }
 
+priv fn check_post_cap_no_delete_no_symlink(root: str, pre: [SnapFile]) -> bool needs { std.sys.Fs, BrCore } {
+    let post: Vec<SnapFile> = []
+    let inc: bool = false
+    dir_snap_rec(root, "", mut post, 0, mut inc, 0)
+    if inc { return false }
+    post.sort_by { a, b =>
+        if a.rel < b.rel { .Less } else if a.rel > b.rel { .Greater } else { .Equal }
+    }
+    let pi: u64 = 0u64
+    let i: u64 = 0u64
+    while i < post.len() {
+        let pf = post[i]
+        if pi < pre.len() && pre[pi].rel < pf.rel { return false }
+        if pi < pre.len() && pre[pi].rel == pf.rel {
+            if pre[pi].is_dir != pf.is_dir { return false }
+            pi += 1u64
+        }
+        i += 1u64
+    }
+    pi == pre.len()
+}
+
 pub fn capture_changed_artifacts(
     root: str,
     pre: [SnapFile],
@@ -4644,9 +4666,9 @@ priv fn execute_single_job(
                 let used_excl_hash: bool = false
                 let base_step_repo_hash = if !scope_dec.use_full {
                     repo_scope_hash(repo_idx, scope_dec.scopes.view_of())
-                } else if !has_live_services && eff_use_cache && !tainted_ws && !is_npm_ci && opts.smart_cache && repo_idx.valid {
+                } else if !has_live_services && eff_use_cache && !tainted_ws && !is_npm_ci && ws_state_sig.is_empty() && !workspace_mutated && opts.smart_cache && repo_idx.valid {
                     let wf_rel_sc = extract_rel_within_dir(repo_root, wf.path) ?? ""
-                    if maybe_repo_hash_excluding_unreferenced(repo_root, repo_idx, wf_rel_sc, cmd_str, step_env) is .Some(eh) {
+                    if maybe_repo_hash_excluding_unreferenced(repo_root, repo_idx, wf_rel_sc, logical_wd, cmd_str, step_env) is .Some(eh) {
                         used_excl_hash = true
                         eh
                     } else { repo_hash.clone() }
@@ -4721,7 +4743,18 @@ priv fn execute_single_job(
                     }
                 }
 
+                let job_outs_use_hashfiles: bool = false
+                let johi: u64 = 0u64
+                while johi < job.outputs_expr.items.len() {
+                    if std.text.ascii_lower_str(job.outputs_expr.items[johi].val).contains("hashfiles") {
+                        job_outs_use_hashfiles = true
+                        break
+                    }
+                    johi += 1u64
+                }
                 let is_ext_fx = is_external_api_side_effect_cmd(cmd_str) || is_deploy_named(job.id, eff_job_name, sname) || !job.environment.is_empty()
+                let is_terminal_step = isolate_this_run && !job_outs_use_hashfiles && si + 1u64 == job.steps.len() && job_post_nodes.is_empty() && job_post_caches.is_empty() && started_compose.is_empty() && !has_live_services && !is_ext_fx
+                let term_ckey: str = ""
                 let wd_check_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
                 let has_def_ws_for_wd = !deferred_arts.is_empty() || !deferred_npm.is_empty() || !deferred_npm_cmd.is_empty() || !deferred_locals.is_empty()
                 let wd_exists_for_cache = logical_wd.is_empty() || logical_wd == "." || has_def_ws_for_wd || dir_exists(std.path.join(wd_check_ws, logical_wd))
@@ -4729,6 +4762,12 @@ priv fn execute_single_job(
                     let excl_sha = (!scope_dec.use_full || used_excl_hash) && kv_get(st.env, "GITHUB_SHA").is_none()
                     ckey = cache_compute_key(plat, job.instance_id, sname, cmd_str, shell, logical_wd, step_env, extra_path.view_of(), excl_sha, step_repo_hash)
                     centry = cache_lookup_with_remote(cache_dir, ckey, wd_check_ws, masks.view_of(), opts.remote_cache, opts.remote_token)
+                    if is_terminal_step && !ckey.is_empty() {
+                        term_ckey = sha256_hex_str("terminal-no-art-v1\n${ckey}")
+                        if !centry.hit {
+                            centry = cache_lookup_with_remote(cache_dir, term_ckey, wd_check_ws, masks.view_of(), opts.remote_cache, opts.remote_token)
+                        }
+                    }
                 }
 
                 if !step_ok {
@@ -6314,6 +6353,12 @@ priv fn execute_single_job(
                                                 if !accel_partial && !ckey.is_empty() && masks.len() == masks_before {
                                                     safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, ckey, workspace, masks.view_of(), out_env, step_path_delta.view_of(), out_outputs, arts.view_of(), step_log)
                                                 }
+                                            } else if is_terminal_step && !accel_partial && !term_ckey.is_empty() && masks.len() == masks_before &&
+                                                      check_post_cap_no_delete_no_symlink(workspace, pre_snap.view_of()) {
+                                                // Terminal step exceeded artifact cap (no deletions, no symlinks, no downstream/post readers):
+                                                // cache under domain-separated term_ckey with empty artifacts list.
+                                                safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, term_ckey, workspace, masks.view_of(), out_env, step_path_delta.view_of(), out_outputs, [], step_log)
+                                                tainted_ws = true
                                             } else {
                                                 // Step deleted files, created symlinks, or exceeded artifact capture limits -> taint downstream cache!
                                                 tainted_ws = true

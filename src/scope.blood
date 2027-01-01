@@ -1420,13 +1420,9 @@ priv fn is_docs_or_meta_path(path: str) -> bool {
 priv fn is_known_binary_media_ext(path: str) -> bool {
     let lo = std.text.ascii_lower_str(path)
     lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".gif") ||
-    lo.ends_with(".webp") || lo.ends_with(".ico") || lo.ends_with(".pdf") ||
+    lo.ends_with(".webp") || lo.ends_with(".ico") ||
     lo.ends_with(".woff") || lo.ends_with(".woff2") || lo.ends_with(".ttf") ||
-    lo.ends_with(".eot") || lo.ends_with(".otf") ||
-    lo.ends_with(".zip") || lo.ends_with(".gz") || lo.ends_with(".bz2") || lo.ends_with(".xz") ||
-    lo.ends_with(".jar") || lo.ends_with(".class") || lo.ends_with(".pyc") || lo.ends_with(".wasm") ||
-    lo.ends_with(".snk") || lo.ends_with(".nupkg") ||
-    lo.ends_with(".dll") || lo.ends_with(".exe") || lo.ends_with(".so") || lo.ends_with(".dylib")
+    lo.ends_with(".eot") || lo.ends_with(".otf")
 }
 
 priv fn is_dot_github_ident_prev(b: u8) -> bool {
@@ -1434,7 +1430,7 @@ priv fn is_dot_github_ident_prev(b: u8) -> bool {
 }
 
 priv fn text_has_github_dir_ref(low: str) -> bool {
-    if low.contains("workflows/") || low.contains("workflows\\") || low.contains("\"workflows\"") || low.contains("'workflows'") {
+    if low.contains("workflows/") || low.contains("workflows\\") || low.contains("\"workflows\"") || low.contains("'workflows'") || low.contains("`workflows`") {
         return true
     }
     let pos: u64 = 0u64
@@ -1449,7 +1445,7 @@ priv fn text_has_github_dir_ref(low: str) -> bool {
             true
         } else {
             let nb = low.byte(after)
-            nb == 47u8 || nb == 92u8 || nb == 34u8 || nb == 39u8 || nb == 32u8 || nb == 9u8 || nb == 10u8 || nb == 13u8 || nb == 41u8 || nb == 93u8 || nb == 125u8 || nb == 44u8 || nb == 58u8 || nb == 59u8
+            nb == 47u8 || nb == 92u8 || nb == 34u8 || nb == 39u8 || nb == 96u8 || nb == 32u8 || nb == 9u8 || nb == 10u8 || nb == 13u8 || nb == 41u8 || nb == 93u8 || nb == 125u8 || nb == 44u8 || nb == 58u8 || nb == 59u8
         }
         if prev_ok && next_ok { return true }
         pos = at + 1u64
@@ -1459,7 +1455,7 @@ priv fn text_has_github_dir_ref(low: str) -> bool {
 }
 
 priv fn text_has_docs_meta_ref(low: str) -> bool {
-    low.contains("docs/") || low.contains("docs\\") || low.contains("\"docs\"") || low.contains("'docs'") ||
+    low.contains("docs/") || low.contains("docs\\") || low.contains("\"docs\"") || low.contains("'docs'") || low.contains("`docs`") ||
     low.contains("contributing.md") || low.contains("code_of_conduct.md") || low.contains("security.md") ||
     low.contains("changelog.md") || low.contains("codeowners") || low.contains("funding.yml") ||
     low.contains("dependabot.yml") || text_has_github_dir_ref(low)
@@ -1467,15 +1463,21 @@ priv fn text_has_docs_meta_ref(low: str) -> bool {
 
 priv fn text_has_dir_walker_api(low: str) -> bool {
     low.contains("readdir") || low.contains("os.walk") || low.contains("os.listdir") ||
-    low.contains("files.walk") || low.contains("filepath.walk") || low.contains("read_dir") ||
+    low.contains("files.walk") || low.contains("files.list") || low.contains("files.find") ||
+    low.contains("newdirectorystream") || low.contains("file.list") ||
+    low.contains("filepath.walk") || low.contains("filepath.glob") ||
+    low.contains("read_dir") || low.contains("opendir") ||
     low.contains("enumeratefiles") || low.contains("getfiles") || low.contains("listfiles") ||
+    low.contains("enumeratefilesystementries") || low.contains("getfilesystementries") ||
     low.contains("scandir") || low.contains("iglob") || low.contains("rglob") ||
-    low.contains("get-childitem") || low.contains("findfiles") || low.contains("walkdir")
+    low.contains("glob.glob") || low.contains(".glob(") || low.contains("fs.glob") || low.contains("glob::glob") ||
+    low.contains("dir.glob") || low.contains("dir.entries") || low.contains("dir.foreach") || low.contains("dir.children") ||
+    low.contains("find.find") || low.contains("get-childitem") || low.contains("findfiles") || low.contains("walkdir")
 }
 
 priv fn cmd_forbids_unreferenced_excl_common(cmd: str) -> bool {
     let low = std.text.ascii_lower_str(cmd)
-    if low.contains("github_sha") || cmd_invokes_git(cmd) { return true }
+    if low.contains("github_sha") || cmd_invokes_git(cmd) || text_has_dir_walker_api(low) { return true }
     let sep = cmd.replace("&", " ").replace("|", " ").replace(";", " ").replace("(", " ").replace(")", " ").replace("{", " ").replace("}", " ").replace(">", " ").replace("<", " ").replace("\"", " ").replace("'", " ")
     let toks = split_cmd_tokens(sep)
     let i: u64 = 0u64
@@ -1483,7 +1485,9 @@ priv fn cmd_forbids_unreferenced_excl_common(cmd: str) -> bool {
         let tb = token_basename_lower(toks[i])
         if tb == "find" || tb == "find.exe" || tb == "grep" || tb == "grep.exe" || tb == "rg" || tb == "rg.exe" ||
            tb == "ls" || tb == "dir" || tb == "tree" || tb == "gci" || tb == "get-childitem" ||
-           tb == "tar" || tb == "zip" || tb == "unzip" || tb == "cp" || tb == "mv" || tb == "rm" || tb == "rsync" ||
+           tb == "tar" || tb == "zip" || tb == "unzip" || tb == "7z" || tb == "7z.exe" || tb == "jar" || tb == "jar.exe" ||
+           tb == "pax" || tb == "cpio" || tb == "diff" || tb == "diff.exe" || tb == "cmp" || tb == "wc" || tb == "wc.exe" ||
+           tb == "cp" || tb == "mv" || tb == "rm" || tb == "rsync" ||
            tb == "prettier" || tb == "eslint" || tb == "biome" || tb == "oxfmt" || tb == "dprint" || tb == "xo" ||
            tb == "cspell" || tb == "lychee" || tb == "markdownlint" || tb == "remark" ||
            tb == "mkdocs" || tb == "sphinx-build" || tb == "typedoc" ||
@@ -1502,12 +1506,15 @@ pub fn maybe_repo_hash_excluding_unreferenced(
     repo_root: str,
     idx: RepoIndex,
     wf_rel: str,
+    wd_rel: str,
     cmd: str,
     step_env: KvMap,
 ) -> Option<str> needs { std.sys.Fs } {
     if !idx.valid || repo_root.is_empty() || cmd.is_empty() || idx.files.len() > 2048u64 {
         return .None
     }
+    // Fail closed for non-root working-directory (relative reads could target docs/ or .github/workflows/).
+    if !wd_rel.is_empty() && wd_rel != "." { return .None }
     if cmd_forbids_unreferenced_excl_common(cmd) { return .None }
 
     let cmd_low = std.text.ascii_lower_str(cmd)
@@ -1515,7 +1522,7 @@ pub fn maybe_repo_hash_excluding_unreferenced(
         !text_has_github_dir_ref(cmd_low) &&
         !cmd_low.contains("workflow") && !cmd_low.contains(".yml") && !cmd_low.contains(".yaml")
     let allow_docs: bool = !text_has_docs_meta_ref(cmd_low) &&
-        !cmd_low.contains("docs") && !cmd_low.contains(".md") && !cmd_low.contains(".mdx") && !cmd_low.contains(".rst") &&
+        !cmd_low.contains("docs") && !cmd_low.contains(".md") && !cmd_low.contains(".mdx") && !cmd_low.contains(".rst") && !cmd_low.contains(".txt") &&
         !cmd_low.contains("contributing") && !cmd_low.contains("code_of_conduct") &&
         !cmd_low.contains("security") && !cmd_low.contains("changelog") &&
         !cmd_low.contains("codeowners") && !cmd_low.contains("funding") && !cmd_low.contains("dependabot")
@@ -1527,7 +1534,7 @@ pub fn maybe_repo_hash_excluding_unreferenced(
         if ek != "github_workflow" && ek != "github_workflow_ref" && ek != "github_workflow_sha" && ek != "github_event_path" {
             let ev = std.text.ascii_lower_str(step_env.items[ei].val)
             if allow_wf && (text_has_github_dir_ref(ev) || ev.contains("workflow")) { allow_wf = false }
-            if allow_docs && text_has_docs_meta_ref(ev) { allow_docs = false }
+            if allow_docs && (text_has_docs_meta_ref(ev) || ev.contains("docs")) { allow_docs = false }
         }
         ei += 1u64
     }
@@ -1545,6 +1552,8 @@ pub fn maybe_repo_hash_excluding_unreferenced(
 
     let docs_saw_wf_ref: bool = false
     let wf_saw_docs_ref: bool = false
+    let docs_saw_git_sha: bool = false
+    let wf_saw_git_sha: bool = false
     let fi: u64 = 0u64
     while fi < idx.files.len() && (allow_wf || allow_docs) {
         let rf = idx.files[fi]
@@ -1556,17 +1565,28 @@ pub fn maybe_repo_hash_excluding_unreferenced(
         let .Ok(st) = st_r else { return .None }
         if st.kind != .File { return .None }
         if is_known_binary_media_ext(rf.path) { fi += 1u64; continue }
+        let rlo = std.text.ascii_lower_str(rf.path)
+        if rlo.ends_with(".zip") || rlo.ends_with(".gz") || rlo.ends_with(".bz2") || rlo.ends_with(".xz") ||
+           rlo.ends_with(".7z") || rlo.ends_with(".tar") || rlo.ends_with(".jar") || rlo.ends_with(".class") ||
+           rlo.ends_with(".pyc") || rlo.ends_with(".wasm") || rlo.ends_with(".snk") || rlo.ends_with(".nupkg") ||
+           rlo.ends_with(".dll") || rlo.ends_with(".exe") || rlo.ends_with(".so") || rlo.ends_with(".dylib") ||
+           rlo.ends_with(".pdf") {
+            return .None
+        }
         if st.len > 524288u64 { return .None }
         let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
         let .Some(txt) = txt_opt else { return .None }
+        if txt.contains("\x00") { return .None }
         let tlow = std.text.ascii_lower_str(txt)
 
         if in_wf {
             if allow_docs && text_has_docs_meta_ref(tlow) { wf_saw_docs_ref = true }
+            if tlow.contains("github_sha") || cmd_invokes_git(txt) { wf_saw_git_sha = true }
         } else if in_docs {
             if allow_wf && text_has_github_dir_ref(tlow) { docs_saw_wf_ref = true }
+            if tlow.contains("github_sha") || cmd_invokes_git(txt) { docs_saw_git_sha = true }
         } else {
-            if text_has_dir_walker_api(tlow) { return .None }
+            if text_has_dir_walker_api(tlow) || tlow.contains("github_sha") || cmd_invokes_git(txt) { return .None }
             if allow_wf && text_has_github_dir_ref(tlow) { allow_wf = false }
             if allow_docs && text_has_docs_meta_ref(tlow) { allow_docs = false }
         }
@@ -1574,6 +1594,7 @@ pub fn maybe_repo_hash_excluding_unreferenced(
     }
     if !allow_docs && docs_saw_wf_ref { allow_wf = false }
     if !allow_wf && wf_saw_docs_ref { allow_docs = false }
+    if (!allow_docs && docs_saw_git_sha) || (!allow_wf && wf_saw_git_sha) { return .None }
     if !allow_wf && !allow_docs { return .None }
 
     let ctx = std.crypto.Sha256.new()
