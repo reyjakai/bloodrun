@@ -11414,3 +11414,57 @@ ${extraWith}        env:
   assert.equal(r4.code, 0, r4.stderr + r4.stdout);
   assert.equal(JSON.parse(r4.stdout).workflows[0].jobs[0].steps[1].cached, false, 'must miss when setup outputs change');
 });
+
+test('173. Cargo steps receive repo+ref+job-scoped persistent CARGO_TARGET_DIR unless user sets one or references target/', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(work, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't173a.yml'), `name: T173A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${isWin ? `# cargo check\n          if ([string]::IsNullOrEmpty($env:CARGO_TARGET_DIR) -or -not $env:CARGO_TARGET_DIR.Contains('cargo-target')) { exit 1 }` : `# cargo check\n          test -n "$CARGO_TARGET_DIR" && case "$CARGO_TARGET_DIR" in */tool-caches/cargo-target/*) ;; *) exit 1 ;; esac`}
+`);
+  const rA = await runBr(['run', '.github/workflows/t173a.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rA.code, 0, rA.stderr + rA.stdout);
+  assert.equal(existsSync(join(cdir, 'tool-caches', 'cargo-target')), true);
+
+  // User-supplied CARGO_TARGET_DIR must NOT be overwritten.
+  const customTd = join(work, 'my-target');
+  await writeFile(join(work, '.github', 'workflows', 't173b.yml'), `name: T173B
+on: push
+env:
+  CARGO_TARGET_DIR: ${JSON.stringify(customTd)}
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${isWin ? `# cargo check\n          if ($env:CARGO_TARGET_DIR -ne '${customTd.replace(/'/g, "''")}') { exit 1 }` : `# cargo check\n          test "$CARGO_TARGET_DIR" = ${JSON.stringify(customTd)}`}
+`);
+  const rB = await runBr(['run', '.github/workflows/t173b.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rB.code, 0, rB.stderr + rB.stdout);
+
+  // If any step in the job references target/, CARGO_TARGET_DIR must NOT be injected.
+  await writeFile(join(work, '.github', 'workflows', 't173c.yml'), `name: T173C
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${isWin ? `# cargo check\n          if (-not [string]::IsNullOrEmpty($env:CARGO_TARGET_DIR)) { exit 1 }` : `# cargo check\n          test -z "$CARGO_TARGET_DIR"`}
+      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "target/debug/app"` : `echo "target/debug/app"`}
+`);
+  const rC = await runBr(['run', '.github/workflows/t173c.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rC.code, 0, rC.stderr + rC.stdout);
+});

@@ -5792,6 +5792,7 @@ priv fn execute_single_job(
                                     let exec_cmd = cmd_str.clone()
                                     let exec_env = kv_new()
                                     let cp_applied: bool = false
+                                    let cargo_env_applied: bool = false
                                     let exec_ep: Vec<str> = []
                                     let epx_i: u64 = 0u64
                                     while epx_i < extra_path.len() { exec_ep.push(extra_path[epx_i].clone()); epx_i += 1u64 }
@@ -5857,7 +5858,50 @@ priv fn execute_single_job(
                                             }
                                         }
                                     }
-                                    let er = if cp_applied {
+                                    if !cp_applied && !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() &&
+                                       cmd_str.contains("cargo") && kv_get_ci(step_env, "CARGO_TARGET_DIR").is_none() &&
+                                       (file_exists(std.path.join(workdir, "Cargo.toml")) || file_exists(std.path.join(workspace, "Cargo.toml"))) {
+                                        let job_refs_target: bool = false
+                                        let jti: u64 = 0u64
+                                        while jti < job.steps.len() {
+                                            let jr = job.steps[jti].run
+                                            if jr.contains("target/") || jr.contains("target\\") || jr.contains("--target-dir") {
+                                                job_refs_target = true
+                                                break
+                                            }
+                                            jti += 1u64
+                                        }
+                                        if !job_refs_target {
+                                            let raw_cg_repo = (kv_get(ectx.github, "repository") ?? "").trim()
+                                            let cg_repo_scope = if !raw_cg_repo.is_empty() && raw_cg_repo != "local/repo" {
+                                                std.text.ascii_lower_str(raw_cg_repo)
+                                            } else if !repo_root.is_empty() {
+                                                repo_root.clone()
+                                            } else {
+                                                ""
+                                            }
+                                            let cg_ref = kv_get(ectx.github, "ref") ?? ""
+                                            if !cg_repo_scope.is_empty() {
+                                                let cg_scope16 = str_own(sha256_hex_str("cargo-target:${cg_repo_scope}\nREF:${cg_ref}\nJOB:${job.instance_id}")[0u64..16u64])
+                                                let tc_parent = std.path.join(cache_dir, "tool-caches")
+                                                let _ = try std.sys.Fs.make_dir_all(tc_parent)
+                                                if ffi_path_owned_no_symlink(tc_parent, true, true) {
+                                                    let cg_root = std.path.join(tc_parent, "cargo-target")
+                                                    let _ = try std.sys.Fs.make_dir_all(cg_root)
+                                                    if ffi_path_owned_no_symlink(cg_root, true, true) {
+                                                        let cg_dir = std.path.join(cg_root, cg_scope16)
+                                                        let _ = try std.sys.Fs.make_dir_all(cg_dir)
+                                                        if ffi_path_owned_no_symlink(cg_dir, true, true) {
+                                                            kv_copy(mut exec_env, step_env)
+                                                            kv_set(mut exec_env, "CARGO_TARGET_DIR", cg_dir)
+                                                            cargo_env_applied = true
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let er = if cp_applied || cargo_env_applied {
                                         ffi_exec_run_ws_ev(exec_cmd, shell, workdir, workspace, eff_event_path, exec_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     } else {
                                         ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
