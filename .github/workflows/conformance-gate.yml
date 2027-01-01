@@ -1,0 +1,45 @@
+name: conformance-gate
+
+on:
+  push:
+    branches: [loop/conformance-gate]
+  workflow_dispatch:
+
+concurrency:
+  group: conformance-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  conformance-gate-linux:
+    name: conformance-gate (linux)
+    runs-on: [self-hosted, linux, bloodrun-gate]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run conformance gate
+        id: gate
+        shell: bash
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          set +e
+          timeout 25m node conformance/run.mjs 2>&1 | tee gate.log
+          code=${PIPESTATUS[0]}
+          set -e
+          line=$(grep -E '^GATE (PASS|FAIL)' gate.log | tail -1 || true)
+          [ -n "$line" ] || line="GATE FAIL [linux] no summary line (exit $code)"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          echo "summary=$line" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-results-linux-${{ github.sha }}
+          path: conformance/results/
+          if-no-files-found: warn
