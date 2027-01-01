@@ -2750,7 +2750,7 @@ priv fn eval_i64_expr_or_default(expr_s: str, def_val: i64, ectx: ExprCtx) -> i6
 
 priv fn clamp_timeout_to_deadline(step_ms: i64, deadline_ms: f64, is_cleanup: bool) -> i64 {
     if is_cleanup {
-        let cap: i64 = 30000
+        let cap: i64 = 300000
         if step_ms > 0 && step_ms < cap { return step_ms }
         return cap
     }
@@ -3207,8 +3207,9 @@ priv fn execute_single_job(
         if !job_cancelled && job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
             job_ok = false
             job_timed_out = true
-            ectx.job_failed = true
-            kv_set(mut ectx.job, "status", "failure")
+            ectx.job_cancelled = true
+            ectx.job_failed = false
+            kv_set(mut ectx.job, "status", "cancelled")
             if job_err.is_empty() { job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)" }
         }
         let st = job.steps[si]
@@ -5356,9 +5357,9 @@ priv fn execute_single_job(
             job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms)
         })
         let eff_step_cached = step_cached && step_ok && !step_was_cancelled
-        let rep_outcome = if step_was_cancelled { "cancelled" } else if !step_ok { "failure" } else if step_unsupported { "unsupported" } else if eff_step_cached { "cached" } else { "success" }
-        let ctx_outcome = if step_ok { "success" } else if step_was_cancelled { "cancelled" } else { "failure" }
-        let conclusion = if step_was_cancelled { "cancelled" } else if step_ok || (step_coe && !step_expr_err && !deferred_replay_failed && !step_hit_job_timeout) { "success" } else { "failure" }
+        let rep_outcome = if step_was_cancelled || step_hit_job_timeout { "cancelled" } else if !step_ok { "failure" } else if step_unsupported { "unsupported" } else if eff_step_cached { "cached" } else { "success" }
+        let ctx_outcome = if step_ok { "success" } else if step_was_cancelled || step_hit_job_timeout { "cancelled" } else { "failure" }
+        let conclusion = if step_was_cancelled || step_hit_job_timeout { "cancelled" } else if step_ok || (step_coe && !step_expr_err && !deferred_replay_failed && !step_hit_job_timeout) { "success" } else { "failure" }
         if !st.id.is_empty() {
             let oi: u64 = 0u64
             while oi < out_outputs.items.len() {
@@ -5388,13 +5389,14 @@ priv fn execute_single_job(
         } else if step_hit_job_timeout {
             job_timed_out = true
             job_ok = false
-            ectx.job_failed = true
-            kv_set(mut ectx.job, "status", "failure")
+            ectx.job_cancelled = true
+            ectx.job_failed = false
+            kv_set(mut ectx.job, "status", "cancelled")
             if job_err.is_empty() { job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)" }
         } else if !step_ok && (!step_coe || step_expr_err || deferred_replay_failed) {
             job_ok = false
             if step_expr_err || deferred_replay_failed { job_hard_fail = true }
-            if !job_cancelled {
+            if !job_cancelled && !job_timed_out {
                 ectx.job_failed = true
                 kv_set(mut ectx.job, "status", "failure")
             }
@@ -5406,8 +5408,9 @@ priv fn execute_single_job(
     if !job_cancelled && !job_timed_out && job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
         job_timed_out = true
         job_ok = false
-        ectx.job_failed = true
-        kv_set(mut ectx.job, "status", "failure")
+        ectx.job_cancelled = true
+        ectx.job_failed = false
+        kv_set(mut ectx.job, "status", "cancelled")
         if job_err.is_empty() { job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)" }
     }
 
@@ -5439,10 +5442,13 @@ priv fn execute_single_job(
                 } else {
                     if !job_cancelled && !job_timed_out && job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
                         job_timed_out = true
+                        ectx.job_cancelled = true
+                        ectx.job_failed = false
+                        kv_set(mut ectx.job, "status", "cancelled")
                     }
                     job_ok = false
                     if kv_get(pr.out_state, "__BLOODRUN_EXPR_ERR").is_some() { job_hard_fail = true }
-                    if !job_cancelled {
+                    if !job_cancelled && !job_timed_out {
                         ectx.job_failed = true
                         kv_set(mut ectx.job, "status", "failure")
                     }
@@ -5547,8 +5553,8 @@ priv fn execute_single_job(
         let _ = BrCore.release_ws_slot(ws_lock_fd)
     }
 
-    let final_state = if job_cancelled { JobState.Cancelled }
-        else if job_timed_out || job_hard_fail { JobState.Failure }
+    let final_state = if job_cancelled || job_timed_out { JobState.Cancelled }
+        else if job_hard_fail { JobState.Failure }
         else if job_ok || job_coe { JobState.Success }
         else { JobState.Failure }
     JobRunResult {

@@ -8296,3 +8296,44 @@ jobs:
   assert.equal(jobs.notify.status, 'success');
   assert.equal(jobs.notify.outputs.seen, 'from-failed-job', 'downstream failure() job must see failed job outputs');
 });
+
+test('116. Job-level timeout-minutes cancels job and triggers if: cancelled(), not if: failure() (KI-30)', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: JobTimeoutStatus
+on: push
+jobs:
+  slow:
+    runs-on: ${RUNS_ON}
+    timeout-minutes: 1
+    steps:
+      - name: hang
+        shell: ${SHELL}
+        run: ${isWin ? 'Start-Sleep -Seconds 75' : 'sleep 75'}
+      - name: on_cancel
+        if: cancelled()
+        shell: ${SHELL}
+        run: echo "SAW_CANCELLED"
+      - name: on_fail
+        if: failure()
+        shell: ${SHELL}
+        run: echo "SAW_FAILURE"
+  after:
+    needs: slow
+    if: always()
+    runs-on: ${RUNS_ON}
+    outputs:
+      res: \${{ needs.slow.result }}
+    steps:
+      - shell: ${SHELL}
+        run: echo "RES=\${{ needs.slow.result }}"
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json'], { timeout: 120000 });
+  const jobs = Object.fromEntries(JSON.parse(r.stdout).workflows[0].jobs.map(j => [j.id, j]));
+  assert.equal(jobs.slow.status, 'cancelled', 'timed-out job must have status cancelled');
+  assert.equal(jobs.slow.steps.find(s => s.name === 'hang').outcome, 'cancelled', 'timed-out step must have outcome cancelled');
+  assert.equal(jobs.slow.steps.find(s => s.name === 'on_cancel').outcome, 'success', 'if: cancelled() step must run after job timeout');
+  assert.equal(jobs.slow.steps.find(s => s.name === 'on_fail').outcome, 'skipped', 'if: failure() step must NOT run after job timeout');
+  assert.equal(jobs.after.status, 'success');
+  assert.equal(jobs.after.outputs.res, 'cancelled', 'needs.slow.result must be cancelled');
+});
