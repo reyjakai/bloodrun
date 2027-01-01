@@ -9995,3 +9995,24 @@ test('147. Linux --sandbox (sandbox_strict) isolates /dev/shm and /var/tmp (KI-1
   if (wroteShm) assert.equal(completed[0].outputs.shm_read, 'BLOCKED', `expected /dev/shm isolated under sandbox_strict, got: ${JSON.stringify(completed[0].outputs)}`);
   if (wroteVt) assert.equal(completed[0].outputs.vt_read, 'BLOCKED', `expected /var/tmp isolated under sandbox_strict, got: ${JSON.stringify(completed[0].outputs)}`);
 });
+
+test('148. YAML flow sequence accepts implicit single-pair mapping [cron: "..."] (on_schedule_cron_parse)', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'sched.yml');
+  await writeFile(wf, `name: SchedFlow148
+on:
+  push:
+  schedule: [cron: "40 1 * * *"]
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo SCHED_OK
+`);
+  const rv = await runBr(['validate', wf]);
+  assert.equal(rv.code, 0, rv.stderr + rv.stdout);
+  const rr = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(rr.code, 0, rr.stderr + rr.stdout);
+  assert.equal(JSON.parse(rr.stdout).workflows[0].jobs[0].status, 'success');
+});

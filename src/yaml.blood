@@ -685,7 +685,26 @@ priv fn yf_parse(mut p: YParser, mut f: YFlow) -> u64 {
                 yp_error(mut p, f.line, "unexpected empty item in flow sequence")
                 break
             }
-            let item_id = yf_parse(mut p, mut f)
+            // YAML 1.2 implicit single-pair mapping inside flow sequence, e.g. `schedule: [cron: "40 1 * * *"]`
+            let next_c = if f.pos < n { f.s.byte(f.pos) } else { 0u8 }
+            let item_id: u64 = if next_c != 91u8 && next_c != 123u8 && next_c != 38u8 && next_c != 42u8 {
+                let (k, kq) = yf_scalar_raw(mut p, mut f, ":],}")
+                yf_ws(mut f)
+                if !p.failed && f.pos < n && f.s.byte(f.pos) == 58u8 {
+                    f.pos += 1u64
+                    let v_id = yf_parse(mut p, mut f)
+                    let m_id = yp_alloc(mut p, y_make_map(f.line))
+                    let ek: Vec<str> = []
+                    yp_map_set_entry(mut p, m_id, k, kq, v_id, f.line, mut ek)
+                    m_id
+                } else if !kq && (k.is_empty() || is_yaml_null_unquoted(k)) {
+                    yp_alloc(mut p, y_make_null(f.line))
+                } else {
+                    yp_alloc(mut p, y_make_scalar(k, kq, f.line))
+                }
+            } else {
+                yf_parse(mut p, mut f)
+            }
             yp_seq_push(mut p, seq_id, item_id)
             yf_ws(mut f)
             if f.pos < n && f.s.byte(f.pos) == 44u8 {
