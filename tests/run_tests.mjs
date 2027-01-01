@@ -10678,3 +10678,36 @@ jobs:
   const rEsc = await runBr(['run', '.github/workflows/t158esc.yml', '-C', work, '--cache-dir', cdir, '--json']);
   assert.notEqual(rEsc.code, 0, `action entrypoint escaping repo root must be rejected: ${rEsc.stdout}`);
 });
+
+test('159. Native astral-sh/setup-uv resolves cached/host uv and sets persistent UV_CACHE_DIR', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const tcUv = join(cdir, 'toolchains', 'uv-0.14.0');
+  const hasHostUv = await execFileAsync(isWin ? 'where' : 'which', ['uv']).then(() => true, () => false);
+  if (!isWin && !hasHostUv) {
+    await mkdir(tcUv, { recursive: true });
+    await writeFile(join(tcUv, '.bloodrun-tc-ready'), '1');
+    await writeFile(join(tcUv, 'uv'), '#!/bin/sh\necho "uv 0.14.0"\n', { mode: 0o755 });
+  }
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't159.yml'), `name: SetupUv159
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - id: uv
+        uses: astral-sh/setup-uv@v9
+        with:
+          enable-cache: true
+      - shell: ${SHELL}
+        run: ${isWin ? `if ([string]::IsNullOrEmpty($env:UV_CACHE_DIR) -or [string]::IsNullOrEmpty('\${{ steps.uv.outputs.uv-version }}')) { exit 1 }` : `test -n "$UV_CACHE_DIR" && test -n "\${{ steps.uv.outputs.uv-version }}"`}
+`);
+  const r = await runBr(['run', '.github/workflows/t159.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.steps[0].native, true, `expected native setup-uv handler, got: ${JSON.stringify(j.steps[0])}`);
+  assert.equal(j.steps[0].outcome, 'success');
+});
