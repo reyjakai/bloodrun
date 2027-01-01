@@ -481,6 +481,270 @@ priv fn is_cg_ident_byte(c: u8) -> bool {
     is_ascii_alpha(c) || is_ascii_digit(c) || c == 95u8 || c == 45u8
 }
 
+priv fn is_cg_safe_ident(s: str, allow_comma: bool, allow_colon_dot: bool) -> bool {
+    if s.is_empty() || s.starts_with("-") || s.contains("..") { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == 95u8 || c == 45u8 ||
+            (allow_comma && c == 44u8) || (allow_colon_dot && (c == 58u8 || c == 46u8))
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_parallel_cargo_test_cmd(cmd: str) -> bool {
+    let s = cmd.trim()
+    if s.is_empty() || s.len() > 512u64 || s.contains("..") { return false }
+    let low = std.text.ascii_lower_str(s)
+    if low.contains("github_env") || low.contains("github_path") || low.contains("github_output") || low.contains("github_step_summary") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 32u8 || c == 127u8 || c == 38u8 || c == 59u8 || c == 124u8 || c == 62u8 || c == 60u8 ||
+           c == 96u8 || c == 36u8 || c == 37u8 || c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 ||
+           c == 34u8 || c == 39u8 || c == 92u8 || c == 35u8 || c == 33u8 || c == 126u8 || c == 42u8 ||
+           c == 63u8 || c == 91u8 || c == 93u8 || c == 61u8 {
+            return false
+        }
+        i += 1u64
+    }
+    let norm = s.replace("\t", " ")
+    let raw = norm.split(" ")
+    let toks: Vec<str> = []
+    let ri: u64 = 0u64
+    while ri < raw.len() {
+        let tk = raw[ri].trim()
+        if !tk.is_empty() { toks.push(str_own(tk)) }
+        ri += 1u64
+    }
+    if toks.len() < 2u64 || toks[0u64] != "cargo" || toks[1u64] != "test" { return false }
+    let after_dd: bool = false
+    let ti: u64 = 2u64
+    while ti < toks.len() {
+        let t = toks[ti]
+        if after_dd {
+            if t == "--nocapture" || t == "--show-output" || t == "--exact" || t == "--ignored" || t == "--quiet" {
+                ti += 1u64; continue
+            }
+            if !is_cg_safe_ident(t, false, true) { return false }
+            ti += 1u64; continue
+        }
+        if t == "--" { after_dd = true; ti += 1u64; continue }
+        if t == "--verbose" || t == "-v" || t == "-q" || t == "--quiet" ||
+           t == "--no-default-features" || t == "--all-features" ||
+           t == "--lib" || t == "--bins" || t == "--tests" || t == "--doc" ||
+           t == "--no-fail-fast" || t == "--locked" || t == "--offline" || t == "--frozen" ||
+           t == "--release" || t == "--workspace" || t == "--all-targets" {
+            ti += 1u64; continue
+        }
+        if t == "--features" || t == "-F" {
+            if ti + 1u64 >= toks.len() || !is_cg_safe_ident(toks[ti + 1u64], true, false) { return false }
+            ti += 2u64; continue
+        }
+        if t == "--target" {
+            if ti + 1u64 >= toks.len() || !is_cg_safe_ident(toks[ti + 1u64], false, false) { return false }
+            ti += 2u64; continue
+        }
+        if t.starts_with("-") { return false }
+        if !is_cg_safe_ident(t, false, true) { return false }
+        ti += 1u64
+    }
+    true
+}
+
+priv fn dir_has_pure_cargo_tests_rec(dir: str, depth: i64, mut count: u64) -> bool needs { std.sys.Fs } {
+    if depth > 8 || count > 512u64 { return false }
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." || nm == ".git" || nm == "target" || nm == "fuzz" || nm == "benchmarks" || nm == "scripts" {
+            i += 1u64; continue
+        }
+        if nm == "build.rs" { return false }
+        let full = std.path.join(dir, nm)
+        let st_r = try std.sys.Fs.lstat(full)
+        let .Ok(st) = st_r else { return false }
+        if st.kind == .Dir {
+            if !dir_has_pure_cargo_tests_rec(full, depth + 1, mut count) { return false }
+        } else if st.kind == .File {
+            if nm.ends_with(".rs") {
+                count += 1u64
+                if count > 512u64 || st.len > 262144u64 { return false }
+                let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
+                let .Some(txt) = txt_opt else { return false }
+                let lo = std.text.ascii_lower_str(txt)
+                if lo.contains("tcplistener") || lo.contains("udpsocket") || lo.contains("unixlistener") ||
+                   lo.contains("file::create") || lo.contains("fs::write") ||
+                   lo.contains("remove_file") || lo.contains("remove_dir") || lo.contains("create_dir") ||
+                   lo.contains("set_current_dir") || lo.contains("command::new") || lo.contains("std::process::command") ||
+                   lo.contains("openoptions") || lo.contains("env::set_var") || lo.contains("env::remove_var") ||
+                   lo.contains("fs::copy") || lo.contains("fs::rename") {
+                    return false
+                }
+            }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < xs.len() { out.push(xs[i].clone()); i += 1u64 }
+    out
+}
+
+priv fn run_one_cargo_cmd(
+    cmd: str,
+    sh: str,
+    wd: str,
+    ws: str,
+    ev: str,
+    env: KvMap,
+    ep: Vec<str>,
+    mk: Vec<str>,
+    tms: i64,
+    lp: str,
+    cf: str,
+) -> ExecOutput needs { std.sys.Fs, BrCore } {
+    ffi_exec_run_ws_ev(cmd, sh, wd, ws, ev, env, ep.view_of(), mk.view_of(), tms, false, false, false, lp, cf)
+}
+
+priv fn run_parallel_cargo_batch(
+    cmds: [str],
+    shells: [str],
+    tms: [i64],
+    workdir: str,
+    workspace: str,
+    ev_path: str,
+    cg_env: KvMap,
+    cg_ep: [str],
+    cg_mk: [str],
+    log_pfx: str,
+    cancel_file: str,
+) -> Vec<ExecOutput> needs { std.sys.Fs, std.tasks.Tasks, BrCore } {
+    let out: Vec<ExecOutput> = []
+    let k = cmds.len()
+    if k == 2u64 {
+        let c0 = cmds[0u64].clone(); let s0 = shells[0u64].clone(); let t0 = tms[0u64]
+        let wd0 = workdir.clone(); let ws0 = workspace.clone(); let ev0 = ev_path.clone(); let lp0 = log_pfx.clone(); let cf0 = cancel_file.clone()
+        let e0 = kv_clone(cg_env); let p0 = clone_str_vec(cg_ep); let m0 = clone_str_vec(cg_mk)
+        let c1 = cmds[1u64].clone(); let s1 = shells[1u64].clone(); let t1 = tms[1u64]
+        let wd1 = workdir.clone(); let ws1 = workspace.clone(); let ev1 = ev_path.clone(); let lp1 = log_pfx.clone(); let cf1 = cancel_file.clone()
+        let e1 = kv_clone(cg_env); let p1 = clone_str_vec(cg_ep); let m1 = clone_str_vec(cg_mk)
+        scope {
+            let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, e0, p0, m0, t0, lp0, cf0) }
+            let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, e1, p1, m1, t1, lp1, cf1) }
+            out.push(std.tasks.Task.join_ok(move tk0))
+            out.push(std.tasks.Task.join_ok(move tk1))
+        }
+        return out
+    }
+    if k == 3u64 {
+        let c0 = cmds[0u64].clone(); let s0 = shells[0u64].clone(); let t0 = tms[0u64]
+        let wd0 = workdir.clone(); let ws0 = workspace.clone(); let ev0 = ev_path.clone(); let lp0 = log_pfx.clone(); let cf0 = cancel_file.clone()
+        let e0 = kv_clone(cg_env); let p0 = clone_str_vec(cg_ep); let m0 = clone_str_vec(cg_mk)
+        let c1 = cmds[1u64].clone(); let s1 = shells[1u64].clone(); let t1 = tms[1u64]
+        let wd1 = workdir.clone(); let ws1 = workspace.clone(); let ev1 = ev_path.clone(); let lp1 = log_pfx.clone(); let cf1 = cancel_file.clone()
+        let e1 = kv_clone(cg_env); let p1 = clone_str_vec(cg_ep); let m1 = clone_str_vec(cg_mk)
+        let c2 = cmds[2u64].clone(); let s2 = shells[2u64].clone(); let t2 = tms[2u64]
+        let wd2 = workdir.clone(); let ws2 = workspace.clone(); let ev2 = ev_path.clone(); let lp2 = log_pfx.clone(); let cf2 = cancel_file.clone()
+        let e2 = kv_clone(cg_env); let p2 = clone_str_vec(cg_ep); let m2 = clone_str_vec(cg_mk)
+        scope {
+            let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, e0, p0, m0, t0, lp0, cf0) }
+            let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, e1, p1, m1, t1, lp1, cf1) }
+            let tk2 = fork { run_one_cargo_cmd(c2, s2, wd2, ws2, ev2, e2, p2, m2, t2, lp2, cf2) }
+            out.push(std.tasks.Task.join_ok(move tk0))
+            out.push(std.tasks.Task.join_ok(move tk1))
+            out.push(std.tasks.Task.join_ok(move tk2))
+        }
+        return out
+    }
+    let c0 = cmds[0u64].clone(); let s0 = shells[0u64].clone(); let t0 = tms[0u64]
+    let wd0 = workdir.clone(); let ws0 = workspace.clone(); let ev0 = ev_path.clone(); let lp0 = log_pfx.clone(); let cf0 = cancel_file.clone()
+    let e0 = kv_clone(cg_env); let p0 = clone_str_vec(cg_ep); let m0 = clone_str_vec(cg_mk)
+    let c1 = cmds[1u64].clone(); let s1 = shells[1u64].clone(); let t1 = tms[1u64]
+    let wd1 = workdir.clone(); let ws1 = workspace.clone(); let ev1 = ev_path.clone(); let lp1 = log_pfx.clone(); let cf1 = cancel_file.clone()
+    let e1 = kv_clone(cg_env); let p1 = clone_str_vec(cg_ep); let m1 = clone_str_vec(cg_mk)
+    let c2 = cmds[2u64].clone(); let s2 = shells[2u64].clone(); let t2 = tms[2u64]
+    let wd2 = workdir.clone(); let ws2 = workspace.clone(); let ev2 = ev_path.clone(); let lp2 = log_pfx.clone(); let cf2 = cancel_file.clone()
+    let e2 = kv_clone(cg_env); let p2 = clone_str_vec(cg_ep); let m2 = clone_str_vec(cg_mk)
+    let c3 = cmds[3u64].clone(); let s3 = shells[3u64].clone(); let t3 = tms[3u64]
+    let wd3 = workdir.clone(); let ws3 = workspace.clone(); let ev3 = ev_path.clone(); let lp3 = log_pfx.clone(); let cf3 = cancel_file.clone()
+    let e3 = kv_clone(cg_env); let p3 = clone_str_vec(cg_ep); let m3 = clone_str_vec(cg_mk)
+    scope {
+        let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, e0, p0, m0, t0, lp0, cf0) }
+        let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, e1, p1, m1, t1, lp1, cf1) }
+        let tk2 = fork { run_one_cargo_cmd(c2, s2, wd2, ws2, ev2, e2, p2, m2, t2, lp2, cf2) }
+        let tk3 = fork { run_one_cargo_cmd(c3, s3, wd3, ws3, ev3, e3, p3, m3, t3, lp3, cf3) }
+        out.push(std.tasks.Task.join_ok(move tk0))
+        out.push(std.tasks.Task.join_ok(move tk1))
+        out.push(std.tasks.Task.join_ok(move tk2))
+        out.push(std.tasks.Task.join_ok(move tk3))
+    }
+    out
+}
+
+priv fn is_pure_cargo_test_batch_ws(workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
+    if !file_exists(std.path.join(workdir, "Cargo.toml")) { return false }
+    if file_exists(std.path.join(workdir, "build.rs")) || file_exists(std.path.join(workspace, "build.rs")) { return false }
+    let cnt: u64 = 0u64
+    dir_has_pure_cargo_tests_rec(workdir, 0, mut cnt)
+}
+
+priv fn maybe_scoped_cargo_target_dir(
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    step_env: KvMap,
+    workdir: str,
+    workspace: str,
+    job: Job,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+) -> str needs { std.sys.Fs, BrCore } {
+    let cg_is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if cg_is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return "" }
+    if kv_get_ci(step_env, "CARGO_TARGET_DIR").is_some() || kv_get_ci(step_env, "CARGO_BUILD_TARGET_DIR").is_some() { return "" }
+    if !(file_exists(std.path.join(workdir, "Cargo.toml")) || file_exists(std.path.join(workspace, "Cargo.toml"))) { return "" }
+    if cargo_config_sets_target_dir(workdir, workspace) { return "" }
+    let jti: u64 = 0u64
+    while jti < job.steps.len() {
+        if str_refs_cargo_target(job.steps[jti].run) { return "" }
+        jti += 1u64
+    }
+    let raw_cg_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let ch = std.crypto.Sha256.new()
+    sha_update_len(mut ch, "cargo-target-v2")
+    sha_update_len(mut ch, repo_root)
+    sha_update_len(mut ch, raw_cg_repo)
+    sha_update_len(mut ch, wf_path)
+    sha_update_len(mut ch, cg_ref)
+    sha_update_len(mut ch, job.instance_id)
+    let cg_scope32 = str_own(std.enc.hex_32(ch.finish())[0u64..32u64])
+    let tc_parent = std.path.join(cache_dir, "tool-caches")
+    let _ = try std.sys.Fs.make_dir_all(tc_parent)
+    if !ffi_path_owned_no_symlink(tc_parent, true, true) { return "" }
+    let cg_root = std.path.join(tc_parent, "cargo-target")
+    let _ = try std.sys.Fs.make_dir_all(cg_root)
+    if !ffi_path_owned_no_symlink(cg_root, true, true) { return "" }
+    let cg_dir = std.path.join(cg_root, cg_scope32)
+    let _ = try std.sys.Fs.make_dir_all(cg_dir)
+    if !ffi_path_owned_no_symlink(cg_dir, true, true) { return "" }
+    cg_dir
+}
+
 priv fn str_invokes_cargo(s: str) -> bool {
     let lo = std.text.ascii_lower_str(s)
     let n = lo.len()
@@ -6083,6 +6347,114 @@ priv fn execute_single_job(
                                 }
                             }
 
+                            // Parallel batch of up to 4 consecutive pure read-only `cargo test` steps sharing target/
+                            // (Cargo synchronizes compilation via .cargo-lock, then runs test binaries concurrently).
+                            if !did_spec_pair && job_ok && !job_cancelled && !job_timed_out && !is_npm_ci && !npm_sf_leader &&
+                               !step_coe && !(opts.sandbox || opts.sandbox_strict) && !has_live_services &&
+                               !is_deploy_named(job.id, eff_job_name, sname) && job.environment.is_empty() &&
+                               st.id.is_empty() && st.if_cond.is_empty() && st.env.items.is_empty() &&
+                               st.continue_on_error_expr.is_empty() && st.timeout_minutes_expr.is_empty() &&
+                               !step_refs_steps_ctx(st, job, wf) && !step_may_read_ws_in_expr(st, job, wf) &&
+                               BrCore.cpu_count().to_u64() >= 2u64 &&
+                               is_safe_parallel_cargo_test_cmd(cmd_str) &&
+                               si + 1u64 < job.steps.len() &&
+                               is_pure_cargo_test_batch_ws(workdir, workspace) {
+                                let max_cg_batch: u64 = if BrCore.cpu_count().to_u64() >= 4u64 { 4u64 } else { BrCore.cpu_count().to_u64() }
+                                let cg_names: Vec<str> = [sname.clone()]
+                                let cg_cmds: Vec<str> = [cmd_str.clone()]
+                                let cg_shells: Vec<str> = [shell.clone()]
+                                let cg_tms: Vec<i64> = [tms]
+                                let scan_i = si + 1u64
+                                while scan_i < job.steps.len() && cg_cmds.len() < max_cg_batch {
+                                    let cst = job.steps[scan_i]
+                                    if cst.run.is_empty() || !cst.uses.is_empty() || !cst.if_cond.is_empty() ||
+                                       cst.continue_on_error || !cst.continue_on_error_expr.is_empty() ||
+                                       !cst.timeout_minutes_expr.is_empty() || !cst.id.is_empty() || !cst.env.items.is_empty() ||
+                                       step_refs_steps_ctx(cst, job, wf) || step_may_read_ws_in_expr(cst, job, wf) {
+                                        break
+                                    }
+                                    let cwd_raw_c = if !cst.working_dir.is_empty() { cst.working_dir.clone() }
+                                        else if !job.defaults_workdir.is_empty() { job.defaults_workdir.clone() }
+                                        else { wf.defaults_workdir.clone() }
+                                    let cwd_interp_c = if !cwd_raw_c.is_empty() { expr_interpolate(cwd_raw_c, ectx) catch { _ => "" } } else { "." }
+                                    let cwd_rel_c = if !cwd_interp_c.is_empty() && cwd_interp_c != "." { extract_rel_within_dir(workspace, cwd_interp_c) ?? "__BAD__" } else { "." }
+                                    if cwd_rel_c != logical_wd { break }
+                                    let .Ok(ccmd) = (try expr_interpolate(cst.run, ectx)) else { break }
+                                    let .Ok(csh) = (try expr_interpolate(resolve_effective_shell(cst, job, wf), ectx)) else { break }
+                                    if csh != shell || !is_safe_parallel_cargo_test_cmd(ccmd) { break }
+                                    let .Ok(cnm) = step_display_name_checked(cst, scan_i, ectx) else { break }
+                                    if is_deploy_named(job.id, eff_job_name, cnm) { break }
+                                    let ctms = clamp_timeout_to_deadline(effective_step_timeout_ms(cst.timeout_minutes, job_tmo_min, opts.default_timeout_min), job_deadline_ms, job_cancelled || job_timed_out)
+                                    cg_names.push(str_own(cnm))
+                                    cg_cmds.push(str_own(ccmd))
+                                    cg_shells.push(str_own(csh))
+                                    cg_tms.push(ctms)
+                                    scan_i += 1u64
+                                }
+                                let cg_k = cg_cmds.len()
+                                if cg_k >= 2u64 {
+                                    did_spec_pair = true
+                                    workspace_mutated = true
+                                    tainted_ws = true
+                                    let cg_ref_b = kv_get(ectx.github, "ref") ?? ""
+                                    let cg_td = maybe_scoped_cargo_target_dir(event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, workdir, workspace, job, repo_root, ectx.github, wf.path)
+                                    let cg_env = kv_clone(step_env)
+                                    if !cg_td.is_empty() { kv_set(mut cg_env, "CARGO_TARGET_DIR", cg_td) }
+                                    let cg_ep: Vec<str> = []
+                                    let cep_i: u64 = 0u64
+                                    while cep_i < extra_path.len() { cg_ep.push(extra_path[cep_i].clone()); cep_i += 1u64 }
+                                    let cg_mk: Vec<str> = []
+                                    let cmk_i: u64 = 0u64
+                                    while cmk_i < masks.len() { cg_mk.push(masks[cmk_i].clone()); cmk_i += 1u64 }
+                                    let cg_res = run_parallel_cargo_batch(cg_cmds.view_of(), cg_shells.view_of(), cg_tms.view_of(), workdir, workspace, eff_event_path, cg_env, cg_ep.view_of(), cg_mk.view_of(), log_pfx, step_cancel_file)
+                                    let bj: u64 = 0u64
+                                    while bj < cg_k {
+                                        if !job_ok {
+                                            step_reports.push(StepReport {
+                                                name: mask_text_with(cg_names[bj], masks.view_of()),
+                                                outcome: "skipped", ms: 0.0, cached: false, native_action: false, log: "", summary: "",
+                                            })
+                                        } else {
+                                            let rj = cg_res[bj]
+                                            let rmi: u64 = 0u64
+                                            while rmi < rj.out_masks.len() { masks.push(rj.out_masks[rmi].clone()); rmi += 1u64 }
+                                            let rpi: u64 = 0u64
+                                            while rpi < rj.out_path.len() { extra_path_push(mut extra_path, rj.out_path[rpi], opts.server_bin_dir); rpi += 1u64 }
+                                            kv_copy(mut ectx.env, rj.out_env)
+                                            if stream_live && !rj.out_log.is_empty() { write_stdout_str(mask_text_with(rj.out_log, masks.view_of())) }
+                                            if !rj.out_summary.is_empty() { job_summary.push_str(mask_text_with(rj.out_summary, masks.view_of())); job_summary.push_byte(10u8) }
+                                            let ok_j = rj.ran && rj.exit_code == 0
+                                            let ext_c_j = any_cancel_path_hit(step_cancel_file)
+                                            let tmo_j = !ok_j && rj.timed_out && (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms)
+                                            let canc_j = !ok_j && !job_cancelled && (ext_c_j || tmo_j)
+                                            let oc_j = if ok_j { "success" } else if canc_j { "cancelled" } else { "failure" }
+                                            if !ok_j {
+                                                job_ok = false
+                                                if canc_j {
+                                                    if tmo_j { job_timed_out = true; job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)" }
+                                                    else { job_cancelled = true; job_err = "run cancelled" }
+                                                    ectx.job_cancelled = true; ectx.job_failed = false
+                                                    kv_set(mut ectx.job, "status", "cancelled")
+                                                } else {
+                                                    ectx.job_failed = true
+                                                    kv_set(mut ectx.job, "status", "failure")
+                                                    job_err = if !rj.err.is_empty() { rj.err } else { "step '${cg_names[bj]}' exited with code ${rj.exit_code}" }
+                                                }
+                                            }
+                                            step_reports.push(StepReport {
+                                                name: mask_text_with(cg_names[bj], masks.view_of()),
+                                                outcome: oc_j, ms: rj.elapsed_ms, cached: false, native_action: false,
+                                                log: cap_masked_log(rj.out_log, masks.view_of(), opts.capture_logs),
+                                                summary: mask_text_with(rj.out_summary, masks.view_of()),
+                                            })
+                                        }
+                                        bj += 1u64
+                                    }
+                                    si += cg_k
+                                    continue
+                                }
+                            }
+
                             if !did_spec_pair {
                                 // Try Tier 4/5 + v0.7.1 Pure-Blood accelerators (incremental tsc, eslint, prettier, vitest related, node --test)
                                 let accel_handled: bool = false
@@ -6207,46 +6579,12 @@ priv fn execute_single_job(
                                     }
                                     let cg_ref = kv_get(ectx.github, "ref") ?? ""
                                     let cg_is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
-                                    if !cp_applied && !cg_is_pr && !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() &&
-                                       str_invokes_cargo(cmd_str) &&
-                                       kv_get_ci(step_env, "CARGO_TARGET_DIR").is_none() &&
-                                       kv_get_ci(step_env, "CARGO_BUILD_TARGET_DIR").is_none() &&
-                                       (file_exists(std.path.join(workdir, "Cargo.toml")) || file_exists(std.path.join(workspace, "Cargo.toml"))) &&
-                                       !cargo_config_sets_target_dir(workdir, workspace) {
-                                        let job_refs_target: bool = false
-                                        let jti: u64 = 0u64
-                                        while jti < job.steps.len() {
-                                            if str_refs_cargo_target(job.steps[jti].run) {
-                                                job_refs_target = true
-                                                break
-                                            }
-                                            jti += 1u64
-                                        }
-                                        if !job_refs_target && !repo_root.is_empty() {
-                                            let raw_cg_repo = std.text.ascii_lower_str((kv_get(ectx.github, "repository") ?? "").trim())
-                                            let ch = std.crypto.Sha256.new()
-                                            sha_update_len(mut ch, "cargo-target-v2")
-                                            sha_update_len(mut ch, repo_root)
-                                            sha_update_len(mut ch, raw_cg_repo)
-                                            sha_update_len(mut ch, wf.path)
-                                            sha_update_len(mut ch, cg_ref)
-                                            sha_update_len(mut ch, job.instance_id)
-                                            let cg_scope32 = str_own(std.enc.hex_32(ch.finish())[0u64..32u64])
-                                            let tc_parent = std.path.join(cache_dir, "tool-caches")
-                                            let _ = try std.sys.Fs.make_dir_all(tc_parent)
-                                            if ffi_path_owned_no_symlink(tc_parent, true, true) {
-                                                let cg_root = std.path.join(tc_parent, "cargo-target")
-                                                let _ = try std.sys.Fs.make_dir_all(cg_root)
-                                                if ffi_path_owned_no_symlink(cg_root, true, true) {
-                                                    let cg_dir = std.path.join(cg_root, cg_scope32)
-                                                    let _ = try std.sys.Fs.make_dir_all(cg_dir)
-                                                    if ffi_path_owned_no_symlink(cg_dir, true, true) {
-                                                        kv_copy(mut exec_env, step_env)
-                                                        kv_set(mut exec_env, "CARGO_TARGET_DIR", cg_dir)
-                                                        cargo_env_applied = true
-                                                    }
-                                                }
-                                            }
+                                    if !cp_applied && str_invokes_cargo(cmd_str) {
+                                        let cg_dir = maybe_scoped_cargo_target_dir(event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, workdir, workspace, job, repo_root, ectx.github, wf.path)
+                                        if !cg_dir.is_empty() {
+                                            kv_copy(mut exec_env, step_env)
+                                            kv_set(mut exec_env, "CARGO_TARGET_DIR", cg_dir)
+                                            cargo_env_applied = true
                                         }
                                     }
                                     if !cp_applied && !cargo_env_applied && !(opts.sandbox || opts.sandbox_strict) && job_rt_created && cmd_has_npm_global_install(cmd_str) {

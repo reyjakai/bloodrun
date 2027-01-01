@@ -12796,3 +12796,74 @@ jobs:
     assert.equal(rDn.code, 0, rDn.stderr + rDn.stdout);
   }
 });
+
+test('190. Consecutive pure cargo test steps overlap concurrently preserving order and fail-fast skipped outcomes', async (t) => {
+  const hasCargo = await execFileAsync(isWin ? 'where' : 'which', ['cargo']).then(() => true, () => false);
+  if (!hasCargo) return t.skip('cargo not installed');
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(work, 'src'), { recursive: true });
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, 'Cargo.toml'), `[package]
+name = "par_demo"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+f1 = []
+f2 = []
+fail_me = []
+`);
+  await writeFile(join(work, 'src', 'lib.rs'), `#[test]
+fn t_sleep() {
+    std::thread::sleep(std::time::Duration::from_millis(2000));
+    #[cfg(feature = "fail_me")]
+    panic!("boom");
+}
+`);
+  await writeFile(join(work, '.github', 'workflows', 't190.yml'), `name: T190
+on: push
+jobs:
+  ok_par:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: s0
+        shell: ${SHELL}
+        run: cargo test --no-default-features
+      - name: s1
+        shell: ${SHELL}
+        run: cargo test --no-default-features --features f1
+      - name: s2
+        shell: ${SHELL}
+        run: cargo test --no-default-features --features f2
+  fail_mid:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: s0
+        shell: ${SHELL}
+        run: cargo test --no-default-features
+      - name: s1_fail
+        shell: ${SHELL}
+        run: cargo test --no-default-features --features fail_me
+      - name: s2_skip
+        shell: ${SHELL}
+        run: cargo test --no-default-features --features f2
+`);
+  await initGitRepo(work);
+  // Warm run so timing reflects concurrent test execution (~2.2s vs 6.0s sequential), not cold compilation.
+  const rWarm = await runBr(['run', '.github/workflows/t190.yml', '-C', work, '-j', 'ok_par', '--cache-dir', cdir, '--json']);
+  assert.equal(rWarm.code, 0, rWarm.stderr + rWarm.stdout);
+  const rOk = await runBr(['run', '.github/workflows/t190.yml', '-C', work, '-j', 'ok_par', '--cache-dir', cdir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  const jOk = JSON.parse(rOk.stdout).workflows[0].jobs[0];
+  assert.deepEqual(jOk.steps.map((s) => s.name), ['s0', 's1', 's2']);
+  assert.deepEqual(jOk.steps.map((s) => s.outcome), ['success', 'success', 'success']);
+  assert.ok(jOk.ms < 4500, `expected overlapped cargo tests < 4500ms, got ${jOk.ms}ms`);
+
+  const rFail = await runBr(['run', '.github/workflows/t190.yml', '-C', work, '-j', 'fail_mid', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rFail.code, 0);
+  const jFail = JSON.parse(rFail.stdout).workflows[0].jobs[0];
+  assert.deepEqual(jFail.steps.map((s) => s.name), ['s0', 's1_fail', 's2_skip']);
+  assert.deepEqual(jFail.steps.map((s) => s.outcome), ['success', 'failure', 'skipped']);
+});
