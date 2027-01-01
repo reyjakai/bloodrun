@@ -504,6 +504,20 @@ priv fn probe_python_version(exe_path: str) -> str needs { std.sys.Process } {
     ""
 }
 
+// GitHub Actions setup-python always ships CPython development headers (Python.h),
+// whereas minimal Linux hosts often have `python3` without `python3-dev`.
+// Returns true ONLY when the interpreter explicitly reports NO_PYTHON_H (never triggers on fake stubs).
+priv fn python_missing_dev_headers(exe_path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(exe_path)
+    cmd.args.push("-c")
+    cmd.args.push("import os, sysconfig; p = sysconfig.get_path('include') or ''; print('NO_PYTHON_H' if (not p or not os.path.isfile(os.path.join(p, 'Python.h'))) else 'HAS_PYTHON_H')")
+    cmd.timeout_ns = 5000000000u64
+    let out_r = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = out_r else { return false }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) { return false }
+    out.stdout.trim() == "NO_PYTHON_H"
+}
+
 priv fn checkout_ref_matches(req_ref: str, gh_ctx: KvMap) -> bool {
     let r = req_ref.trim()
     if r.is_empty() { return true }
@@ -1004,6 +1018,15 @@ priv fn provision_python_toolchain(
                         let py3_dst = std.path.join(stage, "python3.exe")
                         if !file_exists(py3_dst) {
                             let _ = ffi_copy_file_fast(stage_exe, py3_dst, false)
+                        }
+                    } else {
+                        let py_dst = std.path.join(std.path.join(stage, "bin"), "python")
+                        if !file_exists(py_dst) {
+                            let ln_py = std.sys.command("ln")
+                            ln_py.args.push("-s")
+                            ln_py.args.push("python3")
+                            ln_py.args.push(py_dst)
+                            let _ = try std.sys.Process.run_status(ln_py)
                         }
                     }
                     let one: Vec<u8> = [49u8]
@@ -3573,7 +3596,7 @@ pub fn action_try_native_with_remote(
         }
         let path_env = host_path.clone()
         let ph = sha256_hex_str(path_env)[0u64..16u64]
-        let mkey = "py2:${ver}:${ph}:${cache_dir}:${if sandbox_strict { "s" } else { "n" }}:${if upd_env { "u" } else { "n" }}:${if allow_pre { "p" } else { "f" }}"
+        let mkey = "py3:${ver}:${ph}:${cache_dir}:${if sandbox_strict { "s" } else { "n" }}:${if upd_env { "u" } else { "n" }}:${if allow_pre { "p" } else { "f" }}:${if no_download { "o" } else { "d" }}"
         let memo_hit: Option<str> = std.sync.Shared.with_mutex(locks) { st =>
             if st.tool_memo.lookup(mkey) is .Some(v) { Option<str>.Some(v.clone()) } else { Option<str>.None }
         }
@@ -3652,26 +3675,32 @@ pub fn action_try_native_with_remote(
             }
             ci += 1u64
         }
-        if matched_dir.is_empty() && !sandbox_strict && !cache_dir.is_empty() {
-            if parse_python_provision_minor(ver) is .Some(py_min) {
-                let (_, tc_bin, tc_exe, tc_ready) = python_tc_paths(cache_dir, py_min)
-                if is_trusted_tc_ready(std.path.join(std.path.join(cache_dir, "toolchains"), "python-3.${py_min}"), tc_ready, tc_exe) {
-                    let actual = probe_python_version(tc_exe)
-                    if !actual.is_empty() && version_matches_spec(actual, ver) {
-                        matched_dir = tc_bin
-                        matched_exe = tc_exe
+        let host_missing_headers = !matched_exe.is_empty() && !sandbox_strict && !cache_dir.is_empty() && python_missing_dev_headers(matched_exe)
+        if (matched_dir.is_empty() || host_missing_headers) && !sandbox_strict && !cache_dir.is_empty() {
+            let py_min_opt: Option<i64> = if !matched_ver.is_empty() {
+                match parse_python_provision_minor(matched_ver) {
+                    .Some(m) => Option<i64>.Some(m)
+                    .None => parse_python_provision_minor(ver)
+                }
+            } else {
+                parse_python_provision_minor(ver)
+            }
+            if py_min_opt is .Some(py_min) {
+                let (tc_dest, tc_bin, tc_exe, tc_ready) = python_tc_paths(cache_dir, py_min)
+                let cand_tc: Option<(str, str)> = if is_trusted_tc_ready(tc_dest, tc_ready, tc_exe) {
+                    Option<(str, str)>.Some((tc_bin, tc_exe))
+                } else if !no_download {
+                    provision_python_toolchain(py_min, cache_dir, locks)
+                } else {
+                    Option<(str, str)>.None
+                }
+                if cand_tc is .Some((prov_dir, prov_exe)) {
+                    let actual = probe_python_version(prov_exe)
+                    if !actual.is_empty() && (ver.is_empty() || version_matches_spec(actual, ver)) && !python_missing_dev_headers(prov_exe) {
+                        matched_dir = prov_dir
+                        matched_exe = prov_exe
                         matched_cname = if is_windows_target() { "python.exe" } else { "python3" }
                         matched_ver = actual
-                    }
-                } else if !no_download {
-                    if provision_python_toolchain(py_min, cache_dir, locks) is .Some((prov_dir, prov_exe)) {
-                        let actual = probe_python_version(prov_exe)
-                        if !actual.is_empty() && version_matches_spec(actual, ver) {
-                            matched_dir = prov_dir
-                            matched_exe = prov_exe
-                            matched_cname = if is_windows_target() { "python.exe" } else { "python3" }
-                            matched_ver = actual
-                        }
                     }
                 }
             }

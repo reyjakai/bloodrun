@@ -12470,3 +12470,80 @@ jobs:
   const rep = JSON.parse(r.stdout);
   assert.equal(rep.workflows[0].passed, 2, r.stdout);
 });
+
+test('187. actions/setup-python prefers standalone toolchain with Python.h when host Python lacks dev headers', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, 'pyproject.toml'), '[project]\nname = "demo"\nrequires-python = ">=3.10"\n');
+  await writeFile(join(work, '.github', 'workflows', 't187.yml'), `name: T187
+on: push
+jobs:
+  from_pyproject:
+    runs-on: ${RUNS_ON}
+    outputs:
+      pyv: \${{ steps.py.outputs.python-version }}
+      pyp: \${{ steps.py.outputs.python-path }}
+    steps:
+      - id: py
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: pyproject.toml
+  exact_patch:
+    runs-on: ${RUNS_ON}
+    outputs:
+      pyv: \${{ steps.py.outputs.python-version }}
+    steps:
+      - id: py
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12.3'
+`);
+  await initGitRepo(work);
+
+  if (isWin) {
+    // On Windows, verify pyproject.toml resolution succeeds natively against real Python with headers.
+    const rWin = await runBr(['run', '.github/workflows/t187.yml', '-C', work, '-j', 'from_pyproject', '--cache-dir', cdir, '--json']);
+    assert.equal(rWin.code, 0, rWin.stderr + rWin.stdout);
+    const jWin = JSON.parse(rWin.stdout).workflows[0].jobs[0];
+    assert.equal(jWin.steps[0].native, true);
+    assert.match(jWin.outputs.pyv, /^3\.\d+\.\d+/);
+    assert.ok(jWin.outputs.pyp && jWin.outputs.pyp.length > 0);
+    return;
+  }
+
+  // On POSIX, simulate a host python3 (3.12.3) missing Python.h alongside a cached 3.12.15 toolchain with Python.h.
+  const fakeHostBin = join(work, 'fake-host-bin');
+  const tcDir = join(cdir, 'toolchains', 'python-3.12');
+  const tcBin = join(tcDir, 'bin');
+  await mkdir(fakeHostBin, { recursive: true });
+  await mkdir(tcBin, { recursive: true });
+  await writeFile(join(tcDir, '.bloodrun-tc-ready'), '1');
+  const hostStub = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Python 3.12.3"; elif [ "$1" = "-c" ]; then echo "NO_PYTHON_H"; else echo "Python 3.12.3"; fi\n';
+  const tcStub = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Python 3.12.15"; elif [ "$1" = "-c" ]; then echo "HAS_PYTHON_H"; else echo "Python 3.12.15"; fi\n';
+  await writeFile(join(fakeHostBin, 'python3'), hostStub, { mode: 0o755 });
+  await writeFile(join(fakeHostBin, 'python'), hostStub, { mode: 0o755 });
+  // Stub curl failing offline so uncached fallback test runs deterministically with zero network.
+  await writeFile(join(fakeHostBin, 'curl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await writeFile(join(tcBin, 'python3'), tcStub, { mode: 0o755 });
+  await writeFile(join(tcBin, 'python'), tcStub, { mode: 0o755 });
+  const env = { ...process.env, PATH: `${fakeHostBin}:${process.env.PATH || ''}` };
+
+  // 1) Host python3 lacks Python.h -> switches to cached standalone toolchain (3.12.15) under pyproject.toml >=3.10.
+  const rSw = await runBr(['run', '.github/workflows/t187.yml', '-C', work, '-j', 'from_pyproject', '--cache-dir', cdir, '--json'], { env });
+  assert.equal(rSw.code, 0, rSw.stderr + rSw.stdout);
+  const jSw = JSON.parse(rSw.stdout).workflows[0].jobs[0];
+  assert.equal(jSw.outputs.pyv, '3.12.15', 'must switch to toolchain with Python.h');
+  assert.ok(jSw.outputs.pyp.startsWith(tcBin), `expected python-path in ${tcBin}, got ${jSw.outputs.pyp}`);
+
+  // 2) Exact patch pin (3.12.3) that standalone (3.12.15) does not match -> keeps host 3.12.3 gracefully.
+  const rExact = await runBr(['run', '.github/workflows/t187.yml', '-C', work, '-j', 'exact_patch', '--cache-dir', cdir, '--json'], { env });
+  assert.equal(rExact.code, 0, rExact.stderr + rExact.stdout);
+  assert.equal(JSON.parse(rExact.stdout).workflows[0].jobs[0].outputs.pyv, '3.12.3');
+
+  // 3) Provisioning unavailable (offline curl fails) with empty cache -> gracefully keeps host 3.12.3 instead of failing.
+  const emptyCache = await mkWork(t);
+  const rOff = await runBr(['run', '.github/workflows/t187.yml', '-C', work, '-j', 'from_pyproject', '--cache-dir', emptyCache, '--json'], { env });
+  assert.equal(rOff.code, 0, rOff.stderr + rOff.stdout);
+  assert.equal(JSON.parse(rOff.stdout).workflows[0].jobs[0].outputs.pyv, '3.12.3');
+});
