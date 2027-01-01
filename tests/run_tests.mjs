@@ -8167,3 +8167,65 @@ test('112. on: workflow_call fails closed in validate and run (KI-14)', async (t
     assert.match(rr.stderr + rr.stdout, /workflow_call/i);
   }
 });
+
+test('113. Empty or whitespace if: skips jobs, steps, and composite steps (KI-16)', async (t) => {
+  const dir = await mkWork(t);
+  await mkdir(join(dir, '.github', 'actions', 'empif'), { recursive: true });
+  await writeFile(join(dir, '.github', 'actions', 'empif', 'action.yml'), `name: EmptyIf
+runs:
+  using: composite
+  steps:
+    - name: empty-comp-if
+      if: ''
+      shell: ${SHELL}
+      run: echo COMP_SHOULD_NOT_RUN
+    - name: after-comp
+      shell: ${SHELL}
+      run: echo COMP_RAN_OK
+`);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: EmptyIfWf
+on: push
+jobs:
+  skip_empty:
+    runs-on: ${RUNS_ON}
+    if: ''
+    steps:
+      - run: echo JOB_EMPTY_SHOULD_NOT_RUN
+  skip_ws:
+    runs-on: ${RUNS_ON}
+    if: '   '
+    steps:
+      - run: echo JOB_WS_SHOULD_NOT_RUN
+  steps_check:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: s_empty_sq
+        if: ''
+        run: echo STEP_SQ_SHOULD_NOT_RUN
+      - name: s_empty_dq
+        if: ""
+        run: echo STEP_DQ_SHOULD_NOT_RUN
+      - name: s_ws
+        if: '   '
+        run: echo STEP_WS_SHOULD_NOT_RUN
+      - name: s_comp
+        uses: ./${'.github/actions/empif'}
+      - name: s_ok
+        run: echo STEP_OK
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const jobs = Object.fromEntries(JSON.parse(r.stdout).workflows[0].jobs.map(j => [j.id, j]));
+  assert.equal(jobs.skip_empty.status, 'skipped', "job with if: '' must be skipped");
+  assert.equal(jobs.skip_ws.status, 'skipped', "job with if: '   ' must be skipped");
+  assert.equal(jobs.steps_check.status, 'success');
+  assert.equal(jobs.steps_check.steps.find(s => s.name === 's_empty_sq').outcome, 'skipped');
+  assert.equal(jobs.steps_check.steps.find(s => s.name === 's_empty_dq').outcome, 'skipped');
+  assert.equal(jobs.steps_check.steps.find(s => s.name === 's_ws').outcome, 'skipped');
+  const rh = await runBr(['run', wf, '-C', dir]);
+  assert.equal(rh.code, 0, rh.stderr + rh.stdout);
+  assert.doesNotMatch(rh.stdout, /COMP_SHOULD_NOT_RUN|SHOULD_NOT_RUN/);
+  assert.match(rh.stdout, /COMP_RAN_OK/);
+  assert.match(rh.stdout, /STEP_OK/);
+});

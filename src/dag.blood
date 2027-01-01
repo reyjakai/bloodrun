@@ -502,7 +502,11 @@ priv fn parse_services_from_yaml(doc: YamlDoc, svc_opt: Option<u64>) -> Result<V
 priv fn parse_if_cond_strict(doc: YamlDoc, map_id: u64) -> Result<str, str> {
     let .Some(id) = yaml_get(doc, map_id, "if") else { return .Ok("") }
     if doc.nodes[id].kind == .Null { return .Ok("false") }
-    if doc.nodes[id].kind == .Scalar { return .Ok(doc.nodes[id].scalar.clone()) }
+    if doc.nodes[id].kind == .Scalar {
+        let s = doc.nodes[id].scalar.clone()
+        if s.trim().is_empty() { return .Ok("false") }
+        return .Ok(s)
+    }
     .Err("'if' must be a scalar expression")
 }
 

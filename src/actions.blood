@@ -3124,7 +3124,14 @@ pub fn action_run_external_with_remote(
                     let srun = yaml_str(doc, sn, "run", "")
                     let suses = yaml_str(doc, sn, "uses", "")
                     let sshell = yaml_str(doc, sn, "shell", "")
-                    let sif = yaml_str(doc, sn, "if", "")
+                    let sif: str = match yaml_get(doc, sn, "if") {
+                        .None => ""
+                        .Some(if_id) => if doc.nodes[if_id].kind == .Null || (doc.nodes[if_id].kind == .Scalar && doc.nodes[if_id].scalar.trim().is_empty()) {
+                            "false"
+                        } else {
+                            yaml_str(doc, sn, "if", "")
+                        }
+                    }
                     let swd = yaml_str(doc, sn, "working-directory", "")
                     let scoe_raw = yaml_str(doc, sn, "continue-on-error", "")
                     let stmo_raw = yaml_str(doc, sn, "timeout-minutes", "")
