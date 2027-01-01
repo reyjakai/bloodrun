@@ -229,7 +229,7 @@ priv fn yaml_int(doc: YamlDoc, map_id: u64, key: str, def: i64) -> i64 {
     def
 }
 
-priv fn copy_yaml_map_to_kv_json(doc: YamlDoc, map_opt: Option<u64>, mut dst_str: KvMap, mut dst_json: KvMap) {
+priv fn copy_yaml_map_to_kv_json_skip(doc: YamlDoc, map_opt: Option<u64>, skip_keys: [str], mut dst_str: KvMap, mut dst_json: KvMap) {
     let .Some(mid) = map_opt else { return }
     if doc.nodes[mid].kind != .Map { return }
     let n = doc.nodes[mid].keys.len()
@@ -237,6 +237,16 @@ priv fn copy_yaml_map_to_kv_json(doc: YamlDoc, map_opt: Option<u64>, mut dst_str
     while i < n {
         let vid = doc.nodes[mid].vals[i]
         let k = doc.nodes[mid].keys[i]
+        let skip: bool = false
+        let si: u64 = 0u64
+        while si < skip_keys.len() {
+            if std.text.eq_ignore_ascii_case(skip_keys[si], k) { skip = true; break }
+            si += 1u64
+        }
+        if skip {
+            i += 1u64
+            continue
+        }
         let vkind = doc.nodes[vid].kind
         if vkind == .Null {
             kv_set_ci(mut dst_str, k, "")
@@ -252,6 +262,11 @@ priv fn copy_yaml_map_to_kv_json(doc: YamlDoc, map_opt: Option<u64>, mut dst_str
         kv_set_ci(mut dst_json, k, yaml_to_json(doc, vid))
         i += 1u64
     }
+}
+
+priv fn copy_yaml_map_to_kv_json(doc: YamlDoc, map_opt: Option<u64>, mut dst_str: KvMap, mut dst_json: KvMap) {
+    let empty: Vec<str> = []
+    copy_yaml_map_to_kv_json_skip(doc, map_opt, empty.view_of(), mut dst_str, mut dst_json)
 }
 
 priv fn yaml_expr_str(doc: YamlDoc, map_id: u64, key: str) -> str {
@@ -325,7 +340,7 @@ pub fn expand_matrix_strict(doc: YamlDoc, mat_opt: Option<u64>) -> Result<(Vec<K
         return .Err("strategy.matrix must define at least one dimension or non-empty 'include'")
     }
 
-    // Apply exclude (case-insensitive string match + typed JSON match so null != "" and True == true!)
+    // Apply exclude (case-sensitive string match + typed JSON match so null != "" and True == true!)
     if yaml_get(doc, mat_id, "exclude") is .Some(excl_id) {
         if doc.nodes[excl_id].kind != .Seq {
             return .Err("strategy.matrix.exclude must be a YAML sequence")
@@ -354,7 +369,7 @@ pub fn expand_matrix_strict(doc: YamlDoc, mat_opt: Option<u64>) -> Result<(Vec<K
                         let ev_j = yaml_to_json(doc, doc.nodes[em].vals[ki])
                         let cv_j = kv_get_ci(combos_j[ci], ek)
                         if cv_j is .Some(cjs) {
-                            if !std.text.eq_ignore_ascii_case(cjs, ev_j) { matched = false; break }
+                            if cjs != ev_j { matched = false; break }
                         } else {
                             matched = false
                             break
@@ -375,7 +390,7 @@ pub fn expand_matrix_strict(doc: YamlDoc, mat_opt: Option<u64>) -> Result<(Vec<K
         combos_j = kept_j
     }
 
-    // Apply include: match ONLY against pre-include base combinations (typed JSON + case-insensitive!)
+    // Apply include: match ONLY against pre-include base combinations (typed JSON, case-sensitive; never overwrite original matrix values!)
     if yaml_get(doc, mat_id, "include") is .Some(incl_id) {
         if doc.nodes[incl_id].kind != .Seq || doc.nodes[incl_id].vals.is_empty() {
             return .Err("strategy.matrix.include must be a non-empty YAML sequence")
@@ -406,13 +421,13 @@ pub fn expand_matrix_strict(doc: YamlDoc, mat_opt: Option<u64>) -> Result<(Vec<K
                     if is_orig_dim {
                         if kv_get_ci(combos_j[ci], ik) is .Some(existing_j) {
                             let iv_j = yaml_to_json(doc, doc.nodes[im].vals[ki])
-                            if !std.text.eq_ignore_ascii_case(existing_j, iv_j) { matched = false; break }
+                            if existing_j != iv_j { matched = false; break }
                         }
                     }
                     ki += 1u64
                 }
                 if matched {
-                    copy_yaml_map_to_kv_json(doc, .Some(im), mut combos[ci], mut combos_j[ci])
+                    copy_yaml_map_to_kv_json_skip(doc, .Some(im), orig_dim_keys.view_of(), mut combos[ci], mut combos_j[ci])
                     augmented_any = true
                 }
                 ci += 1u64

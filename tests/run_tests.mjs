@@ -8229,3 +8229,33 @@ jobs:
   assert.match(rh.stdout, /COMP_RAN_OK/);
   assert.match(rh.stdout, /STEP_OK/);
 });
+
+test('114. strategy.matrix exclude/include match values case-sensitively and never overwrite original values (KI-17)', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: MatrixCase
+on: push
+jobs:
+  test:
+    runs-on: ${RUNS_ON}
+    strategy:
+      matrix:
+        label: [alpha, Alpha]
+        exclude:
+          - label: alpha
+        include:
+          - label: ALPHA
+            extra: added
+    outputs:
+      label: \${{ matrix.label }}
+      extra: \${{ matrix.extra }}
+    steps:
+      - run: echo "\${{ matrix.label }}:\${{ matrix.extra }}"
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const jobs = JSON.parse(r.stdout).workflows[0].jobs;
+  assert.equal(jobs.length, 2, 'exclude must match case-sensitively (leaving Alpha) and non-matching include ALPHA must add a new leg');
+  const labels = jobs.map(j => `${j.outputs.label}:${j.outputs.extra || ''}`).sort();
+  assert.deepEqual(labels, ['ALPHA:added', 'Alpha:']);
+});
