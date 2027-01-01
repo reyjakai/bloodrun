@@ -774,5 +774,129 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "76f0b9f4714b5e51f245d9b4c5e6fd11120b8fc6",
+    "sha_b": "28d09c00e46d4a4f02f527e1ecaf241113c03886",
+    "commits_between": 1,
+    "a_run_id": 48445342923,
+    "run_id": 48453596941,
+    "run_url": "https://github.com/lerna/lerna/actions/runs/48453596941",
+    "run_created_at": "2026-12-10T02:04:50Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "ESM compatibility - Node 22.22.2",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 78,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install minimum supported Node version and dependencies",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 59
+        },
+        {
+          "name": "Test the published package entrypoints",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 15
+        },
+        {
+          "name": "Post Install minimum supported Node version and dependencies",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 81
+    },
+    "windows": {
+      "name": "Nx Cloud - Windows Agent 8",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 151,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 96
+        },
+        {
+          "name": "Start Nx Agent 8",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 40
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 155
+    },
+    "a_linux_conclusion": "success"
+  }
 }

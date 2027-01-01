@@ -738,5 +738,111 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "2a292f61e269738aeeeaf48e34336d4f332685fd",
+    "sha_b": "afa14354e1a6647c554e766c80c212d8c4448006",
+    "commits_between": 1,
+    "a_run_id": 53087353057,
+    "run_id": 53088248993,
+    "run_url": "https://github.com/dtolnay/anyhow/actions/runs/53088248993",
+    "run_created_at": "2027-01-01T04:25:58Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "Clippy",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 21,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@nightly",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Run cargo clippy --tests -- -Dclippy::all -Dclippy::pedantic",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 39
+    },
+    "windows": {
+      "name": "Windows",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 45,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@stable",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 29
+        },
+        {
+          "name": "Run cargo check",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 52
+    },
+    "a_linux_conclusion": "success"
+  }
 }

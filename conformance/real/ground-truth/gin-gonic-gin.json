@@ -1512,5 +1512,83 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "sha_a": "151065a00ee345545a7017968d1eedcf3c4cd8dc",
+    "sha_b": "dc68bb4414ded286268b68a7ebc93b1b7ea21642",
+    "commits_after_a": 1,
+    "run_id": 53105698636,
+    "run_url": "https://github.com/gin-gonic/gin/actions/runs/53105698636",
+    "run_created_at": "2027-01-01T07:16:16Z",
+    "run_conclusion": "success",
+    "linux": {
+      "gh_name": "ubuntu-latest @ Go 1.27 -tags go_json",
+      "conclusion": "success",
+      "job_duration_s": 26,
+      "wait_s": 49,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 15
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    "windows": null
+  }
 }

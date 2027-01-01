@@ -282,5 +282,83 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "766d0d29c1646f37cb2261bbee723f0daf94e44a",
+    "sha_b": "4337511b5539394296d45d1ce3e07daa51ce968a",
+    "commits_between": 1,
+    "a_run_id": 41325019315,
+    "run_id": 48144734748,
+    "run_url": "https://github.com/uuidjs/uuid/actions/runs/48144734748",
+    "run_created_at": "2026-12-08T19:40:00Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "test (22.x)",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 83,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v5",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Node.js 22.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 53
+        },
+        {
+          "name": "Run npm run test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run npm run test:node",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Post Use Node.js 22.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v5",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 86
+    },
+    "windows": null,
+    "a_linux_conclusion": "success"
+  }
 }

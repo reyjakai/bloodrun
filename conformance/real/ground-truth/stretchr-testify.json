@@ -684,5 +684,71 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "87a7b9d57689f6579db2da795ab8deeab29cb724",
+    "sha_b": "a850fa808708f5b02528c9c16f97bf2c5ac1c918",
+    "commits_between": 1,
+    "a_run_id": 36016847655,
+    "run_id": 44731079924,
+    "run_url": "https://github.com/stretchr/testify/actions/runs/44731079924",
+    "run_created_at": "2026-11-20T11:52:12Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "test-old-go (1.20)",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 48,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Setup Go",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run go test -v -race ./...",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 36
+        },
+        {
+          "name": "Post Setup Go",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 50
+    },
+    "windows": null,
+    "a_linux_conclusion": "success"
+  }
 }

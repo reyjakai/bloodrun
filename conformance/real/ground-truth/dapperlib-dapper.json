@@ -198,5 +198,201 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "37a3137fa53b3222d47dde520623f713a2d409fa",
+    "sha_b": "62be472b938a85f3414e9de85823ca0e668c2de2",
+    "commits_between": 1,
+    "a_run_id": 52988815682,
+    "run_id": 52988856638,
+    "run_url": "https://github.com/DapperLib/Dapper/actions/runs/52988856638",
+    "run_created_at": "2026-12-31T15:16:00Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "Ubuntu",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 277,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Initialize containers",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 26
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Setup dotnet",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Setup dotnet (SDK 11 preview)",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run dotnet/nbgv@master",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 15
+        },
+        {
+          "name": "Report computed version",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": ".NET Build",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 62
+        },
+        {
+          "name": "Dapper Tests",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 154
+        },
+        {
+          "name": ".NET Lib Pack",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Setup dotnet (SDK 11 preview)",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Setup dotnet",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Stop containers",
+          "number": 20,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 21,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 279
+    },
+    "windows": {
+      "name": "Windows (net481)",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 567,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Setup dotnet",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Setup dotnet (SDK 11 preview)",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Install SQL Server",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 309
+        },
+        {
+          "name": "Verify SQL Server is reachable",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": ".NET Build",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 132
+        },
+        {
+          "name": "Dapper Tests (net481)",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 92
+        },
+        {
+          "name": "Post Setup dotnet (SDK 11 preview)",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Setup dotnet",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ],
+      "wait_s": 569
+    },
+    "a_linux_conclusion": "success"
+  }
 }

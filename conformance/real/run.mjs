@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { detectCap, runCapped } from './cap.mjs';
+import { realPush } from './realpush.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
@@ -12,7 +14,7 @@ const isWin = process.platform === 'win32';
 const osName = isWin ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux';
 
 function parseArgs(argv) {
-  const out = { subset: null, resume: null, timeoutSec: 180, noBuild: false, noWarm: false, limit: null, outFile: null, cacheDir: null, bin: null };
+  const out = { noRealPush: false, subset: null, resume: null, timeoutSec: 180, noBuild: false, noWarm: false, limit: null, outFile: null, cacheDir: null, bin: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--subset' && argv[i + 1]) out.subset = argv[++i].split(',').map(s => s.trim()).filter(Boolean);
@@ -24,11 +26,13 @@ function parseArgs(argv) {
     else if (a === '--bin' && argv[i + 1]) out.bin = argv[++i];
     else if (a === '--no-build') out.noBuild = true;
     else if (a === '--no-warm') out.noWarm = true;
+    else if (a === '--no-real-push') out.noRealPush = true;
   }
   return out;
 }
 
 const opts = parseArgs(process.argv.slice(2));
+const cpuCap = detectCap(isWin);
 const bin = opts.bin ? path.resolve(opts.bin) : path.join(root, isWin ? 'bloodrun.exe' : 'bloodrun');
 const cacheRoot = opts.cacheDir || path.join(isWin ? (process.env.LOCALAPPDATA || os.tmpdir()) : path.join(os.homedir(), '.cache'), 'bloodrun-real-corpus');
 const reposDir = path.join(cacheRoot, 'repos');
@@ -216,6 +220,7 @@ try { commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root
 
 let report = {
   os: osName,
+  cpu_cap: cpuCap,
   started: new Date().toISOString(),
   commit,
   build: buildStatus,
@@ -244,7 +249,24 @@ function saveReport() {
     clusters[k].repos.push(e.id);
   }
   const sortedClusters = Object.values(clusters).sort((a, b) => b.count - a.count);
+  const rpAll = report.entries.map(e => e.real_push).filter(Boolean);
+  const rpCounted = rpAll.filter(r => r.status === 'counted' && r.speedup);
+  const rpSorted = rpCounted.map(r => r.speedup).sort((a, b) => a - b);
+  const q = (p) => { if (!rpSorted.length) return null; const i = (rpSorted.length - 1) * p; const lo = Math.floor(i), hi = Math.ceil(i); return Math.round((rpSorted[lo] + (rpSorted[hi] - rpSorted[lo]) * (i - lo)) * 100) / 100; };
+  const bd = { setup: 0, install: 0, build: 0, test: 0, other: 0, overhead: 0 };
+  for (const r of rpCounted) for (const k of Object.keys(bd)) { bd[k] += (r.breakdown && r.breakdown[k]) || 0; }
+  const bdSum = Object.values(bd).reduce((a, b) => a + b, 0);
+  const bdPct = Object.fromEntries(Object.entries(bd).map(([k, v]) => [k, bdSum ? Math.round(v / bdSum * 1000) / 10 : 0]));
   report.summary = {
+    real_push: {
+      counted: rpCounted.length,
+      median_speedup: q(0.5), p25: q(0.25), p75: q(0.75),
+      mismatches: rpAll.filter(r => r.status === 'mismatch').map(r => ({ id: report.entries.find(e => e.real_push === r).id, diffs: r.diffs })),
+      env_limited: rpAll.filter(r => r.status === 'env-limited' || r.status === 'error').length,
+      cached_steps_total: rpCounted.reduce((a, r) => a + (r.cached_steps || 0), 0),
+      breakdown_seconds: Object.fromEntries(Object.entries(bd).map(([k, v]) => [k, Math.round(v * 10) / 10])),
+      breakdown_pct: bdPct
+    },
     total: report.entries.length,
     counted: counted.length,
     matched: matched.length,
@@ -299,14 +321,11 @@ for (let idx = 0; idx < entries.length; idx++) {
   const runArgs = ['run', entry.workflow, '-C', repoDir, '--cache', '--cache-dir', brCache, '--json'];
   if (matchedJob) runArgs.push('-j', matchedJob.id);
 
-  const runOnce = () => {
-    const t0 = performance.now();
-    const r = spawnSync(bin, runArgs, { cwd: repoDir, encoding: 'utf8', timeout: opts.timeoutSec * 1000, env, maxBuffer: 50 * 1024 * 1024 });
-    const ms = Math.round(performance.now() - t0);
-    const timedOut = r.signal === 'SIGTERM' || r.signal === 'SIGKILL' || (r.error && r.error.code === 'ETIMEDOUT');
+  const runOnce = async () => {
+    const r = await runCapped(bin, runArgs, { cwd: repoDir, timeout: opts.timeoutSec * 1000, env, outFile: path.join(brCache, 'out.json'), errFile: path.join(brCache, 'err.txt') }, cpuCap, isWin);
     let parsed = null;
     try { parsed = JSON.parse(r.stdout); } catch {}
-    return { status: r.status, ms, timedOut, parsed, stdout: (r.stdout || '').slice(-2000), stderr: (r.stderr || '').slice(-2000) };
+    return { status: r.status, ms: r.ms, timedOut: r.timedOut || r.memKilled, parsed, stdout: (r.stdout || '').slice(-2000), stderr: (r.stderr || '').slice(-2000) };
   };
 
   let rec;
@@ -319,7 +338,7 @@ for (let idx = 0; idx < entries.length; idx++) {
       cold_ms: null, warm_ms: null, cold_speedup: null, warm_speedup: null
     };
   } else {
-    const cold = runOnce();
+    const cold = await runOnce();
     const wfRes = cold.parsed && cold.parsed.workflows && cold.parsed.workflows[0];
     const jobRes = wfRes && ((matchedJob && wfRes.jobs.find(j => j.id === matchedJob.id)) || wfRes.jobs[0]);
     const brConclusion = jobRes ? jobRes.status : (cold.status === 0 ? 'success' : 'failure');
@@ -328,7 +347,7 @@ for (let idx = 0; idx < entries.length; idx++) {
 
     let warm = null;
     if (!opts.noWarm && isMatch) {
-      warm = runOnce();
+      warm = await runOnce();
     }
 
     const coldS = cold.ms / 1000;
@@ -368,10 +387,31 @@ for (let idx = 0; idx < entries.length; idx++) {
   console.log(`[${idx + 1}/${entries.length}] ${entry.id.padEnd(36)} ${rec.status.padEnd(11)}${spd}`);
 }
 
+// Real-push speed phase
+if (!opts.noRealPush) {
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx];
+    const rec = report.entries.find(e => e.id === entry.id);
+    if (!rec || rec.real_push) continue;
+    const repoDir = path.join(reposDir, entry.id);
+    if (!fs.existsSync(path.join(repoDir, '.git'))) { rec.real_push = { status: 'env-limited', reason: 'clone missing' }; saveReport(); continue; }
+    try {
+      rec.real_push = await realPush(entry, { bin, repoDir, cpuCap, isWin, osName, timeoutSec: opts.timeoutSec, cacheRoot, matchJob, here });
+    } catch (e) { rec.real_push = { status: 'error', reason: String(e && e.message || e).slice(0, 300) }; }
+    saveReport();
+    const r = rec.real_push;
+    console.log('[real-push ' + (idx + 1) + '/' + entries.length + '] ' + entry.id.padEnd(36) + ' ' + String(r.status).padEnd(11) + (r.speedup ? ' B=' + (r.b_ms / 1000).toFixed(1) + 's gh_wait=' + r.gh_b_wait_s + 's (' + r.speedup + 'x) cached_steps=' + r.cached_steps : ' ' + (r.reason || (r.diffs || []).join('; ')).slice(0, 160)));
+  }
+}
+
 saveReport();
 const s = report.summary;
 console.log('');
-console.log(`COMPAT ${s.matched}/${s.counted} (${s.compat_pct}%) | median cold speedup ${s.median_cold_speedup ?? 'n/a'}x | median warm speedup ${s.median_warm_speedup ?? 'n/a'}x vs GitHub`);
+const rpS = s.real_push || {};
+console.log(`COMPAT ${s.matched}/${s.counted} (${s.compat_pct}%) | real-push median speedup ${rpS.median_speedup ?? 'n/a'}x (p25 ${rpS.p25 ?? 'n/a'} / p75 ${rpS.p75 ?? 'n/a'}, ${rpS.counted ?? 0} counted) | cold ${s.median_cold_speedup ?? 'n/a'}x | warm ${s.median_warm_speedup ?? 'n/a'}x`);
+if (rpS.mismatches && rpS.mismatches.length) { console.log('real-push mismatches (not counted): ' + rpS.mismatches.length); for (const m of rpS.mismatches) console.log('  ' + m.id + ': ' + (m.diffs || []).join('; ').slice(0, 200)); }
+if (rpS.breakdown_pct) console.log('real-push B-run time breakdown: ' + Object.entries(rpS.breakdown_pct).map(([k, v]) => k + ' ' + v + '%').join(', ') + ' | cache-skipped steps: ' + rpS.cached_steps_total);
+console.log('cpu cap: ' + cpuCap.method);
 if (s.env_limited) console.log(`env-limited (excluded): ${s.env_limited}`);
 console.log('Failure clusters:');
 for (const c of s.clusters.slice(0, 12)) {

@@ -996,5 +996,171 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "015db9561e3df391f2926a4417b4a58318ec6305",
+    "sha_b": "faab68002b57628829a7c29cfccd0c1bae0c43f2",
+    "commits_between": 1,
+    "a_run_id": 52352920443,
+    "run_id": 52722117616,
+    "run_url": "https://github.com/pytest-dev/pluggy/actions/runs/52722117616",
+    "run_created_at": "2026-12-30T09:33:27Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "test (ubuntu-py313)",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 20,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Download built packages from the check-package job.",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Set up Python 3.13",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install dependencies",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Test without coverage",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Test with coverage",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Upload coverage",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Set up Python 3.13",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 43
+    },
+    "windows": {
+      "name": "test (windows-py313, 3.13, windows-latest, py313)",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 33,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Download built packages from the check-package job.",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Set up Python 3.13",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install dependencies",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Test without coverage",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Test with coverage",
+          "number": 7,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Upload coverage",
+          "number": 8,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Python 3.13",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 53
+    },
+    "a_linux_conclusion": "success"
+  }
 }

@@ -684,5 +684,159 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "5e7fe86fc6bc30ede57c446953a49ed45e5140aa",
+    "sha_b": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+    "commits_between": 1,
+    "a_run_id": 51867957543,
+    "run_id": 51923696986,
+    "run_url": "https://github.com/pallets/click/actions/runs/51923696986",
+    "run_created_at": "2026-12-26T08:45:49Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "typing",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 30,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "cache mypy",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run uv run --locked --no-default-groups --group dev tox run -e typing",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Post cache mypy",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 37
+    },
+    "windows": {
+      "name": "Windows",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 34,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run uv run --locked --no-default-groups --group dev tox run",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Post Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 37
+    },
+    "a_linux_conclusion": "success"
+  }
 }

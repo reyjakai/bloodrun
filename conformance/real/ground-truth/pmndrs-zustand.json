@@ -108,5 +108,113 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "599b8d288c51ce2b395bbeb27f2f6f53bef2fbc9",
+    "sha_b": "6fd8b3920fcfeab8d3b977db40e548ff66e5264b",
+    "commits_between": 1,
+    "a_run_id": 50965693786,
+    "run_id": 51579435628,
+    "run_url": "https://github.com/pmndrs/zustand/actions/runs/51579435628",
+    "run_created_at": "2026-12-24T11:53:28Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "test",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 29,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run pnpm install",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run pnpm run test:format",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run pnpm run test:types",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run pnpm run test:lint",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run pnpm run test:spec",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run pnpm run build",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post Run actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
+          "number": 20,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 21,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 35
+    },
+    "windows": null,
+    "a_linux_conclusion": "success"
+  }
 }

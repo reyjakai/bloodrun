@@ -1506,5 +1506,147 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "970235e4340498299dd005c2e5f3a3e2c563bd67",
+    "sha_b": "b060d3a17dc1cae51281120a711aa24c55487899",
+    "commits_between": 1,
+    "a_run_id": 48967908701,
+    "run_id": 48968630622,
+    "run_url": "https://github.com/BurntSushi/walkdir/actions/runs/48968630622",
+    "run_created_at": "2026-12-12T11:26:52Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "test (stable, ubuntu-latest, stable)",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 13,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Rust",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run cargo build --verbose",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run cargo doc --verbose",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run cargo test --verbose",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run set -x",
+          "number": 7,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 15
+    },
+    "windows": {
+      "name": "test (win-msvc, windows-latest, stable)",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 47,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Install Rust",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run cargo build --verbose",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 15
+        },
+        {
+          "name": "Run cargo doc --verbose",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run cargo test --verbose",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run set -x",
+          "number": 7,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 50
+    },
+    "a_linux_conclusion": "success"
+  }
 }

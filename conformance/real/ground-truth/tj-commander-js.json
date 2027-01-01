@@ -672,5 +672,147 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "74f424e5fcf24924d11b2bf5dac51ea0a357f2c4",
+    "sha_b": "dcce247e3df34e86864f27a68375613b34585543",
+    "commits_between": 1,
+    "a_run_id": 53048435687,
+    "run_id": 53085958966,
+    "run_url": "https://github.com/tj/commander.js/actions/runs/53085958966",
+    "run_created_at": "2027-01-01T04:04:01Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "Test on node 22.x and ubuntu-latest",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 30,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Setup Node.js 22.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Post Setup Node.js 22.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 142
+    },
+    "windows": {
+      "name": "Test on node 22.x and windows-latest",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 76,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Setup Node.js 22.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 15
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 27
+        },
+        {
+          "name": "Post Setup Node.js 22.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 234
+    },
+    "a_linux_conclusion": "success"
+  }
 }

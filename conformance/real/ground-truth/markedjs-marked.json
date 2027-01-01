@@ -335,5 +335,95 @@
       "runner_name": null,
       "steps": []
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "1baa60edd3023e39bb32ba6f15e5068c8971f406",
+    "sha_b": "91c6660ed7171f2170a164c160dc848feb71411a",
+    "commits_between": 1,
+    "a_run_id": 52813348216,
+    "run_id": 52899842353,
+    "run_url": "https://github.com/markedjs/marked/actions/runs/52899842353",
+    "run_created_at": "2026-12-31T04:15:14Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "UnitTests (lts/*)",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 39,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout Code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Node",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Install Dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Build 🗜️",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run Unit Tests 👩🏽‍💻",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run Spec Tests 👩🏽‍💻",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Run CJS Tests 👩🏽‍💻",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Install Node",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 46
+    },
+    "windows": null,
+    "a_linux_conclusion": "success"
+  }
 }

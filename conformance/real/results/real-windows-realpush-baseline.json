@@ -1,0 +1,2747 @@
+{
+  "os": "windows",
+  "cpu_cap": {
+    "method": "Windows process affinity mask 0xF (4 cores) + 16 GB memory watchdog",
+    "cpus": 4,
+    "memory": "watchdog"
+  },
+  "started": "2027-01-01T07:55:35.518Z",
+  "commit": null,
+  "build": "skipped (up to date or --no-build)",
+  "timeout_s": 300,
+  "entries": [
+    {
+      "id": "expressjs-express",
+      "lang": "node",
+      "repo": "expressjs/express",
+      "sha": "2b40687138943154feb41dbf378b3c795db54c72",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "Node.js 20 - windows-latest",
+      "gh_conclusion": "success",
+      "gh_duration_s": 49,
+      "br_job": "test[windows-latest,20]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "setup_node_version_provisioning",
+      "error": "actions/setup-node: requested Node '20' not found (PATH has: 22.23.2) and toolchain provisioning failed",
+      "cold_ms": 461,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.22,
+          "cached": false
+        },
+        {
+          "name": "Setup Node.js 20",
+          "outcome": "failure",
+          "ms": 30.19,
+          "cached": false
+        },
+        {
+          "name": "Configure npm loglevel",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Install dependencies",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Use Mocha 11 on Node versions Mocha 12 does not support",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Output Node and NPM versions",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Upload code coverage",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "7fca6d437993883852cf7904d5dbf8e66ee6bbd5",
+        "sha_b": "2b40687138943154feb41dbf378b3c795db54c72",
+        "a_ms": 691,
+        "a_conclusion": "failure",
+        "b_ms": 409,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 52,
+        "gh_b_job_duration_s": 49,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Setup Node.js 20\": bloodrun failure, GitHub success",
+          "step \"Configure npm loglevel\": bloodrun skipped, GitHub success",
+          "step \"Install dependencies\": bloodrun skipped, GitHub success",
+          "step \"Output Node and NPM versions\": bloodrun skipped, GitHub success",
+          "step \"Run tests\": bloodrun skipped, GitHub success",
+          "step \"Upload code coverage\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 0.03,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.38
+        },
+        "steps": [
+          {
+            "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "outcome": "success",
+            "ms": 0.22,
+            "cached": false
+          },
+          {
+            "name": "Setup Node.js 20",
+            "outcome": "failure",
+            "ms": 28.39,
+            "cached": false
+          },
+          {
+            "name": "Configure npm loglevel",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Install dependencies",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Use Mocha 11 on Node versions Mocha 12 does not support",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Output Node and NPM versions",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Run tests",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Upload code coverage",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "actions/setup-node: requested Node '20' not found (PATH has: 22.23.2) and toolchain provisioning failed"
+      }
+    },
+    {
+      "id": "tj-commander-js",
+      "lang": "node",
+      "repo": "tj/commander.js",
+      "sha": "dcce247e3df34e86864f27a68375613b34585543",
+      "workflow": ".github/workflows/tests.yml",
+      "gh_job": "Test on node 22.x and windows-latest",
+      "gh_conclusion": "success",
+      "gh_duration_s": 76,
+      "br_job": "test[22.x,windows-latest]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "reusable_workflow_trigger",
+      "error": "bloodrun: reusable workflow trigger 'on: workflow_call' is not supported by bloodrun\n",
+      "cold_ms": 325,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "74f424e5fcf24924d11b2bf5dac51ea0a357f2c4",
+        "sha_b": "dcce247e3df34e86864f27a68375613b34585543",
+        "a_ms": 322,
+        "a_conclusion": null,
+        "b_ms": 554,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 234,
+        "gh_b_job_duration_s": 76,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Checkout repository\" missing in bloodrun (GitHub: success)",
+          "step \"Setup Node.js 22.x\" missing in bloodrun (GitHub: success)",
+          "step \"Run npm ci\" missing in bloodrun (GitHub: success)",
+          "step \"Run npm test\" missing in bloodrun (GitHub: success)",
+          "step \"Run npm run check\" missing in bloodrun (GitHub: success)"
+        ],
+        "breakdown": {
+          "setup": 0,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.55
+        },
+        "steps": [],
+        "error": "bloodrun: reusable workflow trigger 'on: workflow_call' is not supported by bloodrun\n"
+      }
+    },
+    {
+      "id": "pallets-click",
+      "lang": "python",
+      "repo": "pallets/click",
+      "sha": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+      "workflow": ".github/workflows/tests.yaml",
+      "gh_job": "Windows",
+      "gh_conclusion": "success",
+      "gh_duration_s": 34,
+      "br_job": "tests[Windows,3.15,windows-latest]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "third_party_action",
+      "error": "unsupported third-party action 'astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9': failed to fetch GitHub action 'astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9' (pass --allow-unsupported-actions to skip)",
+      "cold_ms": 5474,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.32,
+          "cached": false
+        },
+        {
+          "name": "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "outcome": "failure",
+          "ms": 4900.79,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "uv run --locked --no-default-groups --group dev ",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "5e7fe86fc6bc30ede57c446953a49ed45e5140aa",
+        "sha_b": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+        "a_ms": 2016,
+        "a_conclusion": "failure",
+        "b_ms": 4520,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 37,
+        "gh_b_job_duration_s": 34,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Run astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9\": bloodrun failure, GitHub success",
+          "step \"Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97\": bloodrun skipped, GitHub success",
+          "step \"Run uv run --locked --no-default-groups --group dev tox run\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 3.95,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.57
+        },
+        "steps": [
+          {
+            "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "outcome": "success",
+            "ms": 0.21,
+            "cached": false
+          },
+          {
+            "name": "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+            "outcome": "failure",
+            "ms": 3946.32,
+            "cached": false
+          },
+          {
+            "name": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "uv run --locked --no-default-groups --group dev ",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "unsupported third-party action 'astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9': failed to fetch GitHub action 'astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9' (pass --allow-unsupported-actions to skip)"
+      }
+    },
+    {
+      "id": "pallets-markupsafe",
+      "lang": "python",
+      "repo": "pallets/markupsafe",
+      "sha": "4e111271b1494995708a9e878a10829b5e10c7ba",
+      "workflow": ".github/workflows/tests.yaml",
+      "gh_job": "Windows",
+      "gh_conclusion": "success",
+      "gh_duration_s": 36,
+      "br_job": "tests[Windows,3.14,windows-latest]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "third_party_action",
+      "error": "unsupported third-party action 'astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7': failed to fetch GitHub action 'astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7' (pass --allow-unsupported-actions to skip)",
+      "cold_ms": 4575,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.27,
+          "cached": false
+        },
+        {
+          "name": "astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7",
+          "outcome": "failure",
+          "ms": 4152.59,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "uv run --locked --no-default-groups --group dev ",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "uv run --locked --no-default-groups --group dev ",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "63b9aa8e32598ecf32a9738bae2c13951c3e159b",
+        "sha_b": "4e111271b1494995708a9e878a10829b5e10c7ba",
+        "a_ms": 5043,
+        "a_conclusion": "failure",
+        "b_ms": 4515,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 38,
+        "gh_b_job_duration_s": 36,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Run astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7\": bloodrun failure, GitHub success",
+          "step \"Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97\": bloodrun skipped, GitHub success",
+          "step \"Run uv run --locked --no-default-groups --group dev tox run\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 3.78,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.74
+        },
+        "steps": [
+          {
+            "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "outcome": "success",
+            "ms": 0.23,
+            "cached": false
+          },
+          {
+            "name": "astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7",
+            "outcome": "failure",
+            "ms": 3775.3,
+            "cached": false
+          },
+          {
+            "name": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "uv run --locked --no-default-groups --group dev ",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "uv run --locked --no-default-groups --group dev ",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "unsupported third-party action 'astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7': failed to fetch GitHub action 'astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7' (pass --allow-unsupported-actions to skip)"
+      }
+    },
+    {
+      "id": "pallets-flask",
+      "lang": "python",
+      "repo": "pallets/flask",
+      "sha": "49943b5a94413a530761350f04e896f76e8d620e",
+      "workflow": ".github/workflows/tests.yaml",
+      "gh_job": "Windows",
+      "gh_conclusion": "success",
+      "gh_duration_s": 28,
+      "br_job": "tests[Windows,3.14,windows-latest]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "third_party_action",
+      "error": "unsupported third-party action 'astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9': failed to fetch GitHub action 'astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9' (pass --allow-unsupported-actions to skip)",
+      "cold_ms": 4543,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.21,
+          "cached": false
+        },
+        {
+          "name": "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "outcome": "failure",
+          "ms": 4026.18,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "uv run --locked --no-default-groups --group dev ",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "f2ef7a553e800989f5e7c4ed4487dfd011c6dd40",
+        "sha_b": "49943b5a94413a530761350f04e896f76e8d620e",
+        "a_ms": 2518,
+        "a_conclusion": "failure",
+        "b_ms": 2427,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 30,
+        "gh_b_job_duration_s": 28,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Run astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9\": bloodrun failure, GitHub success",
+          "step \"Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97\": bloodrun skipped, GitHub success",
+          "step \"Run uv run --locked --no-default-groups --group dev tox run\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 1.74,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.69
+        },
+        "steps": [
+          {
+            "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "outcome": "success",
+            "ms": 0.38,
+            "cached": false
+          },
+          {
+            "name": "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+            "outcome": "failure",
+            "ms": 1735.48,
+            "cached": false
+          },
+          {
+            "name": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "uv run --locked --no-default-groups --group dev ",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "unsupported third-party action 'astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9': failed to fetch GitHub action 'astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9' (pass --allow-unsupported-actions to skip)"
+      }
+    },
+    {
+      "id": "psf-requests",
+      "lang": "python",
+      "repo": "psf/requests",
+      "sha": "c184a0aa7339f34552864ca8adcd1b9b5191e9ea",
+      "workflow": ".github/workflows/run-tests.yml",
+      "gh_job": "build (3.12, windows-latest)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 213,
+      "br_job": "build[3.12,windows-latest]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "setup_python_version_provisioning",
+      "error": "actions/setup-python: requested Python '3.12' not found on PATH (found: 3.11.9)",
+      "cold_ms": 594,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0",
+          "outcome": "success",
+          "ms": 0.2,
+          "cached": false
+        },
+        {
+          "name": "Set up Python 3.12",
+          "outcome": "failure",
+          "ms": 203.6,
+          "cached": false
+        },
+        {
+          "name": "Install dependencies",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "0829e2000fcdc6d2a9874b0d6810d597ae8aeae0",
+        "sha_b": "c184a0aa7339f34552864ca8adcd1b9b5191e9ea",
+        "a_ms": 777,
+        "a_conclusion": "failure",
+        "b_ms": 1923,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 217,
+        "gh_b_job_duration_s": 213,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Set up Python 3.12\": bloodrun failure, GitHub success",
+          "step \"Install dependencies\": bloodrun skipped, GitHub success",
+          "step \"Run tests\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 0.73,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 1.19
+        },
+        "steps": [
+          {
+            "name": "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0",
+            "outcome": "success",
+            "ms": 0.4,
+            "cached": false
+          },
+          {
+            "name": "Set up Python 3.12",
+            "outcome": "failure",
+            "ms": 734.14,
+            "cached": false
+          },
+          {
+            "name": "Install dependencies",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Run tests",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "actions/setup-python: requested Python '3.12' not found on PATH (found: 3.11.9)"
+      }
+    },
+    {
+      "id": "pytest-dev-pluggy",
+      "lang": "python",
+      "repo": "pytest-dev/pluggy",
+      "sha": "faab68002b57628829a7c29cfccd0c1bae0c43f2",
+      "workflow": ".github/workflows/test.yml",
+      "gh_job": "test (windows-py313, 3.13, windows-latest, py313)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 33,
+      "br_job": "test[windows-py313,3.13,windows-latest,py313]",
+      "br_conclusion": "skipped",
+      "exit_code": 1,
+      "status": "env-limited",
+      "root_cause": "runs_on_os_mismatch",
+      "error": "{\"workflows\":[{\"name\":\"test\",\"elapsed_ms\":101.05,\"jobs\":[{\"id\":\"check-package\",\"status\":\"failure\",\"ms\":0.21,\"error\":\"job runs-on 'ubuntu-latest' requires non-Windows OS (host is Windows)\",\"summary\":\"\",\"outputs\":{},\"steps\":[]},{\"id\":\"test[windows-py313,3.13,windows-latest,py313]\",\"status\":\"skipped\",\"ms\":0.11,\"error\":\"\",\"summary\":\"\",\"outputs\":{},\"steps\":[]}],\"passed\":0,\"failed\":1,\"skipped\":1,\"cached_steps\":0}],\"total_ms\":102.51,\"ok\":false}\n",
+      "cold_ms": 370,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "015db9561e3df391f2926a4417b4a58318ec6305",
+        "sha_b": "faab68002b57628829a7c29cfccd0c1bae0c43f2",
+        "a_ms": 694,
+        "a_conclusion": "skipped",
+        "b_ms": 699,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 53,
+        "gh_b_job_duration_s": 33,
+        "br_b_conclusion": "skipped",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun skipped, GitHub success",
+          "step \"Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\" missing in bloodrun (GitHub: success)",
+          "step \"Download built packages from the check-package job.\" missing in bloodrun (GitHub: success)",
+          "step \"Set up Python 3.13\" missing in bloodrun (GitHub: success)",
+          "step \"Install dependencies\" missing in bloodrun (GitHub: success)",
+          "step \"Test without coverage\" missing in bloodrun (GitHub: success)"
+        ],
+        "breakdown": {
+          "setup": 0,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.7
+        },
+        "steps": [],
+        "error": ""
+      }
+    },
+    {
+      "id": "burntsushi-walkdir",
+      "lang": "rust",
+      "repo": "BurntSushi/walkdir",
+      "sha": "b060d3a17dc1cae51281120a711aa24c55487899",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "test (win-msvc, windows-latest, stable)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 47,
+      "br_job": "test[win-msvc,windows-latest,stable]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 17669,
+      "warm_ms": 16616,
+      "warm_cached_steps": 0,
+      "cold_speedup": 2.66,
+      "warm_speedup": 2.83,
+      "steps": [
+        {
+          "name": "Checkout repository",
+          "outcome": "success",
+          "ms": 0.19,
+          "cached": false
+        },
+        {
+          "name": "Install Rust",
+          "outcome": "success",
+          "ms": 2150.91,
+          "cached": false
+        },
+        {
+          "name": "cargo build --verbose",
+          "outcome": "success",
+          "ms": 3833.06,
+          "cached": false
+        },
+        {
+          "name": "cargo doc --verbose",
+          "outcome": "success",
+          "ms": 3002.25,
+          "cached": false
+        },
+        {
+          "name": "cargo test --verbose",
+          "outcome": "success",
+          "ms": 7798.8,
+          "cached": false
+        },
+        {
+          "name": "set -x",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "counted",
+        "sha_a": "970235e4340498299dd005c2e5f3a3e2c563bd67",
+        "sha_b": "b060d3a17dc1cae51281120a711aa24c55487899",
+        "a_ms": 25994,
+        "a_conclusion": "success",
+        "b_ms": 30129,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 50,
+        "gh_b_job_duration_s": 47,
+        "br_b_conclusion": "success",
+        "speedup": 1.66,
+        "speedup_job_only": 1.56,
+        "cached_steps": 0,
+        "diffs": [],
+        "breakdown": {
+          "setup": 0,
+          "install": 2.37,
+          "build": 7.39,
+          "test": 12.49,
+          "other": 5.96,
+          "overhead": 1.92
+        },
+        "steps": [
+          {
+            "name": "Checkout repository",
+            "outcome": "success",
+            "ms": 0.34,
+            "cached": false
+          },
+          {
+            "name": "Install Rust",
+            "outcome": "success",
+            "ms": 2366.97,
+            "cached": false
+          },
+          {
+            "name": "cargo build --verbose",
+            "outcome": "success",
+            "ms": 7385.65,
+            "cached": false
+          },
+          {
+            "name": "cargo doc --verbose",
+            "outcome": "success",
+            "ms": 5957.3,
+            "cached": false
+          },
+          {
+            "name": "cargo test --verbose",
+            "outcome": "success",
+            "ms": 12493.83,
+            "cached": false
+          },
+          {
+            "name": "set -x",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "burntsushi-memchr",
+      "lang": "rust",
+      "repo": "BurntSushi/memchr",
+      "sha": "9a179612d1a534ccd33546b9b21b44cc4ab3dfa6",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "test (win-gnu, windows-latest, stable-x86_64-gnu)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 119,
+      "br_job": "test[win-gnu,windows-latest,stable-x86_64-gnu]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Show byte order for debugging' exited with code 101",
+      "cold_ms": 21866,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Checkout repository",
+          "outcome": "success",
+          "ms": 0.21,
+          "cached": false
+        },
+        {
+          "name": "Install Rust",
+          "outcome": "success",
+          "ms": 12469.56,
+          "cached": false
+        },
+        {
+          "name": "Use Cross",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Show command used for Cargo",
+          "outcome": "success",
+          "ms": 324.02,
+          "cached": false
+        },
+        {
+          "name": "Show CPU info for debugging",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Basic build",
+          "outcome": "success",
+          "ms": 2178.79,
+          "cached": false
+        },
+        {
+          "name": "Build docs",
+          "outcome": "success",
+          "ms": 1248.38,
+          "cached": false
+        },
+        {
+          "name": "Show byte order for debugging",
+          "outcome": "failure",
+          "ms": 3725.56,
+          "cached": false
+        },
+        {
+          "name": "Run tests",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run with only 'alloc' enabled",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests without any features enabled (core-only)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests with miscellaneous features",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "928c392425db2e81826c29147d93cdec0c267986",
+        "sha_b": "9a179612d1a534ccd33546b9b21b44cc4ab3dfa6",
+        "a_ms": 8086,
+        "a_conclusion": "failure",
+        "b_ms": 8200,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 121,
+        "gh_b_job_duration_s": 119,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Show byte order for debugging\": bloodrun failure, GitHub success",
+          "step \"Run tests\": bloodrun skipped, GitHub success",
+          "step \"Run with only 'alloc' enabled\": bloodrun skipped, GitHub success",
+          "step \"Run tests without any features enabled (core-only)\": bloodrun skipped, GitHub success",
+          "step \"Run tests with miscellaneous features\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 0,
+          "install": 1.46,
+          "build": 3.78,
+          "test": 0,
+          "other": 1.79,
+          "overhead": 1.17
+        },
+        "steps": [
+          {
+            "name": "Checkout repository",
+            "outcome": "success",
+            "ms": 0.27,
+            "cached": false
+          },
+          {
+            "name": "Install Rust",
+            "outcome": "success",
+            "ms": 1455.86,
+            "cached": false
+          },
+          {
+            "name": "Use Cross",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Show command used for Cargo",
+            "outcome": "success",
+            "ms": 293.23,
+            "cached": false
+          },
+          {
+            "name": "Show CPU info for debugging",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Basic build",
+            "outcome": "success",
+            "ms": 2808.48,
+            "cached": false
+          },
+          {
+            "name": "Build docs",
+            "outcome": "success",
+            "ms": 968.4,
+            "cached": false
+          },
+          {
+            "name": "Show byte order for debugging",
+            "outcome": "failure",
+            "ms": 1499.83,
+            "cached": false
+          },
+          {
+            "name": "Run tests",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Run with only 'alloc' enabled",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Run tests without any features enabled (core-only)",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Run tests with miscellaneous features",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "step 'Show byte order for debugging' exited with code 101"
+      }
+    },
+    {
+      "id": "burntsushi-ripgrep",
+      "lang": "rust",
+      "repo": "BurntSushi/ripgrep",
+      "sha": "496a9db8afade4e21334133af92fabff15f7cf4e",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "test (win-gnu, windows-latest, nightly-x86_64-gnu)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 89,
+      "br_job": "test[win-gnu,windows-latest,nightly-x86_64-gnu]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Build ripgrep and all crates' exited with code 101",
+      "cold_ms": 26107,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Checkout repository",
+          "outcome": "success",
+          "ms": 0.33,
+          "cached": false
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Install Rust",
+          "outcome": "success",
+          "ms": 12744.16,
+          "cached": false
+        },
+        {
+          "name": "Use Cross",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Show command used for Cargo",
+          "outcome": "success",
+          "ms": 326.94,
+          "cached": false
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "outcome": "failure",
+          "ms": 10969.9,
+          "cached": false
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Show build.rs stderr",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Print available short flags",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+        "sha_b": "496a9db8afade4e21334133af92fabff15f7cf4e",
+        "a_ms": 20529,
+        "a_conclusion": "failure",
+        "b_ms": 16572,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 92,
+        "gh_b_job_duration_s": 89,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Checkout repository\" missing in bloodrun (GitHub: success)",
+          "step \"Install Rust\" missing in bloodrun (GitHub: success)",
+          "step \"Show command used for Cargo\" missing in bloodrun (GitHub: success)",
+          "step \"Build ripgrep and all crates\" missing in bloodrun (GitHub: success)",
+          "step \"Build ripgrep with PCRE2\" missing in bloodrun (GitHub: success)",
+          "step \"Show build.rs stderr\" missing in bloodrun (GitHub: success)",
+          "step \"Run tests with PCRE2 (sans cross)\" missing in bloodrun (GitHub: success)",
+          "step \"Print hostname detected by grep-cli crate\" missing in bloodrun (GitHub: success)",
+          "step \"Print available short flags\" missing in bloodrun (GitHub: success)"
+        ],
+        "breakdown": {
+          "setup": 0,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 16.57
+        },
+        "steps": [],
+        "error": ""
+      }
+    },
+    {
+      "id": "dtolnay-anyhow",
+      "lang": "rust",
+      "repo": "dtolnay/anyhow",
+      "sha": "afa14354e1a6647c554e766c80c212d8c4448006",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "Windows",
+      "gh_conclusion": "success",
+      "gh_duration_s": 45,
+      "br_job": null,
+      "status": "mismatch",
+      "root_cause": "on_schedule_cron_parse",
+      "error": "bloodrun: on.schedule entry must be a mapping with 'cron'",
+      "cold_ms": null,
+      "warm_ms": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "2a292f61e269738aeeeaf48e34336d4f332685fd",
+        "sha_b": "afa14354e1a6647c554e766c80c212d8c4448006",
+        "a_ms": 675,
+        "a_conclusion": null,
+        "b_ms": 565,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 52,
+        "gh_b_job_duration_s": 45,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Run actions/checkout@v7\" missing in bloodrun (GitHub: success)",
+          "step \"Run dtolnay/rust-toolchain@stable\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check\" missing in bloodrun (GitHub: success)"
+        ],
+        "breakdown": {
+          "setup": 0,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.56
+        },
+        "steps": [],
+        "error": "bloodrun: on.schedule entry must be a mapping with 'cron'\n"
+      }
+    },
+    {
+      "id": "serde-rs-json",
+      "lang": "rust",
+      "repo": "serde-rs/json",
+      "sha": "718f0a6065a20e3fc9a8a20de02e09c74cd27ac4",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "Rust stable (windows)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 55,
+      "br_job": null,
+      "status": "mismatch",
+      "root_cause": "on_schedule_cron_parse",
+      "error": "bloodrun: on.schedule entry must be a mapping with 'cron'",
+      "cold_ms": null,
+      "warm_ms": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "82d8261fa536e6a7866d4dd524dd1b92545f4495",
+        "sha_b": "718f0a6065a20e3fc9a8a20de02e09c74cd27ac4",
+        "a_ms": 511,
+        "a_conclusion": null,
+        "b_ms": 454,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 58,
+        "gh_b_job_duration_s": 55,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Run actions/checkout@v7\" missing in bloodrun (GitHub: success)",
+          "step \"Run dtolnay/rust-toolchain@master\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features float_roundtrip\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features arbitrary_precision\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features raw_value\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features unbounded_depth\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --no-default-features --features alloc\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --no-default-features --features alloc,arbitrary_precision\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --no-default-features --features alloc,raw_value\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features serde_json/preserve_order\" missing in bloodrun (GitHub: success)",
+          "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --no-default-features --features serde_json/preserve_order\" missing in bloodrun (GitHub: success)"
+        ],
+        "breakdown": {
+          "setup": 0,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.45
+        },
+        "steps": [],
+        "error": "bloodrun: on.schedule entry must be a mapping with 'cron'\n"
+      }
+    },
+    {
+      "id": "spf13-cobra",
+      "lang": "go",
+      "repo": "spf13/cobra",
+      "sha": "7e347144575b042e329f09a3d14110197f6d293a",
+      "workflow": ".github/workflows/test.yml",
+      "gh_job": "MINGW64",
+      "gh_conclusion": "success",
+      "gh_duration_s": 78,
+      "br_job": "test-win",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "node action 'msys2/setup-msys2@v2' exited with code 1",
+      "cold_ms": 88130,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "git config --global core.autocrlf input",
+          "outcome": "success",
+          "ms": 74.35,
+          "cached": false
+        },
+        {
+          "name": "msys2/setup-msys2@v2",
+          "outcome": "failure",
+          "ms": 86605.16,
+          "cached": false
+        },
+        {
+          "name": "actions/checkout@v4",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "actions/cache@v4",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "export GOBIN=$HOME/go/bin",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin:$PATH mak",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "27be41434d8149d6d08273b751ec070ad9bf6479",
+        "sha_b": "7e347144575b042e329f09a3d14110197f6d293a",
+        "a_ms": 3878,
+        "a_conclusion": "failure",
+        "b_ms": 1806,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 80,
+        "gh_b_job_duration_s": 78,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Run msys2/setup-msys2@v2\": bloodrun failure, GitHub success",
+          "step \"Run actions/checkout@v4\": bloodrun skipped, GitHub success",
+          "step \"Run actions/cache@v4\": bloodrun skipped, GitHub success",
+          "step \"Run export GOBIN=$HOME/go/bin\": bloodrun skipped, GitHub success",
+          "step \"Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin:$PATH make richtest\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 0.36,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0.17,
+          "overhead": 1.28
+        },
+        "steps": [
+          {
+            "name": "git config --global core.autocrlf input",
+            "outcome": "success",
+            "ms": 170.9,
+            "cached": false
+          },
+          {
+            "name": "msys2/setup-msys2@v2",
+            "outcome": "failure",
+            "ms": 358.63,
+            "cached": false
+          },
+          {
+            "name": "actions/checkout@v4",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "actions/cache@v4",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "export GOBIN=$HOME/go/bin",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin:$PATH mak",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "node action 'msys2/setup-msys2@v2' exited with code 1"
+      }
+    },
+    {
+      "id": "go-chi-chi",
+      "lang": "go",
+      "repo": "go-chi/chi",
+      "sha": "7a71d40988a63728d8a700c0667325ed29fd3933",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "test (1.24.x, windows-latest)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 74,
+      "br_job": "test[1.24.x,windows-latest]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "timeout",
+      "error": "",
+      "cold_ms": 300192,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "a13852e080eae0ce6855d94aaab2a3e0ce92f23b",
+        "sha_b": "7a71d40988a63728d8a700c0667325ed29fd3933",
+        "a_ms": 277082,
+        "a_conclusion": "failure",
+        "b_ms": 2674,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 78,
+        "gh_b_job_duration_s": 74,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Test\": bloodrun failure, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 0.1,
+          "install": 1.26,
+          "build": 0,
+          "test": 0.76,
+          "other": 0,
+          "overhead": 0.55
+        },
+        "steps": [
+          {
+            "name": "Install Go",
+            "outcome": "success",
+            "ms": 1259.01,
+            "cached": false
+          },
+          {
+            "name": "Checkout code",
+            "outcome": "success",
+            "ms": 102.51,
+            "cached": false
+          },
+          {
+            "name": "Test",
+            "outcome": "failure",
+            "ms": 763.43,
+            "cached": false
+          }
+        ],
+        "error": "step 'Test' exited with code 1"
+      }
+    },
+    {
+      "id": "joho-godotenv",
+      "lang": "go",
+      "repo": "joho/godotenv",
+      "sha": "183d87a87492a1dd933f93f54899c92212b6b06d",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "windows-2025-vs2026 Go 1.26 Tests",
+      "gh_conclusion": "success",
+      "gh_duration_s": 32,
+      "br_job": "test[1.26,windows-2025-vs2026]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 225770,
+      "warm_ms": 2614,
+      "warm_cached_steps": 0,
+      "cold_speedup": 0.14,
+      "warm_speedup": 12.24,
+      "steps": [
+        {
+          "name": "actions/checkout@v6",
+          "outcome": "success",
+          "ms": 0.2,
+          "cached": false
+        },
+        {
+          "name": "Setup go",
+          "outcome": "success",
+          "ms": 208409.78,
+          "cached": false
+        },
+        {
+          "name": "go test",
+          "outcome": "success",
+          "ms": 16432.3,
+          "cached": false
+        },
+        {
+          "name": "Post actions/setup-go@v6",
+          "outcome": "success",
+          "ms": 472.97,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "97a2850142438b3c357c1d3439e325181afdcc1d",
+        "sha_b": "183d87a87492a1dd933f93f54899c92212b6b06d",
+        "a_ms": 69316,
+        "a_conclusion": "failure",
+        "b_ms": 66262,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 35,
+        "gh_b_job_duration_s": 32,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 65.83,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.44
+        },
+        "steps": [
+          {
+            "name": "actions/checkout@v6",
+            "outcome": "success",
+            "ms": 0.21,
+            "cached": false
+          },
+          {
+            "name": "Setup go",
+            "outcome": "failure",
+            "ms": 65825.46,
+            "cached": false
+          },
+          {
+            "name": "go test",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "node action 'actions/setup-go@v6' exited with code 1"
+      }
+    },
+    {
+      "id": "fluentvalidation-fluentvalidation",
+      "lang": "dotnet",
+      "repo": "FluentValidation/FluentValidation",
+      "sha": "5903fa65863ec66dabf10646b9c09b33130a03e8",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "build (windows-latest)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 143,
+      "br_job": "build[windows-latest]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "setup_dotnet_action",
+      "error": "unsupported third-party action 'actions/setup-dotnet@v2': failed to fetch GitHub action 'actions/setup-dotnet@v2' (pass --allow-unsupported-actions to skip)",
+      "cold_ms": 4608,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Checkout",
+          "outcome": "success",
+          "ms": 0.21,
+          "cached": false
+        },
+        {
+          "name": "Setup dotnet",
+          "outcome": "failure",
+          "ms": 4174.58,
+          "cached": false
+        },
+        {
+          "name": "Build and Test",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "f7fab32616087cff42682a3ff7b27bdc148ccbf3",
+        "sha_b": "5903fa65863ec66dabf10646b9c09b33130a03e8",
+        "a_ms": 3490,
+        "a_conclusion": "failure",
+        "b_ms": 4835,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 147,
+        "gh_b_job_duration_s": 143,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Setup dotnet\": bloodrun failure, GitHub success",
+          "step \"Build and Test\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 4.35,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.48
+        },
+        "steps": [
+          {
+            "name": "Checkout",
+            "outcome": "success",
+            "ms": 0.23,
+            "cached": false
+          },
+          {
+            "name": "Setup dotnet",
+            "outcome": "failure",
+            "ms": 4350.36,
+            "cached": false
+          },
+          {
+            "name": "Build and Test",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "unsupported third-party action 'actions/setup-dotnet@v2': failed to fetch GitHub action 'actions/setup-dotnet@v2' (pass --allow-unsupported-actions to skip)"
+      }
+    },
+    {
+      "id": "automapper-automapper",
+      "lang": "dotnet",
+      "repo": "AutoMapper/AutoMapper",
+      "sha": "6fb123e235695267d63355a5871773c206db200b",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "build-windows",
+      "gh_conclusion": "success",
+      "gh_duration_s": 133,
+      "br_job": "build-windows",
+      "br_conclusion": "skipped",
+      "exit_code": 1,
+      "status": "env-limited",
+      "root_cause": "runs_on_os_mismatch",
+      "error": "{\"workflows\":[{\"name\":\"CI\",\"elapsed_ms\":109.19,\"jobs\":[{\"id\":\"build\",\"status\":\"failure\",\"ms\":0.24,\"error\":\"job runs-on 'ubuntu-latest' requires non-Windows OS (host is Windows)\",\"summary\":\"\",\"outputs\":{},\"steps\":[]},{\"id\":\"build-windows\",\"status\":\"skipped\",\"ms\":0.13,\"error\":\"\",\"summary\":\"\",\"outputs\":{},\"steps\":[]}],\"passed\":0,\"failed\":1,\"skipped\":1,\"cached_steps\":0}],\"total_ms\":110.33,\"ok\":false}\n",
+      "cold_ms": 385,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "586532c663fb48393f38b35664b3f446fa455c42",
+        "sha_b": "6fb123e235695267d63355a5871773c206db200b",
+        "a_ms": 429,
+        "a_conclusion": "skipped",
+        "b_ms": 364,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 295,
+        "gh_b_job_duration_s": 133,
+        "br_b_conclusion": "skipped",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun skipped, GitHub success",
+          "step \"Checkout\" missing in bloodrun (GitHub: success)",
+          "step \"Azure Login via OIDC\" missing in bloodrun (GitHub: success)",
+          "step \"Setup dotnet\" missing in bloodrun (GitHub: success)",
+          "step \"Install NuGetKeyVaultSignTool\" missing in bloodrun (GitHub: success)",
+          "step \"Build and Test\" missing in bloodrun (GitHub: success)",
+          "step \"Upload Test Results\" missing in bloodrun (GitHub: success)",
+          "step \"Sign packages\" missing in bloodrun (GitHub: success)",
+          "step \"Push to MyGet\" missing in bloodrun (GitHub: success)",
+          "step \"Artifacts\" missing in bloodrun (GitHub: success)"
+        ],
+        "breakdown": {
+          "setup": 0,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.36
+        },
+        "steps": [],
+        "error": ""
+      }
+    },
+    {
+      "id": "dapperlib-dapper",
+      "lang": "dotnet",
+      "repo": "DapperLib/Dapper",
+      "sha": "62be472b938a85f3414e9de85823ca0e668c2de2",
+      "workflow": ".github/workflows/main.yml",
+      "gh_job": "Windows (net481)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 567,
+      "br_job": "windows-job",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "setup_dotnet_action",
+      "error": "node action 'actions/setup-dotnet@v4' exited with code 1",
+      "cold_ms": 6482,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Checkout code",
+          "outcome": "success",
+          "ms": 0.2,
+          "cached": false
+        },
+        {
+          "name": "Setup dotnet",
+          "outcome": "failure",
+          "ms": 4965.2,
+          "cached": false
+        },
+        {
+          "name": "Setup dotnet (SDK 11 preview)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Install SQL Server",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Verify SQL Server is reachable",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": ".NET Build",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Dapper Tests (net481)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "37a3137fa53b3222d47dde520623f713a2d409fa",
+        "sha_b": "62be472b938a85f3414e9de85823ca0e668c2de2",
+        "a_ms": 5646,
+        "a_conclusion": "failure",
+        "b_ms": 2398,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 569,
+        "gh_b_job_duration_s": 567,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Setup dotnet\": bloodrun failure, GitHub success",
+          "step \"Setup dotnet (SDK 11 preview)\": bloodrun skipped, GitHub success",
+          "step \"Install SQL Server\": bloodrun skipped, GitHub success",
+          "step \"Verify SQL Server is reachable\": bloodrun skipped, GitHub success",
+          "step \".NET Build\": bloodrun skipped, GitHub success",
+          "step \"Dapper Tests (net481)\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 1.52,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.88
+        },
+        "steps": [
+          {
+            "name": "Checkout code",
+            "outcome": "success",
+            "ms": 0.22,
+            "cached": false
+          },
+          {
+            "name": "Setup dotnet",
+            "outcome": "failure",
+            "ms": 1519.31,
+            "cached": false
+          },
+          {
+            "name": "Setup dotnet (SDK 11 preview)",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Install SQL Server",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Verify SQL Server is reachable",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": ".NET Build",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Dapper Tests (net481)",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "node action 'actions/setup-dotnet@v4' exited with code 1"
+      }
+    },
+    {
+      "id": "app-vnext-polly",
+      "lang": "dotnet",
+      "repo": "App-vNext/Polly",
+      "sha": "63b0c8b820679e060cfa7414ad91a85805643cb9",
+      "workflow": ".github/workflows/build.yml",
+      "gh_job": "windows-latest",
+      "gh_conclusion": "success",
+      "gh_duration_s": 509,
+      "br_job": "build[windows-latest,windows,windows-2025]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "node action 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd' exited with code 1",
+      "cold_ms": 5884,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Update agent configuration",
+          "outcome": "failure",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Checkout code",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Get Git commit timestamp",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Setup .NET SDKs",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Setup .NET SDK",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Build, Test and Package",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Upload Coverage Reports",
+          "outcome": "success",
+          "ms": 1.4,
+          "cached": false
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "outcome": "failure",
+          "ms": 3565.13,
+          "cached": false
+        },
+        {
+          "name": "Upload test results to Codecov",
+          "outcome": "failure",
+          "ms": 398.07,
+          "cached": false
+        },
+        {
+          "name": "Publish NuGet packages",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Upload signing file list",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Generate SBOM",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Get .NET tools versions",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "902ca1f519703200274555e6ac2438af793a9fd1",
+        "sha_b": "63b0c8b820679e060cfa7414ad91a85805643cb9",
+        "a_ms": 6543,
+        "a_conclusion": "failure",
+        "b_ms": 3535,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 1053,
+        "gh_b_job_duration_s": 509,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Update agent configuration\": bloodrun failure, GitHub success",
+          "step \"Checkout code\": bloodrun skipped, GitHub success",
+          "step \"Get Git commit timestamp\": bloodrun skipped, GitHub success",
+          "step \"Setup .NET SDKs\": bloodrun skipped, GitHub success",
+          "step \"Setup .NET SDK\": bloodrun skipped, GitHub success",
+          "step \"Build, Test and Package\": bloodrun skipped, GitHub success",
+          "step \"Upload coverage to Codecov\": bloodrun failure, GitHub success",
+          "step \"Upload test results to Codecov\": bloodrun failure, GitHub success",
+          "step \"Publish NuGet packages\": bloodrun skipped, GitHub success",
+          "step \"Upload signing file list\": bloodrun skipped, GitHub success",
+          "step \"Generate SBOM\": bloodrun skipped, GitHub success",
+          "step \"Get .NET tools versions\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 0,
+          "install": 0,
+          "build": 0,
+          "test": 0.9,
+          "other": 0,
+          "overhead": 2.64
+        },
+        "steps": [
+          {
+            "name": "Update agent configuration",
+            "outcome": "failure",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Checkout code",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Get Git commit timestamp",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Setup .NET SDKs",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Setup .NET SDK",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Build, Test and Package",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Upload Coverage Reports",
+            "outcome": "success",
+            "ms": 1.57,
+            "cached": false
+          },
+          {
+            "name": "Upload coverage to Codecov",
+            "outcome": "failure",
+            "ms": 459.74,
+            "cached": false
+          },
+          {
+            "name": "Upload test results to Codecov",
+            "outcome": "failure",
+            "ms": 437.09,
+            "cached": false
+          },
+          {
+            "name": "Publish NuGet packages",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Upload signing file list",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Generate SBOM",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Get .NET tools versions",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "node action 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd' exited with code 1"
+      }
+    },
+    {
+      "id": "jhy-jsoup",
+      "lang": "java",
+      "repo": "jhy/jsoup",
+      "sha": "1a73e2ecf5308ff098977a31251a27e5dfd00161",
+      "workflow": ".github/workflows/build.yml",
+      "gh_job": "Test JDK 8, windows-latest",
+      "gh_conclusion": "success",
+      "gh_duration_s": 96,
+      "br_job": "test[windows-latest,8]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Maven Compile' exited with code 1",
+      "cold_ms": 10473,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Checkout",
+          "outcome": "success",
+          "ms": 0.2,
+          "cached": false
+        },
+        {
+          "name": "Set up JDK 8",
+          "outcome": "success",
+          "ms": 8708.96,
+          "cached": false
+        },
+        {
+          "name": "Maven Compile",
+          "outcome": "failure",
+          "ms": 281.9,
+          "cached": false
+        },
+        {
+          "name": "Maven Verify",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Post actions/setup-java@v6.1.0",
+          "outcome": "success",
+          "ms": 586.7,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "d90d57521d931db7bf7ee464a4c0a1a9293db088",
+        "sha_b": "1a73e2ecf5308ff098977a31251a27e5dfd00161",
+        "a_ms": 10698,
+        "a_conclusion": "failure",
+        "b_ms": 1484,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 98,
+        "gh_b_job_duration_s": 96,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Maven Compile\": bloodrun failure, GitHub success",
+          "step \"Maven Verify\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 0.46,
+          "install": 0,
+          "build": 0.28,
+          "test": 0,
+          "other": 0,
+          "overhead": 0.74
+        },
+        "steps": [
+          {
+            "name": "Checkout",
+            "outcome": "success",
+            "ms": 0.2,
+            "cached": false
+          },
+          {
+            "name": "Set up JDK 8",
+            "outcome": "success",
+            "ms": 219.67,
+            "cached": false
+          },
+          {
+            "name": "Maven Compile",
+            "outcome": "failure",
+            "ms": 284.19,
+            "cached": false
+          },
+          {
+            "name": "Maven Verify",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          },
+          {
+            "name": "Post actions/setup-java@v6.1.0",
+            "outcome": "success",
+            "ms": 241.04,
+            "cached": false
+          }
+        ],
+        "error": "step 'Maven Compile' exited with code 1"
+      }
+    },
+    {
+      "id": "apache-commons-lang",
+      "lang": "java",
+      "repo": "apache/commons-lang",
+      "sha": "b27fdbfbc626a65df28591199245c06a81da8848",
+      "workflow": ".github/workflows/maven.yml",
+      "gh_job": "build (windows-latest, 11, false)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 275,
+      "br_job": "build[windows-latest,11,false]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Build with Maven' exited with code 1",
+      "cold_ms": 15623,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.21,
+          "cached": false
+        },
+        {
+          "name": "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "outcome": "success",
+          "ms": 1.97,
+          "cached": false
+        },
+        {
+          "name": "Set up JDK 11",
+          "outcome": "success",
+          "ms": 13377.94,
+          "cached": false
+        },
+        {
+          "name": "Build with Maven",
+          "outcome": "failure",
+          "ms": 306.92,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "635155995c79a0585b31a8d224309cc4413ac5af",
+        "sha_b": "b27fdbfbc626a65df28591199245c06a81da8848",
+        "a_ms": 18938,
+        "a_conclusion": "failure",
+        "b_ms": 1807,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 1902,
+        "gh_b_job_duration_s": 275,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Build with Maven\": bloodrun failure, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 0.17,
+          "install": 0,
+          "build": 0.3,
+          "test": 0,
+          "other": 0,
+          "overhead": 1.34
+        },
+        "steps": [
+          {
+            "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "outcome": "success",
+            "ms": 0.21,
+            "cached": false
+          },
+          {
+            "name": "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+            "outcome": "success",
+            "ms": 0.96,
+            "cached": false
+          },
+          {
+            "name": "Set up JDK 11",
+            "outcome": "success",
+            "ms": 165.38,
+            "cached": false
+          },
+          {
+            "name": "Build with Maven",
+            "outcome": "failure",
+            "ms": 299.95,
+            "cached": false
+          }
+        ],
+        "error": "step 'Build with Maven' exited with code 1"
+      }
+    },
+    {
+      "id": "lerna-lerna",
+      "lang": "monorepo",
+      "repo": "lerna/lerna",
+      "sha": "28d09c00e46d4a4f02f527e1ecaf241113c03886",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "Nx Cloud - Windows Agent 8",
+      "gh_conclusion": "success",
+      "gh_duration_s": 151,
+      "br_job": "windows-agents[8]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "other_failure",
+      "error": "actions/setup-node: failed to read node version from 'package.json'",
+      "cold_ms": 6720,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.39,
+          "cached": false
+        },
+        {
+          "name": "Configure git metadata",
+          "outcome": "success",
+          "ms": 364.27,
+          "cached": false
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "outcome": "failure",
+          "ms": 1.95,
+          "cached": false
+        },
+        {
+          "name": "Start Nx Agent 8",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ],
+      "real_push": {
+        "status": "mismatch",
+        "sha_a": "76f0b9f4714b5e51f245d9b4c5e6fd11120b8fc6",
+        "sha_b": "28d09c00e46d4a4f02f527e1ecaf241113c03886",
+        "a_ms": 3411,
+        "a_conclusion": "failure",
+        "b_ms": 3398,
+        "gh_b_conclusion": "success",
+        "gh_b_wait_s": 155,
+        "gh_b_job_duration_s": 151,
+        "br_b_conclusion": "failure",
+        "speedup": null,
+        "speedup_job_only": null,
+        "cached_steps": 0,
+        "diffs": [
+          "job: bloodrun failure, GitHub success",
+          "step \"Install primary node version (see volta config in package.json) and dependencies\": bloodrun failure, GitHub success",
+          "step \"Start Nx Agent 8\": bloodrun skipped, GitHub success"
+        ],
+        "breakdown": {
+          "setup": 0.3,
+          "install": 0,
+          "build": 0,
+          "test": 0,
+          "other": 0,
+          "overhead": 3.1
+        },
+        "steps": [
+          {
+            "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "outcome": "success",
+            "ms": 0.2,
+            "cached": false
+          },
+          {
+            "name": "Configure git metadata",
+            "outcome": "success",
+            "ms": 298.88,
+            "cached": false
+          },
+          {
+            "name": "Install primary node version (see volta config in package.json) and dependencies",
+            "outcome": "failure",
+            "ms": 1.51,
+            "cached": false
+          },
+          {
+            "name": "Start Nx Agent 8",
+            "outcome": "skipped",
+            "ms": 0,
+            "cached": false
+          }
+        ],
+        "error": "actions/setup-node: failed to read node version from 'package.json'"
+      }
+    }
+  ],
+  "summary": {
+    "real_push": {
+      "counted": 1,
+      "median_speedup": 1.66,
+      "p25": 1.66,
+      "p75": 1.66,
+      "mismatches": [
+        {
+          "id": "expressjs-express",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Setup Node.js 20\": bloodrun failure, GitHub success",
+            "step \"Configure npm loglevel\": bloodrun skipped, GitHub success",
+            "step \"Install dependencies\": bloodrun skipped, GitHub success",
+            "step \"Output Node and NPM versions\": bloodrun skipped, GitHub success",
+            "step \"Run tests\": bloodrun skipped, GitHub success",
+            "step \"Upload code coverage\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "tj-commander-js",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Checkout repository\" missing in bloodrun (GitHub: success)",
+            "step \"Setup Node.js 22.x\" missing in bloodrun (GitHub: success)",
+            "step \"Run npm ci\" missing in bloodrun (GitHub: success)",
+            "step \"Run npm test\" missing in bloodrun (GitHub: success)",
+            "step \"Run npm run check\" missing in bloodrun (GitHub: success)"
+          ]
+        },
+        {
+          "id": "pallets-click",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Run astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9\": bloodrun failure, GitHub success",
+            "step \"Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97\": bloodrun skipped, GitHub success",
+            "step \"Run uv run --locked --no-default-groups --group dev tox run\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "pallets-markupsafe",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Run astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7\": bloodrun failure, GitHub success",
+            "step \"Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97\": bloodrun skipped, GitHub success",
+            "step \"Run uv run --locked --no-default-groups --group dev tox run\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "pallets-flask",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Run astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9\": bloodrun failure, GitHub success",
+            "step \"Run actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97\": bloodrun skipped, GitHub success",
+            "step \"Run uv run --locked --no-default-groups --group dev tox run\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "psf-requests",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Set up Python 3.12\": bloodrun failure, GitHub success",
+            "step \"Install dependencies\": bloodrun skipped, GitHub success",
+            "step \"Run tests\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "pytest-dev-pluggy",
+          "diffs": [
+            "job: bloodrun skipped, GitHub success",
+            "step \"Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\" missing in bloodrun (GitHub: success)",
+            "step \"Download built packages from the check-package job.\" missing in bloodrun (GitHub: success)",
+            "step \"Set up Python 3.13\" missing in bloodrun (GitHub: success)",
+            "step \"Install dependencies\" missing in bloodrun (GitHub: success)",
+            "step \"Test without coverage\" missing in bloodrun (GitHub: success)"
+          ]
+        },
+        {
+          "id": "burntsushi-memchr",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Show byte order for debugging\": bloodrun failure, GitHub success",
+            "step \"Run tests\": bloodrun skipped, GitHub success",
+            "step \"Run with only 'alloc' enabled\": bloodrun skipped, GitHub success",
+            "step \"Run tests without any features enabled (core-only)\": bloodrun skipped, GitHub success",
+            "step \"Run tests with miscellaneous features\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "burntsushi-ripgrep",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Checkout repository\" missing in bloodrun (GitHub: success)",
+            "step \"Install Rust\" missing in bloodrun (GitHub: success)",
+            "step \"Show command used for Cargo\" missing in bloodrun (GitHub: success)",
+            "step \"Build ripgrep and all crates\" missing in bloodrun (GitHub: success)",
+            "step \"Build ripgrep with PCRE2\" missing in bloodrun (GitHub: success)",
+            "step \"Show build.rs stderr\" missing in bloodrun (GitHub: success)",
+            "step \"Run tests with PCRE2 (sans cross)\" missing in bloodrun (GitHub: success)",
+            "step \"Print hostname detected by grep-cli crate\" missing in bloodrun (GitHub: success)",
+            "step \"Print available short flags\" missing in bloodrun (GitHub: success)"
+          ]
+        },
+        {
+          "id": "dtolnay-anyhow",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Run actions/checkout@v7\" missing in bloodrun (GitHub: success)",
+            "step \"Run dtolnay/rust-toolchain@stable\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check\" missing in bloodrun (GitHub: success)"
+          ]
+        },
+        {
+          "id": "serde-rs-json",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Run actions/checkout@v7\" missing in bloodrun (GitHub: success)",
+            "step \"Run dtolnay/rust-toolchain@master\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features float_roundtrip\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features arbitrary_precision\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features raw_value\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features unbounded_depth\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --no-default-features --features alloc\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --no-default-features --features alloc,arbitrary_precision\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --no-default-features --features alloc,raw_value\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --features serde_json/preserve_order\" missing in bloodrun (GitHub: success)",
+            "step \"Run cargo check --manifest-path tests/crate/Cargo.toml --no-default-features --features serde_json/preserve_order\" missing in bloodrun (GitHub: success)"
+          ]
+        },
+        {
+          "id": "spf13-cobra",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Run msys2/setup-msys2@v2\": bloodrun failure, GitHub success",
+            "step \"Run actions/checkout@v4\": bloodrun skipped, GitHub success",
+            "step \"Run actions/cache@v4\": bloodrun skipped, GitHub success",
+            "step \"Run export GOBIN=$HOME/go/bin\": bloodrun skipped, GitHub success",
+            "step \"Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin:$PATH make richtest\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "go-chi-chi",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Test\": bloodrun failure, GitHub success"
+          ]
+        },
+        {
+          "id": "joho-godotenv",
+          "diffs": [
+            "job: bloodrun failure, GitHub success"
+          ]
+        },
+        {
+          "id": "fluentvalidation-fluentvalidation",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Setup dotnet\": bloodrun failure, GitHub success",
+            "step \"Build and Test\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "automapper-automapper",
+          "diffs": [
+            "job: bloodrun skipped, GitHub success",
+            "step \"Checkout\" missing in bloodrun (GitHub: success)",
+            "step \"Azure Login via OIDC\" missing in bloodrun (GitHub: success)",
+            "step \"Setup dotnet\" missing in bloodrun (GitHub: success)",
+            "step \"Install NuGetKeyVaultSignTool\" missing in bloodrun (GitHub: success)",
+            "step \"Build and Test\" missing in bloodrun (GitHub: success)",
+            "step \"Upload Test Results\" missing in bloodrun (GitHub: success)",
+            "step \"Sign packages\" missing in bloodrun (GitHub: success)",
+            "step \"Push to MyGet\" missing in bloodrun (GitHub: success)",
+            "step \"Artifacts\" missing in bloodrun (GitHub: success)"
+          ]
+        },
+        {
+          "id": "dapperlib-dapper",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Setup dotnet\": bloodrun failure, GitHub success",
+            "step \"Setup dotnet (SDK 11 preview)\": bloodrun skipped, GitHub success",
+            "step \"Install SQL Server\": bloodrun skipped, GitHub success",
+            "step \"Verify SQL Server is reachable\": bloodrun skipped, GitHub success",
+            "step \".NET Build\": bloodrun skipped, GitHub success",
+            "step \"Dapper Tests (net481)\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "app-vnext-polly",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Update agent configuration\": bloodrun failure, GitHub success",
+            "step \"Checkout code\": bloodrun skipped, GitHub success",
+            "step \"Get Git commit timestamp\": bloodrun skipped, GitHub success",
+            "step \"Setup .NET SDKs\": bloodrun skipped, GitHub success",
+            "step \"Setup .NET SDK\": bloodrun skipped, GitHub success",
+            "step \"Build, Test and Package\": bloodrun skipped, GitHub success",
+            "step \"Upload coverage to Codecov\": bloodrun failure, GitHub success",
+            "step \"Upload test results to Codecov\": bloodrun failure, GitHub success",
+            "step \"Publish NuGet packages\": bloodrun skipped, GitHub success",
+            "step \"Upload signing file list\": bloodrun skipped, GitHub success",
+            "step \"Generate SBOM\": bloodrun skipped, GitHub success",
+            "step \"Get .NET tools versions\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "jhy-jsoup",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Maven Compile\": bloodrun failure, GitHub success",
+            "step \"Maven Verify\": bloodrun skipped, GitHub success"
+          ]
+        },
+        {
+          "id": "apache-commons-lang",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Build with Maven\": bloodrun failure, GitHub success"
+          ]
+        },
+        {
+          "id": "lerna-lerna",
+          "diffs": [
+            "job: bloodrun failure, GitHub success",
+            "step \"Install primary node version (see volta config in package.json) and dependencies\": bloodrun failure, GitHub success",
+            "step \"Start Nx Agent 8\": bloodrun skipped, GitHub success"
+          ]
+        }
+      ],
+      "env_limited": 0,
+      "cached_steps_total": 0,
+      "breakdown_seconds": {
+        "setup": 0,
+        "install": 2.4,
+        "build": 7.4,
+        "test": 12.5,
+        "other": 6,
+        "overhead": 1.9
+      },
+      "breakdown_pct": {
+        "setup": 0,
+        "install": 7.9,
+        "build": 24.5,
+        "test": 41.5,
+        "other": 19.8,
+        "overhead": 6.4
+      }
+    },
+    "total": 22,
+    "counted": 20,
+    "matched": 2,
+    "compat_pct": 10,
+    "env_limited": 2,
+    "median_cold_speedup": 1.4,
+    "median_warm_speedup": 7.54,
+    "clusters": [
+      {
+        "status": "mismatch",
+        "root_cause": "step_exit_nonzero",
+        "count": 6,
+        "repos": [
+          "burntsushi-memchr",
+          "burntsushi-ripgrep",
+          "spf13-cobra",
+          "app-vnext-polly",
+          "jhy-jsoup",
+          "apache-commons-lang"
+        ]
+      },
+      {
+        "status": "unsupported",
+        "root_cause": "third_party_action",
+        "count": 3,
+        "repos": [
+          "pallets-click",
+          "pallets-markupsafe",
+          "pallets-flask"
+        ]
+      },
+      {
+        "status": "env-limited",
+        "root_cause": "runs_on_os_mismatch",
+        "count": 2,
+        "repos": [
+          "pytest-dev-pluggy",
+          "automapper-automapper"
+        ]
+      },
+      {
+        "status": "mismatch",
+        "root_cause": "on_schedule_cron_parse",
+        "count": 2,
+        "repos": [
+          "dtolnay-anyhow",
+          "serde-rs-json"
+        ]
+      },
+      {
+        "status": "mismatch",
+        "root_cause": "setup_dotnet_action",
+        "count": 2,
+        "repos": [
+          "fluentvalidation-fluentvalidation",
+          "dapperlib-dapper"
+        ]
+      },
+      {
+        "status": "mismatch",
+        "root_cause": "setup_node_version_provisioning",
+        "count": 1,
+        "repos": [
+          "expressjs-express"
+        ]
+      },
+      {
+        "status": "unsupported",
+        "root_cause": "reusable_workflow_trigger",
+        "count": 1,
+        "repos": [
+          "tj-commander-js"
+        ]
+      },
+      {
+        "status": "mismatch",
+        "root_cause": "setup_python_version_provisioning",
+        "count": 1,
+        "repos": [
+          "psf-requests"
+        ]
+      },
+      {
+        "status": "mismatch",
+        "root_cause": "timeout",
+        "count": 1,
+        "repos": [
+          "go-chi-chi"
+        ]
+      },
+      {
+        "status": "mismatch",
+        "root_cause": "other_failure",
+        "count": 1,
+        "repos": [
+          "lerna-lerna"
+        ]
+      }
+    ]
+  }
+}

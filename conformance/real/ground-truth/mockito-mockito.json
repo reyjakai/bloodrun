@@ -1752,5 +1752,83 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "6cdb55625f65834c8a46d32099f5555235de3277",
+    "sha_b": "9549ac3d532af6a6f4d577887a4e976783ccb209",
+    "commits_between": 1,
+    "a_run_id": 48139603354,
+    "run_id": 50660589915,
+    "run_url": "https://github.com/mockito/mockito/actions/runs/50660589915",
+    "run_created_at": "2026-12-20T18:03:56Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "release",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 205,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "4. Build and release",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 190
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 617
+    },
+    "windows": null,
+    "a_linux_conclusion": "success"
+  }
 }

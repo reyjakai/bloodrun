@@ -459,5 +459,189 @@
       "runner_name": null,
       "steps": []
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "902ca1f519703200274555e6ac2438af793a9fd1",
+    "sha_b": "63b0c8b820679e060cfa7414ad91a85805643cb9",
+    "commits_between": 1,
+    "a_run_id": 51945038530,
+    "run_id": 51945082406,
+    "run_url": "https://github.com/App-vNext/Polly/actions/runs/51945082406",
+    "run_created_at": "2026-12-26T12:04:36Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "validate-packages",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-24.04"
+      ],
+      "duration_s": 37,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Download packages",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Setup .NET SDK",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Install NuGet package validation tools",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Validate NuGet packages",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Post Setup .NET SDK",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 1092
+    },
+    "windows": {
+      "name": "windows-latest",
+      "conclusion": "success",
+      "labels": [
+        "windows-2025"
+      ],
+      "duration_s": 509,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Update agent configuration",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Get Git commit timestamp",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Setup .NET SDKs",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 34
+        },
+        {
+          "name": "Setup .NET SDK",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Build, Test and Package",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 416
+        },
+        {
+          "name": "Upload Coverage Reports",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Upload test results to Codecov",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Publish NuGet packages",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Upload signing file list",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Generate SBOM",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Get .NET tools versions",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Setup .NET SDK",
+          "number": 26,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Setup .NET SDKs",
+          "number": 27,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 28,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 29,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 1053
+    },
+    "a_linux_conclusion": "success"
+  }
 }

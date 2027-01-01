@@ -1146,5 +1146,147 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "27be41434d8149d6d08273b751ec070ad9bf6479",
+    "sha_b": "7e347144575b042e329f09a3d14110197f6d293a",
+    "commits_between": 1,
+    "a_run_id": 48998129721,
+    "run_id": 50521999876,
+    "run_url": "https://github.com/spf13/cobra/actions/runs/50521999876",
+    "run_created_at": "2026-12-19T18:12:38Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "golangci-lint",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 10,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run golangci/golangci-lint-action@v8.0.0",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run golangci/golangci-lint-action@v8.0.0",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 16
+    },
+    "windows": {
+      "name": "MINGW64",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 78,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run git config --global core.autocrlf input",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run msys2/setup-msys2@v2",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 46
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run actions/cache@v4",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin:$PATH make richtest",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Post Run actions/cache@v4",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 80
+    },
+    "a_linux_conclusion": "success"
+  }
 }

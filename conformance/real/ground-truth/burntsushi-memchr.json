@@ -1464,5 +1464,219 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "928c392425db2e81826c29147d93cdec0c267986",
+    "sha_b": "9a179612d1a534ccd33546b9b21b44cc4ab3dfa6",
+    "commits_between": 1,
+    "a_run_id": 47596418641,
+    "run_id": 47596442031,
+    "run_url": "https://github.com/BurntSushi/memchr/actions/runs/47596442031",
+    "run_created_at": "2026-12-06T02:05:59Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "test (stable, ubuntu-latest, stable)",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 60,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Install Rust",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Cross",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Show CPU info for debugging",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Basic build",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Build docs",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Show byte order for debugging",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run tests",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run with only 'alloc' enabled",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Run tests without any features enabled (core-only)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run tests with miscellaneous features",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 26,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 27,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 62
+    },
+    "windows": {
+      "name": "test (win-gnu, windows-latest, stable-x86_64-gnu)",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 119,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Install Rust",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 16
+        },
+        {
+          "name": "Use Cross",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Show CPU info for debugging",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Basic build",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Build docs",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Show byte order for debugging",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Run tests",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 14
+        },
+        {
+          "name": "Run with only 'alloc' enabled",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 20
+        },
+        {
+          "name": "Run tests without any features enabled (core-only)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 20
+        },
+        {
+          "name": "Run tests with miscellaneous features",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 24
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 26,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 27,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 121
+    },
+    "a_linux_conclusion": "success"
+  }
 }

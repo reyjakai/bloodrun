@@ -4,7 +4,7 @@ Branch: `loop/conformance-gate`.
 
 Two numbers drive every decision:
 1. **Compatibility %:** how many non-env-limited real-world workflows in `conformance/real/corpus.json` run unchanged on bloodrun with the same conclusion as their pinned upstream GitHub Actions run.
-2. **Speed:** median cold and warm/cached wall time versus GitHub Actions (`conformance/real/run.mjs`).
+2. **Speed (real-push):** the headline speed number. For each corpus entry, bloodrun runs cold at sha A, then runs sha B (the real next upstream change) with the cache from the A run. The B run is compared with GitHub's real push run for sha B. GitHub time is run `created_at` to job `completed_at` (queue + spin-up + job); bloodrun time is wall time from invocation to done. bloodrun is capped at 4 CPUs and 16 GB to match GitHub's standard runner. A B run counts only if its job and step conclusions match GitHub's; a step skipped by bloodrun's cache counts only if GitHub ran it and it passed. The cold and warm numbers are kept and labelled as such, but they do not decide the stop rule.
 
 GitHub Actions' actual behavior is the spec.
 
@@ -26,14 +26,15 @@ GitHub Actions' actual behavior is the spec.
 
 ## Work queue
 1. Order work by **failure cluster size** from the latest `conformance/real/results/` run: fix the root cause that unlocks the most corpus workflows first.
-2. **Speed slot:** whenever median cold speedup vs GitHub Actions is below **1.5x**, schedule a dedicated speed fix in the queue (profiling cold overhead: action startup, clone/workspace setup, toolchain lookup, caching, parallelism).
+2. **Speed slot:** whenever the real-push median speedup is below **5x**, schedule a speed fix. Order speed work by the measured B-run time breakdown (setup, dependency install, build, test, overhead) in the latest results, biggest sink first.
+   Forbidden: anything that improves the metric without helping real users. That includes corpus-specific hacks, hardcoding repo names, weakening correctness checks, and caching across different inputs.
 3. **One-time housecleaning items** (do these early alongside top clusters):
    - Align tests 59 and 90 (KI-15, KI-65) to GitHub Actions' actual behavior and close them.
    - Recheck old unverified highs KI-01, KI-03, and KI-05 once; mark each `fixed`, `open` with a concrete repro, or `not reproducible`.
 4. **Backlog:** medium and low findings live in the `Backlog (med & low)` section of `conformance/KNOWN_ISSUES.md`. Do not work on them unless they are part of an active corpus failure cluster.
 
 ## Fix cycle
-1. Pick the top cluster (or speed slot if median cold speedup < 1.5x).
+1. Pick the top cluster (or a speed slot if real-push median speedup < 5x).
 2. Fix the root cause cleanly. Add a regression test or conformance workflow that fails before the fix and passes after.
 3. Run the Windows gate locally (`node conformance/run.mjs`) and run the affected corpus entries (`node conformance/real/run.mjs --subset ...`). Verify compatibility or speed improves without regressing either.
 4. Commit and push once per fix attempt using the commit convention:
@@ -51,11 +52,12 @@ GitHub Actions' actual behavior is the spec.
 - Fix any real exploitable finding before resuming the cluster queue.
 
 ## Stop rule
-- Stop when **compatibility reaches 90%+** of the non-env-limited corpus AND **median cold speedup is at least 1.5x** vs GitHub Actions, **or after 25 fixes**, whichever comes first.
-- Then write a final report with:
-  - final COMPAT % and cold/warm median speedups (Linux full corpus + Windows subset)
+- Stop when **compatibility is at least 90%** of the non-env-limited corpus AND the **real-push median speedup is at least 5x**.
+- **25 fixes is a checkpoint, not a stop.** At 25 fixes, write a checkpoint report with both numbers (COMPAT % and real-push median speedup, plus cold and warm) and the biggest remaining time sinks, then keep going.
+- When the stop rule is met, write a final report with:
+  - final COMPAT % and real-push median speedup with p25/p75 and counted count (Linux full corpus + Windows subset), plus cold/warm
   - remaining failure clusters with workflow counts
-  - speed breakdown (where cold/warm time goes)
+  - real-push B-run time breakdown (setup, dependency install, build, test, overhead)
   - any `escalate: neon` issues and security critic outcomes
 
 ## Rules for everyone

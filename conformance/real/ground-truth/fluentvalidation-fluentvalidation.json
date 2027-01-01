@@ -108,5 +108,111 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "f7fab32616087cff42682a3ff7b27bdc148ccbf3",
+    "sha_b": "5903fa65863ec66dabf10646b9c09b33130a03e8",
+    "commits_between": 1,
+    "a_run_id": 43430186685,
+    "run_id": 43430233549,
+    "run_url": "https://github.com/FluentValidation/FluentValidation/actions/runs/43430233549",
+    "run_created_at": "2026-11-13T13:02:37Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "build (ubuntu-latest)",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 55,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Setup dotnet",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 18
+        },
+        {
+          "name": "Build and Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 33
+        },
+        {
+          "name": "Post Checkout",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 58
+    },
+    "windows": {
+      "name": "build (windows-latest)",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 143,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Setup dotnet",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 84
+        },
+        {
+          "name": "Build and Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 38
+        },
+        {
+          "name": "Post Checkout",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 147
+    },
+    "a_linux_conclusion": "success"
+  }
 }

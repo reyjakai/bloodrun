@@ -504,5 +504,71 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "b222bd63834fe33649c621ecf25b8b1d1f9b0640",
+    "sha_b": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+    "commits_between": 1,
+    "a_run_id": 48130798824,
+    "run_id": 49567581942,
+    "run_url": "https://github.com/google/gson/actions/runs/49567581942",
+    "run_created_at": "2026-12-15T14:48:46Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "Build Gson subset",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 32,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Set up JDK",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Build with Maven",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 27
+        },
+        {
+          "name": "Post Set up JDK",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 38
+    },
+    "windows": null,
+    "a_linux_conclusion": "success"
+  }
 }

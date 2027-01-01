@@ -1266,5 +1266,147 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "635155995c79a0585b31a8d224309cc4413ac5af",
+    "sha_b": "b27fdbfbc626a65df28591199245c06a81da8848",
+    "commits_between": 1,
+    "a_run_id": 52896011033,
+    "run_id": 52896723064,
+    "run_url": "https://github.com/apache/commons-lang/actions/runs/52896723064",
+    "run_created_at": "2026-12-31T03:50:06Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "build (ubuntu-latest, 8, false)",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 174,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up JDK 8",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 165
+        },
+        {
+          "name": "Post Set up JDK 8",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 1794
+    },
+    "windows": {
+      "name": "build (windows-latest, 11, false)",
+      "conclusion": "success",
+      "labels": [
+        "windows-latest"
+      ],
+      "duration_s": 275,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 22
+        },
+        {
+          "name": "Set up JDK 11",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 240
+        },
+        {
+          "name": "Post Set up JDK 11",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 1902
+    },
+    "a_linux_conclusion": "success"
+  }
 }

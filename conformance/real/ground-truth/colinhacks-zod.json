@@ -414,5 +414,89 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "03e2223d5bdf5c0ff97d2eeb59ce9aa608d10c4a",
+    "sha_b": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+    "commits_between": 1,
+    "a_run_id": 51224311784,
+    "run_id": 51426645582,
+    "run_url": "https://github.com/colinhacks/zod/actions/runs/51426645582",
+    "run_created_at": "2026-12-23T20:06:42Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "Lint",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 26,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 14
+        },
+        {
+          "name": "Run nub install --frozen-lockfile",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run nub run format:check",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run nub run lint:check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run nub run check:comments",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 33
+    },
+    "windows": null,
+    "a_linux_conclusion": "success"
+  }
 }

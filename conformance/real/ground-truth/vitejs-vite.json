@@ -182,5 +182,95 @@
       "runner_name": null,
       "steps": []
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "532716776412666f8f05de6c87fd114fe9241bf0",
+    "sha_b": "744c1c3c6a98234674b51a081467c4c17e16337f",
+    "commits_between": 1,
+    "a_run_id": 51571636374,
+    "run_id": 51713832484,
+    "run_url": "https://github.com/vitejs/vite/actions/runs/51713832484",
+    "run_created_at": "2026-12-25T03:02:36Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "Lint: node-26, ubuntu-latest",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 64,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install pnpm and node 26",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Build",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Lint",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Check formatting",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Typecheck",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Test docs",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 28
+        },
+        {
+          "name": "Post Install pnpm and node 26",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 72
+    },
+    "windows": null,
+    "a_linux_conclusion": "success"
+  }
 }

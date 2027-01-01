@@ -402,5 +402,95 @@
         }
       ]
     }
-  ]
+  ],
+  "real_push": {
+    "direction": "pinned sha is branch tip side; A is the nearest first-parent ancestor with a push run of the same workflow, B is the pinned sha",
+    "sha_a": "c894c553dbbc6ecc25843d9ea8159a1e826f01d3",
+    "sha_b": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+    "commits_between": 1,
+    "a_run_id": 45846649307,
+    "run_id": 45852848438,
+    "run_url": "https://github.com/encode/httpx/actions/runs/45852848438",
+    "run_created_at": "2026-11-26T15:49:16Z",
+    "run_conclusion": "success",
+    "linux": {
+      "name": "Python 3.13",
+      "conclusion": "success",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "duration_s": 47,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/setup-python@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 18
+        },
+        {
+          "name": "Run linting checks",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Build package & docs",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run tests",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Enforce coverage",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/setup-python@v6",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ],
+      "wait_s": 50
+    },
+    "windows": null,
+    "a_linux_conclusion": "success"
+  }
 }
