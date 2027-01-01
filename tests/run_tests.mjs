@@ -12040,3 +12040,35 @@ jobs:
     assert.notEqual(rBad.code, 0, `${jid} must reject unsafe runner.temp cache path: ${rBad.stderr + rBad.stdout}`);
   }
 });
+
+test('181. actions/setup-python update-environment:false sets outputs without modifying PATH or pythonLocation', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  const checkCmd = isWin
+    ? `if ([string]::IsNullOrEmpty('\${{ steps.py.outputs.python-path }}') -or [string]::IsNullOrEmpty('\${{ steps.py.outputs.python-version }}')) { exit 1 }\n          if (-not [string]::IsNullOrEmpty($env:pythonLocation)) { exit 2 }`
+    : `test -n "\${{ steps.py.outputs.python-path }}" && test -n "\${{ steps.py.outputs.python-version }}" && test -z "$pythonLocation"`;
+  await writeFile(join(work, '.github', 'workflows', 't181.yml'), `name: T181
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - id: py
+        uses: actions/setup-python@v7
+        with:
+          update-environment: false
+      - shell: ${SHELL}
+        run: |
+          ${checkCmd}
+`);
+  const r1 = await runBr(['run', '.github/workflows/t181.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const j1 = JSON.parse(r1.stdout).workflows[0].jobs[0];
+  assert.equal(j1.steps[0].native, true, JSON.stringify(j1.steps[0]));
+  const r2 = await runBr(['run', '.github/workflows/t181.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.equal(JSON.parse(r2.stdout).workflows[0].jobs[0].steps[0].native, true);
+});

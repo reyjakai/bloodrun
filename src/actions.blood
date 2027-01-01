@@ -3469,6 +3469,7 @@ pub fn action_try_native_with_remote(
 
     if uses_matches(uses, "actions/setup-python") {
         let sp_unsupported: bool = false
+        let upd_env: bool = true
         let spi: u64 = 0u64
         while spi < with_map.items.len() {
             let spk = std.text.ascii_lower_str(with_map.items[spi].key)
@@ -3477,9 +3478,13 @@ pub fn action_try_native_with_remote(
                 sp_unsupported = true
                 break
             }
-            if spk == "update-environment" && spv == "false" {
-                sp_unsupported = true
-                break
+            if spk == "update-environment" {
+                if spv == "false" {
+                    upd_env = false
+                } else if !spv.is_empty() && spv != "true" {
+                    sp_unsupported = true
+                    break
+                }
             }
             if spk == "python-version-file" && (spv.ends_with(".tool-versions") || (spv.ends_with(".toml") && !spv.ends_with("pyproject.toml"))) {
                 sp_unsupported = true
@@ -3514,7 +3519,7 @@ pub fn action_try_native_with_remote(
         }
         let path_env = host_path.clone()
         let ph = sha256_hex_str(path_env)[0u64..16u64]
-        let mkey = "py2:${ver}:${ph}:${cache_dir}:${if sandbox_strict { "s" } else { "n" }}"
+        let mkey = "py2:${ver}:${ph}:${cache_dir}:${if sandbox_strict { "s" } else { "n" }}:${if upd_env { "u" } else { "n" }}"
         let memo_hit: Option<str> = std.sync.Shared.with_mutex(locks) { st =>
             if st.tool_memo.lookup(mkey) is .Some(v) { Option<str>.Some(v.clone()) } else { Option<str>.None }
         }
@@ -3528,10 +3533,12 @@ pub fn action_try_native_with_remote(
                 file_exists(std.path.join(eff_dir, "python3")) || file_exists(std.path.join(eff_dir, "python"))
             }) && (py_exe.is_empty() || file_exists(py_exe))
             if py_dir_live {
-                out_path.push(eff_dir.clone())
+                if upd_env {
+                    out_path.push(eff_dir.clone())
+                    kv_set(mut out_env, "pythonLocation", eff_dir)
+                }
                 kv_set(mut out_outputs, "python-version", mver)
                 if !py_exe.is_empty() { kv_set(mut out_outputs, "python-path", py_exe) }
-                kv_set(mut out_env, "pythonLocation", eff_dir)
                 log.push_str("[bloodrun/setup-python] resolved python ${mver} at ${eff_dir} (memo)\n")
                 return ActionResult {
                     handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
@@ -3630,7 +3637,7 @@ pub fn action_try_native_with_remote(
         }
         // If sibling `python3` or `python` in matched_dir is absent or a different version, materialize a shim dir aliasing both!
         let effective_dir = matched_dir.clone()
-        if !is_windows_target() {
+        if upd_env && !is_windows_target() {
             let sib_py3 = std.path.join(matched_dir, "python3")
             let sib_py = std.path.join(matched_dir, "python")
             let sib_ver3 = if file_exists(sib_py3) { probe_python_version(sib_py3) } else { "" }
@@ -3691,10 +3698,12 @@ pub fn action_try_native_with_remote(
         std.sync.Shared.with_mutex(locks) { mut st =>
             st.tool_memo.insert(mkey.clone(), enc_val)
         }
-        out_path.push(effective_dir.clone())
+        if upd_env {
+            out_path.push(effective_dir.clone())
+            kv_set(mut out_env, "pythonLocation", effective_dir)
+        }
         kv_set(mut out_outputs, "python-version", matched_ver)
         if !matched_exe.is_empty() { kv_set(mut out_outputs, "python-path", matched_exe) }
-        kv_set(mut out_env, "pythonLocation", effective_dir)
         log.push_str("[bloodrun/setup-python] resolved host python ${matched_ver} at ${effective_dir}\n")
         return ActionResult {
             handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
