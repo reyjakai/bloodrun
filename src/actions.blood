@@ -5465,6 +5465,17 @@ pub fn action_run_external_with_remote(
         kv_set_ci(mut merged_inputs, with_map.items[wmi].key, with_map.items[wmi].val)
         wmi += 1u64
     }
+    // actions/github-script's action.yml defaults `github-token: ${{ github.token }}` and its entrypoint
+    // unconditionally enforces `core.getInput('github-token', {required: true})` even for local scripts that
+    // never call the GitHub API. Because third-party action.yml defaults intentionally evaluate with an empty
+    // `github.token` (never leaking caller credentials), supply a non-secret unauthenticated sentinel when
+    // the caller omitted `github-token:` and no token value resolved; real Octokit calls still fail closed (401).
+    if uses_matches(uses, "actions/github-script") && kv_get_ci(with_map, "github-token").is_none() {
+        let cur_gt = (kv_get_ci(merged_inputs, "github-token") ?? "").trim()
+        if cur_gt.is_empty() {
+            kv_set_ci(mut merged_inputs, "github-token", "bloodrun-unauthenticated")
+        }
+    }
     let rki: u64 = 0u64
     while rki < required_keys.len() {
         let rk = required_keys[rki]

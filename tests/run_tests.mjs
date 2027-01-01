@@ -12547,3 +12547,94 @@ jobs:
   assert.equal(rOff.code, 0, rOff.stderr + rOff.stdout);
   assert.equal(JSON.parse(rOff.stdout).workflows[0].jobs[0].outputs.pyv, '3.12.3');
 });
+
+test('188. actions/github-script gets non-secret unauthenticated fallback when github-token is omitted, without leaking real tokens or overriding explicit inputs', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const seedAction = async (ref, cacheKey = ref) => {
+    const h = createHash('sha256').update(cacheKey).digest('hex');
+    const dir = join(cdir, 'actions', h);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, '.bloodrun-ready'), '1');
+    await writeFile(join(dir, 'action.yml'), `name: ${ref}
+inputs:
+  script:
+    required: true
+  github-token:
+    default: \${{ github.token }}
+    required: false
+runs:
+  using: node20
+  main: index.js
+`);
+    await writeFile(join(dir, 'index.js'), `const fs = require('fs');
+const tok = (process.env['INPUT_GITHUB-TOKEN'] || '').trim();
+if (!tok) {
+  console.error('Error: Input required and not supplied: github-token');
+  process.exit(1);
+}
+if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'tok=' + tok + '\\n');
+`);
+  };
+  await seedAction('actions/github-script@v7');
+  await seedAction('actions/github-script@v7', 'actions/github-script@v7::repo:local/repo');
+  await seedAction('other/github-script@v1');
+
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't188.yml'), `name: T188
+on: push
+jobs:
+  omitted:
+    runs-on: ${RUNS_ON}
+    outputs:
+      tok: \${{ steps.gs.outputs.tok }}
+    steps:
+      - id: gs
+        uses: actions/github-script@v7
+        with:
+          script: "return 1"
+  explicit_empty:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: "return 1"
+          github-token: ''
+  explicit_val:
+    runs-on: ${RUNS_ON}
+    outputs:
+      tok: \${{ steps.gs.outputs.tok }}
+    steps:
+      - id: gs
+        uses: actions/github-script@v7
+        with:
+          script: "return 1"
+          github-token: explicit-custom-token
+  other_action:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: other/github-script@v1
+        with:
+          script: "return 1"
+`);
+  await initGitRepo(work);
+
+  // 1) Omitted github-token receives non-secret sentinel and never leaks caller secrets.GITHUB_TOKEN.
+  const r1 = await runBr(['run', '.github/workflows/t188.yml', '-C', work, '-j', 'omitted', '-s', 'GITHUB_TOKEN=ghp_supersecret_do_not_leak', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal(JSON.parse(r1.stdout).workflows[0].jobs[0].outputs.tok, 'bloodrun-unauthenticated');
+
+  // 2) Explicit empty github-token is preserved (fails closed).
+  const r2 = await runBr(['run', '.github/workflows/t188.yml', '-C', work, '-j', 'explicit_empty', '--cache-dir', cdir, '--json']);
+  assert.notEqual(r2.code, 0, 'explicit empty github-token must not be overwritten');
+
+  // 3) Explicit non-empty github-token is preserved.
+  const r3 = await runBr(['run', '.github/workflows/t188.yml', '-C', work, '-j', 'explicit_val', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  assert.equal(JSON.parse(r3.stdout).workflows[0].jobs[0].outputs.tok, 'explicit-custom-token');
+
+  // 4) Non-github-script actions do not receive the fallback token.
+  const r4 = await runBr(['run', '.github/workflows/t188.yml', '-C', work, '-j', 'other_action', '--cache-dir', cdir, '--json']);
+  assert.notEqual(r4.code, 0, 'other/github-script must not receive github-script fallback');
+});
