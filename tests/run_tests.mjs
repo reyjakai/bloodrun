@@ -9561,3 +9561,55 @@ jobs:
   const m = (await readFile(marker, 'utf8')).trim();
   assert.equal(m, 'CANCEL_RAN', `expected only if: cancelled() to run, got: ${m}`);
 });
+
+test('140. Speculative eslint+prettier pair preserves leader failure when follower hits job timeout-minutes (KI-145)', { timeout: 120000 }, async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const marker = join(work, 'fail_marker.txt');
+  const binDir = join(work, 'node_modules', '.bin');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(join(work, 'node_modules', 'eslint'), { recursive: true });
+  await mkdir(join(work, 'node_modules', 'prettier'), { recursive: true });
+  await mkdir(join(work, 'src'), { recursive: true });
+  await writeFile(join(work, 'src', 'a.js'), 'export const a = 1;\n');
+  await writeFile(join(work, 'package.json'), '{"name":"t140"}\n');
+  await writeFile(join(work, 'node_modules', 'eslint', 'package.json'), '{"name":"eslint","version":"9.0.0"}\n');
+  await writeFile(join(work, 'node_modules', 'prettier', 'package.json'), '{"name":"prettier","version":"3.0.0"}\n');
+  await writeFile(join(work, 'eslint.config.js'), 'export default [];\n');
+  if (isWin) {
+    await writeFile(join(binDir, 'eslint.cmd'), '@echo off\r\nexit /b 1\r\n');
+    await writeFile(join(binDir, 'prettier.cmd'), '@echo off\r\nnode -e "setTimeout(()=>{}, 70000)"\r\n');
+  } else {
+    await writeFile(join(binDir, 'eslint'), '#!/bin/sh\nexit 1\n');
+    await chmod(join(binDir, 'eslint'), 0o755);
+    await writeFile(join(binDir, 'prettier'), '#!/bin/sh\nsleep 70\n');
+    await chmod(join(binDir, 'prettier'), 0o755);
+  }
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't140.yml'), `name: PairLeadFail140
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    timeout-minutes: 1
+    steps:
+      - shell: ${SHELL}
+        run: eslint src
+      - shell: ${SHELL}
+        run: prettier --check src
+      - if: failure()
+        shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path ${JSON.stringify(marker)} -Value "FAIL_RAN"` : `echo FAIL_RAN >> ${JSON.stringify(marker)}`}
+      - if: cancelled()
+        shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path ${JSON.stringify(marker)} -Value "BAD_CANCEL"` : `echo BAD_CANCEL >> ${JSON.stringify(marker)}`}
+`);
+  const r = await runBr(['run', '.github/workflows/t140.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json'], { timeout: 110000 });
+  assert.notEqual(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.status, 'failure', `expected failure job on leader exit 1, got: ${JSON.stringify(j)}`);
+  assert.equal(j.steps[0].outcome, 'failure', `expected failure eslint step, got: ${JSON.stringify(j.steps)}`);
+  const m = (await readFile(marker, 'utf8')).trim();
+  assert.equal(m, 'FAIL_RAN', `expected only if: failure() to run, got: ${m}`);
+});

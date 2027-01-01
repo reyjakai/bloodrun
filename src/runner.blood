@@ -4631,7 +4631,8 @@ priv fn execute_single_job(
 
                                                     // Record step si outcome (check cancellation & job timeout first so cancelled steps never report "failure")
                                                     let pair1_ext_c = any_cancel_path_hit(step_cancel_file)
-                                                    let pair1_tmo = (!step_ok || !n_ok) && !job_cancelled && !pair1_ext_c && ((br.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))) || job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                                    let leader_job_tmo1 = !step_ok && br.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                                    let pair1_tmo = !job_cancelled && !pair1_ext_c && (leader_job_tmo1 || (step_ok && !n_ok && (job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))))
                                                     let pair1_cancelled = (!step_ok || !n_ok) && !job_cancelled && (pair1_ext_c || pair1_tmo)
                                                     kv_copy(mut ectx.env, out_env)
                                                     let oc_p1_si = if step_ok { "success" } else if pair1_cancelled { "cancelled" } else { "failure" }
@@ -4680,6 +4681,7 @@ priv fn execute_single_job(
                                                         job_ok = false
                                                         ectx.job_failed = true
                                                         kv_set(mut ectx.job, "status", "failure")
+                                                        if job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms { job_deadline_ms = 0.0 }
                                                         // Step si+1 would have been skipped sequentially!
                                                         if !nst.id.is_empty() {
                                                             kv_set(mut ectx.steps, "${nst.id}.outcome", "skipped")
@@ -4933,7 +4935,8 @@ priv fn execute_single_job(
                                         }
                                     }
                                     let pair_a_ext_c = any_cancel_path_hit(step_cancel_file)
-                                    let pair_a_tmo = (!step_ok || !(xr2.handled && xr2.ok)) && !job_cancelled && !pair_a_ext_c && ((dcr.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))) || job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                    let leader_job_tmo_a = !step_ok && dcr.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                    let pair_a_tmo = !job_cancelled && !pair_a_ext_c && (leader_job_tmo_a || (step_ok && !(xr2.handled && xr2.ok) && (job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))))
                                     let pair_a_cancelled = (!step_ok || !(xr2.handled && xr2.ok)) && !job_cancelled && (pair_a_ext_c || pair_a_tmo)
                                     let oc_a1 = if step_ok { "success" } else if pair_a_cancelled { "cancelled" } else { "failure" }
                                     step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: oc_a1, ms: step_ms, cached: false, native_action: false, log: cap_masked_log(dcr.out_log, masks.view_of(), opts.capture_logs), summary: mask_text_with(dcr.out_summary, masks.view_of()) })
@@ -4978,6 +4981,7 @@ priv fn execute_single_job(
                                         job_ok = false
                                         ectx.job_failed = true
                                         kv_set(mut ectx.job, "status", "failure")
+                                        if job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms { job_deadline_ms = 0.0 }
                                         job_err = if !dcr.err.is_empty() { dcr.err } else { "step '${sname}' exited with code ${dcr.exit_code}" }
                                         if !nst.id.is_empty() {
                                             kv_set(mut ectx.steps, "${nst.id}.outcome", "skipped")
@@ -5212,7 +5216,8 @@ priv fn execute_single_job(
                                                 } else { true }
                                                 if es_mutated_ws { tainted_ws = true }
                                                 let pair_b_ext_c = any_cancel_path_hit(step_cancel_file)
-                                                let pair_b_tmo = (!step_ok || !pr_ok) && !job_cancelled && !pair_b_ext_c && ((esr.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))) || job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                                let leader_job_tmo_b = !step_ok && esr.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))
+                                                let pair_b_tmo = !job_cancelled && !pair_b_ext_c && (leader_job_tmo_b || (step_ok && !pr_ok && (job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms))))
                                                 let pair_b_cancelled = (!step_ok || !pr_ok) && !job_cancelled && (pair_b_ext_c || pair_b_tmo)
                                                 let oc_e = if step_ok { "success" } else if pair_b_cancelled { "cancelled" } else { "failure" }
                                                 if !st.id.is_empty() {
@@ -5271,6 +5276,7 @@ priv fn execute_single_job(
                                                     job_ok = false
                                                     ectx.job_failed = true
                                                     kv_set(mut ectx.job, "status", "failure")
+                                                    if job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms { job_deadline_ms = 0.0 }
                                                     job_err = if !esr.err.is_empty() { esr.err } else { "step '${sname}' failed" }
                                                     if !nst.id.is_empty() {
                                                         kv_set(mut ectx.steps, "${nst.id}.outcome", "skipped")
