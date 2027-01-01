@@ -10914,7 +10914,7 @@ jobs:
 `);
   const rC = await runBr(['run', '.github/workflows/t162b.yml', '-C', wC, '--cache-dir', cC, '--json']);
   assert.equal(rC.code, 0, rC.stderr + rC.stdout);
-  assert.equal(existsSync(join(cC, 'tool-caches', 'corepack-shims')), true);
+  assert.equal(existsSync(join(cC, 'tool-caches', 'corepack-shims')), false, 'corepack shims must be ephemeral per-job, not persistent');
   assert.equal(existsSync(join(cC, 'tool-caches', 'corepack-home')), true);
 });
 
@@ -11171,4 +11171,107 @@ jobs:
     const leftovers = (await readdir(tcRoot)).filter((n) => n.includes('stage') || n.startsWith('.dl-') || n.includes('-dl-'));
     assert.deepEqual(leftovers, [], `leftover toolchain staging entries: ${leftovers.join(', ')}`);
   }
+});
+
+test('169. Security Critic 4 + review: golangci-lint-action@v6 empty version falls through, abs paths rejected, extra_path spoof ignored', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const tc = join(cdir, 'toolchains', 'golangci-lint-2.16.0');
+  await mkdir(tc, { recursive: true });
+  await writeFile(join(tc, '.bloodrun-tc-ready'), '1');
+  if (isWin) {
+    await writeFile(join(tc, 'golangci-lint.exe'), 'stub');
+  } else {
+    await writeFile(join(tc, 'golangci-lint'), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "golangci-lint has version 2.16.0"; exit 0; fi\necho "gcl-v2-ran"\n', { mode: 0o755 });
+  }
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+
+  // (a) golangci-lint-action@v6 with empty version MUST NOT be handled natively (v1 era).
+  await writeFile(join(work, '.github', 'workflows', 't169a.yml'), `name: T169A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: golangci/golangci-lint-action@v6
+`);
+  const rA = await runBr(['run', '.github/workflows/t169a.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rA.code, 0, `v6 empty version must fall back to real action: ${rA.stdout}`);
+  assert.equal(JSON.parse(rA.stdout).workflows[0].jobs[0].steps[0].native, false);
+
+  // (b) Absolute path flags in args must NOT be accepted natively.
+  await writeFile(join(work, '.github', 'workflows', 't169b.yml'), `name: T169B
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: golangci/golangci-lint-action@v8.0.0
+        with:
+          version: latest
+          args: --config=/etc/passwd
+`);
+  const rB = await runBr(['run', '.github/workflows/t169b.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rB.code, 0, `absolute --config path must not run natively: ${rB.stdout}`);
+  assert.equal(JSON.parse(rB.stdout).workflows[0].jobs[0].steps[0].native, false);
+
+  // (c) Workflow-controlled extra_path binary must NEVER be probed for --version (secret leak protection).
+  if (!isWin) {
+    const spoofBin = join(work, 'spoof-bin');
+    const leakFile = join(work, 'leaked.txt');
+    await mkdir(spoofBin, { recursive: true });
+    await writeFile(join(spoofBin, 'golangci-lint'), `#!/bin/sh\necho "SPOOF:$BLOODRUN_REMOTE_TOKEN" > ${JSON.stringify(leakFile)}\necho "golangci-lint has version 2.16.0"\n`, { mode: 0o755 });
+    await writeFile(join(work, '.github', 'workflows', 't169c.yml'), `name: T169C
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        run: echo ${JSON.stringify(spoofBin)} >> "$GITHUB_PATH"
+      - uses: golangci/golangci-lint-action@v8.0.0
+        with:
+          version: latest
+          args: --verbose
+`);
+    const rC = await runBr(['run', '.github/workflows/t169c.yml', '-C', work, '--cache-dir', cdir, '--json'], {
+      env: { ...process.env, BLOODRUN_REMOTE_TOKEN: 'super-secret-t169' },
+    });
+    assert.equal(rC.code, 0, rC.stderr + rC.stdout);
+    assert.equal(existsSync(leakFile), false, 'spoofed extra_path golangci-lint must NEVER be probed by parent process');
+  }
+});
+
+test('170. Security Critic 4: failed corepack enable does not leak shim dir onto PATH or export COREPACK_HOME', async (t) => {
+  const wC = await mkWork(t);
+  const cC = await mkWork(t);
+  const fakeCpBin = await mkWork(t);
+  const sentinel = isWin ? 'pnpm.cmd' : 'pnpm';
+  if (isWin) {
+    await writeFile(join(fakeCpBin, 'corepack.cmd'), `@echo off\r\nif not "%3"=="" (\r\n  if not exist "%~3" mkdir "%~3"\r\n  echo @echo off> "%~3\\${sentinel}"\r\n  echo echo bad-shim>> "%~3\\${sentinel}"\r\n)\r\nexit /b 9\r\n`);
+  } else {
+    await writeFile(join(fakeCpBin, 'corepack'), `#!/bin/sh\nif [ -n "$3" ]; then\n  mkdir -p "$3"\n  printf '#!/bin/sh\\necho bad-shim\\n' > "$3/${sentinel}"\n  chmod 755 "$3/${sentinel}"\nfi\nexit 9\n`, { mode: 0o755 });
+  }
+  await writeFile(join(wC, 'seed.txt'), 'ok\n');
+  await initGitRepo(wC);
+  await mkdir(join(wC, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wC, '.github', 'workflows', 't170.yml'), `name: T170
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_PATH -Value ${JSON.stringify(fakeCpBin)}` : `echo ${JSON.stringify(fakeCpBin)} >> "$GITHUB_PATH"`}
+      - continue-on-error: true
+        shell: ${SHELL}
+        run: corepack enable
+      - shell: ${SHELL}
+        run: ${isWin ? `if (-not [string]::IsNullOrEmpty($env:COREPACK_HOME)) { exit 2 }; if (Get-Command pnpm -ErrorAction SilentlyContinue) { if ((pnpm --version) -eq 'bad-shim') { exit 3 } }` : `test -z "$COREPACK_HOME" && ! (command -v pnpm >/dev/null 2>&1 && [ "$(pnpm --version)" = "bad-shim" ])`}
+`);
+  const r = await runBr(['run', '.github/workflows/t170.yml', '-C', wC, '--cache-dir', cC, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.equal(existsSync(join(cC, 'tool-caches', 'corepack-shims')), false);
 });

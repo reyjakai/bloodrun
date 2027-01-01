@@ -1174,9 +1174,40 @@ priv fn workspace_has_uv_required_version(workspace: str) -> bool needs { std.sy
     false
 }
 
-priv fn probe_uv_version(exe_path: str) -> str needs { std.sys.Process } {
+priv fn minimal_probe_env(exe_path: str, host_path: str) -> Vec<str> needs { std.sys.Fs, BrCore } {
+    let ev: Vec<str> = []
+    if !host_path.is_empty() { ev.push("PATH=${host_path}") }
+    let home = ffi_home_dir()
+    let tmp = ffi_temp_dir()
+    if is_windows_target() {
+        if !home.is_empty() { ev.push("USERPROFILE=${home}") }
+        if !tmp.is_empty() {
+            ev.push("TEMP=${tmp}")
+            ev.push("TMP=${tmp}")
+        }
+        ev.push("SYSTEMROOT=C:\\Windows")
+        ev.push("WINDIR=C:\\Windows")
+        ev.push("COMSPEC=C:\\Windows\\System32\\cmd.exe")
+        ev.push("PATHEXT=.COM;.EXE;.BAT;.CMD")
+    } else {
+        if !home.is_empty() { ev.push("HOME=${home}") }
+        if !tmp.is_empty() { ev.push("TMPDIR=${tmp}") }
+        ev.push("LANG=C.UTF-8")
+    }
+    ev.push("NoDefaultCurrentDirectoryInExePath=1")
+    if (try std.path.parent(exe_path)) is .Ok(pd) {
+        let lo_e = std.text.ascii_lower_str(exe_path)
+        if lo_e.ends_with("/dotnet") || lo_e.ends_with("\\dotnet.exe") {
+            ev.push("DOTNET_ROOT=${pd}")
+        }
+    }
+    ev
+}
+
+priv fn probe_uv_version(exe_path: str, host_path: str) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
     let cmd = std.sys.command(exe_path)
     cmd.args.push("--version")
+    cmd.env = .Some(minimal_probe_env(exe_path, host_path))
     cmd.timeout_ns = 5000000000u64
     let out_r = try std.sys.Process.run_status(cmd)
     let .Ok(out) = out_r else { return "" }
@@ -1530,7 +1561,7 @@ pub fn provision_corepack_toolchain(
                         let stage_bin = std.path.join(stage, "bin")
                         let _ = try std.sys.Fs.make_dir_all(stage_bin)
                         let sh_body = "#!/bin/sh\nexec node \"$$(dirname \"$$0\")/../dist/corepack.js\" \"$$@\"\n"
-                        let cmd_body = "@echo off\r\nnode \"%~dp0..\\dist\\corepack.js\" %*\r\n"
+                        let cmd_body = "@echo off\r\n@SETLOCAL\r\n@SET NoDefaultCurrentDirectoryInExePath=1\r\nnode \"%~dp0..\\dist\\corepack.js\" %*\r\n"
                         let stage_sh = std.path.join(stage_bin, "corepack")
                         let stage_cmd = std.path.join(stage_bin, "corepack.cmd")
                         let wr_sh = ffi_write_file_private(stage_sh, sh_body)
@@ -1567,9 +1598,10 @@ pub fn provision_corepack_toolchain(
     result_opt
 }
 
-pub fn probe_golangci_lint_version(exe_path: str) -> str needs { std.sys.Process } {
+pub fn probe_golangci_lint_version(exe_path: str, host_path: str) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
     let cmd = std.sys.command(exe_path)
     cmd.args.push("--version")
+    cmd.env = .Some(minimal_probe_env(exe_path, host_path))
     cmd.timeout_ns = 5000000000u64
     let out_r = try std.sys.Process.run_status(cmd)
     let .Ok(out) = out_r else { return "" }
@@ -1827,10 +1859,11 @@ priv fn dotnet_detect_rid() -> str needs { std.sys.Process } {
     ""
 }
 
-priv fn probe_dotnet_sdks(exe_path: str) -> Vec<str> needs { std.sys.Process } {
+priv fn probe_dotnet_sdks(exe_path: str, host_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
     let out_v: Vec<str> = []
     let cmd = std.sys.command(exe_path)
     cmd.args.push("--list-sdks")
+    cmd.env = .Some(minimal_probe_env(exe_path, host_path))
     cmd.timeout_ns = 5000000000u64
     let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return out_v }
     if out.status != (std.sys.Exit.Code { code: 0u8 }) { return out_v }
@@ -1903,6 +1936,7 @@ priv fn verify_file_sha512(file_path: str, max_bytes: u64, want_sha512: str) -> 
 priv fn provision_dotnet_sdks(
     specs: [str],
     cache_dir: str,
+    host_path: str,
     no_download: bool,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
 ) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process, BrCore } {
@@ -1940,7 +1974,7 @@ priv fn provision_dotnet_sdks(
         ri += 1u64
     }
     if all_ready {
-        let installed = probe_dotnet_sdks(dn_exe)
+        let installed = probe_dotnet_sdks(dn_exe, host_path)
         let last_v = dotnet_sdks_satisfy(installed.view_of(), specs)
         if !last_v.is_empty() { return .Some((dest, last_v)) }
     }
@@ -2029,7 +2063,7 @@ priv fn provision_dotnet_sdks(
         st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
     }
     if !ok_all { return .None }
-    let installed2 = probe_dotnet_sdks(dn_exe)
+    let installed2 = probe_dotnet_sdks(dn_exe, host_path)
     let last_v2 = dotnet_sdks_satisfy(installed2.view_of(), specs)
     if last_v2.is_empty() { return .None }
     .Some((dest, last_v2))
@@ -3909,7 +3943,7 @@ pub fn action_try_native_with_remote(
                 }
             }
             if !uv_dir.is_empty() && !uv_exe.is_empty() {
-                let uv_ver = probe_uv_version(uv_exe)
+                let uv_ver = probe_uv_version(uv_exe, host_path)
                 if !uv_ver.is_empty() {
                     out_path.push(uv_dir.clone())
                     kv_set(mut out_outputs, "uv-version", uv_ver)
@@ -3957,7 +3991,7 @@ pub fn action_try_native_with_remote(
             if dotnet_parse_specs(ver_raw) is .Some(specs) {
                 let dn_name = if is_windows_target() { "dotnet.exe" } else { "dotnet" }
                 if find_exe_on_path(dn_name, host_path) is .Some(hdir) {
-                    let hsdks = probe_dotnet_sdks(std.path.join(hdir, dn_name))
+                    let hsdks = probe_dotnet_sdks(std.path.join(hdir, dn_name), host_path)
                     let hmatch = dotnet_sdks_satisfy(hsdks.view_of(), specs.view_of())
                     if !hmatch.is_empty() {
                         out_path.push(hdir.clone())
@@ -3972,7 +4006,7 @@ pub fn action_try_native_with_remote(
                     }
                 }
                 if !(sandbox || sandbox_strict) && !cache_dir.is_empty() {
-                    if provision_dotnet_sdks(specs.view_of(), cache_dir, no_download, locks) is .Some((pdir, pver)) {
+                    if provision_dotnet_sdks(specs.view_of(), cache_dir, host_path, no_download, locks) is .Some((pdir, pver)) {
                         out_path.push(pdir.clone())
                         kv_set(mut out_env, "DOTNET_ROOT", pdir)
                         kv_set(mut out_outputs, "dotnet-version", pver)

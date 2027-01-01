@@ -203,6 +203,18 @@ priv fn is_safe_gcl_arg_byte(c: u8) -> bool {
     c == 45u8 || c == 95u8 || c == 46u8 || c == 47u8 || c == 58u8 || c == 61u8 || c == 44u8
 }
 
+priv fn has_abs_gcl_path(tok: str) -> bool {
+    if tok.starts_with("/") || tok.contains(":/") || tok.contains(":\\") { return true }
+    if tok.len() >= 2u64 && is_ascii_alpha(tok.byte(0u64)) && tok.byte(1u64) == 58u8 { return true }
+    if (try tok.find("=")) is .Ok(eq) {
+        let rhs = tok[eq + 1u64..tok.len()]
+        if rhs.starts_with("/") || (rhs.len() >= 2u64 && is_ascii_alpha(rhs.byte(0u64)) && rhs.byte(1u64) == 58u8) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn parse_safe_golangci_args(args_str: str) -> Option<Vec<str>> {
     let out: Vec<str> = []
     let n = args_str.len()
@@ -218,14 +230,39 @@ priv fn parse_safe_golangci_args(args_str: str) -> Option<Vec<str>> {
             i += 1u64
         }
         let tok = str_own(args_str[start..i])
-        if tok.contains("..") { return .None }
+        if tok.contains("..") || has_abs_gcl_path(tok) { return .None }
         if out.len() >= 64u64 { return .None }
         out.push(tok)
     }
     .Some(out)
 }
 
-priv fn is_supported_golangci_action_inputs(with_map: KvMap) -> bool {
+// Returns true only when the action @ref is an explicit semver tag with major >= 7 (v2 CLI era).
+priv fn is_golangci_v2_ref(uses: str) -> bool {
+    let r_pos: i64 = -1
+    let i: u64 = 0u64
+    while i < uses.len() {
+        if uses.byte(i) == 64u8 { r_pos = i.to_i64() }
+        i += 1u64
+    }
+    if r_pos < 0 || (r_pos + 1).to_u64() >= uses.len() { return false }
+    let r = uses[(r_pos + 1).to_u64()..uses.len()].trim()
+    let s = if r.starts_with("v") || r.starts_with("V") { str_own(r[1u64..r.len()]) } else { str_own(r) }
+    if s.is_empty() { return false }
+    let si: u64 = 0u64
+    while si < s.len() && is_ascii_digit(s.byte(si)) { si += 1u64 }
+    if si == 0u64 { return false }
+    let j = si
+    while j < s.len() {
+        let c = s.byte(j)
+        if !is_ascii_digit(c) && c != 46u8 { return false }
+        j += 1u64
+    }
+    let maj_opt: Option<i64> = try std.num.parse_i64(s[0u64..si])
+    if maj_opt is .Some(maj) { maj >= 7 } else { false }
+}
+
+priv fn is_supported_golangci_action_inputs(uses: str, with_map: KvMap) -> bool {
     let i: u64 = 0u64
     while i < with_map.items.len() {
         let k = std.text.ascii_lower_str(with_map.items[i].key)
@@ -235,7 +272,10 @@ priv fn is_supported_golangci_action_inputs(with_map: KvMap) -> bool {
         i += 1u64
     }
     let ver = std.text.ascii_lower_str((kv_get_ci(with_map, "version") ?? "").trim())
-    ver.is_empty() || ver == "latest" || ver == "v2" || ver == "2" || ver == "v2.16.0" || ver == "2.16.0"
+    if ver == "v2" || ver == "2" || ver == "v2.16.0" || ver == "2.16.0" {
+        return true
+    }
+    (ver.is_empty() || ver == "latest") && is_golangci_v2_ref(uses)
 }
 
 priv fn maybe_run_golangci_lint_native(
@@ -264,7 +304,7 @@ priv fn maybe_run_golangci_lint_native(
     }
     if sandbox || sandbox_strict || cache_dir.is_empty() { return unhandled }
     if !uses_matches(uses, "golangci/golangci-lint-action") { return unhandled }
-    if !is_supported_golangci_action_inputs(with_map) { return unhandled }
+    if !is_supported_golangci_action_inputs(uses, with_map) { return unhandled }
     let .Some(args_toks) = parse_safe_golangci_args(kv_get_ci(with_map, "args") ?? "") else { return unhandled }
     let wd_arg = (kv_get_ci(with_map, "working-directory") ?? "").trim()
     let run_wd: str = if wd_arg.is_empty() || wd_arg == "." {
@@ -273,16 +313,15 @@ priv fn maybe_run_golangci_lint_native(
         let .Some(rw) = ffi_resolve_confined(eff_ws, wd_arg) else { return unhandled }
         rw
     }
-    let sep = if is_windows_target() { ";" } else { ":" }
     let bin_name = if is_windows_target() { "golangci-lint.exe" } else { "golangci-lint" }
     let exec_ep: Vec<str> = []
     let ei: u64 = 0u64
     while ei < extra_path.len() { exec_ep.push(extra_path[ei].clone()); ei += 1u64 }
-    let search_p = if exec_ep.is_empty() { host_path.clone() } else { "${std.text.join(exec_ep, sep)}${sep}${host_path}" }
     let req_ver = std.text.ascii_lower_str((kv_get_ci(with_map, "version") ?? "").trim())
     let gcl_dir: str = ""
-    if find_exe_on_path(bin_name, search_p) is .Some(hd) {
-        let hv = probe_golangci_lint_version(std.path.join(hd, bin_name))
+    // Search ONLY host_path (never workflow-controlled extra_path/GITHUB_PATH) before probing --version.
+    if find_exe_on_path(bin_name, host_path) is .Some(hd) {
+        let hv = probe_golangci_lint_version(std.path.join(hd, bin_name), host_path)
         let ver_ok = if req_ver == "v2.16.0" || req_ver == "2.16.0" { hv == "2.16.0" } else { hv.starts_with("2.") }
         if ver_ok { gcl_dir = hd }
     }
@@ -301,6 +340,7 @@ priv fn maybe_run_golangci_lint_native(
 
     let exec_env = kv_new()
     kv_copy(mut exec_env, step_env)
+    kv_set(mut exec_env, "NoDefaultCurrentDirectoryInExePath", "1")
     let skip_cache = std.text.eq_ignore_ascii_case((kv_get_ci(with_map, "skip-cache") ?? "").trim(), "true")
     let raw_repo = (kv_get(gh_ctx, "repository") ?? "").trim()
     let repo_scope = if !raw_repo.is_empty() && raw_repo != "local/repo" {
@@ -310,10 +350,11 @@ priv fn maybe_run_golangci_lint_native(
     } else {
         ""
     }
+    let gcl_ref = kv_get(gh_ctx, "ref") ?? ""
     if !skip_cache && !repo_scope.is_empty() && kv_get_ci(exec_env, "GOLANGCI_LINT_CACHE").is_none() {
         let tc_parent = std.path.join(cache_dir, "tool-caches")
         let gcl_root = std.path.join(tc_parent, "golangci-lint")
-        let gcl_scope = str_own(sha256_hex_str("golangci-lint:${repo_scope}")[0u64..16u64])
+        let gcl_scope = str_own(sha256_hex_str("golangci-lint:${repo_scope}\nREF:${gcl_ref}")[0u64..16u64])
         let gcl_cdir = std.path.join(gcl_root, gcl_scope)
         let _ = try std.sys.Fs.make_dir_all(tc_parent)
         if ffi_path_owned_no_symlink(tc_parent, true, true) {
@@ -3947,6 +3988,7 @@ priv fn execute_single_job(
                 starts_with_ascii_ci(st.uses, "actions/cache") ||
                 starts_with_ascii_ci(st.uses, "actions/download-artifact") ||
                 starts_with_ascii_ci(st.uses, "actions/upload-artifact") ||
+                uses_matches(st.uses, "golangci/golangci-lint-action") ||
                 (starts_with_ascii_ci(st.uses, "actions/checkout") && ((!co_path.is_empty() && co_path != ".") || co_sub_en || checkout_after_mut))
             if starts_with_ascii_ci(st.uses, "actions/download-artifact") ||
                (starts_with_ascii_ci(st.uses, "actions/cache") && !uses_matches(st.uses, "actions/cache/save")) ||
@@ -3999,10 +4041,8 @@ priv fn execute_single_job(
                 ActionResult { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
             }
             let nr = if nr_gcl.handled {
-                if (kv_get_ci(with_res, "args") ?? "").contains("--fix") {
-                    workspace_mutated = true
-                    tainted_ws = true
-                }
+                workspace_mutated = true
+                tainted_ws = true
                 nr_gcl
             } else {
                 action_try_native(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks)
@@ -5709,50 +5749,59 @@ priv fn execute_single_job(
                                     let cp_home_dir: str = ""
                                     let cp_bin_added: str = ""
                                     let cp_set_prompt: bool = false
-                                    if !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() {
+                                    if !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() && job_rt_created {
                                         if rewrite_corepack_enable_cmd(cmd_str, shell) is .Some(cp_cmd) {
-                                            let raw_cp_repo = kv_get(ectx.github, "repository") ?? ""
+                                            let raw_cp_repo = (kv_get(ectx.github, "repository") ?? "").trim()
                                             let cp_repo_scope = if !raw_cp_repo.is_empty() && raw_cp_repo != "local/repo" {
-                                                std.text.ascii_lower_str(raw_cp_repo.trim())
-                                            } else {
+                                                std.text.ascii_lower_str(raw_cp_repo)
+                                            } else if !repo_root.is_empty() {
                                                 repo_root.clone()
+                                            } else {
+                                                ""
                                             }
-                                            let cp_scope16 = str_own(sha256_hex_str("corepack:${cp_repo_scope}")[0u64..16u64])
-                                            let tc_parent = std.path.join(cache_dir, "tool-caches")
-                                            let shims_root = std.path.join(tc_parent, "corepack-shims")
-                                            let cand_shim = std.path.join(shims_root, cp_scope16)
-                                            let home_root = std.path.join(tc_parent, "corepack-home")
-                                            let cand_home = std.path.join(home_root, cp_scope16)
-                                            let _ = try std.sys.Fs.make_dir_all(tc_parent)
-                                            let _ = try std.sys.Fs.make_dir_all(shims_root)
-                                            let _ = try std.sys.Fs.make_dir_all(cand_shim)
-                                            let _ = try std.sys.Fs.make_dir_all(home_root)
-                                            let _ = try std.sys.Fs.make_dir_all(cand_home)
-                                            if ffi_path_owned_no_symlink(tc_parent, true, true) &&
-                                               ffi_path_owned_no_symlink(shims_root, true, true) &&
-                                               ffi_path_owned_no_symlink(cand_shim, true, true) &&
-                                               ffi_path_owned_no_symlink(home_root, true, true) &&
-                                               ffi_path_owned_no_symlink(cand_home, true, true) {
-                                                exec_cmd = cp_cmd
-                                                cp_shim_dir = cand_shim
-                                                cp_home_dir = cand_home
-                                                kv_copy(mut exec_env, step_env)
-                                                kv_set(mut exec_env, "BLOODRUN_COREPACK_SHIM_DIR", cp_shim_dir)
-                                                if kv_get_ci(exec_env, "COREPACK_HOME").is_none() {
-                                                    kv_set(mut exec_env, "COREPACK_HOME", cp_home_dir)
+                                            let cp_ref = kv_get(ectx.github, "ref") ?? ""
+                                            if !cp_repo_scope.is_empty() && ffi_path_owned_no_symlink(job_rt_dir, true, true) {
+                                                let cand_shim = std.path.join(job_rt_dir, "cp-shims-${ffi_random_hex(6)}")
+                                                let _ = try std.sys.Fs.make_dir_all(cand_shim)
+                                                let _ = ffi_chmod(cand_shim, 0o700u32)
+                                                let cp_scope16 = str_own(sha256_hex_str("corepack-home:${cp_repo_scope}\nREF:${cp_ref}")[0u64..16u64])
+                                                let tc_parent = std.path.join(cache_dir, "tool-caches")
+                                                let cand_home: str = ""
+                                                let _ = try std.sys.Fs.make_dir_all(tc_parent)
+                                                if ffi_path_owned_no_symlink(tc_parent, true, true) {
+                                                    let home_root = std.path.join(tc_parent, "corepack-home")
+                                                    let _ = try std.sys.Fs.make_dir_all(home_root)
+                                                    if ffi_path_owned_no_symlink(home_root, true, true) {
+                                                        let ch = std.path.join(home_root, cp_scope16)
+                                                        let _ = try std.sys.Fs.make_dir_all(ch)
+                                                        if ffi_path_owned_no_symlink(ch, true, true) {
+                                                            cand_home = ch
+                                                        }
+                                                    }
                                                 }
-                                                if kv_get_ci(exec_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT").is_none() {
-                                                    kv_set(mut exec_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
-                                                    cp_set_prompt = true
-                                                }
-                                                cp_applied = true
-                                                let cp_sep = if is_windows_target() { ";" } else { ":" }
-                                                let cp_name = if is_windows_target() { "corepack.cmd" } else { "corepack" }
-                                                let cp_search = if exec_ep.is_empty() { host_path.clone() } else { "${std.text.join(exec_ep, cp_sep)}${cp_sep}${host_path}" }
-                                                if find_exe_on_path(cp_name, cp_search).is_none() {
-                                                    if provision_corepack_toolchain(cache_dir, locks) is .Some(cp_bin) {
-                                                        extra_path_push(mut exec_ep, cp_bin, opts.server_bin_dir)
-                                                        cp_bin_added = cp_bin
+                                                if !cand_home.is_empty() && ffi_path_owned_no_symlink(cand_shim, true, true) {
+                                                    exec_cmd = cp_cmd
+                                                    cp_shim_dir = cand_shim
+                                                    cp_home_dir = cand_home
+                                                    kv_copy(mut exec_env, step_env)
+                                                    kv_set(mut exec_env, "NoDefaultCurrentDirectoryInExePath", "1")
+                                                    kv_set(mut exec_env, "BLOODRUN_COREPACK_SHIM_DIR", cp_shim_dir)
+                                                    if kv_get_ci(exec_env, "COREPACK_HOME").is_none() {
+                                                        kv_set(mut exec_env, "COREPACK_HOME", cp_home_dir)
+                                                    }
+                                                    if kv_get_ci(exec_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT").is_none() {
+                                                        kv_set(mut exec_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+                                                        cp_set_prompt = true
+                                                    }
+                                                    cp_applied = true
+                                                    let cp_sep = if is_windows_target() { ";" } else { ":" }
+                                                    let cp_name = if is_windows_target() { "corepack.cmd" } else { "corepack" }
+                                                    let cp_search = if exec_ep.is_empty() { host_path.clone() } else { "${std.text.join(exec_ep, cp_sep)}${cp_sep}${host_path}" }
+                                                    if find_exe_on_path(cp_name, cp_search).is_none() {
+                                                        if provision_corepack_toolchain(cache_dir, locks) is .Some(cp_bin) {
+                                                            extra_path_push(mut exec_ep, cp_bin, opts.server_bin_dir)
+                                                            cp_bin_added = cp_bin
+                                                        }
                                                     }
                                                 }
                                             }
@@ -5769,20 +5818,24 @@ priv fn execute_single_job(
                                     kv_copy(mut out_env, er.out_env)
                                     kv_copy(mut out_outputs, er.out_outputs)
                                     step_path_delta = er.out_path
-                                    if !cp_bin_added.is_empty() {
-                                        step_path_delta.push(cp_bin_added.clone())
-                                    }
-                                    if !cp_shim_dir.is_empty() {
-                                        step_path_delta.push(cp_shim_dir.clone())
-                                        if kv_get_ci(out_env, "COREPACK_HOME").is_none() && kv_get_ci(step_env, "COREPACK_HOME").is_none() {
-                                            kv_set(mut out_env, "COREPACK_HOME", cp_home_dir)
-                                        }
-                                        if cp_set_prompt && kv_get_ci(out_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT").is_none() {
-                                            kv_set(mut out_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
-                                        }
-                                    }
                                     let pi: u64 = 0u64
                                     while pi < step_path_delta.len() { extra_path_push(mut extra_path, step_path_delta[pi], opts.server_bin_dir); pi += 1u64 }
+                                    if er.ran && er.exit_code == 0 {
+                                        if !cp_bin_added.is_empty() {
+                                            step_path_delta.push(cp_bin_added.clone())
+                                            extra_path_push(mut extra_path, cp_bin_added, opts.server_bin_dir)
+                                        }
+                                        if !cp_shim_dir.is_empty() {
+                                            // Keep ephemeral per-job shim dir out of step_path_delta (never smart-cached across jobs/refs).
+                                            extra_path_push(mut extra_path, cp_shim_dir, opts.server_bin_dir)
+                                            if kv_get_ci(out_env, "COREPACK_HOME").is_none() && kv_get_ci(step_env, "COREPACK_HOME").is_none() {
+                                                kv_set(mut out_env, "COREPACK_HOME", cp_home_dir)
+                                            }
+                                            if cp_set_prompt && kv_get_ci(out_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT").is_none() {
+                                                kv_set(mut out_env, "COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+                                            }
+                                        }
+                                    }
                                     let mi: u64 = 0u64
                                     while mi < er.out_masks.len() { masks.push(er.out_masks[mi].clone()); mi += 1u64 }
                                     step_log = er.out_log
