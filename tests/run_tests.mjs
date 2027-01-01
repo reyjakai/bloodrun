@@ -8056,3 +8056,26 @@ jobs:
   assert.equal(ja2.steps[0].cached, true, 'local composite action must HIT cache across runs when event payload is unchanged');
   assert.equal(ja2.steps[1].cached, true, 'downstream step must HIT cache on warm run');
 });
+
+test('109. Short lines (3-11 chars) of non-PEM multiline secrets are masked in job.outputs (KI-11)', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: MultilineMask
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      leaked: \${{ steps.s.outputs.part }}
+    steps:
+      - id: s
+        name: "emit secret99"
+        shell: ${SHELL}
+        run: ${isWin ? `Write-Output "secret99"; "part=secret99" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append` : `echo "secret99"; echo "part=secret99" >> "$GITHUB_OUTPUT"`}
+`);
+  const r = await runBr(['run', wf, '-C', dir, '-s', 'MULTI=firstline\nsecret99', '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.outputs.leaked, '***', 'short line of non-PEM multiline secret must be masked in job.outputs');
+  assert.equal(j.steps[0].name.includes('secret99'), false, 'short line of non-PEM multiline secret must be masked in step name');
+});

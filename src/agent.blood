@@ -131,11 +131,13 @@ pub fn mask_text_with(text: str, masks: [str]) -> str {
             let is_multi = m.contains("\n") || m.contains("\r")
             cur = cur.replace(m, "***")
             if is_multi {
+                let is_pem = m.starts_with("-----BEGIN ")
+                let min_line: u64 = if is_pem { 12u64 } else { 3u64 }
                 let lines = m.lines()
                 let li: u64 = 0u64
                 while li < lines.len() {
                     let ln = lines[li].trim()
-                    if ln.len() >= 12u64 {
+                    if ln.len() >= min_line {
                         cur = cur.replace(ln, "***")
                     }
                     li += 1u64

@@ -7,7 +7,7 @@ Round found: `audit` means carried over from the 45-round review of Dec 30-31, 2
 | id | severity | area | status | round found | notes |
 |---|---|---|---|---|---|
 | KI-01 | high | smart-cache false greens | open | audit | Recurring in the 45-round review. Not re-verified here; conformance 08-cache passes a plain save/restore. |
-| KI-02 | high | smart-cache: Linux tests 30 and 33 fail | open | baseline | On Orthanc, test 30 "Deferred local composite action replays when downstream step misses" and test 33 "Downstream cache peek-ahead skips docker compose up" fail with `cached` false, expected true. Root cause verified on Windows too: `append_github_ctx_for_local_action_cache` (`src/runner.blood:379-409`) omits `token` and `workspace` but hashes `event_path` (a fresh per-run temp path `br-art-<rnd>/event.json`), busting every local composite action cache key between runs while event contents are already hashed via `eff_event_sha`. |
+| KI-02 | high | smart-cache: Linux tests 30 and 33 fail | fixed | baseline | Fixed in `23a62df` (`loop r1: KI-02`): `append_github_ctx_for_local_action_cache` (`src/runner.blood:388`) excludes ephemeral per-run `event_path` (event contents remain hashed via `eff_event_sha`). Added cross-OS test 108. Verified green on Windows and Linux CI run 53076638251. |
 | KI-03 | high | symlink confinement | open | audit | Recurring in the review. Not re-verified here. |
 | KI-04 | med | expression edge cases | open | audit | Recurring in the review. Conformance 02-env-expressions (format, contains, startsWith, join, fromJSON, github.event_name) passes on both OSes. |
 | KI-05 | high | WSL bash.exe hijack on Windows | open | audit | Found in round 24 and again in round 41. Not re-verified here. |
