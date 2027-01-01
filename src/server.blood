@@ -4101,10 +4101,11 @@ priv fn parse_query_param_str(raw_path: str, key: str) -> str {
     ""
 }
 
-priv fn effective_http_base_url(opts: ServerOpts, listen_url: str, got_host: str) -> str {
+priv fn effective_http_base_url(opts: ServerOpts, listen_url: str, got_host: str, got_xfp: str) -> str {
     if !opts.public_url.is_empty() { return normalize_remote_url(opts.public_url) }
-    if !got_host.is_empty() && (listen_url.starts_with("http://0.0.0.0:") || listen_url.starts_with("http://[::]:")) {
-        return "http://${got_host}"
+    let scheme = if std.text.eq_ignore_ascii_case(got_xfp.trim(), "https") { "https" } else { "http" }
+    if !got_host.is_empty() && (scheme == "https" || listen_url.starts_with("http://0.0.0.0:") || listen_url.starts_with("http://[::]:")) {
+        return "${scheme}://${got_host}"
     }
     normalize_remote_url(listen_url)
 }
@@ -4180,6 +4181,7 @@ priv fn handle_server_http_conn(
     let saw_proxy_hdr: bool = false
     let got_auth: str = ""
     let got_host: str = ""
+    let got_xfp: str = ""
     let got_cookie: str = ""
     let got_ct: str = ""
     let got_git_proto: str = ""
@@ -4260,6 +4262,10 @@ priv fn handle_server_http_conn(
             got_cookie.push(hv)
         } else if std.text.eq_ignore_ascii_case(hk, "x-forwarded-for") || std.text.eq_ignore_ascii_case(hk, "forwarded") || std.text.eq_ignore_ascii_case(hk, "x-real-ip") {
             saw_proxy_hdr = true
+        } else if std.text.eq_ignore_ascii_case(hk, "x-forwarded-proto") {
+            saw_proxy_hdr = true
+            let xfp_first = hv.split(",")
+            if !xfp_first.is_empty() { got_xfp = str_own(xfp_first[0u64].trim()) }
         } else if std.text.eq_ignore_ascii_case(hk, "x-github-event") {
             if saw_ev { send_http_resp(client_fd, 400, "Bad Request", "application/json", "{\"error\":\"duplicate event header\"}"); std.sys.Net.close_quiet(move client_fd); return }
             saw_ev = true; gh_event = str_own(hv)
@@ -4489,7 +4495,7 @@ priv fn handle_server_http_conn(
                 std.sys.Net.close_quiet(move client_fd)
                 return
             }
-            let base_u = effective_http_base_url(opts, listen_url, got_host)
+            let base_u = effective_http_base_url(opts, listen_url, got_host, got_xfp)
             let app_nm = "bloodrun-ci-${ffi_random_hex(3)}"
             let html = render_setup_app_html(opts.git_base, base_u, csrf_st, app_nm)
             send_http_resp(client_fd, 200, "OK", "text/html; charset=utf-8", html)
@@ -4551,7 +4557,7 @@ priv fn handle_server_http_conn(
                 std.sys.Net.close_quiet(move client_fd)
                 return
             }
-            let base_u = effective_http_base_url(opts, listen_url, got_host)
+            let base_u = effective_http_base_url(opts, listen_url, got_host, got_xfp)
             let eff_tok = if !opts.agent_token.is_empty() { opts.agent_token.clone() } else { opts.ui_token.clone() }
             let aid = ffi_uuid_v4()
             let rbody = "{\"url\":${std.json.encode<str>("${base_u}/api/agent")},\"broker_url\":${std.json.encode<str>("${base_u}/api/agent")},\"run_service_url\":${std.json.encode<str>("${base_u}/api/agent")},\"token\":${std.json.encode<str>(eff_tok)},\"agent_id\":${std.json.encode<str>(aid)}}"
@@ -4963,7 +4969,8 @@ priv fn handle_server_http_conn(
                     let base_u_a = if !opts.public_url.is_empty() {
                         normalize_remote_url(opts.public_url)
                     } else if !got_host.is_empty() {
-                        "http://${got_host}"
+                        let scheme_a = if std.text.eq_ignore_ascii_case(got_xfp.trim(), "https") { "https" } else { "http" }
+                        "${scheme_a}://${got_host}"
                     } else {
                         normalize_remote_url(listen_url)
                     }

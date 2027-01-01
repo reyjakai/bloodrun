@@ -8673,3 +8673,58 @@ test('124. Agent job timeout-minutes reports cancelled and runs if: cancelled() 
   assert.match(detail.logs || '', /SAW_CANCEL_124/);
   assert.doesNotMatch(detail.logs || '', /SAW_FAIL_124/);
 });
+
+test('125. Agent config rejects cross-origin/non-loopback http registration URLs and masks errors; server honors X-Forwarded-Proto (KI-67)', async (t) => {
+  const http = await import('node:http');
+  const work = await mkWork(t);
+  let mode = 'cross_origin';
+  const mock = http.createServer((req, res) => {
+    if (mode === 'cross_origin') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ url: 'http://evil.example/api/agent', broker_url: 'http://evil.example/api/agent', run_service_url: 'http://evil.example/api/agent', token: 'TOK_125' }));
+    } else if (mode === 'err_leak') {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('denied SECRET_REG_TOK_125');
+    }
+  });
+  await new Promise((ok) => mock.listen(0, '127.0.0.1', ok));
+  t.after(() => mock.close());
+  const mp = mock.address().port;
+
+  const r1 = await runBr(['agent', 'config', '--url', 'https://github.com/acme/r', '--api-url', `http://127.0.0.1:${mp}/api/agent`, '--token', 'SECRET_REG_TOK_125', '--config', join(work, 'c1.json')]);
+  assert.notEqual(r1.code, 0, 'cross-origin/non-loopback http broker_url must be rejected');
+
+  mode = 'err_leak';
+  const r2 = await runBr(['agent', 'config', '--url', 'https://github.com/acme/r', '--api-url', `http://127.0.0.1:${mp}/api/agent`, '--token', 'SECRET_REG_TOK_125', '--config', join(work, 'c2.json')]);
+  assert.notEqual(r2.code, 0);
+  assert.equal((r2.stderr + r2.stdout).includes('SECRET_REG_TOK_125'), false, 'registration error must mask token');
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/r', '--agent-token', 'AG_125', '--ui-token', 'UI_125',
+    '--state-dir', join(work, 'state'), '--cache-dir', join(work, 'cache'), '--no-cache',
+  ]);
+  const regBody = JSON.stringify({ url: 'https://github.com/acme/r', runner_event: 'register', name: 'w1', labels: 'self-hosted' });
+  const regResp = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port, path: '/api/agent/actions/runner-registration', method: 'POST',
+      headers: {
+        Authorization: 'RemoteAuth AG_125',
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(regBody),
+        Host: 'ci.example.com',
+        'X-Forwarded-For': '1.2.3.4',
+        'X-Forwarded-Proto': 'https',
+      },
+    }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: data }));
+    });
+    req.on('error', reject);
+    req.write(regBody);
+    req.end();
+  });
+  assert.equal(regResp.status, 200);
+  const regJson = JSON.parse(regResp.body);
+  assert.equal(regJson.broker_url, 'https://ci.example.com/api/agent', `server must honor X-Forwarded-Proto: https, got ${JSON.stringify(regJson)}`);
+});

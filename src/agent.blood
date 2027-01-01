@@ -158,6 +158,11 @@ priv fn agent_cmd_config(opts: AgentCliOpts, cfg_path: str) -> u8 needs { std.sy
     let labels = if opts.labels.is_empty() { "self-hosted,bloodrun" } else { opts.labels }
     let api_url_raw = if opts.api_url.is_empty() { "https://api.github.com" } else { opts.api_url }
     let api_url = normalize_remote_url(api_url_raw)
+    let api_origin = agent_url_origin(api_url)
+    if api_origin.is_empty() || (!starts_with_ascii_ci(api_origin, "https://") && !agent_is_loopback_http(api_origin)) {
+        write_stderr_str("bloodrun agent config: --api-url must use https:// (or loopback http://)")
+        return 2u8
+    }
 
     let endpoint = "${api_url}/actions/runner-registration"
     let auth = "RemoteAuth ${opts.token}"
@@ -176,7 +181,10 @@ priv fn agent_cmd_config(opts: AgentCliOpts, cfg_path: str) -> u8 needs { std.sy
         return 1u8
     }
     if resp.status < 200 || resp.status >= 300 {
-        write_stderr_str("bloodrun agent config rejected (HTTP ${resp.status}): ${resp.body}")
+        let tok_masks: Vec<str> = []
+        if opts.token.len() >= 3u64 { tok_masks.push(opts.token.clone()) }
+        let safe_err = mask_text_with(resp.body, tok_masks.view_of())
+        write_stderr_str("bloodrun agent config rejected (HTTP ${resp.status}): ${safe_err}")
         return 1u8
     }
 
@@ -205,6 +213,19 @@ priv fn agent_cmd_config(opts: AgentCliOpts, cfg_path: str) -> u8 needs { std.sy
     }
     let .Ok(aid_raw) = agent_json_step_str(c, "agent_id", "") else {
         write_stderr_str("bloodrun agent config: invalid 'agent_id' in JSON response")
+        return 1u8
+    }
+    let svc_orig = agent_url_origin(svc_url)
+    let brk_orig = agent_url_origin(broker_url)
+    let run_orig = agent_url_origin(run_url)
+    let urls_ok = !svc_orig.is_empty() && !brk_orig.is_empty() && !run_orig.is_empty() &&
+        std.text.eq_ignore_ascii_case(svc_orig, api_origin) &&
+        std.text.eq_ignore_ascii_case(brk_orig, api_origin) &&
+        std.text.eq_ignore_ascii_case(run_orig, api_origin) &&
+        (starts_with_ascii_ci(brk_orig, "https://") || agent_is_loopback_http(brk_orig)) &&
+        (starts_with_ascii_ci(run_orig, "https://") || agent_is_loopback_http(run_orig))
+    if !urls_ok {
+        write_stderr_str("bloodrun agent config: registration response URLs must use https:// (or loopback http://) and match --api-url origin")
         return 1u8
     }
     let aid = if aid_raw.is_empty() { ffi_uuid_v4() } else { aid_raw }
