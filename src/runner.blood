@@ -406,6 +406,26 @@ priv fn maybe_run_golangci_lint_native(
     }
 }
 
+priv fn str_refs_cargo_target(s: str) -> bool {
+    if s.contains("--target-dir") { return true }
+    let n = s.len()
+    if n < 7u64 { return false }
+    let i: u64 = 0u64
+    while i + 7u64 <= n {
+        if s.byte(i) == 116u8 && s.byte(i + 1u64) == 97u8 && s.byte(i + 2u64) == 114u8 &&
+           s.byte(i + 3u64) == 103u8 && s.byte(i + 4u64) == 101u8 && s.byte(i + 5u64) == 116u8 &&
+           (s.byte(i + 6u64) == 47u8 || s.byte(i + 6u64) == 92u8) {
+            if i == 0u64 { return true }
+            let p = s.byte(i - 1u64)
+            if !is_ascii_alpha(p) && !is_ascii_digit(p) && p != 95u8 && p != 45u8 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv struct DeferredNpm {
     pub step_idx: u64
     pub pkg_rel: str
@@ -5875,8 +5895,7 @@ priv fn execute_single_job(
                                         let job_refs_target: bool = false
                                         let jti: u64 = 0u64
                                         while jti < job.steps.len() {
-                                            let jr = job.steps[jti].run
-                                            if jr.contains("target/") || jr.contains("target\\") || jr.contains("--target-dir") {
+                                            if str_refs_cargo_target(job.steps[jti].run) {
                                                 job_refs_target = true
                                                 break
                                             }

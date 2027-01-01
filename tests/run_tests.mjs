@@ -11429,7 +11429,7 @@ jobs:
     steps:
       - shell: ${SHELL}
         run: |
-          ${isWin ? `# cargo check\n          if ([string]::IsNullOrEmpty($env:CARGO_TARGET_DIR) -or -not $env:CARGO_TARGET_DIR.Contains('cargo-target')) { exit 1 }` : `# cargo check\n          test -n "$CARGO_TARGET_DIR" && case "$CARGO_TARGET_DIR" in */tool-caches/cargo-target/*) ;; *) exit 1 ;; esac`}
+          ${isWin ? `# cargo check\n          if ([string]::IsNullOrEmpty($env:CARGO_TARGET_DIR) -or (-not ($env:CARGO_TARGET_DIR -like '*\\tool-caches\\cargo-target\\*' -or $env:CARGO_TARGET_DIR -like '*/tool-caches/cargo-target/*'))) { exit 1 }` : `# cargo check\n          test -n "$CARGO_TARGET_DIR" && case "$CARGO_TARGET_DIR" in */tool-caches/cargo-target/*) ;; *) exit 1 ;; esac`}
 `);
   const rA = await runBr(['run', '.github/workflows/t173a.yml', '-C', work, '--cache-dir', cdir, '--json']);
   assert.equal(rA.code, 0, rA.stderr + rA.stdout);
@@ -11467,6 +11467,22 @@ jobs:
 `);
   const rC = await runBr(['run', '.github/workflows/t173c.yml', '-C', work, '--cache-dir', cdir, '--json']);
   assert.equal(rC.code, 0, rC.stderr + rC.stdout);
+
+  // Relative subcrate target/ path must still suppress CARGO_TARGET_DIR injection.
+  await writeFile(join(work, '.github', 'workflows', 't173d.yml'), `name: T173D
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${isWin ? `# cargo check\n          if (-not [string]::IsNullOrEmpty($env:CARGO_TARGET_DIR)) { exit 1 }` : `# cargo check\n          test -z "$CARGO_TARGET_DIR"`}
+      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "crates/app/target/debug/app"` : `echo "crates/app/target/debug/app"`}
+`);
+  const rD = await runBr(['run', '.github/workflows/t173d.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rD.code, 0, rD.stderr + rD.stdout);
 });
 
 test('174. Reusing node_modules_sig across consecutive clean steps still detects in-place node_modules mutations', async (t) => {

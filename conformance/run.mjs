@@ -63,7 +63,24 @@ if (!args.has('--skip-tests')) {
   const out = (r.stdout || '') + (r.stderr || '');
   const num = (k) => { const m = out.match(new RegExp(`^# ${k} (\\d+)`, 'm')); return m ? Number(m[1]) : null; };
   const failedNames = [...out.matchAll(/^not ok \d+ - (.*)$/gm)].map((m) => m[1].trim());
-  result.tests = { total: num('tests'), pass: num('pass'), fail: num('fail'), skipped: num('skipped'), exitCode: r.status, failedNames };
+  const failedDetails = [];
+  if (failedNames.length) {
+    const lines = out.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^not ok \d+ - (.*)$/);
+      if (!m) continue;
+      const snip = [];
+      for (let j = i + 1; j < lines.length && j <= i + 40; j++) {
+        if (/^(?:ok|not ok) \d+ - /.test(lines[j])) break;
+        if (/^\s*(error|expected|actual|operator|code|name|failureType|location):/.test(lines[j]) || /^\s{4,}\S/.test(lines[j])) {
+          snip.push(lines[j].trim());
+          if (snip.length >= 6) break;
+        }
+      }
+      if (snip.length) failedDetails.push(`${m[1].trim()} => ${snip.join(' | ').slice(0, 400)}`);
+    }
+  }
+  result.tests = { total: num('tests'), pass: num('pass'), fail: num('fail'), skipped: num('skipped'), exitCode: r.status, failedNames, failedDetails };
   if (r.status !== 0 && !failedNames.length) result.tests.tail = out.slice(-2000);
 } else {
   result.tests = { skippedRun: true };
@@ -181,5 +198,6 @@ for (const e of cFail) {
   if (e.jobErrors) for (const [k, v] of Object.entries(e.jobErrors)) console.log(`  ${e.name} job ${k} error: ${v}`);
 }
 if (t.failedNames && t.failedNames.length) console.log(`  failing tests: ${t.failedNames.join(' | ')}`);
+if (t.failedDetails && t.failedDetails.length) for (const d of t.failedDetails) console.log(`  detail: ${d}`);
 console.log(`results: ${path.relative(root, outFile)}`);
 process.exit(ok ? 0 : 1);
