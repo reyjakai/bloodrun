@@ -840,7 +840,10 @@ static const char *BR_DEP_TRACER_MJS =
     "        if (wIt) { nt.it = wIt; wIt.it = wIt; if (wTest) wIt.test = wTest; }\n"
     "        if (typeof module.syncBuiltinESMExports === 'function') module.syncBuiltinESMExports();\n"
     "        /* Emit INIT:1 ONLY after all CJS + ESM hooks are installed so any failure falls back safely! */\n"
-    "        if (subMeta && wTest) { origAppendGlobal(subMeta, 'INIT:1\\n'); }\n"
+    "        if (subMeta && wTest) {\n"
+    "          origAppendGlobal(subMeta, 'INIT:1\\n');\n"
+    "          process.on('exit', () => { try { origAppendGlobal(subMeta, 'SUB_COUNT:' + callIdx + '\\n'); } catch {} });\n"
+    "        }\n"
     "      } catch {}\n"
     "    }\n"
     "  }\n"
@@ -2109,6 +2112,7 @@ typedef struct {
     char            dep_log[4096];
     bool            ok;
     bool            has_hooks;
+    long            sub_count;
     bool            emitted_side_effects;
     double          run_ms;
     char           *log;
@@ -2317,11 +2321,20 @@ static void run_shard_task(const br_accel_req *req, const char *flags, const cha
         tk->out_state.len > 0 || tk->out_masks.len > 0 || tk->out_summary.len > 0) {
         tk->emitted_side_effects = true;
     }
+    tk->sub_count = -1;
     if (meta_log[0]) {
         size_t mlen = 0;
         char *mraw = read_dep_log_safe(meta_log, &mlen);
-        /* Fail closed: if subMeta was unwritable/missing INIT:1 or recorded HAS_HOOKS:1, force serial retry! */
-        if (!mraw || strstr(mraw, "INIT:1") == NULL || strstr(mraw, "HAS_HOOKS:1") != NULL) tk->has_hooks = true;
+        /* Fail closed: if subMeta was unwritable/missing INIT:1, recorded HAS_HOOKS:1, or omitted SUB_COUNT:, force serial retry! */
+        const char *scp = mraw ? strstr(mraw, "SUB_COUNT:") : NULL;
+        if (!mraw || strstr(mraw, "INIT:1") == NULL || strstr(mraw, "HAS_HOOKS:1") != NULL || !scp) {
+            tk->has_hooks = true;
+        } else {
+            char *ep = NULL;
+            long cnt = strtol(scp + 10, &ep, 10);
+            if (ep == scp + 10 || cnt < 0) tk->has_hooks = true;
+            else tk->sub_count = cnt;
+        }
         free(mraw);
         br_rm_rf(meta_log);
     }
@@ -2868,6 +2881,7 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
         for (size_t i = 0; i < missed_cnt; i++) {
             test_file_item *it = missed[i];
             bool file_ok = true, any_hooks = false, any_side = false;
+            long expected_sub = -1;
             double sum_ms = 0.0;
             const char *dlogs[16];
             size_t n_dlogs = 0;
@@ -2881,6 +2895,11 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
                     if (!it->err[0] && tasks[j].err[0]) snprintf(it->err, sizeof(it->err), "%s", tasks[j].err);
                 }
                 if (tasks[j].has_hooks) any_hooks = true;
+                if (it->sub_tot >= 2) {
+                    if (tasks[j].sub_count < 0) any_hooks = true;
+                    else if (expected_sub < 0) expected_sub = tasks[j].sub_count;
+                    else if (tasks[j].sub_count != expected_sub) any_hooks = true;
+                }
                 if (tasks[j].emitted_side_effects) any_side = true;
                 if (tasks[j].dep_log[0] && n_dlogs < 16) dlogs[n_dlogs++] = tasks[j].dep_log;
                 if (tasks[j].log) br_sb_append_str(&comb_log, tasks[j].log);

@@ -9756,3 +9756,32 @@ test('142. Agent masks secrets in timeline PATCH, early step errors, and final r
   assert.ok(!allLogText.includes('AGENT_SEC_147'), `uploaded logs leaked secret: ${allLogText}`);
   assert.ok(!allLogText.includes('LATE_TOK_147'), `uploaded logs missed late ::add-mask:: re-mask: ${allLogText}`);
 });
+
+test('143. Tier 5 node --test sub-sharding falls back to serial on mismatched conditional test counts (KI-148)', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const pad = '// ' + 'x'.repeat(200) + '\n';
+  const testSrc = `import test from 'node:test';
+import assert from 'node:assert/strict';
+let ready = false;
+await test('first', () => { ready = true; });
+if (ready) {
+  test('conditional-fail', () => { assert.fail('MUST_NOT_BE_SKIPPED_BY_SUBSHARD'); });
+}
+${pad.repeat(100)}`;
+  await writeFile(join(work, 'big.test.mjs'), testSrc);
+  await writeFile(join(work, 'ok.test.mjs'), `import test from 'node:test';\ntest('ok', () => {});\n`);
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't143.yml'), `name: SubShard143
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node --test big.test.mjs ok.test.mjs
+`);
+  const r = await runBr(['run', '.github/workflows/t143.yml', '-C', work, '--cache', '--cache-dir', cdir, '--shard-tests', '2', '--json']);
+  assert.notEqual(r.code, 0, `expected failure from conditional-fail test, got false green: ${r.stdout}\n${r.stderr}`);
+});
