@@ -8441,3 +8441,61 @@ jobs:
   const detail = await (await fetch(`${srvUrl}/api/runs/${runsDone.runs[0].run_id}`)).text();
   assert.match(detail, /REF=refs\/pull\/42\/merge NAME=42\/merge/, `expected merge ref & ref_name, got: ${detail}`);
 });
+
+test('119. Server push paths: filter does not trigger on empty commit / 0 changed files (KI-33)', async (t) => {
+  const workSrv = await mkWork(t);
+  const gitBase = join(workSrv, 'gitbase');
+  const bareRepo = join(gitBase, 'acme', 'emptypaths.git');
+  const devRepo = join(workSrv, 'dev');
+  await mkdir(join(gitBase, 'acme'), { recursive: true });
+  await mkdir(devRepo, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareRepo]);
+  await execFileAsync('git', ['init', '-b', 'main', devRepo]);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.email', 't@bloodrun.local']);
+  await execFileAsync('git', ['-C', devRepo, 'config', 'user.name', 'Test']);
+  await mkdir(join(devRepo, '.bloodrun', 'workflows'), { recursive: true });
+  await writeFile(join(devRepo, '.bloodrun', 'workflows', 'src.yml'), `name: SrcOnly
+on:
+  push:
+    paths: ['src/**']
+jobs:
+  build:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: echo "SRC_BUILT"
+`);
+  await execFileAsync('git', ['-C', devRepo, 'add', '.']);
+  await execFileAsync('git', ['-C', devRepo, 'commit', '-m', 'init']);
+  const initSha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devRepo, 'commit', '--allow-empty', '-m', 'noop']);
+  const emptySha = (await execFileAsync('git', ['-C', devRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', devRepo, 'push', bareRepo, 'main:refs/heads/main']);
+
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/emptypaths',
+    '--git-base', gitBase, '--webhook-secret', 'WH_EP_119',
+    '--state-dir', join(workSrv, 'state'), '--cache-dir', join(workSrv, 'cache'), '--no-cache',
+  ]);
+  const srvUrl = `http://127.0.0.1:${port}`;
+  const sendPush = async (delivery, before, after, commits) => {
+    const body = JSON.stringify({
+      ref: 'refs/heads/main', before, after,
+      repository: { full_name: 'acme/emptypaths' },
+      pusher: { name: 'dev' },
+      commits,
+    });
+    const sig = 'sha256=' + createHmac('sha256', 'WH_EP_119').update(body).digest('hex');
+    const res = await fetch(`${srvUrl}/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': delivery, 'X-Hub-Signature-256': sig },
+      body,
+    });
+    assert.equal(res.status, 202);
+  };
+  await sendPush('del-ep-1', initSha, emptySha, []);
+  const d1 = await waitRuns(srvUrl, (d) => d.runs.length === 1 && d.runs[0].status !== 'running' && d.runs[0].status !== 'queued');
+  assert.equal(d1.runs[0].passed_jobs, 0, 'empty commit with 0 changed files must NOT match paths: [src/**]');
+  const detail1 = await (await fetch(`${srvUrl}/api/runs/${d1.runs[0].run_id}`)).text();
+  assert.doesNotMatch(detail1, /SRC_BUILT/);
+});

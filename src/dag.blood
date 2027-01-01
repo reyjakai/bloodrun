@@ -944,8 +944,8 @@ pub fn workflow_matches_event(
                 continue
             }
         }
-        // Path filters (ignored on tag pushes per GHA semantics; fail-open when diff unavailable)
-        if !is_tag && !changed_files.is_empty() {
+        // Path filters (ignored on tag pushes per GHA semantics; 0 changed files do not match paths/paths-ignore)
+        if !is_tag {
             if !tr.paths.is_empty() {
                 let any_hit: bool = false
                 let fi: u64 = 0u64
