@@ -9216,3 +9216,38 @@ jobs:
   assert.equal(dPr.workflows[0].passed, 1, `pr if: must see merged/labels: ${JSON.stringify(dPr)}`);
   assert.equal(dRel.workflows[0].passed, 1, `release if: must see prerelease/name: ${JSON.stringify(dRel)}`);
 });
+
+test('133. Windows actions/checkout fails loudly when git is missing from PATH (KI-114)', async (t) => {
+  if (!isWin) { t.skip('Windows-only PowerShell 5.1 test'); return; }
+  const work = await mkWork(t);
+  const cfgPath = join(work, 'agent.json');
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/nogit',
+    '--agent-token', 'AG_133', '--ui-token', 'UI_133',
+    '--state-dir', join(work, 'state'), '--cache-dir', join(work, 'cache'), '--no-cache',
+  ]);
+  const brokerUrl = `http://127.0.0.1:${port}/api/agent`;
+  const cfg = await runBr([
+    'agent', 'config', '--url', 'https://github.com/acme/nogit',
+    '--api-url', brokerUrl, '--token', 'AG_133',
+    '--name', 'w133', '--labels', 'self-hosted', '--config', cfgPath,
+  ]);
+  assert.equal(cfg.code, 0, cfg.stderr + cfg.stdout);
+  const sub = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_133', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      job_id: 'nogit_133',
+      repository: 'acme/nogit',
+      ref: 'refs/heads/main',
+      steps: [{ uses: 'actions/checkout@v4' }],
+    }),
+  });
+  assert.equal(sub.status, 202);
+  const { job_id: jid } = await sub.json();
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+  const noGitEnv = { ...process.env, PATH: `${sysRoot}\\System32;${sysRoot}\\System32\\WindowsPowerShell\\v1.0` };
+  await runBr(['agent', 'run', '--slots', '1', '--once', '--config', cfgPath, '--json'], { env: noGitEnv });
+  const detail = await (await fetch(`${brokerUrl}/jobs/${jid}`, { headers: { Authorization: 'Bearer UI_133' } })).json();
+  assert.equal(detail.conclusion, 'failure', `actions/checkout MUST fail when git is missing, got: ${JSON.stringify(detail)}`);
+});
