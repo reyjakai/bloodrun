@@ -4641,8 +4641,15 @@ priv fn execute_single_job(
                 } else {
                     ScopeDecision { scopes: [], use_full: true }
                 }
+                let used_excl_hash: bool = false
                 let base_step_repo_hash = if !scope_dec.use_full {
                     repo_scope_hash(repo_idx, scope_dec.scopes.view_of())
+                } else if !has_live_services && eff_use_cache && !tainted_ws && !is_npm_ci && opts.smart_cache && repo_idx.valid {
+                    let wf_rel_sc = extract_rel_within_dir(repo_root, wf.path) ?? ""
+                    if maybe_repo_hash_excluding_unreferenced(repo_root, repo_idx, wf_rel_sc, cmd_str, step_env) is .Some(eh) {
+                        used_excl_hash = true
+                        eh
+                    } else { repo_hash.clone() }
                 } else { repo_hash.clone() }
                 let ev_sig_part = if !eff_event_sha.is_empty() {
                     "\nEV:${eff_event_sha}"
@@ -4719,7 +4726,7 @@ priv fn execute_single_job(
                 let has_def_ws_for_wd = !deferred_arts.is_empty() || !deferred_npm.is_empty() || !deferred_npm_cmd.is_empty() || !deferred_locals.is_empty()
                 let wd_exists_for_cache = logical_wd.is_empty() || logical_wd == "." || has_def_ws_for_wd || dir_exists(std.path.join(wd_check_ws, logical_wd))
                 if step_ok && npm_pre_mat_ok && eff_use_cache && !tainted_ws && !is_npm_ci && !is_dc_up && !is_dc_down && !dc_peek_skipped && !is_ext_fx && wd_exists_for_cache {
-                    let excl_sha = !scope_dec.use_full && kv_get(st.env, "GITHUB_SHA").is_none()
+                    let excl_sha = (!scope_dec.use_full || used_excl_hash) && kv_get(st.env, "GITHUB_SHA").is_none()
                     ckey = cache_compute_key(plat, job.instance_id, sname, cmd_str, shell, logical_wd, step_env, extra_path.view_of(), excl_sha, step_repo_hash)
                     centry = cache_lookup_with_remote(cache_dir, ckey, wd_check_ws, masks.view_of(), opts.remote_cache, opts.remote_token)
                 }

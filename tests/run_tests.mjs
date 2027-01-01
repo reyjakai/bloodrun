@@ -12120,3 +12120,95 @@ jobs:
     assert.equal(JSON.parse(rBad.stdout).workflows[0].jobs[0].steps[0].native, false, `${jid} must not run natively`);
   }
 });
+
+test('183. Smart cache excludes provably unreferenced docs/sibling workflows and fails closed on refs or dir walkers', async (t) => {
+  // (a) Unreferenced docs/*.md and sibling .github/workflows/codeql.yml edits hit step cache; README.md and src/ invalidate.
+  const wA = await mkWork(t);
+  const cA = await mkWork(t);
+  await mkdir(join(wA, 'src'), { recursive: true });
+  await mkdir(join(wA, 'docs'), { recursive: true });
+  await mkdir(join(wA, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wA, 'src', 'lib.js'), 'export const V = 1;\n');
+  await writeFile(join(wA, 'README.md'), '# demo\n');
+  await writeFile(join(wA, 'docs', 'guide.md'), '# v1\n');
+  await writeFile(join(wA, 'CONTRIBUTING.md'), '# c1\n');
+  await writeFile(join(wA, '.github', 'workflows', 'codeql.yml'), 'name: CodeQL v1\n');
+  await writeFile(join(wA, '.github', 'workflows', 'ci.yml'), `name: CI
+on: push
+jobs:
+  t:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node -e "import('./src/lib.js').then(m => { if (m.V !== 1) process.exit(1); console.log('ok'); })"
+`);
+  await initGitRepo(wA);
+  const r1 = await runBr(['run', '.github/workflows/ci.yml', '-C', wA, '--cache', '--cache-dir', cA, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.equal(JSON.parse(r1.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  await writeFile(join(wA, 'docs', 'guide.md'), '# v2\n');
+  await writeFile(join(wA, 'CONTRIBUTING.md'), '# c2\n');
+  await writeFile(join(wA, '.github', 'workflows', 'codeql.yml'), 'name: CodeQL v2\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: wA });
+  await execFileAsync('git', ['commit', '-m', 'docs and codeql'], { cwd: wA });
+  const r2 = await runBr(['run', '.github/workflows/ci.yml', '-C', wA, '--cache', '--cache-dir', cA, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.equal(JSON.parse(r2.stdout).workflows[0].jobs[0].steps[0].cached, true, 'docs + sibling workflow edit must hit cache');
+
+  // README.md is NOT excluded -> must invalidate!
+  await writeFile(join(wA, 'README.md'), '# demo v2\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: wA });
+  await execFileAsync('git', ['commit', '-m', 'readme'], { cwd: wA });
+  const r3 = await runBr(['run', '.github/workflows/ci.yml', '-C', wA, '--cache', '--cache-dir', cA, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  assert.equal(JSON.parse(r3.stdout).workflows[0].jobs[0].steps[0].cached, false, 'README.md edit must invalidate cache');
+
+  // (b) Code referencing docs/ fails closed and invalidates on docs/ edit!
+  const wB = await mkWork(t);
+  const cB = await mkWork(t);
+  await mkdir(join(wB, 'docs'), { recursive: true });
+  await mkdir(join(wB, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wB, 'docs', 'check.md'), 'OK\n');
+  await writeFile(join(wB, 'check.js'), "import { readFileSync } from 'node:fs'; if (readFileSync('docs/check.md', 'utf8').trim() !== 'OK') process.exit(1);\n");
+  await writeFile(join(wB, 'package.json'), '{"type":"module"}\n');
+  await writeFile(join(wB, '.github', 'workflows', 'ci.yml'), `name: CI
+on: push
+jobs:
+  t:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node check.js
+`);
+  await initGitRepo(wB);
+  const rb1 = await runBr(['run', '.github/workflows/ci.yml', '-C', wB, '--cache', '--cache-dir', cB, '--json']);
+  assert.equal(rb1.code, 0, rb1.stderr + rb1.stdout);
+  await writeFile(join(wB, 'docs', 'check.md'), 'BAD\n');
+  const rb2 = await runBr(['run', '.github/workflows/ci.yml', '-C', wB, '--cache', '--cache-dir', cB, '--json']);
+  assert.notEqual(rb2.code, 0, 'step whose repo references docs/ must fail closed and re-run');
+
+  // (c) Repo containing fs.readdir fails closed and invalidates on sibling workflow edit!
+  const wC = await mkWork(t);
+  const cC = await mkWork(t);
+  await mkdir(join(wC, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wC, '.github', 'workflows', 'other.yml'), 'name: Other1\n');
+  await writeFile(join(wC, 'scan.js'), "import { readdirSync } from 'node:fs'; readdirSync('.');\n");
+  await writeFile(join(wC, 'package.json'), '{"type":"module"}\n');
+  await writeFile(join(wC, '.github', 'workflows', 'ci.yml'), `name: CI
+on: push
+jobs:
+  t:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node scan.js
+`);
+  await initGitRepo(wC);
+  const rc1 = await runBr(['run', '.github/workflows/ci.yml', '-C', wC, '--cache', '--cache-dir', cC, '--json']);
+  assert.equal(rc1.code, 0, rc1.stderr + rc1.stdout);
+  await writeFile(join(wC, '.github', 'workflows', 'other.yml'), 'name: Other2\n');
+  const rc2 = await runBr(['run', '.github/workflows/ci.yml', '-C', wC, '--cache', '--cache-dir', cC, '--json']);
+  assert.equal(rc2.code, 0, rc2.stderr + rc2.stdout);
+  assert.equal(JSON.parse(rc2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'repo with readdir must fail closed');
+});

@@ -1396,6 +1396,203 @@ pub fn infer_step_scope(idx: RepoIndex, cmd: str, wd_rel: str, step_env: KvMap, 
     ScopeDecision { scopes: scopes, use_full: false }
 }
 
+priv fn is_sibling_workflow_path(path: str, wf_rel: str) -> bool {
+    if wf_rel.is_empty() { return false }
+    let p = normalize_slashes(path)
+    let w = normalize_slashes(wf_rel)
+    let lo = std.text.ascii_lower_str(p)
+    if !lo.starts_with(".github/workflows/") { return false }
+    if !(lo.ends_with(".yml") || lo.ends_with(".yaml")) { return false }
+    if p == w || std.text.ascii_lower_str(w) == lo { return false }
+    true
+}
+
+priv fn is_docs_or_meta_path(path: str) -> bool {
+    let lo = std.text.ascii_lower_str(normalize_slashes(path))
+    if lo.starts_with("docs/") {
+        return lo.ends_with(".md") || lo.ends_with(".mdx") || lo.ends_with(".rst") || lo.ends_with(".txt")
+    }
+    lo == "contributing.md" || lo == "code_of_conduct.md" || lo == "security.md" || lo == "changelog.md" ||
+    lo == ".github/security.md" || lo == ".github/contributing.md" || lo == ".github/code_of_conduct.md" ||
+    lo == ".github/codeowners" || lo == ".github/funding.yml" || lo == ".github/dependabot.yml"
+}
+
+priv fn is_known_binary_media_ext(path: str) -> bool {
+    let lo = std.text.ascii_lower_str(path)
+    lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".gif") ||
+    lo.ends_with(".webp") || lo.ends_with(".ico") || lo.ends_with(".pdf") ||
+    lo.ends_with(".woff") || lo.ends_with(".woff2") || lo.ends_with(".ttf") ||
+    lo.ends_with(".eot") || lo.ends_with(".otf") ||
+    lo.ends_with(".zip") || lo.ends_with(".gz") || lo.ends_with(".bz2") || lo.ends_with(".xz") ||
+    lo.ends_with(".jar") || lo.ends_with(".class") || lo.ends_with(".pyc") || lo.ends_with(".wasm") ||
+    lo.ends_with(".snk") || lo.ends_with(".nupkg") ||
+    lo.ends_with(".dll") || lo.ends_with(".exe") || lo.ends_with(".so") || lo.ends_with(".dylib")
+}
+
+priv fn is_dot_github_ident_prev(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 46u8 || b == 45u8
+}
+
+priv fn text_has_github_dir_ref(low: str) -> bool {
+    if low.contains("workflows/") || low.contains("workflows\\") || low.contains("\"workflows\"") || low.contains("'workflows'") {
+        return true
+    }
+    let pos: u64 = 0u64
+    let needle = ".github"
+    while pos + 7u64 <= low.len() {
+        let sub = low[pos..low.len()]
+        let .Ok(off) = (try sub.find(needle)) else { break }
+        let at = pos + off
+        let prev_ok = if at == 0u64 { true } else { !is_dot_github_ident_prev(low.byte(at - 1u64)) }
+        let after = at + 7u64
+        let next_ok = if after >= low.len() {
+            true
+        } else {
+            let nb = low.byte(after)
+            nb == 47u8 || nb == 92u8 || nb == 34u8 || nb == 39u8 || nb == 32u8 || nb == 9u8 || nb == 10u8 || nb == 13u8 || nb == 41u8 || nb == 93u8 || nb == 125u8 || nb == 44u8 || nb == 58u8 || nb == 59u8
+        }
+        if prev_ok && next_ok { return true }
+        pos = at + 1u64
+        while pos < low.len() && !low.is_char_boundary(pos) { pos += 1u64 }
+    }
+    false
+}
+
+priv fn text_has_docs_meta_ref(low: str) -> bool {
+    low.contains("docs/") || low.contains("docs\\") || low.contains("\"docs\"") || low.contains("'docs'") ||
+    low.contains("contributing.md") || low.contains("code_of_conduct.md") || low.contains("security.md") ||
+    low.contains("changelog.md") || low.contains("codeowners") || low.contains("funding.yml") ||
+    low.contains("dependabot.yml") || text_has_github_dir_ref(low)
+}
+
+priv fn text_has_dir_walker_api(low: str) -> bool {
+    low.contains("readdir") || low.contains("os.walk") || low.contains("os.listdir") ||
+    low.contains("files.walk") || low.contains("filepath.walk") || low.contains("read_dir") ||
+    low.contains("enumeratefiles") || low.contains("getfiles") || low.contains("listfiles") ||
+    low.contains("scandir") || low.contains("iglob") || low.contains("rglob") ||
+    low.contains("get-childitem") || low.contains("findfiles") || low.contains("walkdir")
+}
+
+priv fn cmd_forbids_unreferenced_excl_common(cmd: str) -> bool {
+    let low = std.text.ascii_lower_str(cmd)
+    if low.contains("github_sha") || cmd_invokes_git(cmd) { return true }
+    let sep = cmd.replace("&", " ").replace("|", " ").replace(";", " ").replace("(", " ").replace(")", " ").replace("{", " ").replace("}", " ").replace(">", " ").replace("<", " ").replace("\"", " ").replace("'", " ")
+    let toks = split_cmd_tokens(sep)
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tb = token_basename_lower(toks[i])
+        if tb == "find" || tb == "find.exe" || tb == "grep" || tb == "grep.exe" || tb == "rg" || tb == "rg.exe" ||
+           tb == "ls" || tb == "dir" || tb == "tree" || tb == "gci" || tb == "get-childitem" ||
+           tb == "tar" || tb == "zip" || tb == "unzip" || tb == "cp" || tb == "mv" || tb == "rm" || tb == "rsync" ||
+           tb == "prettier" || tb == "eslint" || tb == "biome" || tb == "oxfmt" || tb == "dprint" || tb == "xo" ||
+           tb == "cspell" || tb == "lychee" || tb == "markdownlint" || tb == "remark" ||
+           tb == "mkdocs" || tb == "sphinx-build" || tb == "typedoc" ||
+           tb == "actionlint" || tb == "zizmor" || tb == "yamllint" || tb == "runmd" || tb == "doctest" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Fail-closed content-hash exclusion of provably unreferenced sibling `.github/workflows/*.{yml,yaml}`
+// and standalone documentation files (`docs/**/*.{md,mdx,rst,txt}`, CONTRIBUTING.md, etc.).
+// Always excludes the entire class deterministically so both runs compute the exact same hash.
+pub fn maybe_repo_hash_excluding_unreferenced(
+    repo_root: str,
+    idx: RepoIndex,
+    wf_rel: str,
+    cmd: str,
+    step_env: KvMap,
+) -> Option<str> needs { std.sys.Fs } {
+    if !idx.valid || repo_root.is_empty() || cmd.is_empty() || idx.files.len() > 2048u64 {
+        return .None
+    }
+    if cmd_forbids_unreferenced_excl_common(cmd) { return .None }
+
+    let cmd_low = std.text.ascii_lower_str(cmd)
+    let allow_wf: bool = !wf_rel.is_empty() &&
+        !text_has_github_dir_ref(cmd_low) &&
+        !cmd_low.contains("workflow") && !cmd_low.contains(".yml") && !cmd_low.contains(".yaml")
+    let allow_docs: bool = !text_has_docs_meta_ref(cmd_low) &&
+        !cmd_low.contains("docs") && !cmd_low.contains(".md") && !cmd_low.contains(".mdx") && !cmd_low.contains(".rst") &&
+        !cmd_low.contains("contributing") && !cmd_low.contains("code_of_conduct") &&
+        !cmd_low.contains("security") && !cmd_low.contains("changelog") &&
+        !cmd_low.contains("codeowners") && !cmd_low.contains("funding") && !cmd_low.contains("dependabot")
+    if !allow_wf && !allow_docs { return .None }
+
+    let ei: u64 = 0u64
+    while ei < step_env.items.len() {
+        let ek = std.text.ascii_lower_str(step_env.items[ei].key)
+        if ek != "github_workflow" && ek != "github_workflow_ref" && ek != "github_workflow_sha" && ek != "github_event_path" {
+            let ev = std.text.ascii_lower_str(step_env.items[ei].val)
+            if allow_wf && (text_has_github_dir_ref(ev) || ev.contains("workflow")) { allow_wf = false }
+            if allow_docs && text_has_docs_meta_ref(ev) { allow_docs = false }
+        }
+        ei += 1u64
+    }
+    if !allow_wf && !allow_docs { return .None }
+
+    // Reject symlinks/submodules anywhere in the repo index.
+    let fi0: u64 = 0u64
+    while fi0 < idx.files.len() {
+        let h0 = idx.files[fi0].hash
+        if h0.starts_with("120000:") || h0.starts_with("SYMLINK:") || h0.starts_with("160000:") {
+            return .None
+        }
+        fi0 += 1u64
+    }
+
+    let docs_saw_wf_ref: bool = false
+    let wf_saw_docs_ref: bool = false
+    let fi: u64 = 0u64
+    while fi < idx.files.len() && (allow_wf || allow_docs) {
+        let rf = idx.files[fi]
+        if rf.deleted { fi += 1u64; continue }
+        let in_wf = is_sibling_workflow_path(rf.path, wf_rel)
+        let in_docs = is_docs_or_meta_path(rf.path)
+        let full = std.path.join(repo_root, rf.path)
+        let st_r = try std.sys.Fs.lstat(full)
+        let .Ok(st) = st_r else { return .None }
+        if st.kind != .File { return .None }
+        if is_known_binary_media_ext(rf.path) { fi += 1u64; continue }
+        if st.len > 524288u64 { return .None }
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
+        let .Some(txt) = txt_opt else { return .None }
+        let tlow = std.text.ascii_lower_str(txt)
+
+        if in_wf {
+            if allow_docs && text_has_docs_meta_ref(tlow) { wf_saw_docs_ref = true }
+        } else if in_docs {
+            if allow_wf && text_has_github_dir_ref(tlow) { docs_saw_wf_ref = true }
+        } else {
+            if text_has_dir_walker_api(tlow) { return .None }
+            if allow_wf && text_has_github_dir_ref(tlow) { allow_wf = false }
+            if allow_docs && text_has_docs_meta_ref(tlow) { allow_docs = false }
+        }
+        fi += 1u64
+    }
+    if !allow_docs && docs_saw_wf_ref { allow_wf = false }
+    if !allow_wf && wf_saw_docs_ref { allow_docs = false }
+    if !allow_wf && !allow_docs { return .None }
+
+    let ctx = std.crypto.Sha256.new()
+    sha_update_len(mut ctx, "excl-v1")
+    sha_update_len(mut ctx, if allow_wf { "wf:1:${normalize_slashes(wf_rel)}" } else { "wf:0" })
+    sha_update_len(mut ctx, if allow_docs { "docs:1" } else { "docs:0" })
+    let hi: u64 = 0u64
+    while hi < idx.files.len() {
+        let rf = idx.files[hi]
+        let skip = (allow_wf && is_sibling_workflow_path(rf.path, wf_rel)) || (allow_docs && is_docs_or_meta_path(rf.path))
+        if !skip {
+            sha_update_len(mut ctx, rf.path)
+            sha_update_len(mut ctx, if rf.deleted { "DELETED" } else { rf.hash })
+        }
+        hi += 1u64
+    }
+    .Some(std.enc.hex_32(ctx.finish()))
+}
+
 test "scope inference isolates monorepo packages and ignores ephemeral files" {
     let idx = RepoIndex {
         valid: true,
