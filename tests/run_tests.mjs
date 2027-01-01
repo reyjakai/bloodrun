@@ -12431,3 +12431,42 @@ jobs:
   assert.notEqual(rf.code, 0);
   assert.equal(JSON.parse(rf.stdout).workflows[0].jobs[0].steps[0].native, false);
 });
+
+test('186. Isolated workspace and checkout preserve git-tracked node_modules fixtures while excluding untracked host node_modules', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(work, 'fixtures', 'node_modules', 'demo-pkg'), { recursive: true });
+  await mkdir(join(work, 'node_modules', 'host-untracked'), { recursive: true });
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.gitignore'), '/node_modules/\n');
+  await writeFile(join(work, 'fixtures', 'node_modules', 'demo-pkg', 'index.js'), 'export const ok = 42;\n');
+  await writeFile(join(work, 'node_modules', 'host-untracked', 'leak.js'), 'SHOULD_NOT_BE_COPIED\n');
+  await writeFile(join(work, '.github', 'workflows', 't186.yml'), `name: T186
+on: push
+jobs:
+  iso:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/checkout@v4
+      - shell: ${SHELL}
+        run: |
+          node -e "const fs=require('fs'); if(!fs.existsSync('fixtures/node_modules/demo-pkg/index.js')) process.exit(2); if(fs.existsSync('node_modules/host-untracked/leak.js')) process.exit(3);"
+          git diff --exit-code
+  sub:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: subrepo
+      - shell: ${SHELL}
+        working-directory: subrepo
+        run: |
+          node -e "const fs=require('fs'); if(!fs.existsSync('fixtures/node_modules/demo-pkg/index.js')) process.exit(4); if(fs.existsSync('node_modules/host-untracked/leak.js')) process.exit(5);"
+          git diff --exit-code
+`);
+  await initGitRepo(work);
+  const r = await runBr(['run', '.github/workflows/t186.yml', '-C', work, '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const rep = JSON.parse(r.stdout);
+  assert.equal(rep.workflows[0].passed, 2, r.stdout);
+});

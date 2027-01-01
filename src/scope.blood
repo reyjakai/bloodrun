@@ -1614,6 +1614,57 @@ pub fn maybe_repo_hash_excluding_unreferenced(
     .Some(std.enc.hex_32(ctx.finish()))
 }
 
+priv fn is_safe_tracked_nm_rel(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") { return false }
+    if !(rel.starts_with("node_modules/") || rel.contains("/node_modules/")) { return false }
+    let segs = rel.split("/")
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Copy git-tracked files located inside `node_modules/` directories (e.g. test fixtures)
+// from `src_root` into `dst_root` while keeping untracked host `node_modules/` excluded.
+pub fn copy_tracked_node_modules_files(src_root: str, dst_root: str) -> bool needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if src_root.is_empty() || dst_root.is_empty() || src_root == dst_root { return true }
+    if read_git_head_sha_fast(src_root).is_none() { return true }
+    let args: Vec<str> = ["-c", "core.fsmonitor=false", "--no-optional-locks", "ls-files", "-z"]
+    let .Some(ls_bytes) = run_git_bytes(src_root, args) else { return true }
+    let n = ls_bytes.len()
+    let p: u64 = 0u64
+    while p < n {
+        let e = p
+        while e < n && ls_bytes[e] != 0u8 { e += 1u64 }
+        let rp = normalize_slashes(bytes_slice_str(ls_bytes.view_of(), p, e))
+        p = e + 1u64
+        if !is_safe_tracked_nm_rel(rp) { continue }
+        let .Some(src_f) = ffi_resolve_confined(src_root, rp) else { continue }
+        let st_r = try std.sys.Fs.lstat(src_f)
+        let .Ok(st) = st_r else { continue }
+        if st.kind != .File { continue }
+        let .Some(dst_f) = ffi_resolve_confined(dst_root, rp) else { return false }
+        let last_sl: i64 = -1
+        let rpi: u64 = 0u64
+        while rpi < rp.len() {
+            if rp.byte(rpi) == 47u8 { last_sl = rpi.to_i64() }
+            rpi += 1u64
+        }
+        if last_sl > 0 {
+            let par_rel = str_own(rp[0u64..last_sl.to_u64()])
+            let .Some(par_dir) = ffi_resolve_confined(dst_root, par_rel) else { return false }
+            let _ = try std.sys.Fs.make_dir_all(par_dir)
+            if !dir_exists(par_dir) { return false }
+        }
+        let .Some(dst_f2) = ffi_resolve_confined(dst_root, rp) else { return false }
+        if !ffi_copy_file_fast(src_f, dst_f2, false) { return false }
+    }
+    true
+}
+
 test "scope inference isolates monorepo packages and ignores ephemeral files" {
     let idx = RepoIndex {
         valid: true,

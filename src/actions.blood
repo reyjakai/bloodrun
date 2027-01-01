@@ -3107,6 +3107,14 @@ pub fn action_try_native_with_remote(
                     out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
                 }
             }
+            if !copy_tracked_node_modules_files(repo_root, dst) {
+                return ActionResult {
+                    handled: true, ok: false, ms: now_ms_f64() - t0,
+                    err: "native checkout failed copying tracked node_modules files ${repo_root} -> ${dst}",
+                    out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                    out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                }
+            }
             log.push_str("[bloodrun/checkout] copied ${repo_root} -> ${dst}\n")
             copied_ok = true
         }

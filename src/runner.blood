@@ -2848,6 +2848,7 @@ priv fn flush_deferred_materialize(
     }
     let _ = ffi_rm_rf(isolated_ws)
     if !ffi_copy_tree_workspace(repo_root, isolated_ws) { return false }
+    if !copy_tracked_node_modules_files(repo_root, isolated_ws) { return false }
     isolated_materialized = true
     ectx.workspace = isolated_ws.clone()
     kv_set(mut ectx.github, "workspace", isolated_ws)
