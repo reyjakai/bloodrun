@@ -11755,3 +11755,56 @@ jobs:
     assert.equal(j.steps[1].cached, false, `downstream step after npm install -g must not cache: ${JSON.stringify(j)}`);
   }
 });
+
+test('177. astral-sh/setup-uv accepts prune-cache:false natively and falls through on prune-cache:true', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const hasHostUv = await execFileAsync(isWin ? 'where' : 'which', ['uv']).then(() => true, () => false);
+  if (!isWin && !hasHostUv) {
+    const tcUv = join(cdir, 'toolchains', 'uv-0.14.0');
+    await mkdir(tcUv, { recursive: true });
+    await writeFile(join(tcUv, '.bloodrun-tc-ready'), '1');
+    await writeFile(join(tcUv, 'uv'), '#!/bin/sh\necho "uv 0.14.0"\n', { mode: 0o755 });
+  }
+  const ref = 'astral-sh/setup-uv@0000000000000000000000000000000000000003';
+  const kh = createHash('sha256').update(ref).digest('hex');
+  const gd = join(cdir, 'actions', kh, 'g-t177');
+  await mkdir(gd, { recursive: true });
+  await writeFile(join(cdir, 'actions', kh, 'CURRENT'), 'g-t177\n');
+  await writeFile(join(gd, '.bloodrun-ready'), '1\n');
+  await writeFile(join(gd, 'action.yml'), 'name: stub-uv\nruns:\n  using: node20\n  main: index.js\n');
+  await writeFile(join(gd, 'index.js'), 'process.exit(1);\n');
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+
+  await writeFile(join(work, '.github', 'workflows', 't177_false.yml'), `name: T177F
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ${ref}
+        with:
+          enable-cache: true
+          prune-cache: false
+`);
+  const rF = await runBr(['run', '.github/workflows/t177_false.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rF.code, 0, rF.stderr + rF.stdout);
+  assert.equal(JSON.parse(rF.stdout).workflows[0].jobs[0].steps[0].native, true);
+
+  await writeFile(join(work, '.github', 'workflows', 't177_true.yml'), `name: T177T
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ${ref}
+        with:
+          enable-cache: true
+          prune-cache: true
+`);
+  const rT = await runBr(['run', '.github/workflows/t177_true.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rT.code, 0, `prune-cache:true must fall through: ${rT.stderr + rT.stdout}`);
+  assert.equal(JSON.parse(rT.stdout).workflows[0].jobs[0].steps[0].native, false);
+});

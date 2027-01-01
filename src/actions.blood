@@ -4063,7 +4063,13 @@ pub fn action_try_native_with_remote(
         let uki: u64 = 0u64
         while uki < with_map.items.len() {
             let uk = std.text.ascii_lower_str(with_map.items[uki].key)
-            if uk != "version" && uk != "enable-cache" && uk != "activate-environment" && uk != "working-directory" {
+            let uv_v = std.text.ascii_lower_str(with_map.items[uki].val.trim())
+            if uk == "prune-cache" {
+                if !uv_v.is_empty() && uv_v != "false" {
+                    uv_keys_ok = false
+                    break
+                }
+            } else if uk != "version" && uk != "enable-cache" && uk != "activate-environment" && uk != "working-directory" {
                 uv_keys_ok = false
                 break
             }
@@ -4495,19 +4501,29 @@ priv fn resolve_action_dir(
                     g_masks.push(gh_token.clone())
                     g_masks.push(auth_b64)
                 }
-                let fetched: bool = if pinned_sha {
-                    let gcmd = "git -c core.symlinks=false init -q && git remote add origin ${url} && git -c core.symlinks=false fetch -q --depth 1 origin ${ref_s} && git -c core.symlinks=false checkout -q FETCH_HEAD"
-                    run_quiet_shell_env(gcmd, stage, g_env, g_masks.view_of(), 60000, cancel_file)
-                } else {
-                    let gcmd1 = "git -c core.symlinks=false clone -q --depth 1 --branch ${ref_s} ${url} ."
-                    if run_quiet_shell_env(gcmd1, stage, g_env, g_masks.view_of(), 60000, cancel_file) {
-                        true
-                    } else {
+                let fetched: bool = false
+                let attempt: i64 = 0
+                while !fetched && attempt < 2 && !any_cancel_path_hit(cancel_file) {
+                    if attempt > 0 {
                         let _ = ffi_rm_rf(stage)
                         let _ = try std.sys.Fs.make_dir_all(stage)
-                        let gcmd2 = "git -c core.symlinks=false init -q && git remote add origin ${url} && git -c core.symlinks=false fetch -q --depth 1 origin ${ref_s} && git -c core.symlinks=false checkout -q FETCH_HEAD"
-                        run_quiet_shell_env(gcmd2, stage, g_env, g_masks.view_of(), 60000, cancel_file)
+                        let _ = BrCore.sleep_ms(500)
                     }
+                    fetched = if pinned_sha {
+                        let gcmd = "git -c core.symlinks=false init -q && git remote add origin ${url} && git -c core.symlinks=false fetch -q --depth 1 origin ${ref_s} && git -c core.symlinks=false checkout -q FETCH_HEAD"
+                        run_quiet_shell_env(gcmd, stage, g_env, g_masks.view_of(), 60000, cancel_file)
+                    } else {
+                        let gcmd1 = "git -c core.symlinks=false clone -q --depth 1 --branch ${ref_s} ${url} ."
+                        if run_quiet_shell_env(gcmd1, stage, g_env, g_masks.view_of(), 60000, cancel_file) {
+                            true
+                        } else {
+                            let _ = ffi_rm_rf(stage)
+                            let _ = try std.sys.Fs.make_dir_all(stage)
+                            let gcmd2 = "git -c core.symlinks=false init -q && git remote add origin ${url} && git -c core.symlinks=false fetch -q --depth 1 origin ${ref_s} && git -c core.symlinks=false checkout -q FETCH_HEAD"
+                            run_quiet_shell_env(gcmd2, stage, g_env, g_masks.view_of(), 60000, cancel_file)
+                        }
+                    }
+                    attempt += 1
                 }
                 if fetched {
                     if !publish_staged_dir(stage, gen_dir, ".bloodrun-ready", false) {
