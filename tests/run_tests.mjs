@@ -8898,3 +8898,71 @@ jobs:
   assert.equal(res2.code, 0, res2.stderr + '\n' + res2.stdout);
   assert.equal(await readFile(join(work, 'cached_dir', 'from_b_post.txt'), 'utf8'), 'ok127');
 });
+
+test('128. Pre-job pre: loop stops immediately on cancel and does not run later pre: hooks (KI-83)', async (t) => {
+  const work = await mkWork(t);
+  const slowFlag = join(work, 'slow_started.flag');
+  const badLog = join(work, 'bad_b_pre.log');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, 'act-a'), { recursive: true });
+  await mkdir(join(work, 'act-b'), { recursive: true });
+
+  await writeFile(join(work, 'act-a', 'action.yml'), `name: ActA
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+`);
+  await writeFile(join(work, 'act-a', 'pre.js'), `
+const fs = require('fs');
+const leg = process.env.LEG || '';
+const flag = ${JSON.stringify(slowFlag)};
+if (leg === 'slow') {
+  fs.writeFileSync(flag, '1');
+  setTimeout(() => process.exit(0), 1200);
+} else {
+  const start = Date.now();
+  const wait = () => {
+    if (fs.existsSync(flag) || Date.now() - start > 5000) process.exit(1);
+    setTimeout(wait, 25);
+  };
+  wait();
+}
+`);
+  await writeFile(join(work, 'act-a', 'main.js'), `console.log('a_main');`);
+
+  await writeFile(join(work, 'act-b', 'action.yml'), `name: ActB
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+`);
+  await writeFile(join(work, 'act-b', 'pre.js'), `
+const fs = require('fs');
+if (process.env.LEG === 'slow') {
+  fs.writeFileSync(${JSON.stringify(badLog)}, 'BAD_B_PRE');
+}
+`);
+  await writeFile(join(work, 'act-b', 'main.js'), `console.log('b_main');`);
+
+  await writeFile(join(work, '.github', 'workflows', 'pre_cancel.yml'), `name: PreCancel
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    strategy:
+      fail-fast: true
+      matrix:
+        leg: [slow, fail]
+    env:
+      LEG: \${{ matrix.leg }}
+    steps:
+      - uses: ./act-a
+      - uses: ./act-b
+`);
+
+  const res = await runBr(['run', '.github/workflows/pre_cancel.yml', '-C', work, '--no-cache', '--workers', '2', '--json']);
+  assert.notEqual(res.code, 0, 'workflow must fail when fail leg exits 1');
+  const existsBad = await readFile(badLog, 'utf8').then(() => true, () => false);
+  assert.equal(existsBad, false, 'later pre: hook must NOT run after pre-job cancellation');
+});

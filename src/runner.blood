@@ -3198,27 +3198,27 @@ priv fn execute_single_job(
     if !opts.dry_run && !(opts.sandbox && is_windows_target()) {
         let psi: u64 = 0u64
         while psi < job.steps.len() {
+            let pre_cancel_file = if job_cancelled { "" } else { combine_cancel_files(opts.cancel_file, ff_cancel_file) }
+            if !job_cancelled && any_cancel_path_hit(pre_cancel_file) {
+                job_cancelled = true
+                job_ok = false
+                ectx.job_cancelled = true
+                ectx.job_failed = false
+                kv_set(mut ectx.job, "status", "cancelled")
+                if job_err.is_empty() { job_err = "run cancelled" }
+            }
+            if !job_cancelled && job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
+                job_timed_out = true
+                job_ok = false
+                ectx.job_cancelled = true
+                ectx.job_failed = false
+                kv_set(mut ectx.job, "status", "cancelled")
+                if job_err.is_empty() { job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)" }
+            }
+            if job_cancelled || job_timed_out { break }
             let pst = job.steps[psi]
             let peek_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
             if !pst.uses.is_empty() && local_node_action_has_pre(pst.uses, peek_ws) {
-                let pre_cancel_file = if job_cancelled { "" } else { combine_cancel_files(opts.cancel_file, ff_cancel_file) }
-                if !job_cancelled && any_cancel_path_hit(pre_cancel_file) {
-                    job_cancelled = true
-                    pre_cancel_file = ""
-                    job_ok = false
-                    ectx.job_cancelled = true
-                    ectx.job_failed = false
-                    kv_set(mut ectx.job, "status", "cancelled")
-                    if job_err.is_empty() { job_err = "run cancelled" }
-                }
-                if !job_cancelled && job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
-                    job_timed_out = true
-                    job_ok = false
-                    ectx.job_cancelled = true
-                    ectx.job_failed = false
-                    kv_set(mut ectx.job, "status", "cancelled")
-                    if job_err.is_empty() { job_err = "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)" }
-                }
                 let psname = step_display_name(pst, psi, ectx)
                 let pre_with = kv_new()
                 let pre_with_ok: bool = true
@@ -3283,28 +3283,27 @@ priv fn execute_single_job(
                         kv_copy(mut ectx.env, pr.out_env)
                         let ppi0: u64 = 0u64
                         while ppi0 < pr.out_path.len() { extra_path_push(mut extra_path, pr.out_path[ppi0], opts.server_bin_dir); ppi0 += 1u64 }
-                        let pre_oc = if pr.ok { "success" } else if any_cancel_path_hit(pre_cancel_file) { "cancelled" } else { "failure" }
+                        let pre_cancel_hit = any_cancel_path_hit(pre_cancel_file)
+                        let pre_tmo_hit = !job_cancelled && !pre_cancel_hit && (job_timed_out || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms) || (pre_tmo_raw > 0 && str_contains_ci(pr.err, "timed out")))
+                        let pre_oc = if pr.ok { "success" } else if pre_cancel_hit || pre_tmo_hit { "cancelled" } else { "failure" }
                         if !pr.ok {
                             if pre_oc == "cancelled" {
-                                job_cancelled = true
+                                if pre_tmo_hit {
+                                    job_timed_out = true
+                                    if job_err.is_empty() { job_err = if !pr.err.is_empty() { pr.err } else { "job '${job.instance_id}' exceeded timeout-minutes (${eff_job_tmo_min}m)" } }
+                                } else {
+                                    job_cancelled = true
+                                    if job_err.is_empty() { job_err = "run cancelled" }
+                                }
                                 job_ok = false
                                 ectx.job_cancelled = true
                                 ectx.job_failed = false
                                 kv_set(mut ectx.job, "status", "cancelled")
-                                if job_err.is_empty() { job_err = "run cancelled" }
                             } else {
-                                if !job_cancelled && !job_timed_out && job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
-                                    job_timed_out = true
-                                    ectx.job_cancelled = true
-                                    ectx.job_failed = false
-                                    kv_set(mut ectx.job, "status", "cancelled")
-                                }
                                 job_ok = false
                                 if kv_get(pr.out_state, "__BLOODRUN_EXPR_ERR").is_some() { job_hard_fail = true }
-                                if !job_cancelled && !job_timed_out {
-                                    ectx.job_failed = true
-                                    kv_set(mut ectx.job, "status", "failure")
-                                }
+                                ectx.job_failed = true
+                                kv_set(mut ectx.job, "status", "failure")
                                 if job_err.is_empty() {
                                     job_err = if !pr.err.is_empty() { pr.err } else { "pre hook for '${pst.uses}' failed" }
                                 }
@@ -3319,6 +3318,7 @@ priv fn execute_single_job(
                             log: cap_masked_log(pr.out_log, masks.view_of(), opts.capture_logs),
                             summary: mask_text_with(pr.out_summary, masks.view_of()),
                         })
+                        if job_cancelled || job_timed_out { break }
                     }
                 }
             }
@@ -3971,6 +3971,7 @@ priv fn execute_single_job(
                         }
                         psi_lk += 1u64
                     }
+                    if st_pre_mode == 0 && (job_cancelled || job_timed_out) { st_pre_mode = 1 }
                     let xr = if st_pre_mode == 2 && !st_pre_ok {
                         ActionResult {
                             handled: true, ok: false, ms: 0.0, err: "skipped because pre hook failed",
