@@ -198,6 +198,154 @@ priv fn rewrite_corepack_enable_cmd(cmd: str, shell: str) -> Option<str> {
     if changed { .Some(std.text.join(out, "\n")) } else { .None }
 }
 
+priv fn is_safe_gcl_arg_byte(c: u8) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c) ||
+    c == 45u8 || c == 95u8 || c == 46u8 || c == 47u8 || c == 58u8 || c == 61u8 || c == 44u8
+}
+
+priv fn parse_safe_golangci_args(args_str: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let n = args_str.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (args_str.byte(i) == 32u8 || args_str.byte(i) == 9u8 || args_str.byte(i) == 10u8 || args_str.byte(i) == 13u8) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && args_str.byte(i) != 32u8 && args_str.byte(i) != 9u8 && args_str.byte(i) != 10u8 && args_str.byte(i) != 13u8 {
+            if !is_safe_gcl_arg_byte(args_str.byte(i)) { return .None }
+            i += 1u64
+        }
+        let tok = str_own(args_str[start..i])
+        if tok.contains("..") { return .None }
+        if out.len() >= 64u64 { return .None }
+        out.push(tok)
+    }
+    .Some(out)
+}
+
+priv fn is_supported_golangci_action_inputs(with_map: KvMap) -> bool {
+    let i: u64 = 0u64
+    while i < with_map.items.len() {
+        let k = std.text.ascii_lower_str(with_map.items[i].key)
+        if k != "version" && k != "args" && k != "working-directory" && k != "skip-cache" && k != "cache" && k != "go-version" {
+            return false
+        }
+        i += 1u64
+    }
+    let ver = std.text.ascii_lower_str((kv_get_ci(with_map, "version") ?? "").trim())
+    ver.is_empty() || ver == "latest" || ver == "v2" || ver == "2" || ver == "v2.16.0" || ver == "2.16.0"
+}
+
+priv fn maybe_run_golangci_lint_native(
+    uses: str,
+    with_map: KvMap,
+    gh_ctx: KvMap,
+    repo_root: str,
+    eff_ws: str,
+    cache_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    host_path: str,
+    event_path: str,
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    sandbox_strict: bool,
+    stream_live: bool,
+    log_prefix: str,
+    cancel_file: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> ActionResult needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let unhandled = ActionResult {
+        handled: false, ok: false, ms: 0.0, err: "",
+        out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+    }
+    if sandbox || sandbox_strict || cache_dir.is_empty() { return unhandled }
+    if !uses_matches(uses, "golangci/golangci-lint-action") { return unhandled }
+    if !is_supported_golangci_action_inputs(with_map) { return unhandled }
+    let .Some(args_toks) = parse_safe_golangci_args(kv_get_ci(with_map, "args") ?? "") else { return unhandled }
+    let wd_arg = (kv_get_ci(with_map, "working-directory") ?? "").trim()
+    let run_wd: str = if wd_arg.is_empty() || wd_arg == "." {
+        eff_ws.clone()
+    } else {
+        let .Some(rw) = ffi_resolve_confined(eff_ws, wd_arg) else { return unhandled }
+        rw
+    }
+    let sep = if is_windows_target() { ";" } else { ":" }
+    let bin_name = if is_windows_target() { "golangci-lint.exe" } else { "golangci-lint" }
+    let exec_ep: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < extra_path.len() { exec_ep.push(extra_path[ei].clone()); ei += 1u64 }
+    let search_p = if exec_ep.is_empty() { host_path.clone() } else { "${std.text.join(exec_ep, sep)}${sep}${host_path}" }
+    let req_ver = std.text.ascii_lower_str((kv_get_ci(with_map, "version") ?? "").trim())
+    let gcl_dir: str = ""
+    if find_exe_on_path(bin_name, search_p) is .Some(hd) {
+        let hv = probe_golangci_lint_version(std.path.join(hd, bin_name))
+        let ver_ok = if req_ver == "v2.16.0" || req_ver == "2.16.0" { hv == "2.16.0" } else { hv.starts_with("2.") }
+        if ver_ok { gcl_dir = hd }
+    }
+    if gcl_dir.is_empty() {
+        let tc_dest = std.path.join(std.path.join(cache_dir, "toolchains"), "golangci-lint-2.16.0")
+        let tc_ready = std.path.join(tc_dest, ".bloodrun-tc-ready")
+        let tc_exe = std.path.join(tc_dest, bin_name)
+        if ffi_path_owned_no_symlink(tc_dest, true, false) && ffi_path_owned_no_symlink(tc_ready, false, false) && file_exists(tc_exe) {
+            gcl_dir = tc_dest
+        } else if provision_golangci_lint_toolchain(cache_dir, locks) is .Some(pd) {
+            gcl_dir = pd
+        }
+    }
+    if gcl_dir.is_empty() { return unhandled }
+    exec_ep.push(gcl_dir.clone())
+
+    let exec_env = kv_new()
+    kv_copy(mut exec_env, step_env)
+    let skip_cache = std.text.eq_ignore_ascii_case((kv_get_ci(with_map, "skip-cache") ?? "").trim(), "true")
+    let raw_repo = (kv_get(gh_ctx, "repository") ?? "").trim()
+    let repo_scope = if !raw_repo.is_empty() && raw_repo != "local/repo" {
+        std.text.ascii_lower_str(raw_repo)
+    } else if !repo_root.is_empty() {
+        repo_root.clone()
+    } else {
+        ""
+    }
+    if !skip_cache && !repo_scope.is_empty() && kv_get_ci(exec_env, "GOLANGCI_LINT_CACHE").is_none() {
+        let tc_parent = std.path.join(cache_dir, "tool-caches")
+        let gcl_root = std.path.join(tc_parent, "golangci-lint")
+        let gcl_scope = str_own(sha256_hex_str("golangci-lint:${repo_scope}")[0u64..16u64])
+        let gcl_cdir = std.path.join(gcl_root, gcl_scope)
+        let _ = try std.sys.Fs.make_dir_all(tc_parent)
+        if ffi_path_owned_no_symlink(tc_parent, true, true) {
+            let _ = try std.sys.Fs.make_dir_all(gcl_root)
+            if ffi_path_owned_no_symlink(gcl_root, true, true) {
+                let _ = try std.sys.Fs.make_dir_all(gcl_cdir)
+                if ffi_path_owned_no_symlink(gcl_cdir, true, true) {
+                    kv_set(mut exec_env, "GOLANGCI_LINT_CACHE", gcl_cdir)
+                }
+            }
+        }
+    }
+    let cmd_str = if args_toks.is_empty() {
+        "golangci-lint run"
+    } else {
+        "golangci-lint run ${std.text.join(args_toks, " ")}"
+    }
+    let sh = if is_windows_target() { "cmd" } else { "sh" }
+    let er = ffi_exec_run_ws_ev(cmd_str, sh, run_wd, eff_ws, event_path, exec_env, exec_ep.view_of(), masks, timeout_ms, false, false, stream_live, log_prefix, cancel_file)
+    let ok = er.ran && er.exit_code == 0
+    let err_s = if !er.ran {
+        er.err
+    } else if er.exit_code != 0 {
+        if er.timed_out { "golangci/golangci-lint-action timed out" } else { "golangci/golangci-lint-action exited with code ${er.exit_code}" }
+    } else { "" }
+    ActionResult {
+        handled: true, ok: ok, ms: er.elapsed_ms, err: err_s,
+        out_env: er.out_env, out_path: er.out_path, out_outputs: er.out_outputs,
+        out_state: kv_new(), out_masks: er.out_masks, out_summary: er.out_summary, out_log: er.out_log,
+    }
+}
+
 priv struct DeferredNpm {
     pub step_idx: u64
     pub pkg_rel: str
@@ -3834,7 +3982,20 @@ priv fn execute_single_job(
                 }
             }
             let nat_tmo = clamp_timeout_to_deadline(effective_step_timeout_ms(step_tmo_min, job_tmo_min, opts.default_timeout_min), job_deadline_ms, job_cancelled || job_timed_out)
-            let nr = action_try_native(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks)
+            let nr_gcl = if opts.native_actions {
+                maybe_run_golangci_lint_native(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, step_env, extra_path.view_of(), host_path, eff_event_path, masks.view_of(), nat_tmo, opts.sandbox, opts.sandbox_strict, !opts.quiet && !opts.json_out, "[${job.instance_id}] ", step_cancel_file, locks)
+            } else {
+                ActionResult { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
+            }
+            let nr = if nr_gcl.handled {
+                if (kv_get_ci(with_res, "args") ?? "").contains("--fix") {
+                    workspace_mutated = true
+                    tainted_ws = true
+                }
+                nr_gcl
+            } else {
+                action_try_native(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks)
+            }
             if nr.handled {
                 step_native = true
                 step_ok = nr.ok
@@ -3846,6 +4007,8 @@ priv fn execute_single_job(
                     job_err = nr.err
                     if str_contains_ci(job_err, "timed out") { step_timed_out_self = true }
                 }
+                let nmi: u64 = 0u64
+                while nmi < nr.out_masks.len() { masks.push(nr.out_masks[nmi].clone()); nmi += 1u64 }
                 kv_copy(mut out_env, nr.out_env)
                 kv_copy(mut out_outputs, nr.out_outputs)
                 let pi: u64 = 0u64

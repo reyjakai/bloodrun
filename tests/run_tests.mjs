@@ -10917,3 +10917,34 @@ jobs:
   assert.equal(existsSync(join(cC, 'tool-caches', 'corepack-shims')), true);
   assert.equal(existsSync(join(cC, 'tool-caches', 'corepack-home')), true);
 });
+
+test('164. Native golangci/golangci-lint-action runs cached binary with repo-scoped GOLANGCI_LINT_CACHE', async (t) => {
+  if (isWin) { t.skip('Linux/POSIX-only test (fake golangci-lint executable script)'); return; }
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const tc = join(cdir, 'toolchains', 'golangci-lint-2.16.0');
+  await mkdir(tc, { recursive: true });
+  await writeFile(join(tc, '.bloodrun-tc-ready'), '1');
+  const fakeGcl = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "golangci-lint has version 2.16.0"; exit 0; fi\n[ "$1" = "run" ] || exit 9\n[ "$2" = "--verbose" ] || exit 8\n[ -n "$GOLANGCI_LINT_CACHE" ] || exit 7\ncase "$GOLANGCI_LINT_CACHE" in */tool-caches/golangci-lint/*) ;; *) exit 6 ;; esac\necho "gcl-native-ok"\n';
+  await writeFile(join(tc, 'golangci-lint'), fakeGcl, { mode: 0o755 });
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't164.yml'), `name: T164
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: golangci/golangci-lint-action@v8.0.0
+        with:
+          version: latest
+          args: --verbose
+`);
+  const r = await runBr(['run', '.github/workflows/t164.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.steps[0].native, true, `expected native golangci-lint-action, got: ${JSON.stringify(j.steps[0])}`);
+  assert.equal(j.steps[0].outcome, 'success');
+  assert.equal(existsSync(join(cdir, 'tool-caches', 'golangci-lint')), true);
+});
