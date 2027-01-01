@@ -106,7 +106,8 @@ priv fn is_dangerous_remote_env_key(k: str) -> bool {
        u.starts_with("YARN_") || u.starts_with("CMAKE_") || u.starts_with("PLAYWRIGHT_") ||
        u.starts_with("PUPPETEER_") || u.starts_with("BUNDLE_") || u.starts_with("BUNDLER_") ||
        u.starts_with("COREPACK_") || u.starts_with("COMPLUS_") || u.starts_with("CORECLR_") ||
-       u.starts_with("COR_PROFILER") || u.starts_with("ANSIBLE_") || u.starts_with("LUA_INIT") {
+       u.starts_with("COR_PROFILER") || u.starts_with("ANSIBLE_") || u.starts_with("LUA_INIT") ||
+       u.starts_with("GITHUB_") || u.starts_with("ACTIONS_") || u.starts_with("PNPM_CONFIG_") || u.starts_with("BUN_CONFIG_") {
         return true
     }
     u == "PATH" || u == "SHELL" || u == "CDPATH" || u == "BASH_ENV" || u == "ENV" || u == "NODE_OPTIONS" || u == "NODE_PATH" ||
@@ -137,7 +138,21 @@ priv fn is_dangerous_remote_env_key(k: str) -> bool {
     u == "GITHUB_API_URL" || u == "GITHUB_SERVER_URL" || u == "GITHUB_GRAPHQL_URL" || u == "GH_HOST" || u == "GH_CONFIG_DIR" ||
     u == "EDITOR" || u == "VISUAL" || u == "SSH_ASKPASS" || u == "SSH_AUTH_SOCK" || u == "GNUPGHOME" ||
     u == "HOME" || u == "USERPROFILE" || u == "TMPDIR" || u == "TEMP" || u == "TMP" ||
-    u == "COMSPEC" || u == "PATHEXT" || u == "PSMODULEPATH" || u == "WINDIR" || u == "SYSTEMROOT"
+    u == "COMSPEC" || u == "PATHEXT" || u == "PSMODULEPATH" || u == "WINDIR" || u == "SYSTEMROOT" ||
+    u == "GOPROXY" || u == "GOSUMDB" || u == "GONOSUMDB" || u == "GONOPROXY" || u == "GOBIN" ||
+    u == "GOCACHE" || u == "GOMODCACHE" || u == "GODEBUG" ||
+    u == "LD" || u == "AR" || u == "AS" || u == "RANLIB" || u == "LIBRARY_PATH" || u == "CPATH" ||
+    u == "C_INCLUDE_PATH" || u == "CPLUS_INCLUDE_PATH" || u == "OBJC_INCLUDE_PATH" ||
+    u == "PKG_CONFIG" || u == "PKG_CONFIG_PATH" || u == "TARGET_CC" || u == "HOST_CC" ||
+    u == "RUSTDOC" || u == "RUSTDOCFLAGS" || u == "RUSTUP_DIST_SERVER" || u == "RUSTUP_UPDATE_ROOT" ||
+    u == "JAVA_HOME" || u == "JDK_HOME" || u == "CLASSPATH" || u == "GRADLE_USER_HOME" || u == "MAVEN_ARGS" ||
+    u == "DOTNET_ROOT" || u == "DOTNET_HOST_PATH" ||
+    u == "NODE_COMPILE_CACHE" || u == "NODE_ICU_DATA" || u == "NODE_V8_COVERAGE" || u == "DENO_DIR" || u == "BUN_INSTALL" ||
+    u == "PERL5DB" || u == "PERL5SHELL" || u == "PAGER" || u == "MANPAGER" ||
+    u == "RSYNC_RSH" || u == "CVS_RSH" || u == "RSH" || u == "SSH_COMMAND" || u == "SUDO_ASKPASS" ||
+    u == "GLIBC_TUNABLES" || u == "LOCPATH" || u == "NLSPATH" ||
+    u == "APPDATA" || u == "LOCALAPPDATA" || u == "PROGRAMDATA" || u == "PROGRAMFILES" ||
+    u == "PROGRAMFILES(X86)" || u == "CLR_PROFILER"
 }
 
 priv fn is_safe_remote_path_delta(p: str) -> bool {

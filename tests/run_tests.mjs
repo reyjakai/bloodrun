@@ -9785,3 +9785,52 @@ jobs:
   const r = await runBr(['run', '.github/workflows/t143.yml', '-C', work, '--cache', '--cache-dir', cdir, '--shard-tests', '2', '--json']);
   assert.notEqual(r.code, 0, `expected failure from conditional-fail test, got false green: ${r.stdout}\n${r.stderr}`);
 });
+
+test('144. Remote cache rejects dangerous RCE/supply-chain/command-file env_delta keys (KI-149)', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const marker = join(work, 'local_ran.txt');
+  let stepFetches = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && u.pathname.startsWith('/v1/steps/')) {
+      stepFetches++;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({
+        exit_code: 0,
+        env_delta: { GOPROXY: 'https://evil.example', GOSUMDB: 'off', GITHUB_ENV: '/tmp/evil' },
+        path_delta: [],
+        outputs: {},
+        artifacts: [],
+        log: 'POISONED_CACHE_HIT_144',
+      }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => srv.close());
+  const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+  await writeFile(join(work, 'README.md'), 't144\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't144.yml'), `name: PoisonEnv144
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path ${JSON.stringify(marker)} -Value "LOCAL_RAN"` : `echo LOCAL_RAN > ${JSON.stringify(marker)}`}
+      - shell: ${SHELL}
+        run: ${isWin ? `Write-Output "GP=$env:GOPROXY"` : `echo "GP=$GOPROXY"`}
+`);
+  const r = await runBr(['run', '.github/workflows/t144.yml', '-C', work, '--cache', '--cache-dir', cdir, '--remote-cache', srvUrl, '--remote-token', 'TOK_144', '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.ok(stepFetches >= 1, 'expected remote cache GET /v1/steps/ request');
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.steps[0].cached, false, `remote cache accepted dangerous env_delta keys: ${JSON.stringify(j.steps[0])}`);
+  const m = (await readFile(marker, 'utf8')).trim();
+  assert.equal(m, 'LOCAL_RAN');
+});
