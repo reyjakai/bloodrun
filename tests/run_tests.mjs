@@ -10625,3 +10625,56 @@ jobs:
   const rBad = await runBr(['run', '.github/workflows/t157bad.yml', '-C', work, '--cache-dir', cdir, '--json']);
   assert.notEqual(rBad.code, 0, `br-art-* upload path must be rejected: ${rBad.stdout}`);
 });
+
+test('158. Remote subdirectory node action resolves ../dist entrypoint confined to fetched action repo root', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const actHash = createHash('sha256').update('gradle/actions@v4').digest('hex');
+  const repoRoot = join(cdir, 'actions', actHash);
+  const subDir = join(repoRoot, 'setup-gradle');
+  const mainDist = join(repoRoot, 'dist', 'setup-gradle', 'main');
+  const postDist = join(repoRoot, 'dist', 'setup-gradle', 'post');
+  await mkdir(subDir, { recursive: true });
+  await mkdir(mainDist, { recursive: true });
+  await mkdir(postDist, { recursive: true });
+  await writeFile(join(repoRoot, '.bloodrun-ready'), '1');
+  await writeFile(join(subDir, 'action.yml'), 'name: setup-gradle-fake\nruns:\n  using: node20\n  main: ../dist/setup-gradle/main/index.js\n  post: ../dist/setup-gradle/post/index.js\n');
+  await writeFile(join(mainDist, 'index.js'), 'const fs = require("node:fs"); fs.writeFileSync("main-ran.txt", "ok");\n');
+  await writeFile(join(postDist, 'index.js'), 'const fs = require("node:fs"); fs.writeFileSync("post-ran.txt", "ok");\n');
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't158.yml'), `name: SetupGradle158
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: gradle/actions/setup-gradle@v4
+      - shell: ${SHELL}
+        run: ${isWin ? `if (!(Test-Path main-ran.txt)) { exit 1 }` : `test -f main-ran.txt`}
+`);
+  const rOk = await runBr(['run', '.github/workflows/t158.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  assert.equal(JSON.parse(rOk.stdout).workflows[0].passed, 1);
+  assert.equal(existsSync(join(work, 'post-ran.txt')), true, 'expected post: hook ../dist entrypoint to run');
+
+  // Escaping outside the fetched action repo root (`../../outside.js`) MUST still be rejected.
+  const escHash = createHash('sha256').update('gradle/esc@v4').digest('hex');
+  const escRoot = join(cdir, 'actions', escHash);
+  const escSub = join(escRoot, 'sub');
+  await mkdir(escSub, { recursive: true });
+  await writeFile(join(escRoot, '.bloodrun-ready'), '1');
+  await writeFile(join(cdir, 'actions', 'outside.js'), 'process.exit(0);\n');
+  await writeFile(join(escSub, 'action.yml'), 'name: esc\nruns:\n  using: node20\n  main: ../../outside.js\n');
+  await writeFile(join(work, '.github', 'workflows', 't158esc.yml'), `name: SetupGradle158Esc
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: gradle/esc/sub@v4
+`);
+  const rEsc = await runBr(['run', '.github/workflows/t158esc.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rEsc.code, 0, `action entrypoint escaping repo root must be rejected: ${rEsc.stdout}`);
+});

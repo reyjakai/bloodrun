@@ -41,6 +41,7 @@ priv fn vec_remove_str(xs: [str], key: str) -> Vec<str> {
 pub struct DeferredNodePost {
     pub uses: str
     pub action_dir: str
+    pub action_root: str
     pub script_rel: str
     pub post_if: str
     pub inputs: KvMap
@@ -67,6 +68,7 @@ pub fn push_post_cache_save(mut post_hooks: Vec<DeferredNodePost>, cp: str, ck: 
     post_hooks.push(DeferredNodePost {
         uses: "actions/cache/save@v4",
         action_dir: "",
+        action_root: "",
         script_rel: "",
         post_if: "success()",
         inputs: inp,
@@ -3074,7 +3076,7 @@ priv fn resolve_action_dir(
     sandbox_strict: bool,
     cancel_file: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, BrCore } {
+) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Clock, BrCore } {
     if uses.is_empty() { return .Err("empty uses") }
     // 1. Local action: `./path` or GitHub's `$/path` repo-root syntax
     if uses.len() >= 2u64 && (uses.byte(0u64) == 46u8 || uses.byte(0u64) == 36u8) && (uses.byte(1u64) == 47u8 || uses.byte(1u64) == 92u8) {
@@ -3085,7 +3087,7 @@ priv fn resolve_action_dir(
         if !dir_exists(out_dir) {
             return .Err("local action directory not found: '${out_dir}'")
         }
-        return .Ok(out_dir)
+        return .Ok((out_dir.clone(), out_dir))
     }
 
     // 2. Remote GitHub action: `owner/repo[/subdir]@ref`
@@ -3267,14 +3269,29 @@ priv fn resolve_action_dir(
             return .Err("action subdir escaped cache: '${subdir}'")
         }
         if !dir_exists(sub_abs) { return .Err("action subdir not found: '${subdir}'") }
-        return .Ok(sub_abs)
+        return .Ok((sub_abs, active_gen_dir))
     }
-    .Ok(active_gen_dir)
+    .Ok((active_gen_dir.clone(), active_gen_dir))
+}
+
+priv fn resolve_node_entrypoint(action_dir: str, action_root: str, script_rel: str) -> Option<str> needs { std.sys.Fs, BrCore } {
+    if ffi_resolve_confined(action_dir, script_rel) is .Some(p) {
+        return .Some(p)
+    }
+    if action_root.is_empty() || action_root == action_dir { return .None }
+    let norm = normalize_slashes(script_rel.trim())
+    if norm.is_empty() || norm.starts_with("/") || (norm.len() >= 2u64 && norm.byte(1u64) == 58u8) {
+        return .None
+    }
+    let joined = std.path.join(action_dir, script_rel.trim())
+    let .Some(rel_from_root) = extract_rel_within_dir(action_root, joined) else { return .None }
+    ffi_resolve_confined(action_root, rel_from_root)
 }
 
 priv fn run_node_action(
     uses: str,
     action_dir: str,
+    action_root: str,
     script_rel: str,
     merged_inputs: KvMap,
     base_env: KvMap,
@@ -3289,7 +3306,7 @@ priv fn run_node_action(
     stream_live: bool,
     log_prefix: str,
 ) -> ActionResult needs { std.sys.Fs, BrCore } {
-    let .Some(script_abs) = ffi_resolve_confined(action_dir, script_rel) else {
+    let .Some(script_abs) = resolve_node_entrypoint(action_dir, action_root, script_rel) else {
         return ActionResult {
             handled: true, ok: false, ms: 0.0, err: "node action entrypoint not found: '${script_rel}'",
             out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
@@ -3828,7 +3845,7 @@ pub fn action_run_node_pre(
         }
     }
     let pre_tmo: i64 = if timeout_ms > 0 { timeout_ms } else { 0 }
-    let r = run_node_action(uses, action_dir, pre_s, merged_inputs, cur_env, extra_path, masks, workspace, trusted_node_ev, pre_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
+    let r = run_node_action(uses, action_dir, action_dir, pre_s, merged_inputs, cur_env, extra_path, masks, workspace, trusted_node_ev, pre_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
     kv_copy(mut cur_env, r.out_env)
     pin_sandbox_event_path(mut cur_env, parent_ctx.github, sandbox, sandbox_strict)
     let ph_path: Vec<str> = []
@@ -3848,6 +3865,7 @@ pub fn action_run_node_pre(
         post_hooks.push(DeferredNodePost {
             uses: uses.clone(),
             action_dir: action_dir.clone(),
+            action_root: action_dir.clone(),
             script_rel: post_s.clone(),
             post_if: post_if.clone(),
             inputs: kv_clone(merged_inputs),
@@ -3943,7 +3961,7 @@ pub fn action_run_external_with_remote(
     let gh_tok = kv_get(parent_ctx.github, "token") ?? ""
     let gh_rep = kv_get(parent_ctx.github, "repository") ?? ""
     let dir_r = resolve_action_dir(uses, workspace, cache_dir, gh_tok, gh_rep, sandbox_strict, cancel_file, locks)
-    let .Ok(action_dir) = dir_r else {
+    let .Ok((action_dir, action_root)) = dir_r else {
         let err_s = if dir_r is .Err(e) { e } else { "action not found" }
         return action_result_unhandled(err_s)
     }
@@ -4672,7 +4690,7 @@ pub fn action_run_external_with_remote(
                     } else { 0 }
                     if ok {
                         ran_any_node_phase = true
-                        let r = run_node_action(uses, action_dir, pre_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, trusted_node_ev, pre_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
+                        let r = run_node_action(uses, action_dir, action_root, pre_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, trusted_node_ev, pre_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
                         ok = r.ok; err = r.err
                         kv_copy(mut cur_env, r.out_env); kv_copy(mut total_env, r.out_env)
                         pin_sandbox_event_path(mut cur_env, parent_ctx.github, sandbox, sandbox_strict)
@@ -4708,7 +4726,7 @@ pub fn action_run_external_with_remote(
                 } else { 0 }
                 if ok {
                     ran_any_node_phase = true
-                    let r = run_node_action(uses, action_dir, main_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, trusted_node_ev, main_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
+                    let r = run_node_action(uses, action_dir, action_root, main_s, merged_inputs, cur_env, cur_path.view_of(), cur_masks.view_of(), workspace, trusted_node_ev, main_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
                     ok = r.ok; err = r.err
                     kv_copy(mut cur_env, r.out_env); kv_copy(mut total_env, r.out_env)
                     pin_sandbox_event_path(mut cur_env, parent_ctx.github, sandbox, sandbox_strict)
@@ -4753,6 +4771,7 @@ pub fn action_run_external_with_remote(
             post_hooks.push(DeferredNodePost {
                 uses: uses.clone(),
                 action_dir: action_dir.clone(),
+                action_root: action_root.clone(),
                 script_rel: post_s.clone(),
                 post_if: post_if.clone(),
                 inputs: kv_clone(merged_inputs),
@@ -5280,7 +5299,7 @@ pub fn run_deferred_node_post(
         p.timeout_ms
     }
     let trusted_post_ev = kv_get(ectx.github, "event_path") ?? ""
-    run_node_action(p.uses, p.action_dir, p.script_rel, p.inputs, eff_env, eff_path.view_of(), masks, workspace, trusted_post_ev, eff_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
+    run_node_action(p.uses, p.action_dir, p.action_root, p.script_rel, p.inputs, eff_env, eff_path.view_of(), masks, workspace, trusted_post_ev, eff_tmo, sandbox, sandbox_strict, cancel_file, stream_live, log_prefix)
 }
 
 pub fn prune_expired_artifacts(store_dir: str) needs { std.sys.Fs, std.sys.Clock, BrCore } {
