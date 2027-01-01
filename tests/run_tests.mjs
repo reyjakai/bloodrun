@@ -8259,3 +8259,40 @@ jobs:
   const labels = jobs.map(j => `${j.outputs.label}:${j.outputs.extra || ''}`).sort();
   assert.deepEqual(labels, ['ALPHA:added', 'Alpha:']);
 });
+
+test('115. Failed jobs still evaluate job.outputs for downstream if: failure() / always() jobs (KI-29)', async (t) => {
+  const dir = await mkWork(t);
+  const wf = join(dir, 'wf.yml');
+  await writeFile(wf, `name: FailedJobOutputs
+on: push
+jobs:
+  build:
+    runs-on: ${RUNS_ON}
+    outputs:
+      diag: \${{ steps.info.outputs.diag }}
+    steps:
+      - shell: ${SHELL}
+        run: exit 1
+      - id: info
+        if: failure()
+        shell: ${SHELL}
+        run: |
+          ${isWin ? `"diag=from-failed-job" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append` : `echo "diag=from-failed-job" >> "$GITHUB_OUTPUT"`}
+  notify:
+    needs: build
+    if: failure()
+    runs-on: ${RUNS_ON}
+    outputs:
+      seen: \${{ needs.build.outputs.diag }}
+    steps:
+      - shell: ${SHELL}
+        run: echo "diag=\${{ needs.build.outputs.diag }}"
+`);
+  const r = await runBr(['run', wf, '-C', dir, '--json']);
+  assert.equal(r.code, 1, 'workflow must exit 1 because build failed');
+  const jobs = Object.fromEntries(JSON.parse(r.stdout).workflows[0].jobs.map(j => [j.id, j]));
+  assert.equal(jobs.build.status, 'failure');
+  assert.equal(jobs.build.outputs.diag, 'from-failed-job', 'failed job must still evaluate job.outputs');
+  assert.equal(jobs.notify.status, 'success');
+  assert.equal(jobs.notify.outputs.seen, 'from-failed-job', 'downstream failure() job must see failed job outputs');
+});

@@ -5480,7 +5480,7 @@ priv fn execute_single_job(
 
     // Evaluate job-level outputs (materialize deferred isolated workspace first if any output uses hashFiles(...)!)
     let job_outputs = kv_new()
-    if !job_cancelled && !job_timed_out && !job_hard_fail && (job_ok || job_coe) && !job.outputs_expr.items.is_empty() {
+    if !job_cancelled && !job_timed_out && !job_hard_fail && !job.outputs_expr.items.is_empty() {
         let out_needs_ws: bool = false
         let ohi: u64 = 0u64
         while ohi < job.outputs_expr.items.len() {
