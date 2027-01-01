@@ -1,0 +1,406 @@
+{
+  "id": "encode-httpx",
+  "lang": "python",
+  "repo": "encode/httpx",
+  "sha": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+  "branch": "master",
+  "workflow": ".github/workflows/test-suite.yml",
+  "workflow_name": "Test Suite",
+  "run_id": 45852848438,
+  "run_url": "https://github.com/encode/httpx/actions/runs/45852848438",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-11-26T15:49:16Z",
+  "jobs": [
+    {
+      "id": 140023443702,
+      "name": "Python 3.13",
+      "conclusion": "success",
+      "duration_s": 47,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000018993",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/setup-python@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 18
+        },
+        {
+          "name": "Run linting checks",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Build package & docs",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run tests",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Enforce coverage",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/setup-python@v6",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 140023443735,
+      "name": "Python 3.11",
+      "conclusion": "success",
+      "duration_s": 46,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000018991",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run actions/setup-python@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 18
+        },
+        {
+          "name": "Run linting checks",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Build package & docs",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run tests",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Enforce coverage",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/setup-python@v6",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 140023443835,
+      "name": "Python 3.14",
+      "conclusion": "success",
+      "duration_s": 45,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000018994",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-python@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Run linting checks",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Build package & docs",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run tests",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Enforce coverage",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/setup-python@v6",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 140023443875,
+      "name": "Python 3.10",
+      "conclusion": "success",
+      "duration_s": 51,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000018992",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run actions/setup-python@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Install dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 16
+        },
+        {
+          "name": "Run linting checks",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Build package & docs",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run tests",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Enforce coverage",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/setup-python@v6",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 140023444372,
+      "name": "Python 3.12",
+      "conclusion": "success",
+      "duration_s": 48,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000018995",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-python@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 18
+        },
+        {
+          "name": "Run linting checks",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Build package & docs",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run tests",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Enforce coverage",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/setup-python@v6",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    }
+  ]
+}

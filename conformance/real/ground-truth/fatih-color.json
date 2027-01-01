@@ -1,0 +1,27 @@
+{
+  "id": "fatih-color",
+  "lang": "go",
+  "repo": "fatih/color",
+  "sha": "820c6ebc21b06a3a5328297d556a87f91556e577",
+  "branch": "main",
+  "workflow": ".github/workflows/go.yml",
+  "workflow_name": "build",
+  "run_id": 29997796830,
+  "run_url": "https://github.com/fatih/color/actions/runs/29997796830",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-07-23T10:02:59Z",
+  "jobs": [
+    {
+      "id": 89175518096,
+      "name": "Test & Build",
+      "conclusion": "success",
+      "duration_s": 53,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000001193",
+      "steps": []
+    }
+  ]
+}

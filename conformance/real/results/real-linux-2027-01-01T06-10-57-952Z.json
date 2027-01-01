@@ -1,0 +1,1994 @@
+{
+  "os": "linux",
+  "started": "2027-01-01T06:10:57.955Z",
+  "commit": "20293d1",
+  "build": "skipped (up to date or --no-build)",
+  "timeout_s": 120,
+  "entries": [
+    {
+      "id": "expressjs-express",
+      "lang": "node",
+      "repo": "expressjs/express",
+      "sha": "2b40687138943154feb41dbf378b3c795db54c72",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "Node.js 24 - ubuntu-latest",
+      "gh_conclusion": "success",
+      "gh_duration_s": 18,
+      "br_job": "test[ubuntu-latest,24]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 17709,
+      "warm_ms": 9786,
+      "warm_cached_steps": 1,
+      "cold_speedup": 1.02,
+      "warm_speedup": 1.84,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "Setup Node.js 24",
+          "outcome": "success",
+          "ms": 2234.76,
+          "cached": false
+        },
+        {
+          "name": "Configure npm loglevel",
+          "outcome": "success",
+          "ms": 135.56,
+          "cached": false
+        },
+        {
+          "name": "Install dependencies",
+          "outcome": "success",
+          "ms": 11165.53,
+          "cached": false
+        },
+        {
+          "name": "Use Mocha 11 on Node versions Mocha 12 does not support",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Output Node and NPM versions",
+          "outcome": "success",
+          "ms": 87.39,
+          "cached": false
+        },
+        {
+          "name": "Run tests",
+          "outcome": "success",
+          "ms": 3739.44,
+          "cached": false
+        },
+        {
+          "name": "Upload code coverage",
+          "outcome": "success",
+          "ms": 0.13,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "colinhacks-zod",
+      "lang": "node",
+      "repo": "colinhacks/zod",
+      "sha": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+      "workflow": ".github/workflows/test.yml",
+      "gh_job": "Lint",
+      "gh_conclusion": "success",
+      "gh_duration_s": 26,
+      "br_job": "lint",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "other_failure",
+      "error": "actions/cache: unsafe cache path (escapes workspace, targets root/$HOME, overlaps cache_dir, or '~/' in --sandbox): '/home/poppy/.local/share/nub/store/v1'",
+      "cold_ms": 2782,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@v7",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "outcome": "failure",
+          "ms": 2632.14,
+          "cached": false
+        },
+        {
+          "name": "nub install --frozen-lockfile",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "nub run format:check",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "nub run lint:check",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "nub run check:comments",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "chalk-chalk",
+      "lang": "node",
+      "repo": "chalk/chalk",
+      "sha": "96a79b9fd859b1d0b9e2d2a6ea53803262f22a7f",
+      "workflow": ".github/workflows/main.yml",
+      "gh_job": "Node.js 22",
+      "gh_conclusion": "success",
+      "gh_duration_s": 36,
+      "br_job": "test[22]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 20114,
+      "warm_ms": 16024,
+      "warm_cached_steps": 0,
+      "cold_speedup": 1.79,
+      "warm_speedup": 2.25,
+      "steps": [
+        {
+          "name": "actions/checkout@v7",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-node@v7",
+          "outcome": "success",
+          "ms": 3.82,
+          "cached": false
+        },
+        {
+          "name": "npm install",
+          "outcome": "success",
+          "ms": 10119.26,
+          "cached": false
+        },
+        {
+          "name": "npm test",
+          "outcome": "success",
+          "ms": 9671.58,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "tj-commander-js",
+      "lang": "node",
+      "repo": "tj/commander.js",
+      "sha": "dcce247e3df34e86864f27a68375613b34585543",
+      "workflow": ".github/workflows/tests.yml",
+      "gh_job": "Test on node 22.x and ubuntu-latest",
+      "gh_conclusion": "success",
+      "gh_duration_s": 30,
+      "br_job": "test[22.x,ubuntu-latest]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "reusable_workflow",
+      "error": "bloodrun: reusable workflow trigger 'on: workflow_call' is not supported by bloodrun\n",
+      "cold_ms": 2,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": []
+    },
+    {
+      "id": "markedjs-marked",
+      "lang": "node",
+      "repo": "markedjs/marked",
+      "sha": "91c6660ed7171f2170a164c160dc848feb71411a",
+      "workflow": ".github/workflows/tests.yml",
+      "gh_job": "UnitTests (lts/*)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 39,
+      "br_job": "UnitTests[lts/*]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 31749,
+      "warm_ms": 796,
+      "warm_cached_steps": 5,
+      "cold_speedup": 1.23,
+      "warm_speedup": 48.99,
+      "steps": [
+        {
+          "name": "Checkout Code",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "Install Node",
+          "outcome": "success",
+          "ms": 3.7,
+          "cached": false
+        },
+        {
+          "name": "Install Dependencies",
+          "outcome": "success",
+          "ms": 5685.93,
+          "cached": false
+        },
+        {
+          "name": "Build 🗜️",
+          "outcome": "success",
+          "ms": 7209.98,
+          "cached": false
+        },
+        {
+          "name": "Run Unit Tests 👩🏽‍💻",
+          "outcome": "success",
+          "ms": 2969.99,
+          "cached": false
+        },
+        {
+          "name": "Run Spec Tests 👩🏽‍💻",
+          "outcome": "success",
+          "ms": 14231.29,
+          "cached": false
+        },
+        {
+          "name": "Run CJS Tests 👩🏽‍💻",
+          "outcome": "success",
+          "ms": 152.36,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "uuidjs-uuid",
+      "lang": "node",
+      "repo": "uuidjs/uuid",
+      "sha": "4337511b5539394296d45d1ce3e07daa51ce968a",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "test (22.x)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 83,
+      "br_job": "test[22.x]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 65151,
+      "warm_ms": 26228,
+      "warm_cached_steps": 0,
+      "cold_speedup": 1.27,
+      "warm_speedup": 3.16,
+      "steps": [
+        {
+          "name": "actions/checkout@v5",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "Use Node.js 22.x",
+          "outcome": "success",
+          "ms": 3.34,
+          "cached": false
+        },
+        {
+          "name": "npm ci",
+          "outcome": "success",
+          "ms": 47943.93,
+          "cached": false
+        },
+        {
+          "name": "npm run test",
+          "outcome": "success",
+          "ms": 4140.99,
+          "cached": false
+        },
+        {
+          "name": "npm run test:node",
+          "outcome": "success",
+          "ms": 12159.98,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "immerjs-immer",
+      "lang": "node",
+      "repo": "immerjs/immer",
+      "sha": "732da00adaf787ead25ef1c63cf8d13460c7e8b0",
+      "workflow": ".github/workflows/test.yml",
+      "gh_job": "build",
+      "gh_conclusion": "success",
+      "gh_duration_s": 47,
+      "br_job": "build",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'yarn install' exited with code 127",
+      "cold_ms": 2213,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e",
+          "outcome": "success",
+          "ms": 2160.76,
+          "cached": false
+        },
+        {
+          "name": "yarn install",
+          "outcome": "failure",
+          "ms": 3.4,
+          "cached": false
+        },
+        {
+          "name": "test",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "coverage test",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "perf test",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "coverallsapp/github-action@8cbef1dea373ebce56de0a14c68d6267baa10b44",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "sindresorhus-p-limit",
+      "lang": "node",
+      "repo": "sindresorhus/p-limit",
+      "sha": "a8a6fbec4e0e866d6d779b10889bb4f5567e70eb",
+      "workflow": ".github/workflows/main.yml",
+      "gh_job": "Node.js 22",
+      "gh_conclusion": "success",
+      "gh_duration_s": 33,
+      "br_job": "test[22]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 19629,
+      "warm_ms": 17016,
+      "warm_cached_steps": 0,
+      "cold_speedup": 1.68,
+      "warm_speedup": 1.94,
+      "steps": [
+        {
+          "name": "actions/checkout@v4",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-node@v4",
+          "outcome": "success",
+          "ms": 5.25,
+          "cached": false
+        },
+        {
+          "name": "npm install",
+          "outcome": "success",
+          "ms": 9780.08,
+          "cached": false
+        },
+        {
+          "name": "npm test",
+          "outcome": "success",
+          "ms": 9459.17,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "pallets-click",
+      "lang": "python",
+      "repo": "pallets/click",
+      "sha": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+      "workflow": ".github/workflows/tests.yaml",
+      "gh_job": "typing",
+      "gh_conclusion": "success",
+      "gh_duration_s": 30,
+      "br_job": "typing",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 33176,
+      "warm_ms": 24376,
+      "warm_cached_steps": 0,
+      "cold_speedup": 0.9,
+      "warm_speedup": 1.23,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "outcome": "success",
+          "ms": 15525.25,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "outcome": "success",
+          "ms": 4.01,
+          "cached": false
+        },
+        {
+          "name": "cache mypy",
+          "outcome": "success",
+          "ms": 0.1,
+          "cached": false
+        },
+        {
+          "name": "uv run --locked --no-default-groups --group dev ",
+          "outcome": "success",
+          "ms": 6308.8,
+          "cached": false
+        },
+        {
+          "name": "Post actions/cache",
+          "outcome": "success",
+          "ms": 2.62,
+          "cached": false
+        },
+        {
+          "name": "Post astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "outcome": "success",
+          "ms": 11186.01,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "pallets-markupsafe",
+      "lang": "python",
+      "repo": "pallets/markupsafe",
+      "sha": "4e111271b1494995708a9e878a10829b5e10c7ba",
+      "workflow": ".github/workflows/tests.yaml",
+      "gh_job": "typing",
+      "gh_conclusion": "success",
+      "gh_duration_s": 13,
+      "br_job": "typing",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'uv run --locked --no-default-groups --group dev ' exited with code 1",
+      "cold_ms": 16084,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7",
+          "outcome": "success",
+          "ms": 14965.64,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "outcome": "success",
+          "ms": 4.3,
+          "cached": false
+        },
+        {
+          "name": "cache mypy",
+          "outcome": "success",
+          "ms": 0.11,
+          "cached": false
+        },
+        {
+          "name": "uv run --locked --no-default-groups --group dev ",
+          "outcome": "failure",
+          "ms": 1091.15,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "pallets-flask",
+      "lang": "python",
+      "repo": "pallets/flask",
+      "sha": "49943b5a94413a530761350f04e896f76e8d620e",
+      "workflow": ".github/workflows/tests.yaml",
+      "gh_job": "typing",
+      "gh_conclusion": "success",
+      "gh_duration_s": 34,
+      "br_job": "typing",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 32264,
+      "warm_ms": 24378,
+      "warm_cached_steps": 0,
+      "cold_speedup": 1.05,
+      "warm_speedup": 1.39,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "outcome": "success",
+          "ms": 12854.29,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+          "outcome": "success",
+          "ms": 4.01,
+          "cached": false
+        },
+        {
+          "name": "cache mypy",
+          "outcome": "success",
+          "ms": 0.1,
+          "cached": false
+        },
+        {
+          "name": "uv run --locked --no-default-groups --group dev ",
+          "outcome": "success",
+          "ms": 6630.64,
+          "cached": false
+        },
+        {
+          "name": "Post actions/cache",
+          "outcome": "success",
+          "ms": 4.19,
+          "cached": false
+        },
+        {
+          "name": "Post astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
+          "outcome": "success",
+          "ms": 12599.86,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "psf-requests",
+      "lang": "python",
+      "repo": "psf/requests",
+      "sha": "c184a0aa7339f34552864ca8adcd1b9b5191e9ea",
+      "workflow": ".github/workflows/run-tests.yml",
+      "gh_job": "build (3.10, ubuntu-22.04)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 92,
+      "br_job": "build[3.10,ubuntu-22.04]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "third_party_action",
+      "error": "actions/setup-python: requested Python '3.10' not found on PATH (found: 3.12.3)",
+      "cold_ms": 55,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "Set up Python 3.10",
+          "outcome": "failure",
+          "ms": 2.02,
+          "cached": false
+        },
+        {
+          "name": "Install dependencies",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "encode-httpx",
+      "lang": "python",
+      "repo": "encode/httpx",
+      "sha": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+      "workflow": ".github/workflows/test-suite.yml",
+      "gh_job": "Python 3.13",
+      "gh_conclusion": "success",
+      "gh_duration_s": 47,
+      "br_job": "tests[3.13]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "third_party_action",
+      "error": "actions/setup-python: requested Python '3.13' not found on PATH (found: 3.12.3)",
+      "cold_ms": 30,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@v4",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-python@v6",
+          "outcome": "failure",
+          "ms": 2.05,
+          "cached": false
+        },
+        {
+          "name": "Install dependencies",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run linting checks",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Build package & docs",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Enforce coverage",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "pytest-dev-pluggy",
+      "lang": "python",
+      "repo": "pytest-dev/pluggy",
+      "sha": "faab68002b57628829a7c29cfccd0c1bae0c43f2",
+      "workflow": ".github/workflows/test.yml",
+      "gh_job": "test (ubuntu-py313)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 20,
+      "br_job": "test[ubuntu-py313,3.13,ubuntu-latest,py313,true]",
+      "br_conclusion": "skipped",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "third_party_action",
+      "error": "{\"workflows\":[{\"name\":\"test\",\"elapsed_ms\":836.00,\"jobs\":[{\"id\":\"check-package\",\"status\":\"failure\",\"ms\":822.64,\"error\":\"actions/setup-python: requested Python '3.14' not found on PATH (found: 3.12.3)\",\"summary\":\"\",\"outputs\":{},\"steps\":[{\"name\":\"actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\",\"outcome\":\"success\",\"ms\":0.03,\"cached\":false,\"native\":true},{\"name\":\"hynek/build-and-inspect-python-package@67230f7b8410ae0052b39c1efc89d89fff43ff10\",\"outcome\":\"failure\",\"ms\":815.71,\"cached\":false,\"native\":false}]},{\"id\":\"test[ubuntu-py313,3.13,ubuntu-latest,py313,true]\",\"status\":\"skipped\",\"ms\":0.11,\"error\":\"\",\"summary\":\"\",\"outputs\":{},\"steps\":[]}],\"passed\":0,\"failed\":1,\"skipped\":1,\"cached_steps\":0}],\"total_ms\":836.51,\"ok\":false}\n",
+      "cold_ms": 839,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": []
+    },
+    {
+      "id": "burntsushi-walkdir",
+      "lang": "rust",
+      "repo": "BurntSushi/walkdir",
+      "sha": "b060d3a17dc1cae51281120a711aa24c55487899",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "test (stable, ubuntu-latest, stable)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 13,
+      "br_job": "test[stable,ubuntu-latest,stable]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 35316,
+      "warm_ms": 14888,
+      "warm_cached_steps": 0,
+      "cold_speedup": 0.37,
+      "warm_speedup": 0.87,
+      "steps": [
+        {
+          "name": "Checkout repository",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "Install Rust",
+          "outcome": "success",
+          "ms": 24567.97,
+          "cached": false
+        },
+        {
+          "name": "cargo build --verbose",
+          "outcome": "success",
+          "ms": 2551.99,
+          "cached": false
+        },
+        {
+          "name": "cargo doc --verbose",
+          "outcome": "success",
+          "ms": 1687.94,
+          "cached": false
+        },
+        {
+          "name": "cargo test --verbose",
+          "outcome": "success",
+          "ms": 6213.82,
+          "cached": false
+        },
+        {
+          "name": "set -x",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "burntsushi-memchr",
+      "lang": "rust",
+      "repo": "BurntSushi/memchr",
+      "sha": "9a179612d1a534ccd33546b9b21b44cc4ab3dfa6",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "test (stable, ubuntu-latest, stable)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 60,
+      "br_job": "test[stable,ubuntu-latest,stable]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 55514,
+      "warm_ms": 55564,
+      "warm_cached_steps": 0,
+      "cold_speedup": 1.08,
+      "warm_speedup": 1.08,
+      "steps": [
+        {
+          "name": "Checkout repository",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "Install Rust",
+          "outcome": "success",
+          "ms": 1245.68,
+          "cached": false
+        },
+        {
+          "name": "Use Cross",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Show command used for Cargo",
+          "outcome": "success",
+          "ms": 1.61,
+          "cached": false
+        },
+        {
+          "name": "Show CPU info for debugging",
+          "outcome": "success",
+          "ms": 6.37,
+          "cached": false
+        },
+        {
+          "name": "Basic build",
+          "outcome": "success",
+          "ms": 707.86,
+          "cached": false
+        },
+        {
+          "name": "Build docs",
+          "outcome": "success",
+          "ms": 297.46,
+          "cached": false
+        },
+        {
+          "name": "Show byte order for debugging",
+          "outcome": "success",
+          "ms": 7364.83,
+          "cached": false
+        },
+        {
+          "name": "Run tests",
+          "outcome": "success",
+          "ms": 9220.28,
+          "cached": false
+        },
+        {
+          "name": "Run with only 'alloc' enabled",
+          "outcome": "success",
+          "ms": 11535.97,
+          "cached": false
+        },
+        {
+          "name": "Run tests without any features enabled (core-only)",
+          "outcome": "success",
+          "ms": 11556.17,
+          "cached": false
+        },
+        {
+          "name": "Run tests with miscellaneous features",
+          "outcome": "success",
+          "ms": 13132.43,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "burntsushi-ripgrep",
+      "lang": "rust",
+      "repo": "BurntSushi/ripgrep",
+      "sha": "496a9db8afade4e21334133af92fabff15f7cf4e",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "test (beta, ubuntu-latest, beta)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 56,
+      "br_job": "test[beta,ubuntu-latest,beta]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Install packages (Ubuntu)' exited with code 1",
+      "cold_ms": 69,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Checkout repository",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "outcome": "failure",
+          "ms": 14,
+          "cached": false
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Install Rust",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Use Cross",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Show command used for Cargo",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Show build.rs stderr",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Print available short flags",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "dtolnay-anyhow",
+      "lang": "rust",
+      "repo": "dtolnay/anyhow",
+      "sha": "afa14354e1a6647c554e766c80c212d8c4448006",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "Clippy",
+      "gh_conclusion": "success",
+      "gh_duration_s": 21,
+      "br_job": null,
+      "status": "mismatch",
+      "root_cause": "other_failure",
+      "error": "bloodrun: on.schedule entry must be a mapping with 'cron'",
+      "cold_ms": null,
+      "warm_ms": null,
+      "cold_speedup": null,
+      "warm_speedup": null
+    },
+    {
+      "id": "dtolnay-thiserror",
+      "lang": "rust",
+      "repo": "dtolnay/thiserror",
+      "sha": "c7854bb883e84c67a0ec63d88e0e95d1591d5797",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "Clippy",
+      "gh_conclusion": "success",
+      "gh_duration_s": 15,
+      "br_job": null,
+      "status": "mismatch",
+      "root_cause": "other_failure",
+      "error": "bloodrun: on.schedule entry must be a mapping with 'cron'",
+      "cold_ms": null,
+      "warm_ms": null,
+      "cold_speedup": null,
+      "warm_speedup": null
+    },
+    {
+      "id": "serde-rs-json",
+      "lang": "rust",
+      "repo": "serde-rs/json",
+      "sha": "718f0a6065a20e3fc9a8a20de02e09c74cd27ac4",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "Clippy",
+      "gh_conclusion": "success",
+      "gh_duration_s": 27,
+      "br_job": null,
+      "status": "mismatch",
+      "root_cause": "other_failure",
+      "error": "bloodrun: on.schedule entry must be a mapping with 'cron'",
+      "cold_ms": null,
+      "warm_ms": null,
+      "cold_speedup": null,
+      "warm_speedup": null
+    },
+    {
+      "id": "stretchr-testify",
+      "lang": "go",
+      "repo": "stretchr/testify",
+      "sha": "a850fa808708f5b02528c9c16f97bf2c5ac1c918",
+      "workflow": ".github/workflows/main.yml",
+      "gh_job": "test-old-go (1.20)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 48,
+      "br_job": "test-old-go[1.20]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 35952,
+      "warm_ms": 6822,
+      "warm_cached_steps": 0,
+      "cold_speedup": 1.34,
+      "warm_speedup": 7.04,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "Setup Go",
+          "outcome": "success",
+          "ms": 13709.84,
+          "cached": false
+        },
+        {
+          "name": "go test -v -race ./...",
+          "outcome": "success",
+          "ms": 22069.12,
+          "cached": false
+        },
+        {
+          "name": "Post actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5",
+          "outcome": "success",
+          "ms": 148.22,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "spf13-cobra",
+      "lang": "go",
+      "repo": "spf13/cobra",
+      "sha": "7e347144575b042e329f09a3d14110197f6d293a",
+      "workflow": ".github/workflows/test.yml",
+      "gh_job": "golangci-lint",
+      "gh_conclusion": "success",
+      "gh_duration_s": 10,
+      "br_job": "golangci-lint",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 48923,
+      "warm_ms": 24228,
+      "warm_cached_steps": 0,
+      "cold_speedup": 0.2,
+      "warm_speedup": 0.41,
+      "steps": [
+        {
+          "name": "actions/checkout@v4",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-go@v6",
+          "outcome": "success",
+          "ms": 12434.34,
+          "cached": false
+        },
+        {
+          "name": "golangci/golangci-lint-action@v8.0.0",
+          "outcome": "success",
+          "ms": 26058.9,
+          "cached": false
+        },
+        {
+          "name": "Post golangci/golangci-lint-action@v8.0.0",
+          "outcome": "success",
+          "ms": 10237.3,
+          "cached": false
+        },
+        {
+          "name": "Post actions/setup-go@v6",
+          "outcome": "success",
+          "ms": 168.16,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "go-chi-chi",
+      "lang": "go",
+      "repo": "go-chi/chi",
+      "sha": "7a71d40988a63728d8a700c0667325ed29fd3933",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "test (1.26.x, ubuntu-latest)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 60,
+      "br_job": "test[1.26.x,ubuntu-latest]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 74070,
+      "warm_ms": 37934,
+      "warm_cached_steps": 0,
+      "cold_speedup": 0.81,
+      "warm_speedup": 1.58,
+      "steps": [
+        {
+          "name": "Install Go",
+          "outcome": "success",
+          "ms": 18467.3,
+          "cached": false
+        },
+        {
+          "name": "Checkout code",
+          "outcome": "success",
+          "ms": 4.41,
+          "cached": false
+        },
+        {
+          "name": "Test",
+          "outcome": "success",
+          "ms": 55403.31,
+          "cached": false
+        },
+        {
+          "name": "Post actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff",
+          "outcome": "success",
+          "ms": 170.22,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "gin-gonic-gin",
+      "lang": "go",
+      "repo": "gin-gonic/gin",
+      "sha": "151065a00ee345545a7017968d1eedcf3c4cd8dc",
+      "workflow": ".github/workflows/gin.yml",
+      "gh_job": "ubuntu-latest @ Go 1.27 -tags go_json",
+      "gh_conclusion": "success",
+      "gh_duration_s": 20,
+      "br_job": "test[ubuntu-latest,1.27,-tags go_json,~/.cache/go-build]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "other_failure",
+      "error": "job 'test': OIDC permissions 'id-token: write' is not supported by bloodrun",
+      "cold_ms": 73474,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": []
+    },
+    {
+      "id": "fatih-color",
+      "lang": "go",
+      "repo": "fatih/color",
+      "sha": "820c6ebc21b06a3a5328297d556a87f91556e577",
+      "workflow": ".github/workflows/go.yml",
+      "gh_job": "Test & Build",
+      "gh_conclusion": "success",
+      "gh_duration_s": 53,
+      "br_job": "test",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Test' exited with code 1",
+      "cold_ms": 23526,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Check out code into the Go module directory",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "Set up Go",
+          "outcome": "success",
+          "ms": 14176.42,
+          "cached": false
+        },
+        {
+          "name": "Run go mod tidy",
+          "outcome": "success",
+          "ms": 1122.67,
+          "cached": false
+        },
+        {
+          "name": "Test",
+          "outcome": "failure",
+          "ms": 8216.56,
+          "cached": false
+        },
+        {
+          "name": "Lint",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Staticcheck",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Build",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "joho-godotenv",
+      "lang": "go",
+      "repo": "joho/godotenv",
+      "sha": "183d87a87492a1dd933f93f54899c92212b6b06d",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "ubuntu-latest Go 1.24 Tests",
+      "gh_conclusion": "success",
+      "gh_duration_s": 17,
+      "br_job": "test[1.24,ubuntu-latest]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 22294,
+      "warm_ms": 541,
+      "warm_cached_steps": 0,
+      "cold_speedup": 0.76,
+      "warm_speedup": 31.42,
+      "steps": [
+        {
+          "name": "actions/checkout@v6",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "Setup go",
+          "outcome": "success",
+          "ms": 17002.4,
+          "cached": false
+        },
+        {
+          "name": "go test",
+          "outcome": "success",
+          "ms": 5111.7,
+          "cached": false
+        },
+        {
+          "name": "Post actions/setup-go@v6",
+          "outcome": "success",
+          "ms": 166.65,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "fluentvalidation-fluentvalidation",
+      "lang": "dotnet",
+      "repo": "FluentValidation/FluentValidation",
+      "sha": "5903fa65863ec66dabf10646b9c09b33130a03e8",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "build (ubuntu-latest)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 55,
+      "br_job": "build[ubuntu-latest]",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 74899,
+      "warm_ms": 26874,
+      "warm_cached_steps": 0,
+      "cold_speedup": 0.73,
+      "warm_speedup": 2.05,
+      "steps": [
+        {
+          "name": "Checkout",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "Setup dotnet",
+          "outcome": "success",
+          "ms": 37909.32,
+          "cached": false
+        },
+        {
+          "name": "Build and Test",
+          "outcome": "success",
+          "ms": 36927.93,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "automapper-automapper",
+      "lang": "dotnet",
+      "repo": "AutoMapper/AutoMapper",
+      "sha": "6fb123e235695267d63355a5871773c206db200b",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "build",
+      "gh_conclusion": "success",
+      "gh_duration_s": 156,
+      "br_job": "build",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "setup_action_dotnet",
+      "error": "node action 'actions/setup-dotnet@v4' exited with code 1",
+      "cold_ms": 4770,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Checkout",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "Setup dotnet",
+          "outcome": "failure",
+          "ms": 4682.94,
+          "cached": false
+        },
+        {
+          "name": "Build and Test",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Upload Test Results",
+          "outcome": "success",
+          "ms": 2.23,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "dapperlib-dapper",
+      "lang": "dotnet",
+      "repo": "DapperLib/Dapper",
+      "sha": "62be472b938a85f3414e9de85823ca0e668c2de2",
+      "workflow": ".github/workflows/main.yml",
+      "gh_job": "Ubuntu",
+      "gh_conclusion": "success",
+      "gh_duration_s": 277,
+      "br_job": "vm-job",
+      "br_conclusion": "failure",
+      "exit_code": null,
+      "status": "mismatch",
+      "root_cause": "timeout",
+      "error": "",
+      "cold_ms": 120101,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": []
+    },
+    {
+      "id": "app-vnext-polly",
+      "lang": "dotnet",
+      "repo": "App-vNext/Polly",
+      "sha": "63b0c8b820679e060cfa7414ad91a85805643cb9",
+      "workflow": ".github/workflows/build.yml",
+      "gh_job": "validate-packages",
+      "gh_conclusion": "success",
+      "gh_duration_s": 37,
+      "br_job": "validate-packages",
+      "br_conclusion": "failure",
+      "exit_code": null,
+      "status": "mismatch",
+      "root_cause": "timeout",
+      "error": "",
+      "cold_ms": 120125,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": []
+    },
+    {
+      "id": "google-gson",
+      "lang": "java",
+      "repo": "google/gson",
+      "sha": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "workflow": ".github/workflows/build.yml",
+      "gh_job": "Build Gson subset",
+      "gh_conclusion": "success",
+      "gh_duration_s": 32,
+      "br_job": "build-gson-subset",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Build with Maven' exited with code 127",
+      "cold_ms": 46559,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.04,
+          "cached": false
+        },
+        {
+          "name": "Set up JDK",
+          "outcome": "success",
+          "ms": 30065.94,
+          "cached": false
+        },
+        {
+          "name": "Build with Maven",
+          "outcome": "failure",
+          "ms": 23.63,
+          "cached": false
+        },
+        {
+          "name": "Post actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880",
+          "outcome": "success",
+          "ms": 16254.67,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "jhy-jsoup",
+      "lang": "java",
+      "repo": "jhy/jsoup",
+      "sha": "1a73e2ecf5308ff098977a31251a27e5dfd00161",
+      "workflow": ".github/workflows/build.yml",
+      "gh_job": "Test JDK 8, ubuntu-latest",
+      "gh_conclusion": "success",
+      "gh_duration_s": 78,
+      "br_job": "test[ubuntu-latest,8]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Maven Compile' exited with code 127",
+      "cold_ms": 26043,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "Checkout",
+          "outcome": "success",
+          "ms": 0.04,
+          "cached": false
+        },
+        {
+          "name": "Set up JDK 8",
+          "outcome": "success",
+          "ms": 11578.08,
+          "cached": false
+        },
+        {
+          "name": "Maven Compile",
+          "outcome": "failure",
+          "ms": 14.14,
+          "cached": false
+        },
+        {
+          "name": "Maven Verify",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Post actions/setup-java@v6.1.0",
+          "outcome": "success",
+          "ms": 14290.02,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "apache-commons-lang",
+      "lang": "java",
+      "repo": "apache/commons-lang",
+      "sha": "b27fdbfbc626a65df28591199245c06a81da8848",
+      "workflow": ".github/workflows/maven.yml",
+      "gh_job": "build (ubuntu-latest, 8, false)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 174,
+      "br_job": "build[ubuntu-latest,8,false]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Build with Maven' exited with code 127",
+      "cold_ms": 13859,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.04,
+          "cached": false
+        },
+        {
+          "name": "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "outcome": "success",
+          "ms": 0.15,
+          "cached": false
+        },
+        {
+          "name": "Set up JDK 8",
+          "outcome": "success",
+          "ms": 13230.55,
+          "cached": false
+        },
+        {
+          "name": "Build with Maven",
+          "outcome": "failure",
+          "ms": 11.77,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "mockito-mockito",
+      "lang": "java",
+      "repo": "mockito/mockito",
+      "sha": "9549ac3d532af6a6f4d577887a4e976783ccb209",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "release",
+      "gh_conclusion": "success",
+      "gh_duration_s": 205,
+      "br_job": "release",
+      "br_conclusion": "skipped",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "third_party_action",
+      "error": "tive\":false},{\"name\":\"Post gradle/actions/setup-gradle@v6.4.1\",\"outcome\":\"failure\",\"ms\":0.00,\"cached\":false,\"native\":false},{\"name\":\"Post actions/setup-java@v6\",\"outcome\":\"failure\",\"ms\":215.65,\"cached\":false,\"native\":false}]},{\"id\":\"android[36]\",\"status\":\"cancelled\",\"ms\":1652.29,\"error\":\"run cancelled\",\"summary\":\"\",\"outputs\":{},\"steps\":[{\"name\":\"1. Check out code\",\"outcome\":\"success\",\"ms\":0.03,\"cached\":false,\"native\":true},{\"name\":\"2. Set up Java for running Gradle build\",\"outcome\":\"cancelled\",\"ms\":420.63,\"cached\":false,\"native\":false},{\"name\":\"3. Set up Gradle\",\"outcome\":\"skipped\",\"ms\":0.00,\"cached\":false,\"native\":false},{\"name\":\"4. Enable KVM.\",\"outcome\":\"skipped\",\"ms\":0.00,\"cached\":false,\"native\":false},{\"name\":\"5. Run Android tests on Android API level 36\",\"outcome\":\"skipped\",\"ms\":0.00",
+      "cold_ms": 102158,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": []
+    },
+    {
+      "id": "pmndrs-zustand",
+      "lang": "monorepo",
+      "repo": "pmndrs/zustand",
+      "sha": "6fd8b3920fcfeab8d3b977db40e548ff66e5264b",
+      "workflow": ".github/workflows/test.yml",
+      "gh_job": "test",
+      "gh_conclusion": "success",
+      "gh_duration_s": 29,
+      "br_job": "test",
+      "br_conclusion": "success",
+      "exit_code": 0,
+      "status": "match",
+      "root_cause": null,
+      "error": null,
+      "cold_ms": 45409,
+      "warm_ms": 39780,
+      "warm_cached_steps": 0,
+      "cold_speedup": 0.64,
+      "warm_speedup": 0.73,
+      "steps": [
+        {
+          "name": "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
+          "outcome": "success",
+          "ms": 0.04,
+          "cached": false
+        },
+        {
+          "name": "pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093",
+          "outcome": "success",
+          "ms": 6078.91,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e",
+          "outcome": "success",
+          "ms": 4.51,
+          "cached": false
+        },
+        {
+          "name": "pnpm install",
+          "outcome": "success",
+          "ms": 7003.75,
+          "cached": false
+        },
+        {
+          "name": "pnpm run test:format",
+          "outcome": "success",
+          "ms": 3453.34,
+          "cached": false
+        },
+        {
+          "name": "pnpm run test:types",
+          "outcome": "success",
+          "ms": 5253.32,
+          "cached": false
+        },
+        {
+          "name": "pnpm run test:lint",
+          "outcome": "success",
+          "ms": 6728.42,
+          "cached": false
+        },
+        {
+          "name": "pnpm run test:spec",
+          "outcome": "success",
+          "ms": 5494.45,
+          "cached": false
+        },
+        {
+          "name": "pnpm run build",
+          "outcome": "success",
+          "ms": 10510.85,
+          "cached": false
+        },
+        {
+          "name": "Post pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093",
+          "outcome": "success",
+          "ms": 141.36,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "vitejs-vite",
+      "lang": "monorepo",
+      "repo": "vitejs/vite",
+      "sha": "744c1c3c6a98234674b51a081467c4c17e16337f",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "Lint: node-26, ubuntu-latest",
+      "gh_conclusion": "success",
+      "gh_duration_s": 64,
+      "br_job": "lint",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'Check formatting' exited with code 1",
+      "cold_ms": 40260,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.03,
+          "cached": false
+        },
+        {
+          "name": "Install pnpm and node 26",
+          "outcome": "success",
+          "ms": 29743.09,
+          "cached": false
+        },
+        {
+          "name": "Build",
+          "outcome": "success",
+          "ms": 4215.64,
+          "cached": false
+        },
+        {
+          "name": "Lint",
+          "outcome": "success",
+          "ms": 3962.25,
+          "cached": false
+        },
+        {
+          "name": "Check formatting",
+          "outcome": "failure",
+          "ms": 884.99,
+          "cached": false
+        },
+        {
+          "name": "Typecheck",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Test docs",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "Post pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1",
+          "outcome": "success",
+          "ms": 152.02,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "unjs-ofetch",
+      "lang": "monorepo",
+      "repo": "unjs/ofetch",
+      "sha": "1dbc37fd1ceab832fc7c90cad81b1091c95ba563",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "ci (22)",
+      "gh_conclusion": "success",
+      "gh_duration_s": 22,
+      "br_job": "ci[22]",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "mismatch",
+      "root_cause": "step_exit_nonzero",
+      "error": "step 'corepack enable' exited with code 1",
+      "cold_ms": 136,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@v5",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "corepack enable",
+          "outcome": "failure",
+          "ms": 114.15,
+          "cached": false
+        },
+        {
+          "name": "actions/setup-node@v6",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "pnpm install",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "pnpm lint",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "pnpm build",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "pnpm vitest --coverage",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        },
+        {
+          "name": "codecov/codecov-action@v5",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ]
+    },
+    {
+      "id": "lerna-lerna",
+      "lang": "monorepo",
+      "repo": "lerna/lerna",
+      "sha": "28d09c00e46d4a4f02f527e1ecaf241113c03886",
+      "workflow": ".github/workflows/ci.yml",
+      "gh_job": "ESM compatibility - Node 22.22.2",
+      "gh_conclusion": "success",
+      "gh_duration_s": 78,
+      "br_job": "esm-compat-node-floor",
+      "br_conclusion": "failure",
+      "exit_code": 1,
+      "status": "unsupported",
+      "root_cause": "third_party_action",
+      "error": "actions/setup-node: requested Node '22.22.2' not found (PATH has: 22.23.3) and toolchain provisioning failed",
+      "cold_ms": 4717,
+      "warm_ms": null,
+      "warm_cached_steps": null,
+      "cold_speedup": null,
+      "warm_speedup": null,
+      "steps": [
+        {
+          "name": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "outcome": "success",
+          "ms": 0.02,
+          "cached": false
+        },
+        {
+          "name": "Install minimum supported Node version and dependencies",
+          "outcome": "failure",
+          "ms": 4546.88,
+          "cached": false
+        },
+        {
+          "name": "Test the published package entrypoints",
+          "outcome": "skipped",
+          "ms": 0,
+          "cached": false
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "total": 38,
+    "counted": 38,
+    "matched": 15,
+    "compat_pct": 39.5,
+    "env_limited": 0,
+    "median_cold_speedup": 1.02,
+    "median_warm_speedup": 1.84,
+    "clusters": [
+      {
+        "status": "mismatch",
+        "root_cause": "step_exit_nonzero",
+        "count": 9,
+        "repos": [
+          "immerjs-immer",
+          "pallets-markupsafe",
+          "burntsushi-ripgrep",
+          "fatih-color",
+          "google-gson",
+          "jhy-jsoup",
+          "apache-commons-lang",
+          "vitejs-vite",
+          "unjs-ofetch"
+        ]
+      },
+      {
+        "status": "mismatch",
+        "root_cause": "other_failure",
+        "count": 5,
+        "repos": [
+          "colinhacks-zod",
+          "dtolnay-anyhow",
+          "dtolnay-thiserror",
+          "serde-rs-json",
+          "gin-gonic-gin"
+        ]
+      },
+      {
+        "status": "unsupported",
+        "root_cause": "third_party_action",
+        "count": 5,
+        "repos": [
+          "psf-requests",
+          "encode-httpx",
+          "pytest-dev-pluggy",
+          "mockito-mockito",
+          "lerna-lerna"
+        ]
+      },
+      {
+        "status": "mismatch",
+        "root_cause": "timeout",
+        "count": 2,
+        "repos": [
+          "dapperlib-dapper",
+          "app-vnext-polly"
+        ]
+      },
+      {
+        "status": "unsupported",
+        "root_cause": "reusable_workflow",
+        "count": 1,
+        "repos": [
+          "tj-commander-js"
+        ]
+      },
+      {
+        "status": "mismatch",
+        "root_cause": "setup_action_dotnet",
+        "count": 1,
+        "repos": [
+          "automapper-automapper"
+        ]
+      }
+    ]
+  }
+}

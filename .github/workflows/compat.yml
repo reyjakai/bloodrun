@@ -1,0 +1,58 @@
+name: compat
+
+on:
+  workflow_dispatch:
+    inputs:
+      subset:
+        description: 'Optional comma-separated subset (langs or ids)'
+        required: false
+        default: ''
+      timeout:
+        description: 'Per-job timeout in seconds'
+        required: false
+        default: '180'
+  schedule:
+    - cron: '0 8 * * *'
+
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  compat-linux:
+    name: compat (linux)
+    runs-on: [self-hosted, linux, bloodrun-gate]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run real-world compatibility corpus
+        shell: bash
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          ARGS=(--timeout "${{ inputs.timeout || '180' }}")
+          if [ -n "${{ inputs.subset }}" ]; then
+            ARGS+=(--subset "${{ inputs.subset }}")
+          fi
+          set +e
+          timeout 85m node conformance/real/run.mjs "${ARGS[@]}" 2>&1 | tee compat.log
+          code=${PIPESTATUS[0]}
+          set -e
+          line=$(grep -E '^COMPAT ' compat.log | tail -1 || true)
+          [ -n "$line" ] || line="COMPAT 0/0 (0%) | no summary line (exit $code)"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          grep -A 15 '^Failure clusters:' compat.log >> "$GITHUB_STEP_SUMMARY" || true
+          exit $code
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-results-linux-${{ github.sha }}
+          path: conformance/real/results/
+          if-no-files-found: warn

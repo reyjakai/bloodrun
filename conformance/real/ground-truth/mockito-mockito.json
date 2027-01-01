@@ -1,0 +1,1756 @@
+{
+  "id": "mockito-mockito",
+  "lang": "java",
+  "repo": "mockito/mockito",
+  "sha": "9549ac3d532af6a6f4d577887a4e976783ccb209",
+  "branch": "main",
+  "workflow": ".github/workflows/ci.yml",
+  "workflow_name": "CI",
+  "run_id": 50660589915,
+  "run_url": "https://github.com/mockito/mockito/actions/runs/50660589915",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-20T18:03:56Z",
+  "jobs": [
+    {
+      "id": 156322245897,
+      "name": "graalvm",
+      "conclusion": "success",
+      "duration_s": 96,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012548",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Setup GraalVM",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "4. Run GraalVM native tests with metadata",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 67
+        },
+        {
+          "name": "5. Verify GraalVM metadata generation",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Post 2. Setup GraalVM",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246147,
+      "name": "java (17, mock-maker-inline, member-accessor-reflection)",
+      "conclusion": "success",
+      "duration_s": 235,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012549",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 17 with mock-maker-inline and member-accessor-reflection",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 203
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246222,
+      "name": "android (33)",
+      "conclusion": "success",
+      "duration_s": 202,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012550",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "4. Enable KVM.",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Run Android tests on Android API level 33",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 163
+        },
+        {
+          "name": "6. Upload artifact \"android-tests-results-33\"",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "7. Upload coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246245,
+      "name": "android (28)",
+      "conclusion": "success",
+      "duration_s": 199,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012552",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "4. Enable KVM.",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Run Android tests on Android API level 28",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 164
+        },
+        {
+          "name": "6. Upload artifact \"android-tests-results-28\"",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "7. Upload coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246285,
+      "name": "java (17, mock-maker-default, member-accessor-default)",
+      "conclusion": "success",
+      "duration_s": 396,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012551",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 17 with mock-maker-default and member-accessor-default",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 353
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246292,
+      "name": "java (21, mock-maker-subclass, member-accessor-module)",
+      "conclusion": "success",
+      "duration_s": 247,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012554",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 21 with mock-maker-subclass and member-accessor-module",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 207
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246333,
+      "name": "java (11, mock-maker-subclass, member-accessor-module)",
+      "conclusion": "success",
+      "duration_s": 282,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012555",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 11 with mock-maker-subclass and member-accessor-module",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 239
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246346,
+      "name": "java (11, mock-maker-default, member-accessor-default)",
+      "conclusion": "success",
+      "duration_s": 337,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012560",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 98
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "6. Build on Java 11 with mock-maker-default and member-accessor-default",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 193
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246354,
+      "name": "java (21, mock-maker-subclass, member-accessor-reflection)",
+      "conclusion": "success",
+      "duration_s": 249,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012557",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 21 with mock-maker-subclass and member-accessor-reflection",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 215
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246361,
+      "name": "java (17, mock-maker-subclass, member-accessor-reflection)",
+      "conclusion": "success",
+      "duration_s": 248,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012556",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 17 with mock-maker-subclass and member-accessor-reflection",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 210
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246378,
+      "name": "android (36)",
+      "conclusion": "success",
+      "duration_s": 238,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012565",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "4. Enable KVM.",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Run Android tests on Android API level 36",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 207
+        },
+        {
+          "name": "6. Upload artifact \"android-tests-results-36\"",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "7. Upload coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246380,
+      "name": "java (11, mock-maker-inline, member-accessor-reflection)",
+      "conclusion": "success",
+      "duration_s": 313,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012553",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 11 with mock-maker-inline and member-accessor-reflection",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 273
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246410,
+      "name": "java (21, mock-maker-default, member-accessor-default)",
+      "conclusion": "success",
+      "duration_s": 264,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012559",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 21 with mock-maker-default and member-accessor-default",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 225
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246414,
+      "name": "java (11, mock-maker-inline, member-accessor-module)",
+      "conclusion": "success",
+      "duration_s": 380,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012564",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 11 with mock-maker-inline and member-accessor-module",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 342
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246422,
+      "name": "java (17, mock-maker-inline, member-accessor-module)",
+      "conclusion": "success",
+      "duration_s": 314,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012561",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 17 with mock-maker-inline and member-accessor-module",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 270
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246426,
+      "name": "java (21, mock-maker-inline, member-accessor-module)",
+      "conclusion": "success",
+      "duration_s": 266,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012562",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 21 with mock-maker-inline and member-accessor-module",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 232
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246455,
+      "name": "java (21, mock-maker-inline, member-accessor-reflection)",
+      "conclusion": "success",
+      "duration_s": 291,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012558",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 21 with mock-maker-inline and member-accessor-reflection",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 253
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246481,
+      "name": "java (17, mock-maker-subclass, member-accessor-module)",
+      "conclusion": "success",
+      "duration_s": 232,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012563",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 17 with mock-maker-subclass and member-accessor-module",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 200
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156322246601,
+      "name": "java (11, mock-maker-subclass, member-accessor-reflection)",
+      "conclusion": "success",
+      "duration_s": 241,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012566",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "4. Build and check reproducibility of artifacts (single job only)",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "5. Spotless check (single job only). Run './gradlew spotlessApply' locally if this job fails.",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "6. Build on Java 11 with mock-maker-subclass and member-accessor-reflection",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 207
+        },
+        {
+          "name": "7. Generate coverage report",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "8. Upload coverage report",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 156324553961,
+      "name": "release",
+      "conclusion": "success",
+      "duration_s": 205,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000012567",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "1. Check out code",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "2. Set up Java for running Gradle build",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "3. Set up Gradle",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "4. Build and release",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 190
+        },
+        {
+          "name": "Post 3. Set up Gradle",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post 2. Set up Java for running Gradle build",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post 1. Check out code",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    }
+  ]
+}

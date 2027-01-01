@@ -1,0 +1,1150 @@
+{
+  "id": "spf13-cobra",
+  "lang": "go",
+  "repo": "spf13/cobra",
+  "sha": "7e347144575b042e329f09a3d14110197f6d293a",
+  "branch": "main",
+  "workflow": ".github/workflows/test.yml",
+  "workflow_name": "Test",
+  "run_id": 50521999876,
+  "run_url": "https://github.com/spf13/cobra/actions/runs/50521999876",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-19T18:12:38Z",
+  "jobs": [
+    {
+      "id": 155889217318,
+      "name": "golangci-lint",
+      "conclusion": "success",
+      "duration_s": 10,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019655",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run golangci/golangci-lint-action@v8.0.0",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run golangci/golangci-lint-action@v8.0.0",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217593,
+      "name": "MINGW64",
+      "conclusion": "success",
+      "duration_s": 78,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019656",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run git config --global core.autocrlf input",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run msys2/setup-msys2@v2",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 46
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run actions/cache@v4",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin:$PATH make richtest",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Post Run actions/cache@v4",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217600,
+      "name": "ubuntu | 1.21.x",
+      "conclusion": "success",
+      "duration_s": 26,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019657",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217701,
+      "name": "lic-headers",
+      "conclusion": "success",
+      "duration_s": 7,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019658",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run docker run -v $(pwd):/wrk -w /wrk ghcr.io/google/addlicense -c 'The Cobra Authors' -y '2013-2023' -l apache -ignore '.github/**' -check .",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217777,
+      "name": "macOS | 1.17.x",
+      "conclusion": "success",
+      "duration_s": 35,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019670",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 18
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217807,
+      "name": "macOS | 1.21.x",
+      "conclusion": "success",
+      "duration_s": 33,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019668",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 16
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217849,
+      "name": "macOS | 1.23.x",
+      "conclusion": "success",
+      "duration_s": 31,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019669",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 16
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 155889217854,
+      "name": "macOS | 1.20.x",
+      "conclusion": "success",
+      "duration_s": 36,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019671",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217870,
+      "name": "macOS | 1.18.x",
+      "conclusion": "success",
+      "duration_s": 38,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019672",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 16
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 155889217879,
+      "name": "ubuntu | 1.22.x",
+      "conclusion": "success",
+      "duration_s": 20,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019660",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217882,
+      "name": "ubuntu | 1.20.x",
+      "conclusion": "success",
+      "duration_s": 16,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019662",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217890,
+      "name": "macOS | 1.22.x",
+      "conclusion": "success",
+      "duration_s": 39,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019675",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 155889217902,
+      "name": "ubuntu | 1.23.x",
+      "conclusion": "success",
+      "duration_s": 22,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019659",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217907,
+      "name": "ubuntu | 1.24.x",
+      "conclusion": "success",
+      "duration_s": 23,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019661",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217921,
+      "name": "ubuntu | 1.18.x",
+      "conclusion": "success",
+      "duration_s": 19,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019663",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217937,
+      "name": "ubuntu | 1.17.x",
+      "conclusion": "success",
+      "duration_s": 23,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019665",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217949,
+      "name": "ubuntu | 1.19.x",
+      "conclusion": "success",
+      "duration_s": 16,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019664",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217954,
+      "name": "macOS | 1.19.x",
+      "conclusion": "success",
+      "duration_s": 40,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019673",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 23
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 155889217968,
+      "name": "macOS | 1.24.x",
+      "conclusion": "success",
+      "duration_s": 37,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000019674",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/setup-go@v6",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Run export GOBIN=$HOME/go/bin",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run RICHGO_FORCE_COLOR=1 PATH=$HOME/go/bin/:$PATH make richtest",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post Run actions/setup-go@v6",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    }
+  ]
+}

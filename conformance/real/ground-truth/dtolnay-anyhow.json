@@ -1,0 +1,742 @@
+{
+  "id": "dtolnay-anyhow",
+  "lang": "rust",
+  "repo": "dtolnay/anyhow",
+  "sha": "afa14354e1a6647c554e766c80c212d8c4448006",
+  "branch": "1.0.106",
+  "workflow": ".github/workflows/ci.yml",
+  "workflow_name": "CI",
+  "run_id": 53088248993,
+  "run_url": "https://github.com/dtolnay/anyhow/actions/runs/53088248993",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2027-01-01T04:25:58Z",
+  "jobs": [
+    {
+      "id": 164393562858,
+      "name": "Clippy",
+      "conclusion": "success",
+      "duration_s": 21,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610665",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@nightly",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Run cargo clippy --tests -- -Dclippy::all -Dclippy::pedantic",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393563152,
+      "name": "pre_ci / pre_ci",
+      "conclusion": "success",
+      "duration_s": 3,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610667",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run echo value=true >> $GITHUB_OUTPUT",
+          "number": 2,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/checkout@v6",
+          "number": 3,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run if git diff HEAD^2 --quiet; then echo value=true >> $GITHUB_OUTPUT; fi",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run echo continue=true >> $GITHUB_OUTPUT",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393563242,
+      "name": "Outdated",
+      "conclusion": "success",
+      "duration_s": 18,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610669",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@stable",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Run dtolnay/install@cargo-outdated",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run cargo outdated --workspace --exit-code 1",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 164393590095,
+      "name": "Documentation",
+      "conclusion": "success",
+      "duration_s": 21,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610672",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@nightly",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run dtolnay/install@cargo-docs-rs",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run cargo docs-rs",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393590163,
+      "name": "Miri",
+      "conclusion": "success",
+      "duration_s": 49,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610670",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@miri",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run cargo miri setup",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Run cargo miri test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 21
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393590166,
+      "name": "Rust 1.88.0",
+      "conclusion": "success",
+      "duration_s": 26,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610671",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@master",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Enable type layout randomization",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Enable nightly-only tests",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run cargo test",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Run cargo check --no-default-features",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run cargo check",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/upload-artifact@v7",
+          "number": 9,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393590189,
+      "name": "Minimal versions",
+      "conclusion": "success",
+      "duration_s": 15,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610674",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@nightly",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Run cargo generate-lockfile -Z minimal-versions",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run cargo check --locked",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393590193,
+      "name": "Rust 1.68.0",
+      "conclusion": "success",
+      "duration_s": 14,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610673",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@master",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run cargo check --manifest-path tests/crate/Cargo.toml",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run cargo check --manifest-path tests/crate/Cargo.toml --no-default-features",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393590242,
+      "name": "Rust stable",
+      "conclusion": "success",
+      "duration_s": 21,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610676",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@master",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Enable type layout randomization",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Enable nightly-only tests",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run cargo test",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Run cargo check --no-default-features",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run cargo check",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/upload-artifact@v7",
+          "number": 9,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393590246,
+      "name": "Rust beta",
+      "conclusion": "success",
+      "duration_s": 19,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610675",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@master",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Enable type layout randomization",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Enable nightly-only tests",
+          "number": 5,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run cargo test",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run cargo check --no-default-features",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run cargo check",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/upload-artifact@v7",
+          "number": 9,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393590252,
+      "name": "Windows",
+      "conclusion": "success",
+      "duration_s": 45,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610677",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@stable",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 29
+        },
+        {
+          "name": "Run cargo check",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164393590310,
+      "name": "Rust nightly",
+      "conclusion": "success",
+      "duration_s": 33,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000610678",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run dtolnay/rust-toolchain@master",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Enable type layout randomization",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Enable nightly-only tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run cargo test",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 16
+        },
+        {
+          "name": "Run cargo check --no-default-features",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run cargo check",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/upload-artifact@v7",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    }
+  ]
+}

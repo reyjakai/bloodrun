@@ -1,0 +1,286 @@
+{
+  "id": "uuidjs-uuid",
+  "lang": "node",
+  "repo": "uuidjs/uuid",
+  "sha": "4337511b5539394296d45d1ce3e07daa51ce968a",
+  "branch": "main",
+  "workflow": ".github/workflows/ci.yml",
+  "workflow_name": "CI",
+  "run_id": 48144734748,
+  "run_url": "https://github.com/uuidjs/uuid/actions/runs/48144734748",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-08T19:40:00Z",
+  "jobs": [
+    {
+      "id": 147755550755,
+      "name": "lint",
+      "conclusion": "success",
+      "duration_s": 75,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000002977",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v5",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Node.js",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 62
+        },
+        {
+          "name": "Run npm run lint",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run npm run docs:diff",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run npm exec publint --strict",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Use Node.js",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v5",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 147755551174,
+      "name": "test (20.x)",
+      "conclusion": "success",
+      "duration_s": 99,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000002978",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v5",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Node.js 20.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 64
+        },
+        {
+          "name": "Run npm run test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run npm run test:node",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 18
+        },
+        {
+          "name": "Post Use Node.js 20.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v5",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 147755551413,
+      "name": "test (22.x)",
+      "conclusion": "success",
+      "duration_s": 83,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000002979",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v5",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Node.js 22.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 53
+        },
+        {
+          "name": "Run npm run test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run npm run test:node",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Post Use Node.js 22.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v5",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 147755551464,
+      "name": "test (24.x)",
+      "conclusion": "success",
+      "duration_s": 63,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000002980",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/checkout@v5",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Node.js 24.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 40
+        },
+        {
+          "name": "Run npm run test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run npm run test:node",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Post Use Node.js 24.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Run actions/checkout@v5",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    }
+  ]
+}

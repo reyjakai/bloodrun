@@ -1,0 +1,181 @@
+{
+  "id": "joho-godotenv",
+  "lang": "go",
+  "repo": "joho/godotenv",
+  "sha": "183d87a87492a1dd933f93f54899c92212b6b06d",
+  "branch": "dependabot/github_actions/github/codeql-action-4.37.4",
+  "workflow": ".github/workflows/ci.yml",
+  "workflow_name": "CI",
+  "run_id": 30897566815,
+  "run_url": "https://github.com/joho/godotenv/actions/runs/30897566815",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-08-04T09:43:31Z",
+  "jobs": [
+    {
+      "id": 91954012629,
+      "name": "windows-2025-vs2026 Go 1.26 Tests",
+      "conclusion": "success",
+      "duration_s": 32,
+      "labels": [
+        "windows-2025-vs2026"
+      ],
+      "runner_name": "GitHub Actions 1000000653",
+      "steps": []
+    },
+    {
+      "id": 91954012638,
+      "name": "ubuntu-latest Go 1.23 Tests",
+      "conclusion": "success",
+      "duration_s": 19,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000649",
+      "steps": []
+    },
+    {
+      "id": 91954012656,
+      "name": "macOS-latest Go 1.24 Tests",
+      "conclusion": "success",
+      "duration_s": 20,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000655",
+      "steps": []
+    },
+    {
+      "id": 91954012660,
+      "name": "windows-2025-vs2026 Go 1.22 Tests",
+      "conclusion": "success",
+      "duration_s": 50,
+      "labels": [
+        "windows-2025-vs2026"
+      ],
+      "runner_name": "GitHub Actions 1000000652",
+      "steps": []
+    },
+    {
+      "id": 91954012675,
+      "name": "macOS-latest Go 1.26 Tests",
+      "conclusion": "success",
+      "duration_s": 25,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000659",
+      "steps": []
+    },
+    {
+      "id": 91954012682,
+      "name": "ubuntu-latest Go 1.26 Tests",
+      "conclusion": "success",
+      "duration_s": 19,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000650",
+      "steps": []
+    },
+    {
+      "id": 91954012688,
+      "name": "macOS-latest Go 1.25 Tests",
+      "conclusion": "success",
+      "duration_s": 16,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000654",
+      "steps": []
+    },
+    {
+      "id": 91954012701,
+      "name": "macOS-latest Go 1.23 Tests",
+      "conclusion": "success",
+      "duration_s": 36,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000656",
+      "steps": []
+    },
+    {
+      "id": 91954012721,
+      "name": "ubuntu-latest Go 1.24 Tests",
+      "conclusion": "success",
+      "duration_s": 17,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000651",
+      "steps": []
+    },
+    {
+      "id": 91954012729,
+      "name": "windows-2025-vs2026 Go 1.24 Tests",
+      "conclusion": "success",
+      "duration_s": 32,
+      "labels": [
+        "windows-2025-vs2026"
+      ],
+      "runner_name": "GitHub Actions 1000000663",
+      "steps": []
+    },
+    {
+      "id": 91954012734,
+      "name": "windows-2025-vs2026 Go 1.25 Tests",
+      "conclusion": "success",
+      "duration_s": 32,
+      "labels": [
+        "windows-2025-vs2026"
+      ],
+      "runner_name": "GitHub Actions 1000000662",
+      "steps": []
+    },
+    {
+      "id": 91954012739,
+      "name": "ubuntu-latest Go 1.25 Tests",
+      "conclusion": "success",
+      "duration_s": 19,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000657",
+      "steps": []
+    },
+    {
+      "id": 91954012755,
+      "name": "windows-2025-vs2026 Go 1.23 Tests",
+      "conclusion": "success",
+      "duration_s": 38,
+      "labels": [
+        "windows-2025-vs2026"
+      ],
+      "runner_name": "GitHub Actions 1000000661",
+      "steps": []
+    },
+    {
+      "id": 91954012833,
+      "name": "ubuntu-latest Go 1.22 Tests",
+      "conclusion": "success",
+      "duration_s": 18,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000658",
+      "steps": []
+    },
+    {
+      "id": 91954012841,
+      "name": "macOS-latest Go 1.22 Tests",
+      "conclusion": "success",
+      "duration_s": 27,
+      "labels": [
+        "macOS-latest"
+      ],
+      "runner_name": "GitHub Actions 1000000660",
+      "steps": []
+    }
+  ]
+}

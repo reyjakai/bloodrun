@@ -1,0 +1,186 @@
+{
+  "id": "vitejs-vite",
+  "lang": "monorepo",
+  "repo": "vitejs/vite",
+  "sha": "744c1c3c6a98234674b51a081467c4c17e16337f",
+  "branch": "main",
+  "workflow": ".github/workflows/ci.yml",
+  "workflow_name": "CI",
+  "run_id": 51713832484,
+  "run_url": "https://github.com/vitejs/vite/actions/runs/51713832484",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-25T03:02:36Z",
+  "jobs": [
+    {
+      "id": 159864034313,
+      "name": "Get changed files",
+      "conclusion": "success",
+      "duration_s": 8,
+      "labels": [
+        "ubuntu-slim"
+      ],
+      "runner_name": "GitHub Actions 1000526513",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Get changed files",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 159864034781,
+      "name": "Lint: node-26, ubuntu-latest",
+      "conclusion": "success",
+      "duration_s": 64,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000526516",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install pnpm and node 26",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Build",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Lint",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Check formatting",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Typecheck",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Test docs",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 28
+        },
+        {
+          "name": "Post Install pnpm and node 26",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 16,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 159864113156,
+      "name": "Build & Test Passed or Skipped",
+      "conclusion": "success",
+      "duration_s": 5,
+      "labels": [
+        "ubuntu-slim"
+      ],
+      "runner_name": "GitHub Actions 1000526518",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run echo \"Build & Test Passed or Skipped\"",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 159864114412,
+      "name": "Build&Test: node-${{ matrix.node_version }}, ${{ matrix.os }}",
+      "conclusion": "skipped",
+      "duration_s": 0,
+      "labels": [],
+      "runner_name": null,
+      "steps": []
+    },
+    {
+      "id": 159864114768,
+      "name": "Build & Test Failed",
+      "conclusion": "skipped",
+      "duration_s": 0,
+      "labels": [
+        "ubuntu-slim"
+      ],
+      "runner_name": null,
+      "steps": []
+    }
+  ]
+}

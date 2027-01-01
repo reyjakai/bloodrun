@@ -1,0 +1,1270 @@
+{
+  "id": "apache-commons-lang",
+  "lang": "java",
+  "repo": "apache/commons-lang",
+  "sha": "b27fdbfbc626a65df28591199245c06a81da8848",
+  "branch": "master",
+  "workflow": ".github/workflows/maven.yml",
+  "workflow_name": "Java CI",
+  "run_id": 52896723064,
+  "run_url": "https://github.com/apache/commons-lang/actions/runs/52896723064",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-31T03:50:06Z",
+  "jobs": [
+    {
+      "id": 163761552704,
+      "name": "build (ubuntu-latest, 25, false)",
+      "conclusion": "success",
+      "duration_s": 345,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456107",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Set up JDK 25",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 332
+        },
+        {
+          "name": "Post Set up JDK 25",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761552983,
+      "name": "build (macos-latest, 17, false)",
+      "conclusion": "success",
+      "duration_s": 173,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1039455672",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Set up JDK 17",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 153
+        },
+        {
+          "name": "Post Set up JDK 17",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 163761552987,
+      "name": "build (windows-latest, 21, false)",
+      "conclusion": "success",
+      "duration_s": 349,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456109",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 31
+        },
+        {
+          "name": "Set up JDK 21",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 305
+        },
+        {
+          "name": "Post Set up JDK 21",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761552990,
+      "name": "build (ubuntu-latest, 17, false)",
+      "conclusion": "success",
+      "duration_s": 295,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456127",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Set up JDK 17",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 280
+        },
+        {
+          "name": "Post Set up JDK 17",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761553005,
+      "name": "build (windows-latest, 8, false)",
+      "conclusion": "success",
+      "duration_s": 286,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456130",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 25
+        },
+        {
+          "name": "Set up JDK 8",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 244
+        },
+        {
+          "name": "Post Set up JDK 8",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761553014,
+      "name": "build (macos-latest, 8, false)",
+      "conclusion": "success",
+      "duration_s": 236,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1039455983",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Set up JDK 8",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 208
+        },
+        {
+          "name": "Post Set up JDK 8",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 2
+        }
+      ]
+    },
+    {
+      "id": 163761553041,
+      "name": "build (ubuntu-latest, 8, false)",
+      "conclusion": "success",
+      "duration_s": 174,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456115",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up JDK 8",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 165
+        },
+        {
+          "name": "Post Set up JDK 8",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761553092,
+      "name": "build (ubuntu-latest, 21, false)",
+      "conclusion": "success",
+      "duration_s": 272,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456134",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Set up JDK 21",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 263
+        },
+        {
+          "name": "Post Set up JDK 21",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761553135,
+      "name": "build (ubuntu-latest, 27, false)",
+      "conclusion": "success",
+      "duration_s": 184,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456135",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up JDK 27",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 173
+        },
+        {
+          "name": "Post Set up JDK 27",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761553149,
+      "name": "build (macos-latest, 27, false)",
+      "conclusion": "success",
+      "duration_s": 292,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1039455987",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Set up JDK 27",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 263
+        },
+        {
+          "name": "Post Set up JDK 27",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 4
+        }
+      ]
+    },
+    {
+      "id": 163761553156,
+      "name": "build (windows-latest, 25, false)",
+      "conclusion": "success",
+      "duration_s": 534,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456131",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 24
+        },
+        {
+          "name": "Set up JDK 25",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 495
+        },
+        {
+          "name": "Post Set up JDK 25",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761553159,
+      "name": "build (macos-latest, 11, false)",
+      "conclusion": "success",
+      "duration_s": 320,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1039455986",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Set up JDK 11",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 292
+        },
+        {
+          "name": "Post Set up JDK 11",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 4
+        }
+      ]
+    },
+    {
+      "id": 163761553301,
+      "name": "build (28-ea, true, ubuntu-latest)",
+      "conclusion": "failure",
+      "duration_s": 462,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456136",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Set up JDK 28-ea",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 14
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "failure",
+          "duration_s": 439
+        },
+        {
+          "name": "Post Set up JDK 28-ea",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 163761553305,
+      "name": "build (macos-latest, 21, false)",
+      "conclusion": "success",
+      "duration_s": 273,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1039455988",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Set up JDK 21",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 248
+        },
+        {
+          "name": "Post Set up JDK 21",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 2
+        }
+      ]
+    },
+    {
+      "id": 163761553309,
+      "name": "build (macos-latest, 25, false)",
+      "conclusion": "success",
+      "duration_s": 334,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456129",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Set up JDK 25",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 298
+        },
+        {
+          "name": "Post Set up JDK 25",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 3
+        }
+      ]
+    },
+    {
+      "id": 163761553317,
+      "name": "build (ubuntu-latest, 11, false)",
+      "conclusion": "success",
+      "duration_s": 282,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456147",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Set up JDK 11",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 269
+        },
+        {
+          "name": "Post Set up JDK 11",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761553328,
+      "name": "build (windows-latest, 27, false)",
+      "conclusion": "success",
+      "duration_s": 438,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456133",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 24
+        },
+        {
+          "name": "Set up JDK 27",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 395
+        },
+        {
+          "name": "Post Set up JDK 27",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761553330,
+      "name": "build (windows-latest, 11, false)",
+      "conclusion": "success",
+      "duration_s": 275,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456132",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 22
+        },
+        {
+          "name": "Set up JDK 11",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 240
+        },
+        {
+          "name": "Post Set up JDK 11",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163761553844,
+      "name": "build (windows-latest, 17, false)",
+      "conclusion": "success",
+      "duration_s": 385,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1039456148",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 27
+        },
+        {
+          "name": "Set up JDK 17",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build with Maven",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 342
+        },
+        {
+          "name": "Post Set up JDK 17",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    }
+  ]
+}

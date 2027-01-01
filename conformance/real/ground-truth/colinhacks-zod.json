@@ -1,0 +1,418 @@
+{
+  "id": "colinhacks-zod",
+  "lang": "node",
+  "repo": "colinhacks/zod",
+  "sha": "43ef1883df72bf73116cd49c5f9e5be057a6ced1",
+  "branch": "main",
+  "workflow": ".github/workflows/test.yml",
+  "workflow_name": "test",
+  "run_id": 51426645582,
+  "run_url": "https://github.com/colinhacks/zod/actions/runs/51426645582",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-23T20:06:42Z",
+  "jobs": [
+    {
+      "id": 158908576454,
+      "name": "Check for circular dependencies",
+      "conclusion": "success",
+      "duration_s": 29,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000049959",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Run nub install --frozen-lockfile",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run nub run check:circular",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Post Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 158908576877,
+      "name": "Test with TypeScript latest on Node lts/* (ubuntu-latest)",
+      "conclusion": "success",
+      "duration_s": 152,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000049960",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run printf '%s\\n' \"lts/*\" > .nvmrc",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 34
+        },
+        {
+          "name": "Run nub install --frozen-lockfile",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run nub run build",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Run nub add typescript@latest -Dw",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run nub run test",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 69
+        },
+        {
+          "name": "Run nub run --filter @zod/resolution test:all",
+          "number": 9,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run nub run --filter @zod/integration test:all",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 21
+        },
+        {
+          "name": "Post Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 20,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 21,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158908577010,
+      "name": "Lint",
+      "conclusion": "success",
+      "duration_s": 26,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000049962",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 14
+        },
+        {
+          "name": "Run nub install --frozen-lockfile",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run nub run format:check",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run nub run lint:check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run nub run check:comments",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158908577090,
+      "name": "Test with TypeScript 5.5 on Node lts/* (ubuntu-latest)",
+      "conclusion": "success",
+      "duration_s": 200,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000049961",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run printf '%s\\n' \"lts/*\" > .nvmrc",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 26
+        },
+        {
+          "name": "Run nub install --frozen-lockfile",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run nub run build",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Run nub add typescript@5.5 -Dw",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run nub run test",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 107
+        },
+        {
+          "name": "Run nub run --filter @zod/resolution test:all",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run nub run --filter @zod/integration test:all",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 26
+        },
+        {
+          "name": "Post Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 20,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 21,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158908577270,
+      "name": "Test with TypeScript 6 on Node lts/* (ubuntu-latest)",
+      "conclusion": "success",
+      "duration_s": 188,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000049963",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run printf '%s\\n' \"lts/*\" > .nvmrc",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 22
+        },
+        {
+          "name": "Run nub install --frozen-lockfile",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run nub run build",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 16
+        },
+        {
+          "name": "Run nub add typescript@6 -Dw",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run nub run test",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 103
+        },
+        {
+          "name": "Run nub run --filter @zod/resolution test:all",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run nub run --filter @zod/integration test:all",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 25
+        },
+        {
+          "name": "Post Run nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 20,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 21,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    }
+  ]
+}

@@ -1,34 +1,63 @@
-# Bounded review loop
+# Compatibility & speed loop
 
-Branch: `loop/conformance-gate`. Gate: `node conformance/run.mjs` from the repo root (or `conformance/run` on Linux). It builds bloodrun if needed, runs the full test suite, runs every workflow in `conformance/workflows/`, compares against `conformance/expected/`, writes `conformance/results/<os>-<timestamp>.json`, prints one GATE line, and exits nonzero on failure.
+Branch: `loop/conformance-gate`.
 
-## Where the gate runs
-- Windows: run locally on Reyjakai in `C:\Users\reyja\source\repos\bloodrun-loop`: `node conformance/run.mjs`.
-- Linux: runs automatically in CI on every push to `loop/conformance-gate`, on the self-hosted Orthanc runner (`.github/workflows/conformance-gate.yml`, job `conformance-gate (linux)`). It can also be run by hand on Orthanc in `~/source/repos/bloodrun-loop`.
-- After each push, wait for the Linux run from Reyjakai:
-  `gh run list --branch loop/conformance-gate --workflow conformance-gate.yml --limit 5`
-  `gh run watch <run-id> --exit-status`
-  Then read the GATE line with `gh run view <run-id> --log` or the uploaded `conformance-results-linux-<sha>` artifact. A Linux failure counts as a failed attempt, the same as a Windows failure.
+Two numbers drive every decision:
+1. **Compatibility %:** how many non-env-limited real-world workflows in `conformance/real/corpus.json` run unchanged on bloodrun with the same conclusion as their pinned upstream GitHub Actions run.
+2. **Speed:** median cold and warm/cached wall time versus GitHub Actions (`conformance/real/run.mjs`).
+
+GitHub Actions' actual behavior is the spec.
+
+## Gates and runners
+- **Regression gate (both OSes, required on every fix):**
+  - Windows: run locally on Reyjakai in `C:\Users\reyja\source\repos\bloodrun-loop`: `node conformance/run.mjs`.
+  - Linux: runs automatically in CI on every push to `loop/conformance-gate` via `.github/workflows/conformance-gate.yml` (`conformance-gate (linux)` on the Orthanc self-hosted runner). Wait for it with:
+    `gh run list --branch loop/conformance-gate --workflow conformance-gate.yml --limit 5`
+    `gh run watch <run-id> --exit-status`
+- **Real-workflow yardstick (`conformance/real/run.mjs`):**
+  - Subset run locally after each fix: `node conformance/real/run.mjs --subset <id1,id2,...>`
+  - Full Linux corpus runs on Orthanc via `.github/workflows/compat.yml` (`workflow_dispatch` and nightly schedule, 90-minute timeout). Trigger a subset or full check from Reyjakai with:
+    `gh workflow run compat.yml --ref loop/conformance-gate -f subset=<id1,id2>`
 
 ## Roles
-- Critics review. They do not fix.
-- Helium (lighter model in T3) is the main fixer.
-- Neon only takes an issue that Helium could not fix.
+- **Helium** (lighter model in T3) is the main fixer.
+- **Neon** only takes an issue that Helium failed to fix after 2 attempts (`escalate: neon` in `conformance/KNOWN_ISSUES.md`).
+- **Security critic** runs only once every 5 fixes (see below). Adversarial general critic rounds are retired.
 
-## Round
-1. Critics get `conformance/DROP_IN.md` and `conformance/KNOWN_ISSUES.md`. They report only new findings, each with a severity (high, med, low) and a reproduction. Anything already in the ledger, or a documented non-goal in DROP_IN.md, is not a new finding.
-2. Add every new finding to KNOWN_ISSUES.md with the round number.
-3. Only high findings are fixed that round. Med and low stay in the ledger as `open`.
-4. Each high finding gets one Helium attempt. Helium fixes that one issue, adds or extends a conformance workflow or test that fails before the fix and passes after, and runs the Windows gate locally.
-5. Helium commits and pushes once per fix attempt, with a message like `loop rN: KI-xx <short description>`, so each round is visible in the history. Then it waits for the automatic Linux CI run as described above.
-6. The fix must pass the gate on both operating systems: Windows on Reyjakai and Linux on Orthanc (CI). A pass on one OS only does not count.
-7. If the first Helium attempt fails the gate on either OS, Helium gets one more try on the same issue. If it still fails after 2 Helium tries, set its status to `escalate: neon` in KNOWN_ISSUES.md and hand that issue to Neon with both failed attempts and their gate output. Neon fixes only that issue, under the same both-OS gate.
-8. Do not weaken, skip, or rewrite an expected result to make the gate pass. If an expected result is wrong about GitHub Actions behavior, say so in the ledger and leave the gate red until it is agreed.
+## Work queue
+1. Order work by **failure cluster size** from the latest `conformance/real/results/` run: fix the root cause that unlocks the most corpus workflows first.
+2. **Speed slot:** whenever median cold speedup vs GitHub Actions is below **1.5x**, schedule a dedicated speed fix in the queue (profiling cold overhead: action startup, clone/workspace setup, toolchain lookup, caching, parallelism).
+3. **One-time housecleaning items** (do these early alongside top clusters):
+   - Align tests 59 and 90 (KI-15, KI-65) to GitHub Actions' actual behavior and close them.
+   - Recheck old unverified highs KI-01, KI-03, and KI-05 once; mark each `fixed`, `open` with a concrete repro, or `not reproducible`.
+4. **Backlog:** medium and low findings live in the `Backlog (med & low)` section of `conformance/KNOWN_ISSUES.md`. Do not work on them unless they are part of an active corpus failure cluster.
 
-## Stop
-- Stop when 2 consecutive rounds find no new high finding, or after 8 rounds, whichever comes first.
-- Then write a final report: rounds run, gate result per OS, ledger by severity and status, every `escalate: neon` issue and its outcome.
+## Fix cycle
+1. Pick the top cluster (or speed slot if median cold speedup < 1.5x).
+2. Fix the root cause cleanly. Add a regression test or conformance workflow that fails before the fix and passes after.
+3. Run the Windows gate locally (`node conformance/run.mjs`) and run the affected corpus entries (`node conformance/real/run.mjs --subset ...`). Verify compatibility or speed improves without regressing either.
+4. Commit and push once per fix attempt using the commit convention:
+   - Compatibility fix: `compat: <cluster> (+N workflows)`
+   - Speed fix: `speed: <short description>`
+   - Security fix: `security: <short description>`
+5. Wait for the Linux push gate (`conformance-gate.yml`) with `gh run watch`. For Linux-only clusters, trigger `compat.yml` with `-f subset=<affected-ids>` and watch it to confirm the cluster actually flips to `match` on Linux.
+6. Both OSes must pass the regression gate. A pass on one OS only does not count.
+7. If the first Helium attempt fails the gate on either OS, Helium gets one more try on the same issue. If it still fails after 2 Helium tries, mark it `escalate: neon` in `conformance/KNOWN_ISSUES.md` with both failed attempts and gate output, and move on (or hand it to Neon).
+8. Never weaken, skip, or rewrite an expected result to make a gate pass.
+
+## Security critic (every 5 fixes)
+- Every 5 merged fixes, run one security critic focused strictly on: **secret leakage, sandbox and path escapes, and untrusted input**.
+- Give it no quota and the instruction: *"Report only real, exploitable issues; zero is a fine answer."*
+- Fix any real exploitable finding before resuming the cluster queue.
+
+## Stop rule
+- Stop when **compatibility reaches 90%+** of the non-env-limited corpus AND **median cold speedup is at least 1.5x** vs GitHub Actions, **or after 25 fixes**, whichever comes first.
+- Then write a final report with:
+  - final COMPAT % and cold/warm median speedups (Linux full corpus + Windows subset)
+  - remaining failure clusters with workflow counts
+  - speed breakdown (where cold/warm time goes)
+  - any `escalate: neon` issues and security critic outcomes
 
 ## Rules for everyone
-- Work only on `loop/conformance-gate` or a branch off it. No push to main, no PR, tag, or release.
+- Work only on `loop/conformance-gate`. No push to `main`, no PR, tag, or release.
 - Do not touch `C:\Users\reyja\source\repos\bloodrun`.

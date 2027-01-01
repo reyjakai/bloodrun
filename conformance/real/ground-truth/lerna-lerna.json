@@ -1,0 +1,778 @@
+{
+  "id": "lerna-lerna",
+  "lang": "monorepo",
+  "repo": "lerna/lerna",
+  "sha": "28d09c00e46d4a4f02f527e1ecaf241113c03886",
+  "branch": "main",
+  "workflow": ".github/workflows/ci.yml",
+  "workflow_name": "CI",
+  "run_id": 48453596941,
+  "run_url": "https://github.com/lerna/lerna/actions/runs/48453596941",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-10T02:04:50Z",
+  "jobs": [
+    {
+      "id": 148835734710,
+      "name": "Nx Cloud - Windows Main Job",
+      "conclusion": "success",
+      "duration_s": 173,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030048",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Start Nx Cloud CI Run - Windows",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 38
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 96
+        },
+        {
+          "name": "Run parallel distributed unit and integration tests on windows",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 25
+        },
+        {
+          "name": "Stop all running agents for Nx Run Group",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 148835735073,
+      "name": "Task Runner E2E",
+      "conclusion": "success",
+      "duration_s": 285,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030045",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Derive appropriate SHAs for base and head for `nx affected` commands",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Enable corepack",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Install dependencies",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 73
+        },
+        {
+          "name": "Check if e2e-run-task-runner is affected",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Prepare e2e tests for task-runner",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Run e2e tests for task-runner",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 169
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 148835735123,
+      "name": "ESM compatibility - Node 22.22.2",
+      "conclusion": "success",
+      "duration_s": 78,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030046",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install minimum supported Node version and dependencies",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 59
+        },
+        {
+          "name": "Test the published package entrypoints",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 15
+        },
+        {
+          "name": "Post Install minimum supported Node version and dependencies",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 148835735148,
+      "name": "Nx Cloud - Main Job",
+      "conclusion": "success",
+      "duration_s": 380,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030047",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run nrwl/nx-set-shas@e602fada7ad5987b0f7b1905e7a99ea1c661514c",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Start Nx Cloud CI Run - Linux",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 66
+        },
+        {
+          "name": "Run parallel distributed tasks",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 90
+        },
+        {
+          "name": "Run npx nx run-many -t run-e2e-tests-ci --parallel=1",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 204
+        },
+        {
+          "name": "Run Nx Cloud Self-Healing CI",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete Nx Cloud CI Run",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 17,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 18,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 19,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 148835735243,
+      "name": "Nx Cloud - Windows Agent 7",
+      "conclusion": "success",
+      "duration_s": 152,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030050",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 100
+        },
+        {
+          "name": "Start Nx Agent 7",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 37
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 148835735251,
+      "name": "Nx Cloud - Windows Agent 8",
+      "conclusion": "success",
+      "duration_s": 151,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030049",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 96
+        },
+        {
+          "name": "Start Nx Agent 8",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 40
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 148835735303,
+      "name": "Nx Cloud - Windows Agent 6",
+      "conclusion": "success",
+      "duration_s": 151,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030051",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 105
+        },
+        {
+          "name": "Start Nx Agent 6",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 34
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 148835735354,
+      "name": "Nx Cloud - Windows Agent 2",
+      "conclusion": "success",
+      "duration_s": 151,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030053",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 84
+        },
+        {
+          "name": "Start Nx Agent 2",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 56
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 148835735390,
+      "name": "Nx Cloud - Windows Agent 3",
+      "conclusion": "success",
+      "duration_s": 152,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030052",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 110
+        },
+        {
+          "name": "Start Nx Agent 3",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 30
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 148835735410,
+      "name": "Nx Cloud - Windows Agent 5",
+      "conclusion": "success",
+      "duration_s": 151,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030055",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 87
+        },
+        {
+          "name": "Start Nx Agent 5",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 52
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 148835735462,
+      "name": "Nx Cloud - Windows Agent 4",
+      "conclusion": "success",
+      "duration_s": 152,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030054",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 102
+        },
+        {
+          "name": "Start Nx Agent 4",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 37
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 148835735576,
+      "name": "Nx Cloud - Windows Agent 1",
+      "conclusion": "success",
+      "duration_s": 151,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000030056",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Configure git metadata",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install primary node version (see volta config in package.json) and dependencies",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 99
+        },
+        {
+          "name": "Start Nx Agent 1",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 42
+        },
+        {
+          "name": "Post Install primary node version (see volta config in package.json) and dependencies",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    }
+  ]
+}

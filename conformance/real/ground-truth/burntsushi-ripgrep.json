@@ -1,0 +1,2332 @@
+{
+  "id": "burntsushi-ripgrep",
+  "lang": "rust",
+  "repo": "BurntSushi/ripgrep",
+  "sha": "496a9db8afade4e21334133af92fabff15f7cf4e",
+  "branch": "master",
+  "workflow": ".github/workflows/ci.yml",
+  "workflow_name": "ci",
+  "run_id": 51401418263,
+  "run_url": "https://github.com/BurntSushi/ripgrep/actions/runs/51401418263",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-23T18:01:40Z",
+  "jobs": [
+    {
+      "id": 158821453440,
+      "name": "docs",
+      "conclusion": "success",
+      "duration_s": 21,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174691",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Rust",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Check documentation",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821453834,
+      "name": "test (stable-arm-musleabi, ubuntu-latest, stable, armv7-unknown-linux-musleabi)",
+      "conclusion": "success",
+      "duration_s": 195,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174692",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 40
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 128
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821453865,
+      "name": "test (stable-s390x, ubuntu-latest, stable, s390x-unknown-linux-gnu)",
+      "conclusion": "success",
+      "duration_s": 192,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174693",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 34
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 130
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821453928,
+      "name": "test (win-gnu, windows-latest, nightly-x86_64-gnu)",
+      "conclusion": "success",
+      "duration_s": 89,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174705",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 18
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 23
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 26
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821453951,
+      "name": "test (stable-musl, ubuntu-latest, stable, x86_64-unknown-linux-musl)",
+      "conclusion": "success",
+      "duration_s": 252,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174700",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 91
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 70
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 54
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821453958,
+      "name": "Compile Fuzz Test Targets",
+      "conclusion": "success",
+      "duration_s": 62,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174697",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install required packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Install Rust",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Install Fuzzer",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 23
+        },
+        {
+          "name": "Verify fuzz targets build",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 20
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821453981,
+      "name": "test (stable-riscv64, ubuntu-latest, stable, riscv64gc-unknown-linux-gnu)",
+      "conclusion": "success",
+      "duration_s": 222,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174695",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 39
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 153
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821453986,
+      "name": "test (stable-arm-musleabihf, ubuntu-latest, stable, armv7-unknown-linux-musleabihf)",
+      "conclusion": "success",
+      "duration_s": 206,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174701",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 46
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 130
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821453999,
+      "name": "test (stable-x86, ubuntu-latest, stable, i686-unknown-linux-gnu)",
+      "conclusion": "success",
+      "duration_s": 103,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174699",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 40
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Update Docker (32-bit Linux)",
+          "number": 29,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 158821454004,
+      "name": "rustfmt",
+      "conclusion": "success",
+      "duration_s": 6,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174696",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Rust",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Check formatting",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454035,
+      "name": "test (stable-arm-gnueabihf, ubuntu-latest, stable, armv7-unknown-linux-gnueabihf)",
+      "conclusion": "success",
+      "duration_s": 205,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174703",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 39
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 133
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454042,
+      "name": "test (stable-powerpc64, ubuntu-latest, stable, powerpc64-unknown-linux-gnu)",
+      "conclusion": "success",
+      "duration_s": 212,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174702",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 47
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 125
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454103,
+      "name": "wasm",
+      "conclusion": "success",
+      "duration_s": 20,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174698",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Rust",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Add wasm32-wasip1 target",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Basic build",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454166,
+      "name": "test (win-msvc, windows-latest, nightly)",
+      "conclusion": "success",
+      "duration_s": 93,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174706",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 14
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 25
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 27
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454232,
+      "name": "test (winaarch64-msvc, windows-11-arm, nightly)",
+      "conclusion": "success",
+      "duration_s": 108,
+      "labels": [
+        "windows-11-arm"
+      ],
+      "runner_name": "GitHub Actions 1000174694",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 26
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 40
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454268,
+      "name": "Test benchmarks",
+      "conclusion": "success",
+      "duration_s": 19,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174704",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Install Rust",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Test ignore benchmarks",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454379,
+      "name": "test (stable-aarch64, ubuntu-latest, stable, aarch64-unknown-linux-gnu)",
+      "conclusion": "success",
+      "duration_s": 197,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174708",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 14
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 40
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 120
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454472,
+      "name": "test (macos, macos-latest, nightly)",
+      "conclusion": "success",
+      "duration_s": 83,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174707",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 23
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 29
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454844,
+      "name": "test (beta, ubuntu-latest, beta)",
+      "conclusion": "success",
+      "duration_s": 56,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174712",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 14
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454881,
+      "name": "test (pinned, ubuntu-latest, 1.96.0)",
+      "conclusion": "success",
+      "duration_s": 70,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174713",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 23
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 16
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454959,
+      "name": "test (stable, ubuntu-latest, stable)",
+      "conclusion": "success",
+      "duration_s": 67,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174711",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 21
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 16
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821454966,
+      "name": "test (stable-aarch64-musl, ubuntu-latest, stable, aarch64-unknown-linux-musl)",
+      "conclusion": "success",
+      "duration_s": 313,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174710",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 91
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 141
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 47
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 158821455117,
+      "name": "test (nightly, ubuntu-latest, nightly)",
+      "conclusion": "success",
+      "duration_s": 61,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000174709",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Install packages (Ubuntu)",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 22
+        },
+        {
+          "name": "Update Docker (32-bit Linux)",
+          "number": 4,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Rust",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Use Cross",
+          "number": 6,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Show command used for Cargo",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Build ripgrep and all crates",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Build ripgrep with PCRE2",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Show build.rs stderr",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run tests with PCRE2 (sans cross)",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run tests without PCRE2 (with cross)",
+          "number": 12,
+          "conclusion": "skipped",
+          "duration_s": 0
+        },
+        {
+          "name": "Test zsh shell completions (Unix, sans cross)",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Print hostname detected by grep-cli crate",
+          "number": 14,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Print available short flags",
+          "number": 15,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 30,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 31,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,448 @@
+{
+  "id": "go-chi-chi",
+  "lang": "go",
+  "repo": "go-chi/chi",
+  "sha": "7a71d40988a63728d8a700c0667325ed29fd3933",
+  "branch": "master",
+  "workflow": ".github/workflows/ci.yml",
+  "workflow_name": "Test",
+  "run_id": 47835188271,
+  "run_url": "https://github.com/go-chi/chi/actions/runs/47835188271",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-07T13:51:42Z",
+  "jobs": [
+    {
+      "id": 146684116227,
+      "name": "test (1.26.x, ubuntu-latest)",
+      "conclusion": "success",
+      "duration_s": 60,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000003051",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Go",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 52
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Install Go",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 146684116625,
+      "name": "test (1.25.x, windows-latest)",
+      "conclusion": "success",
+      "duration_s": 89,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000003055",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Go",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 74
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Install Go",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 146684116670,
+      "name": "test (1.26.x, windows-latest)",
+      "conclusion": "success",
+      "duration_s": 104,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000003053",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Go",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 84
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Install Go",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 146684116677,
+      "name": "test (1.24.x, windows-latest)",
+      "conclusion": "success",
+      "duration_s": 74,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000003054",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Go",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 14
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 53
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Install Go",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 146684116697,
+      "name": "test (1.24.x, ubuntu-latest)",
+      "conclusion": "success",
+      "duration_s": 70,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000003052",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Go",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 57
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Install Go",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 146684116725,
+      "name": "test (1.25.x, ubuntu-latest)",
+      "conclusion": "success",
+      "duration_s": 75,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000003057",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Go",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 67
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Install Go",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 146684116906,
+      "name": "test (1.27.x, windows-latest)",
+      "conclusion": "success",
+      "duration_s": 97,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000003056",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Install Go",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 81
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Install Go",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 146684117050,
+      "name": "test (1.27.x, ubuntu-latest)",
+      "conclusion": "success",
+      "duration_s": 64,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000003058",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Install Go",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Test",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 59
+        },
+        {
+          "name": "Post Checkout code",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Install Go",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    }
+  ]
+}

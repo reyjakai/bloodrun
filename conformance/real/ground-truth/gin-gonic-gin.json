@@ -1,0 +1,1516 @@
+{
+  "id": "gin-gonic-gin",
+  "lang": "go",
+  "repo": "gin-gonic/gin",
+  "sha": "151065a00ee345545a7017968d1eedcf3c4cd8dc",
+  "branch": "master",
+  "workflow": ".github/workflows/gin.yml",
+  "workflow_name": "Run Tests",
+  "run_id": 52933154107,
+  "run_url": "https://github.com/gin-gonic/gin/actions/runs/52933154107",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2026-12-31T08:40:37Z",
+  "jobs": [
+    {
+      "id": 163880671010,
+      "name": "lint",
+      "conclusion": "success",
+      "duration_s": 28,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041338",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Set up Go",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Setup golangci-lint",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 19
+        },
+        {
+          "name": "Post Setup golangci-lint",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Go",
+          "number": 7,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout",
+          "number": 8,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 9,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942046,
+      "name": "ubuntu-latest @ Go 1.26 --ldflags=\"-checklinkname=0\" -tags sonic",
+      "conclusion": "success",
+      "duration_s": 52,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041340",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 37
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942101,
+      "name": "ubuntu-latest @ Go 1.26",
+      "conclusion": "success",
+      "duration_s": 46,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041351",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 34
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942112,
+      "name": "ubuntu-latest @ Go 1.26 -tags nomsgpack",
+      "conclusion": "success",
+      "duration_s": 47,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041349",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 32
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942114,
+      "name": "ubuntu-latest @ Go 1.26 -tags go_json",
+      "conclusion": "success",
+      "duration_s": 60,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041348",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 49
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942127,
+      "name": "macos-latest @ Go 1.27 -tags go_json",
+      "conclusion": "success",
+      "duration_s": 95,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041343",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 63
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 2
+        }
+      ]
+    },
+    {
+      "id": 163880942128,
+      "name": "macos-latest @ Go 1.26 --ldflags=\"-checklinkname=0\" -tags sonic",
+      "conclusion": "success",
+      "duration_s": 49,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041342",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 2
+        }
+      ]
+    },
+    {
+      "id": 163880942141,
+      "name": "ubuntu-latest @ Go 1.27 -tags nomsgpack",
+      "conclusion": "success",
+      "duration_s": 22,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041347",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942156,
+      "name": "macos-latest @ Go 1.27 --ldflags=\"-checklinkname=0\" -tags sonic",
+      "conclusion": "success",
+      "duration_s": 77,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041345",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 47
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 163880942158,
+      "name": "macos-latest @ Go 1.27 -tags nomsgpack",
+      "conclusion": "success",
+      "duration_s": 68,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041344",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 38
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942164,
+      "name": "macos-latest @ Go 1.27 -race",
+      "conclusion": "success",
+      "duration_s": 96,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041355",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 72
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 163880942171,
+      "name": "ubuntu-latest @ Go 1.27 --ldflags=\"-checklinkname=0\" -tags sonic",
+      "conclusion": "success",
+      "duration_s": 22,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041354",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942177,
+      "name": "macos-latest @ Go 1.26 -tags nomsgpack",
+      "conclusion": "success",
+      "duration_s": 40,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041358",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942193,
+      "name": "ubuntu-latest @ Go 1.27 -race",
+      "conclusion": "success",
+      "duration_s": 68,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041350",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 54
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942200,
+      "name": "ubuntu-latest @ Go 1.27",
+      "conclusion": "success",
+      "duration_s": 25,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041346",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942204,
+      "name": "macos-latest @ Go 1.26 -race",
+      "conclusion": "success",
+      "duration_s": 94,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041341",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 70
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 2
+        }
+      ]
+    },
+    {
+      "id": 163880942217,
+      "name": "macos-latest @ Go 1.26",
+      "conclusion": "success",
+      "duration_s": 35,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041359",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 163880942222,
+      "name": "macos-latest @ Go 1.27",
+      "conclusion": "success",
+      "duration_s": 73,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041356",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 52
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 163880942234,
+      "name": "ubuntu-latest @ Go 1.26 -race",
+      "conclusion": "success",
+      "duration_s": 86,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041353",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 74
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942289,
+      "name": "ubuntu-latest @ Go 1.27 -tags go_json",
+      "conclusion": "success",
+      "duration_s": 20,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041352",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Set up Go 1.27",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Go 1.27",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 163880942352,
+      "name": "macos-latest @ Go 1.26 -tags go_json",
+      "conclusion": "success",
+      "duration_s": 33,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000041357",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Set up Go 1.26",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout Code",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run actions/cache@v6",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run Tests",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Upload coverage to Codecov",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Post Run actions/cache@v6",
+          "number": 10,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout Code",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Set up Go 1.26",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    }
+  ]
+}

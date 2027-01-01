@@ -1,0 +1,676 @@
+{
+  "id": "tj-commander-js",
+  "lang": "node",
+  "repo": "tj/commander.js",
+  "sha": "dcce247e3df34e86864f27a68375613b34585543",
+  "branch": "dependabot/npm_and_yarn/develop/typescript-eslint-8.79.0",
+  "workflow": ".github/workflows/tests.yml",
+  "workflow_name": "build",
+  "run_id": 53085958966,
+  "run_url": "https://github.com/tj/commander.js/actions/runs/53085958966",
+  "event": "push",
+  "conclusion": "success",
+  "created_at": "2027-01-01T04:04:01Z",
+  "jobs": [
+    {
+      "id": 164386253593,
+      "name": "Test on node 22.x and ubuntu-latest",
+      "conclusion": "success",
+      "duration_s": 30,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009877",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Setup Node.js 22.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 12
+        },
+        {
+          "name": "Post Setup Node.js 22.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164386253753,
+      "name": "Test on node 26.x and ubuntu-latest",
+      "conclusion": "success",
+      "duration_s": 36,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009842",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Setup Node.js 26.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Post Setup Node.js 26.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164386253760,
+      "name": "Test on node 24.x and macos-latest",
+      "conclusion": "success",
+      "duration_s": 48,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009850",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Setup Node.js 24.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Post Setup Node.js 24.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164386253764,
+      "name": "Test on node 24.x and ubuntu-latest",
+      "conclusion": "success",
+      "duration_s": 32,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009898",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Setup Node.js 24.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 15
+        },
+        {
+          "name": "Post Setup Node.js 24.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164386253793,
+      "name": "Test on node 27.x and ubuntu-latest",
+      "conclusion": "success",
+      "duration_s": 31,
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009899",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Setup Node.js 27.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 10
+        },
+        {
+          "name": "Post Setup Node.js 27.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164386253819,
+      "name": "Test on node 26.x and windows-latest",
+      "conclusion": "success",
+      "duration_s": 56,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009867",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Setup Node.js 26.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 7
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 9
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 18
+        },
+        {
+          "name": "Post Setup Node.js 26.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164386253848,
+      "name": "Test on node 22.x and macos-latest",
+      "conclusion": "success",
+      "duration_s": 40,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009900",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 3
+        },
+        {
+          "name": "Setup Node.js 22.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 11
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 17
+        },
+        {
+          "name": "Post Setup Node.js 22.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    },
+    {
+      "id": 164386253860,
+      "name": "Test on node 22.x and windows-latest",
+      "conclusion": "success",
+      "duration_s": 76,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009903",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Setup Node.js 22.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 13
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 15
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 27
+        },
+        {
+          "name": "Post Setup Node.js 22.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 2
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164386253885,
+      "name": "Test on node 24.x and windows-latest",
+      "conclusion": "success",
+      "duration_s": 42,
+      "labels": [
+        "windows-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009902",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Setup Node.js 24.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 5
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 14
+        },
+        {
+          "name": "Post Setup Node.js 24.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 0
+        }
+      ]
+    },
+    {
+      "id": 164386254035,
+      "name": "Test on node 26.x and macos-latest",
+      "conclusion": "success",
+      "duration_s": 24,
+      "labels": [
+        "macos-latest"
+      ],
+      "runner_name": "GitHub Actions 1000009905",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Checkout repository",
+          "number": 2,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Setup Node.js 26.x",
+          "number": 3,
+          "conclusion": "success",
+          "duration_s": 6
+        },
+        {
+          "name": "Run npm ci",
+          "number": 4,
+          "conclusion": "success",
+          "duration_s": 1
+        },
+        {
+          "name": "Run npm test",
+          "number": 5,
+          "conclusion": "success",
+          "duration_s": 4
+        },
+        {
+          "name": "Run npm run check",
+          "number": 6,
+          "conclusion": "success",
+          "duration_s": 8
+        },
+        {
+          "name": "Post Setup Node.js 26.x",
+          "number": 11,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Post Checkout repository",
+          "number": 12,
+          "conclusion": "success",
+          "duration_s": 0
+        },
+        {
+          "name": "Complete job",
+          "number": 13,
+          "conclusion": "success",
+          "duration_s": 1
+        }
+      ]
+    }
+  ]
+}
