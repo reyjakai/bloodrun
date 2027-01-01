@@ -10568,3 +10568,60 @@ jobs:
   assert.equal(rC.code, 0, rC.stderr + rC.stdout);
   assert.equal(existsSync(join(cP, 'npm-ci-v2')), false, '--prefix --ignore-scripts must NOT cache lifecycle-script package');
 });
+
+test('157. actions/upload-artifact allows clean tmpdir subdir glob outside sandbox and rejects internal/traversal paths', async (t) => {
+  const work = await mkWork(t);
+  const cdir = join(work, 'cache');
+  const tmpPkg = await mkdtemp(join(tmpdir(), 'br-t157-pkg-'));
+  const distDir = join(tmpPkg, 'dist');
+  t.after(async () => { await rm(tmpPkg, { recursive: true, force: true }); });
+  await mkdir(distDir, { recursive: true });
+  await writeFile(join(distDir, 'pkg-1.0.whl'), 'wheel-bytes\n');
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  const globPath = `${distDir}/*`;
+  await writeFile(join(work, '.github', 'workflows', 't157.yml'), `name: UploadTmp157
+on: push
+jobs:
+  produce:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Packages
+          path: ${JSON.stringify(globPath)}
+  consume:
+    needs: [produce]
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Packages
+          path: out
+      - shell: ${SHELL}
+        run: ${isWin ? `if (!(Test-Path out\\pkg-1.0.whl)) { exit 1 }` : `test -f out/pkg-1.0.whl`}
+`);
+  const rOk = await runBr(['run', '.github/workflows/t157.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  assert.equal(JSON.parse(rOk.stdout).workflows[0].passed, 2);
+
+  // Internal br-art-* tmpdir prefix must be rejected.
+  const brTmp = join(tmpdir(), `br-art-t157-${Date.now()}`);
+  t.after(async () => { await rm(brTmp, { recursive: true, force: true }); });
+  await mkdir(brTmp, { recursive: true });
+  await writeFile(join(brTmp, 'secret.txt'), 'nope\n');
+  await writeFile(join(work, '.github', 'workflows', 't157bad.yml'), `name: UploadTmp157Bad
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bad
+          path: ${JSON.stringify(`${brTmp}/*`)}
+`);
+  const rBad = await runBr(['run', '.github/workflows/t157bad.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.notEqual(rBad.code, 0, `br-art-* upload path must be rejected: ${rBad.stdout}`);
+});

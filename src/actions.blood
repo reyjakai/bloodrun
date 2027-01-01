@@ -2579,7 +2579,52 @@ pub fn action_try_native_with_remote(
         let ii: u64 = 0u64
         while ii < includes.len() && copy_err.is_empty() {
             let inc = includes[ii]
-            let .Some(rel_inc) = extract_rel_within_dir(workspace, inc) else {
+            let eff_base = workspace.clone()
+            let rel_inc: str = ""
+            if extract_rel_within_dir(workspace, inc) is .Some(ri_ws) {
+                rel_inc = ri_ws
+            } else if !sandbox && !sandbox_strict {
+                // Outside --sandbox, allow clean non-internal subdirs under tmp_base (e.g. /tmp/baipp/dist/*).
+                let tmp_u = ffi_temp_dir()
+                let t_cmp_u = if !tmp_u.is_empty() { norm_cmp_path(tmp_u) } else { "" }
+                let inc_t = normalize_slashes(inc.trim())
+                let inc_is_abs = inc_t.starts_with("/") ||
+                    (inc_t.len() >= 3u64 && inc_t.byte(1u64) == 58u8 && inc_t.byte(2u64) == 47u8)
+                let u_ok: bool = false
+                if inc_is_abs && !t_cmp_u.is_empty() && !has_dotdot_segment(inc_t) {
+                    let cut: u64 = inc_t.len()
+                    let gi_u: u64 = 0u64
+                    let last_sl_u: i64 = -1
+                    while gi_u < inc_t.len() {
+                        let cb_u = inc_t.byte(gi_u)
+                        if cb_u == 42u8 || cb_u == 63u8 { cut = gi_u; break }
+                        if cb_u == 47u8 { last_sl_u = gi_u.to_i64() }
+                        gi_u += 1u64
+                    }
+                    let base_cand = if cut < inc_t.len() {
+                        if last_sl_u > 0 { str_own(inc_t[0u64..last_sl_u.to_u64()]) } else { "" }
+                    } else if last_sl_u > 0 {
+                        str_own(inc_t[0u64..last_sl_u.to_u64()])
+                    } else { "" }
+                    let rel_cand = if cut < inc_t.len() {
+                        if last_sl_u >= 0 { str_own(inc_t[(last_sl_u + 1).to_u64()..inc_t.len()]) } else { "" }
+                    } else if last_sl_u >= 0 {
+                        str_own(inc_t[(last_sl_u + 1).to_u64()..inc_t.len()])
+                    } else { "" }
+                    if !base_cand.is_empty() && !rel_cand.is_empty() &&
+                       norm_cmp_path(base_cand).starts_with("${t_cmp_u}/") {
+                        if resolve_cache_path(repo_root, workspace, cache_dir, base_cand, sandbox, sandbox_strict) is .Some(safe_b) {
+                            eff_base = safe_b
+                            rel_inc = rel_cand
+                            u_ok = true
+                        }
+                    }
+                }
+                if !u_ok {
+                    copy_err = "actions/upload-artifact: path escapes workspace: '${inc}'"
+                    break
+                }
+            } else {
                 copy_err = "actions/upload-artifact: path escapes workspace: '${inc}'"
                 break
             }
@@ -2605,12 +2650,12 @@ pub fn action_try_native_with_remote(
                             spfx_glob = str_own(norm_pat[0u64..(last_sl + 1).to_u64()])
                         }
                     }
-                    if !upload_artifact_glob_walk(workspace, "", norm_pat, excludes.view_of(), stage_u, spfx_glob, 0, mut matched) {
+                    if !upload_artifact_glob_walk(eff_base, "", norm_pat, excludes.view_of(), stage_u, spfx_glob, 0, mut matched) {
                         copy_err = "upload-artifact failed copying glob '${inc}'"
                     }
                 }
             } else {
-                let .Some(src) = ffi_resolve_confined(workspace, rel_inc) else {
+                let .Some(src) = ffi_resolve_confined(eff_base, rel_inc) else {
                     copy_err = "actions/upload-artifact: path escapes workspace: '${inc}'"
                     break
                 }
@@ -2621,7 +2666,7 @@ pub fn action_try_native_with_remote(
                         while norm_inc.ends_with("/") { norm_inc = str_own(norm_inc[0u64..norm_inc.len() - 1u64]) }
                         let dir_pat = if norm_inc.is_empty() || norm_inc == "." { "**" } else { "${norm_inc}/**" }
                         let spfx = if !multi_inc && !norm_inc.is_empty() && norm_inc != "." { "${norm_inc}/" } else { "" }
-                        if !upload_artifact_glob_walk(workspace, "", dir_pat, excludes.view_of(), stage_u, spfx, 0, mut matched) {
+                        if !upload_artifact_glob_walk(eff_base, "", dir_pat, excludes.view_of(), stage_u, spfx, 0, mut matched) {
                             copy_err = "upload-artifact failed walking dir '${inc}'"
                         }
                     } else {
