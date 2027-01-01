@@ -5799,7 +5799,29 @@ pub fn action_run_external_with_remote(
                                 if !comp_npm_restored {
                                     if is_external_api_side_effect_cmd(cmd_str) { any_sub_tainted = true }
                                     let trusted_ev = kv_get(parent_ctx.github, "event_path") ?? ""
-                                    let er = ffi_exec_run_ws_ev(cmd_str, eff_sshell, workdir, workspace, trusted_ev, senv, cur_path.view_of(), cur_masks.view_of(), stms, sandbox, sandbox_strict, stream_live, log_prefix, sub_cancel)
+                                    let c_npmg_pfx: str = ""
+                                    let c_npmg_bin: str = ""
+                                    let c_exec_env = kv_new()
+                                    let c_exec_ep: Vec<str> = []
+                                    if !(sandbox || sandbox_strict) && cmd_has_npm_global_install(cmd_str) {
+                                        let rt_tmp = kv_get(parent_ctx.runner, "temp") ?? ""
+                                        if ensure_job_npm_global_prefix(rt_tmp, senv) is .Some(npfx) {
+                                            c_npmg_pfx = npfx.clone()
+                                            c_npmg_bin = npm_global_bin_dir(npfx)
+                                            kv_copy(mut c_exec_env, senv)
+                                            kv_set(mut c_exec_env, "NoDefaultCurrentDirectoryInExePath", "1")
+                                            kv_set(mut c_exec_env, "NPM_CONFIG_PREFIX", c_npmg_pfx)
+                                            let cpi: u64 = 0u64
+                                            while cpi < cur_path.len() { c_exec_ep.push(cur_path[cpi].clone()); cpi += 1u64 }
+                                            c_exec_ep.push(c_npmg_bin.clone())
+                                            any_sub_tainted = true
+                                        }
+                                    }
+                                    let er = if !c_npmg_pfx.is_empty() {
+                                        ffi_exec_run_ws_ev(cmd_str, eff_sshell, workdir, workspace, trusted_ev, c_exec_env, c_exec_ep.view_of(), cur_masks.view_of(), stms, sandbox, sandbox_strict, stream_live, log_prefix, sub_cancel)
+                                    } else {
+                                        ffi_exec_run_ws_ev(cmd_str, eff_sshell, workdir, workspace, trusted_ev, senv, cur_path.view_of(), cur_masks.view_of(), stms, sandbox, sandbox_strict, stream_live, log_prefix, sub_cancel)
+                                    }
                                     if er.timed_out { sub_er_timed_out = true }
                                     if !er.ran || er.exit_code != 0 {
                                         step_ok = false
@@ -5819,6 +5841,12 @@ pub fn action_run_external_with_remote(
                                     kv_copy(mut total_out_state, er.out_state)
                                     let epi: u64 = 0u64
                                     while epi < er.out_path.len() { cur_path.push(er.out_path[epi].clone()); epi += 1u64 }
+                                    if er.ran && er.exit_code == 0 && !c_npmg_pfx.is_empty() {
+                                        cur_path.push(c_npmg_bin)
+                                        if kv_get_ci(step_env_out, "NPM_CONFIG_PREFIX").is_none() {
+                                            kv_set(mut step_env_out, "NPM_CONFIG_PREFIX", c_npmg_pfx)
+                                        }
+                                    }
                                     let emi: u64 = 0u64
                                     while emi < er.out_masks.len() {
                                         cur_masks.push(er.out_masks[emi].clone())
@@ -6218,6 +6246,72 @@ pub fn cmd_ignores_scripts_strict(cmd: str) -> bool {
         i += 1u64
     }
     ignored
+}
+
+pub fn cmd_has_npm_global_install(cmd: str) -> bool {
+    let lo_all = std.text.ascii_lower_str(cmd)
+    if !lo_all.contains("npm") { return false }
+    if lo_all.contains("--prefix") || lo_all.contains("npm_config_prefix=") || lo_all.contains("npm_config_prefix =") || lo_all.contains("nvm") {
+        return false
+    }
+    let lines = cmd.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let ln = lines[li].trim()
+        if ln.is_empty() || ln.starts_with("#") { li += 1u64; continue }
+        let raw_toks = ln.replace("\t", " ").split(" ")
+        let toks: Vec<str> = []
+        let ti: u64 = 0u64
+        while ti < raw_toks.len() {
+            let tk = std.text.ascii_lower_str(raw_toks[ti].trim())
+            if !tk.is_empty() { toks.push(tk) }
+            ti += 1u64
+        }
+        if toks.len() >= 3u64 && (toks[0u64] == "npm" || toks[0u64] == "npm.cmd") {
+            let sub_idx: u64 = 1u64
+            let has_global: bool = false
+            let has_install: bool = false
+            let bad: bool = false
+            while sub_idx < toks.len() {
+                let tk = toks[sub_idx]
+                if tk == "--" { break }
+                if tk == "-g" || tk == "--global" || tk == "--global=true" || tk == "--global=1" {
+                    has_global = true
+                } else if tk == "--global=false" || tk == "--global=0" || tk == "-g=false" || tk == "--no-global" {
+                    bad = true
+                    break
+                } else if !has_install && !tk.starts_with("-") {
+                    if tk == "install" || tk == "i" {
+                        has_install = true
+                    } else {
+                        break
+                    }
+                }
+                sub_idx += 1u64
+            }
+            if !bad && has_install && has_global { return true }
+        }
+        li += 1u64
+    }
+    false
+}
+
+pub fn npm_global_bin_dir(pfx: str) -> str {
+    if is_windows_target() { pfx.clone() } else { std.path.join(pfx, "bin") }
+}
+
+pub fn ensure_job_npm_global_prefix(runner_temp: str, env: KvMap) -> Option<str> needs { std.sys.Fs, BrCore } {
+    if runner_temp.is_empty() || kv_get_ci(env, "NPM_CONFIG_PREFIX").is_some() { return .None }
+    if !ffi_path_owned_no_symlink(runner_temp, true, true) { return .None }
+    let pfx = std.path.join(runner_temp, "npm-global")
+    let _ = try std.sys.Fs.make_dir_all(pfx)
+    if !ffi_path_owned_no_symlink(pfx, true, true) { return .None }
+    if !is_windows_target() {
+        let bdir = std.path.join(pfx, "bin")
+        let _ = try std.sys.Fs.make_dir_all(bdir)
+        if !ffi_path_owned_no_symlink(bdir, true, true) { return .None }
+    }
+    .Some(pfx)
 }
 
 pub fn is_npm_install_cmd(cmd: str) -> bool {

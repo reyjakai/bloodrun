@@ -11537,6 +11537,7 @@ test('175. SC5: clean setup refuses cache:true / avoids blob leaks; CARGO_TARGET
   await writeFile(join(genDir, '.bloodrun-ready'), '1\n');
   await writeFile(join(genDir, 'action.yml'), 'name: setup-leak\nruns:\n  using: node20\n  main: index.js\n');
   await writeFile(join(genDir, 'index.js'), 'const fs=require("node:fs"); fs.writeFileSync("derived-config.txt", "SENSITIVE_DERIVED_PAYLOAD_175");\n');
+  await writeFile(join(wA, 'seed.txt'), 'ok\n');
   if (isWin) await writeFile(join(wA, 'global.json'), '{}');
   await initGitRepo(wA);
   await mkdir(join(wA, '.github', 'workflows'), { recursive: true });
@@ -11685,4 +11686,58 @@ jobs:
 `);
   const rcfg = await runBr(['run', '.github/workflows/t175_cfg.yml', '-C', wB, '--cache-dir', cB, '--json']);
   assert.equal(rcfg.code, 0, rcfg.stderr + rcfg.stdout);
+});
+
+test('176. npm install -g uses an ephemeral per-job writable prefix on PATH in both regular and composite steps', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const pkgDir = join(work, 'fake-cli-pkg');
+  await mkdir(pkgDir, { recursive: true });
+  await writeFile(join(pkgDir, 'package.json'), JSON.stringify({
+    name: 'br-fake-cli-176',
+    version: '1.0.0',
+    bin: { 'br-fake-cli-176': './cli.js' },
+  }));
+  await writeFile(join(pkgDir, 'cli.js'), '#!/usr/bin/env node\nconsole.log("FAKE_CLI_176_OK");\n', { mode: 0o755 });
+  await mkdir(join(work, '.github', 'actions', 'inst'), { recursive: true });
+  const mkRun = (ind) => isWin
+    ? `npm install -g '${pkgDir.replace(/'/g, "''")}'\n${ind}$out = & br-fake-cli-176\n${ind}if ($out -ne 'FAKE_CLI_176_OK') { exit 1 }\n${ind}if (-not $env:NPM_CONFIG_PREFIX.Contains('br-step-rt-')) { exit 2 }`
+    : `npm install -g ${JSON.stringify(pkgDir)}\n${ind}test "$(br-fake-cli-176)" = "FAKE_CLI_176_OK"\n${ind}case "$NPM_CONFIG_PREFIX" in *br-step-rt-*) ;; *) exit 2 ;; esac`;
+  await writeFile(join(work, '.github', 'actions', 'inst', 'action.yml'), `name: inst
+runs:
+  using: composite
+  steps:
+    - shell: ${SHELL}
+      run: |
+        ${mkRun('        ')}
+`);
+  await initGitRepo(work);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't176.yml'), `name: T176
+on: push
+jobs:
+  comp:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ./.github/actions/inst
+      - shell: ${SHELL}
+        run: ${isWin ? `if ((& br-fake-cli-176) -ne 'FAKE_CLI_176_OK') { exit 1 }` : `test "$(br-fake-cli-176)" = "FAKE_CLI_176_OK"`}
+  reg:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${mkRun('          ')}
+      - shell: ${SHELL}
+        run: ${isWin ? `if ((& br-fake-cli-176) -ne 'FAKE_CLI_176_OK') { exit 1 }` : `test "$(br-fake-cli-176)" = "FAKE_CLI_176_OK"`}
+`);
+  const r1 = await runBr(['run', '.github/workflows/t176.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const r2 = await runBr(['run', '.github/workflows/t176.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const jobs2 = JSON.parse(r2.stdout).workflows[0].jobs;
+  for (const j of jobs2) {
+    assert.equal(j.status, 'success', JSON.stringify(j));
+    assert.equal(j.steps[1].cached, false, `downstream step after npm install -g must not cache: ${JSON.stringify(j)}`);
+  }
 });
