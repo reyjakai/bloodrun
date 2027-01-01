@@ -8728,3 +8728,43 @@ test('125. Agent config rejects cross-origin/non-loopback http registration URLs
   const regJson = JSON.parse(regResp.body);
   assert.equal(regJson.broker_url, 'https://ci.example.com/api/agent', `server must honor X-Forwarded-Proto: https, got ${JSON.stringify(regJson)}`);
 });
+
+test('126. Agent honors declared job outputs: mapping and re-masks outputs against later ::add-mask:: (KI-65)', async (t) => {
+  const work = await mkWork(t);
+  const cfgPath = join(work, 'agent.json');
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/out', '--agent-token', 'AG_126', '--ui-token', 'UI_126',
+    '--state-dir', join(work, 'state'), '--cache-dir', join(work, 'cache'), '--no-cache',
+  ]);
+  const brokerUrl = `http://127.0.0.1:${port}/api/agent`;
+  const cfg = await runBr([
+    'agent', 'config', '--url', 'https://github.com/acme/out',
+    '--api-url', brokerUrl, '--token', 'AG_126',
+    '--name', 'w126', '--labels', 'self-hosted', '--config', cfgPath,
+  ]);
+  assert.equal(cfg.code, 0, cfg.stderr + cfg.stdout);
+  const emitCmd = isWin
+    ? `Add-Content -Path $env:GITHUB_OUTPUT -Value "pub=hello_pub"; Add-Content -Path $env:GITHUB_OUTPUT -Value "tok=LATE_MASKED_126"`
+    : `echo "pub=hello_pub" >> "$GITHUB_OUTPUT"; echo "tok=LATE_MASKED_126" >> "$GITHUB_OUTPUT"`;
+  const sub = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_126', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      job_id: 'out_test',
+      outputs: { exported: '${{ steps.s1.outputs.pub }}', secret_out: '${{ steps.s1.outputs.tok }}' },
+      steps: [
+        { id: 's1', shell: SHELL, run: emitCmd },
+        { id: 's2', shell: SHELL, run: 'echo "::add-mask::LATE_MASKED_126"' },
+      ],
+    }),
+  });
+  assert.equal(sub.status, 202);
+  const { job_id: jid } = await sub.json();
+  const runA = await runBr(['agent', 'run', '--slots', '1', '--once', '--config', cfgPath, '--json']);
+  assert.equal(runA.code, 0, runA.stderr + runA.stdout);
+  const detail = await (await fetch(`${brokerUrl}/jobs/${jid}`, { headers: { Authorization: 'Bearer UI_126' } })).json();
+  assert.equal(detail.outputs.exported, 'hello_pub', 'declared output must be exported');
+  assert.equal(detail.outputs.pub, undefined, 'undeclared raw step output must not leak when outputs: is declared');
+  assert.equal(detail.outputs.tok, undefined, 'undeclared raw step output must not leak when outputs: is declared');
+  assert.equal(detail.outputs.secret_out, '***', 'output must be re-masked against later ::add-mask::');
+});

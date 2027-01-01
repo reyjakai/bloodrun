@@ -466,6 +466,11 @@ priv fn execute_acquired_job(
 
     let all_logs = std.bytes.Bytes.new()
     let job_outputs = kv_new()
+    let has_declared_outputs: bool = false
+    if (try c.get_field("outputs")) is .Ok(opt_o) {
+        if opt_o.is_some() { has_declared_outputs = true }
+    }
+    let declared_outputs_expr = kv_new()
     let all_ok: bool = true
     let tainted_ws: bool = false
     let prior_step_ran: bool = false
@@ -473,6 +478,17 @@ priv fn execute_acquired_job(
 
     let masks: Vec<str> = []
     if cfg.token.len() >= 3u64 { masks.push(cfg.token.clone()) }
+    if has_declared_outputs {
+        match agent_json_kv_field_checked(c, "outputs") {
+            .Ok(okv) => { declared_outputs_expr = okv }
+            .Err(em) => {
+                all_ok = false
+                ectx.job_failed = true
+                kv_set(mut ectx.job, "status", "failure")
+                all_logs.push_str("job ${em}\n")
+            }
+        }
+    }
     match agent_json_kv_field_checked(c, "secrets") {
         .Ok(secrets_kv) => {
             let si: u64 = 0u64
@@ -1171,7 +1187,9 @@ priv fn execute_acquired_job(
                     let oi: u64 = 0u64
                     while oi < out_outputs.items.len() {
                         kv_set(mut ectx.steps, "${sid}.outputs.${out_outputs.items[oi].key}", out_outputs.items[oi].val)
-                        kv_set(mut job_outputs, out_outputs.items[oi].key, mask_text_with(out_outputs.items[oi].val, masks.view_of()))
+                        if !has_declared_outputs {
+                            kv_set(mut job_outputs, out_outputs.items[oi].key, mask_text_with(out_outputs.items[oi].val, masks.view_of()))
+                        }
                         oi += 1u64
                     }
                     kv_set(mut ectx.steps, "${sid}.outcome", if step_ok { "success" } else if hit_job_timeout { "cancelled" } else { "failure" })
@@ -1249,6 +1267,30 @@ priv fn execute_acquired_job(
         }
     }
 
+    let final_outputs = kv_new()
+    if has_declared_outputs {
+        if !job_timed_out {
+            let doi: u64 = 0u64
+            while doi < declared_outputs_expr.items.len() {
+                let dv_r = try expr_interpolate(declared_outputs_expr.items[doi].val, ectx)
+                if dv_r is .Ok(dv) {
+                    kv_set(mut final_outputs, declared_outputs_expr.items[doi].key, mask_text_with(dv, masks.view_of()))
+                } else {
+                    let em = if dv_r is .Err(ExprError { message }) { message } else { "invalid expression" }
+                    all_ok = false
+                    all_logs.push_str(mask_text_with("job output '${declared_outputs_expr.items[doi].key}' expression error: ${em}\n", masks.view_of()))
+                }
+                doi += 1u64
+            }
+        }
+    } else {
+        let joi: u64 = 0u64
+        while joi < job_outputs.items.len() {
+            kv_set(mut final_outputs, job_outputs.items[joi].key, mask_text_with(job_outputs.items[joi].val, masks.view_of()))
+            joi += 1u64
+        }
+    }
+
     let logs_str = all_logs.to_str() ?? ""
     if !logs_url.is_empty() && !logs_str.is_empty() {
         // Bound JSON payload under server's 2 MiB POST /api/agent/logs/<id> limit so large logs truncate cleanly instead of HTTP 413 loss!
@@ -1272,7 +1314,7 @@ priv fn execute_acquired_job(
     AgentJobResult {
         ok: all_ok,
         conclusion: if job_timed_out { "cancelled" } else if all_ok { "success" } else { "failure" },
-        outputs: job_outputs,
+        outputs: final_outputs,
         elapsed_ms: now_ms_f64() - jt0,
     }
 }
