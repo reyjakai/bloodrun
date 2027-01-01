@@ -643,8 +643,9 @@ priv fn execute_acquired_job(
                 if !job_timed_out && now_ms_f64() >= job_deadline_ms {
                     job_timed_out = true
                     all_ok = false
-                    ectx.job_failed = true
-                    kv_set(mut ectx.job, "status", "failure")
+                    ectx.job_cancelled = true
+                    ectx.job_failed = false
+                    kv_set(mut ectx.job, "status", "cancelled")
                 }
                 let job_was_timed_out_pre = job_timed_out
 
@@ -782,7 +783,7 @@ priv fn execute_acquired_job(
                 let raw_stms: i64 = if stmo_min > 0 { (if stmo_min > 35000 { 35000 } else { stmo_min }) * 60000 } else { eff_job_tmo_min * 60000 }
                 let clamped_by_deadline: bool = false
                 let stms: i64 = if job_timed_out {
-                    if raw_stms > 0 && raw_stms < 30000 { raw_stms } else { 30000 }
+                    if raw_stms > 0 && raw_stms < 300000 { raw_stms } else { 300000 }
                 } else {
                     let rem_a = job_deadline_ms - now_ms_f64()
                     let rem_ms: i64 = if rem_a <= 0.0 { 1 } else { rem_a.to_i64() + 1 }
@@ -1140,6 +1141,9 @@ priv fn execute_acquired_job(
                 })
                 if hit_job_timeout && !job_timed_out {
                     job_timed_out = true
+                    ectx.job_cancelled = true
+                    ectx.job_failed = false
+                    kv_set(mut ectx.job, "status", "cancelled")
                 }
                 let eff_ok = step_ok || (scoe && !step_expr_err && !hit_job_timeout)
                 if !sid.is_empty() {
@@ -1149,22 +1153,24 @@ priv fn execute_acquired_job(
                         kv_set(mut job_outputs, out_outputs.items[oi].key, mask_text_with(out_outputs.items[oi].val, masks.view_of()))
                         oi += 1u64
                     }
-                    kv_set(mut ectx.steps, "${sid}.outcome", if step_ok { "success" } else { "failure" })
-                    kv_set(mut ectx.steps, "${sid}.conclusion", if eff_ok { "success" } else { "failure" })
+                    kv_set(mut ectx.steps, "${sid}.outcome", if step_ok { "success" } else if hit_job_timeout { "cancelled" } else { "failure" })
+                    kv_set(mut ectx.steps, "${sid}.conclusion", if hit_job_timeout { "cancelled" } else if eff_ok { "success" } else { "failure" })
                 }
                 if !slog.is_empty() {
                     all_logs.push_str(mask_text_with(slog, masks.view_of()))
                 }
                 prior_step_ran = true
                 if !timeline_url.is_empty() {
-                    let res_s = if eff_ok { "succeeded" } else { "failed" }
+                    let res_s = if hit_job_timeout { "cancelled" } else if eff_ok { "succeeded" } else { "failed" }
                     let tb = "{\"step\":${std.json.encode<str>(sname)},\"state\":\"completed\",\"result\":\"${res_s}\"}"
                     let _ = ffi_http_req(timeline_url, "PATCH", auth, tb, 5000)
                 }
                 if !eff_ok {
                     all_ok = false
-                    ectx.job_failed = true
-                    kv_set(mut ectx.job, "status", "failure")
+                    if !job_timed_out {
+                        ectx.job_failed = true
+                        kv_set(mut ectx.job, "status", "failure")
+                    }
                 }
             }
         }
@@ -1173,8 +1179,9 @@ priv fn execute_acquired_job(
     if !job_timed_out && now_ms_f64() >= job_deadline_ms {
         job_timed_out = true
         all_ok = false
-        ectx.job_failed = true
-        kv_set(mut ectx.job, "status", "failure")
+        ectx.job_cancelled = true
+        ectx.job_failed = false
+        kv_set(mut ectx.job, "status", "cancelled")
         all_logs.push_str("job '${job_name}' timed out after ${eff_job_tmo_min}m\n")
     }
 
@@ -1184,12 +1191,13 @@ priv fn execute_acquired_job(
         if !job_timed_out && now_ms_f64() >= job_deadline_ms {
             job_timed_out = true
             all_ok = false
-            ectx.job_failed = true
-            kv_set(mut ectx.job, "status", "failure")
+            ectx.job_cancelled = true
+            ectx.job_failed = false
+            kv_set(mut ectx.job, "status", "cancelled")
         }
         let pn = agent_posts[pi_post]
         pn.timeout_ms = if job_timed_out {
-            if pn.timeout_ms > 0 && pn.timeout_ms < 30000 { pn.timeout_ms } else { 30000 }
+            if pn.timeout_ms > 0 && pn.timeout_ms < 300000 { pn.timeout_ms } else { 300000 }
         } else {
             let rem_p = job_deadline_ms - now_ms_f64()
             let rem_ms_p: i64 = if rem_p <= 0.0 { 1 } else { rem_p.to_i64() + 1 }
@@ -1202,8 +1210,10 @@ priv fn execute_acquired_job(
         if !pr.ok && !pr.err.is_empty() { all_logs.push_str(mask_text_with("${pr.err}\n", masks.view_of())) }
         if !pr.ok {
             all_ok = false
-            ectx.job_failed = true
-            kv_set(mut ectx.job, "status", "failure")
+            if !job_timed_out {
+                ectx.job_failed = true
+                kv_set(mut ectx.job, "status", "failure")
+            }
         }
     }
 
@@ -1240,7 +1250,7 @@ priv fn execute_acquired_job(
     let _ = ffi_rm_rf(art_dir)
     AgentJobResult {
         ok: all_ok,
-        conclusion: if all_ok { "success" } else { "failure" },
+        conclusion: if job_timed_out { "cancelled" } else if all_ok { "success" } else { "failure" },
         outputs: job_outputs,
         elapsed_ms: now_ms_f64() - jt0,
     }

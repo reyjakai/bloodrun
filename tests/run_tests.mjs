@@ -8637,3 +8637,39 @@ jobs:
   assert.equal(r.code, 0, r.stderr + r.stdout);
   assert.match(r.stdout, /CACHE_DIR_OK/);
 });
+
+test('124. Agent job timeout-minutes reports cancelled and runs if: cancelled() cleanup (KI-66)', async (t) => {
+  const work = await mkWork(t);
+  const cfgPath = join(work, 'agent.json');
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/tmo', '--agent-token', 'AG_TMO_124', '--ui-token', 'UI_TMO_124',
+    '--state-dir', join(work, 'state'), '--cache-dir', join(work, 'cache'), '--no-cache',
+  ]);
+  const brokerUrl = `http://127.0.0.1:${port}/api/agent`;
+  const cfg = await runBr([
+    'agent', 'config', '--url', 'https://github.com/acme/tmo',
+    '--api-url', brokerUrl, '--token', 'AG_TMO_124',
+    '--name', 'w124', '--labels', 'self-hosted', '--config', cfgPath,
+  ]);
+  assert.equal(cfg.code, 0, cfg.stderr + cfg.stdout);
+  const sub = await fetch(`${brokerUrl}/jobs`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer UI_TMO_124', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      job_id: 'slow',
+      'timeout-minutes': 1,
+      steps: [
+        { id: 'hang', shell: SHELL, run: isWin ? 'Start-Sleep -Seconds 75' : 'sleep 75' },
+        { id: 'on_cancel', if: 'cancelled()', shell: SHELL, run: 'echo SAW_CANCEL_124' },
+        { id: 'on_fail', if: 'failure()', shell: SHELL, run: 'echo SAW_FAIL_124' },
+      ],
+    }),
+  });
+  assert.equal(sub.status, 202);
+  const { job_id: jid } = await sub.json();
+  const runA = await runBr(['agent', 'run', '--slots', '1', '--once', '--config', cfgPath, '--json'], { timeout: 120000 });
+  const detail = await (await fetch(`${brokerUrl}/jobs/${jid}`, { headers: { Authorization: 'Bearer UI_TMO_124' } })).json();
+  assert.equal(detail.conclusion, 'cancelled', `agent timeout must conclude cancelled, got ${JSON.stringify(detail)}`);
+  assert.match(detail.logs || '', /SAW_CANCEL_124/);
+  assert.doesNotMatch(detail.logs || '', /SAW_FAIL_124/);
+});
