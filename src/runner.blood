@@ -1566,7 +1566,7 @@ priv fn start_job_services(
         started.push(cname.clone())
         let dr = ffi_exec_run_ex(dargv_jb.to_str() ?? "[]", "argv-direct", workspace, svc_host_env, [], [], d_tmo, false, false, false, "", cancel_file)
         if !svc_env_file.is_empty() { let _ = ffi_rm_rf(svc_env_file) }
-        if any_cancel_path_hit(cancel_file) {
+        if any_cancel_path_hit(cancel_file) || (dr.timed_out && job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms) {
             return .Err("__BLOODRUN_CANCELLED__")
         }
         if !dr.ran || dr.exit_code != 0 {
@@ -1628,7 +1628,7 @@ priv fn start_job_services(
                     return .Err("__BLOODRUN_CANCELLED__")
                 }
                 if job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
-                    return .Err("service '${sv.name}' healthcheck exceeded job timeout")
+                    return .Err("__BLOODRUN_CANCELLED__")
                 }
                 let icmd = std.sys.command("docker")
                 icmd.timeout_ns = 15000000000u64

@@ -9461,3 +9461,51 @@ jobs:
   assert.equal(j.steps[0].outcome, 'cancelled', `expected cancelled step, got: ${JSON.stringify(j)}`);
   assert.match(j.error, /timed out/i, `expected eslint timed out error, got: ${JSON.stringify(j)}`);
 });
+
+test('138. start_job_services timeout-minutes expiry reports cancelled and runs if: cancelled() (KI-119)', { timeout: 120000 }, async (t) => {
+  if (isWin) { t.skip('Linux-only services timeout test'); return; }
+  const work = await mkWork(t);
+  const fakeBin = join(work, 'fakebin');
+  const marker = join(work, 'cancel_marker.txt');
+  await mkdir(fakeBin, { recursive: true });
+  const dockerShim = join(fakeBin, 'docker');
+  await writeFile(dockerShim, `#!/bin/sh
+case "$1" in
+  network) echo "net138" ; exit 0 ;;
+  run) sleep 90 ; exit 0 ;;
+  port) exit 0 ;;
+  inspect) echo "healthy" ; exit 0 ;;
+  rm|stop|kill) exit 0 ;;
+  *) exit 0 ;;
+esac
+`);
+  await chmod(dockerShim, 0o755);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 'svc_tmo.yml'), `name: SvcTmo138
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    services:
+      db:
+        image: fake-db:1
+        options: --health-cmd true
+    steps:
+      - shell: bash
+        run: echo SHOULD_NOT_RUN
+      - if: failure()
+        shell: bash
+        run: echo BAD_FAIL >> ${JSON.stringify(marker)}
+      - if: cancelled()
+        shell: bash
+        run: echo CANCEL_RAN >> ${JSON.stringify(marker)}
+`);
+  const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH || ''}` };
+  const r = await runBr(['run', '.github/workflows/svc_tmo.yml', '-C', work, '--no-cache', '--json'], { env, timeout: 110000 });
+  assert.notEqual(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.status, 'cancelled', `expected cancelled job on service timeout, got: ${JSON.stringify(j)}`);
+  const m = (await readFile(marker, 'utf8')).trim();
+  assert.equal(m, 'CANCEL_RAN', `expected only if: cancelled() to run, got: ${m}`);
+});
