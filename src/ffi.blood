@@ -21,6 +21,7 @@ pub shareable extern service BrCore {
     fn chmod_tree_ro(dir: [u8]) -> i32 = "br_ffi_chmod_tree_ro"
     fn rm_rf(path: [u8]) -> i32 = "br_ffi_rm_rf"
     fn chmod(path: [u8], mode: u32) -> i32 = "br_ffi_chmod"
+    fn symlink_rel(target: [u8], link_path: [u8]) -> i32 = "br_ffi_symlink_rel"
     fn path_owned_no_symlink(path: [u8], want_dir: i32, chmod_0700: i32) -> i32 = "br_ffi_path_owned_no_symlink"
     fn write_file_private(path: [u8], data: [u8]) -> i32 = "br_ffi_write_file_private"
     fn read_file_safe_regular(path: [u8], max_bytes: u64) -> u64 = "br_ffi_read_file_safe_regular"
@@ -157,6 +158,12 @@ pub fn ffi_chmod_tree_ro(dir: str) -> bool needs { BrCore } {
 pub fn ffi_chmod(path: str, mode: u32) -> bool needs { BrCore } {
     let pb = std.bytes.of_str(path)
     BrCore.chmod(pb.view_of(), mode) != 0
+}
+
+pub fn ffi_symlink_rel(target: str, link_path: str) -> bool needs { BrCore } {
+    let tb = std.bytes.of_str(target)
+    let lb = std.bytes.of_str(link_path)
+    BrCore.symlink_rel(tb.view_of(), lb.view_of()) != 0
 }
 
 pub fn ffi_path_owned_strict_no_symlink(path: str, want_dir: bool) -> bool needs { BrCore } {

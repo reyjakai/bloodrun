@@ -502,6 +502,24 @@ int32_t br_ffi_chmod(const uint8_t *path, size_t plen, uint32_t mode) {
     return ok ? 1 : 0;
 }
 
+int32_t br_ffi_symlink_rel(const uint8_t *target, size_t tlen, const uint8_t *link_path, size_t llen) {
+#ifdef _WIN32
+    (void)target; (void)tlen; (void)link_path; (void)llen;
+    return 0;
+#else
+    char *t = dup_slice(target, tlen);
+    char *lp = dup_slice(link_path, llen);
+    bool ok = false;
+    if (t && lp && t[0] != '\0' && t[0] != '/' && !strchr(t, '\\') && lp[0] != '\0') {
+        (void)unlink(lp);
+        ok = (symlink(t, lp) == 0);
+    }
+    free(t);
+    free(lp);
+    return ok ? 1 : 0;
+#endif
+}
+
 #ifdef _WIN32
 extern bool br_win_handle_owned_by_current_user(HANDLE h);
 #endif

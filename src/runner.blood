@@ -6105,7 +6105,7 @@ priv fn execute_single_job(
                 // If earlier cached steps queued deferred artifacts (which may have modified package-lock.json/package.json/.npmrc),
                 // materialize them into isolated_ws BEFORE hashing the lockfile!
                 let npm_pre_mat_ok: bool = true
-                if eff_use_cache && !tainted_ws && !isolated_ws.is_empty() && !isolated_materialized && !deferred_arts.is_empty() && cmd_str.contains("npm") {
+                if eff_use_cache && !tainted_ws && !isolated_ws.is_empty() && !isolated_materialized && !deferred_arts.is_empty() && (cmd_str.contains("npm") || cmd_str.contains("yarn")) {
                     npm_pre_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, mut workspace_mutated, repo_root, cache_dir, artifact_dir, eff_persist_arts, job_tmo_min, opts.default_timeout_min, job_deadline_ms, job_cancelled || job_timed_out, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_npm_cmd, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, mut job_post_caches, locks)
                     if !npm_pre_mat_ok {
                         step_ok = false
@@ -6127,6 +6127,19 @@ priv fn execute_single_job(
                 let is_npm_ci = npm_opt.is_some()
                 let npm_pkg_rel: str = if npm_opt is .Some(nk) { nk.pkg_rel.clone() } else { "" }
                 let npm_key: str = if npm_opt is .Some(nk) { nk.key.clone() } else { "" }
+                let npm_unlock_sig: str = ""
+                if !is_npm_ci && npm_pre_mat_ok && eff_use_cache && !tainted_ws && !wd_is_external &&
+                   !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() && is_npm_install_cmd(cmd_str) {
+                    let base_ws_u = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                    let check_wd_u_opt: Option<str> = if logical_wd != "." { ffi_resolve_confined(base_ws_u, logical_wd) } else { .Some(base_ws_u.clone()) }
+                    if check_wd_u_opt is .Some(check_wd_u) {
+                        if npm_install_pre_clean(cmd_str, check_wd_u) {
+                            if npm_unlock_compute_sig(cmd_str, check_wd_u, step_env, extra_path.view_of(), host_node_env) is .Some(uk) {
+                                npm_unlock_sig = uk.key
+                            }
+                        }
+                    }
+                }
 
                 let npm_full_norm: str = if is_npm_ci {
                     let fr_0 = if logical_wd != "." {
@@ -6495,6 +6508,45 @@ priv fn execute_single_job(
                             step_ms = now_ms_f64() - st0
                             step_ok = true
                             npm_hit_handled = true
+                        }
+                    } else if !is_npm_ci && !npm_unlock_sig.is_empty() && eff_use_cache && !tainted_ws && !(opts.sandbox || opts.sandbox_strict) {
+                        let base_ws_u2 = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                        let check_wd_u2_opt: Option<str> = if logical_wd != "." { ffi_resolve_confined(base_ws_u2, logical_wd) } else { .Some(base_ws_u2.clone()) }
+                        if check_wd_u2_opt is .Some(check_wd_u2) {
+                            let probe_tms = clamp_timeout_to_deadline(effective_step_timeout_ms(step_tmo_min, job_tmo_min, opts.default_timeout_min), job_deadline_ms, job_cancelled || job_timed_out)
+                            let probe_rt = if job_rt_created { job_rt_dir.clone() } else { "" }
+                            if npm_unlock_probe_hit(cmd_str, check_wd_u2, cache_dir, npm_unlock_sig, step_env, extra_path.view_of(), masks.view_of(), probe_rt, probe_tms, step_cancel_file) is .Some(u_slot_key) {
+                                let u_norm = normalize_slashes(logical_wd)
+                                if !isolated_ws.is_empty() && !isolated_materialized && deferred_npm.len() < 8u64 {
+                                    deferred_npm.push(DeferredNpm { step_idx: si, pkg_rel: logical_wd.clone(), key: u_slot_key.clone() })
+                                    ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${u_norm}:${u_slot_key}")
+                                    step_cached = true
+                                    step_ms = now_ms_f64() - st0
+                                    step_ok = true
+                                    npm_hit_handled = true
+                                } else {
+                                    let art_mat_ok_u: bool = true
+                                    if !isolated_ws.is_empty() && !isolated_materialized {
+                                        art_mat_ok_u = flush_deferred_materialize(isolated_ws, mut isolated_materialized, mut workspace_mutated, repo_root, cache_dir, artifact_dir, eff_persist_arts, job_tmo_min, opts.default_timeout_min, job_deadline_ms, job_cancelled || job_timed_out, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_npm_cmd, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, mut job_post_caches, locks)
+                                        if !art_mat_ok_u {
+                                            step_ok = false
+                                            deferred_replay_failed = true
+                                            if any_cancel_path_hit(step_cancel_file) { deferred_replay_cancelled = true }
+                                            job_err = "deferred setup/service replay failed"
+                                            npm_hit_handled = true
+                                        }
+                                    }
+                                    if art_mat_ok_u {
+                                        if npm_ci_restore_slot(cache_dir, u_slot_key, workdir, false) is .Some(_) {
+                                            ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${u_norm}:${u_slot_key}")
+                                            step_cached = true
+                                            step_ms = now_ms_f64() - st0
+                                            step_ok = true
+                                            npm_hit_handled = true
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -8449,13 +8501,19 @@ priv fn execute_single_job(
                                 }
 
                                 if step_ok && is_npm_ci && eff_use_cache && !npm_key.is_empty() {
-                                    // For `npm install`, verify lockfile/manifest/.npmrc did not mutate during install before caching.
+                                    // For `npm install` / `yarn`, verify lockfile/manifest/.npmrc did not mutate during install before caching.
                                     let base_ws_p = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
                                     let check_wd_opt_p: Option<str> = if logical_wd != "." { ffi_resolve_confined(base_ws_p, logical_wd) } else { .Some(base_ws_p.clone()) }
                                     let npm_post_same = npm_post_key_matches(cmd_str, check_wd_opt_p, step_env, extra_path.view_of(), host_node_env, npm_key)
                                     if npm_post_same {
                                         npm_ci_save(cmd_str, workdir, cache_dir, npm_key, locks)
                                         ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${npm_full_norm}:${npm_key}")
+                                    } else {
+                                        tainted_ws = true
+                                    }
+                                } else if step_ok && !npm_unlock_sig.is_empty() && eff_use_cache && !(opts.sandbox || opts.sandbox_strict) {
+                                    if npm_unlock_save(cmd_str, workdir, cache_dir, npm_unlock_sig, step_env, extra_path.view_of(), host_node_env, locks) is .Some(u_slot_key) {
+                                        ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${normalize_slashes(logical_wd)}:${u_slot_key}")
                                     } else {
                                         tainted_ws = true
                                     }

@@ -15291,3 +15291,211 @@ jobs:
   assert.equal(fOut.tdir || '', '', 'non-command tox argument must not inject TOX_WORK_DIR');
   assert.equal(fOut.pdir || '', '', 'non-command poetry argument must not inject POETRY_VIRTUALENVS_PATH');
 });
+
+test('205. Yarn install cache, unlocked npm install probe cache, and POSIX npm workspace ci cache with invalidation', async (t) => {
+  const base = await mkWork(t);
+  const cdir = join(base, 'cache');
+  const shims = join(base, 'shims');
+  await mkdir(shims, { recursive: true });
+  const pathSep = isWin ? ';' : ':';
+  const baseEnv = { ...process.env };
+  for (const k of Object.keys(baseEnv)) {
+    if (k.toLowerCase() === 'path') delete baseEnv[k];
+  }
+  const runEnv = { ...baseEnv, PATH: `${shims}${pathSep}${process.env.PATH || process.env.Path || ''}` };
+
+  // 1) Yarn install cache + yarn.lock invalidation (cross-OS)
+  const yarnCntFile = join(base, 'yarn.count');
+  await writeFile(yarnCntFile, '');
+  const yarnDriver = join(shims, 'yarn-driver.mjs');
+  await writeFile(yarnDriver, `
+import { appendFileSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+appendFileSync(${JSON.stringify(yarnCntFile)}, '1\\n');
+const lock = readFileSync('yarn.lock', 'utf8').trim();
+mkdirSync(join('node_modules', 'dep'), { recursive: true });
+writeFileSync(join('node_modules', 'dep', 'ver.txt'), lock);
+`);
+  if (isWin) {
+    await writeFile(join(shims, 'yarn.cmd'), `@echo off\r\n"${process.execPath}" "${yarnDriver}" %*\r\n`);
+  } else {
+    await writeFile(join(shims, 'yarn'), `#!/bin/sh\nexec "${process.execPath}" "${yarnDriver}" "$@"\n`, { mode: 0o755 });
+  }
+  const yRepo = join(base, 'yarn-repo');
+  await mkdir(join(yRepo, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(yRepo, 'package.json'), JSON.stringify({ name: 'y-test', version: '1.0.0', dependencies: { dep: '^1.0.0' } }));
+  await writeFile(join(yRepo, 'yarn.lock'), 'dep@1.0.0\n');
+  await writeFile(join(yRepo, 'app.js'), 'console.log(1)\n');
+  await writeFile(join(yRepo, '.github', 'workflows', 'yarn.yml'), `name: T205Yarn
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      ver: \${{ steps.chk.outputs.ver }}
+    steps:
+      - run: yarn --frozen-lockfile
+      - id: chk
+        shell: bash
+        run: echo "ver=$(cat node_modules/dep/ver.txt)" >> "$GITHUB_OUTPUT"
+`);
+  await initGitRepo(yRepo);
+  const ry1 = await runBr(['run', '.github/workflows/yarn.yml', '-C', yRepo, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env: runEnv });
+  assert.equal(ry1.code, 0, ry1.stderr + ry1.stdout);
+  assert.equal(JSON.parse(ry1.stdout).workflows[0].jobs[0].outputs.ver, 'dep@1.0.0');
+  assert.equal((await readFile(yarnCntFile, 'utf8')).trim().split('\n').filter(Boolean).length, 1);
+
+  await writeFile(join(yRepo, 'app.js'), 'console.log(2)\n');
+  const ry2 = await runBr(['run', '.github/workflows/yarn.yml', '-C', yRepo, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env: runEnv });
+  assert.equal(ry2.code, 0, ry2.stderr + ry2.stdout);
+  assert.equal(JSON.parse(ry2.stdout).workflows[0].jobs[0].outputs.ver, 'dep@1.0.0');
+  assert.equal((await readFile(yarnCntFile, 'utf8')).trim().split('\n').filter(Boolean).length, 1, 'source edit must hit yarn cache');
+
+  await writeFile(join(yRepo, 'yarn.lock'), 'dep@1.1.0\n');
+  const ry3 = await runBr(['run', '.github/workflows/yarn.yml', '-C', yRepo, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env: runEnv });
+  assert.equal(ry3.code, 0, ry3.stderr + ry3.stdout);
+  assert.equal(JSON.parse(ry3.stdout).workflows[0].jobs[0].outputs.ver, 'dep@1.1.0');
+  assert.equal((await readFile(yarnCntFile, 'utf8')).trim().split('\n').filter(Boolean).length, 2, 'yarn.lock edit must invalidate yarn cache');
+
+  // 2) Unlocked npm install (.npmrc: package-lock=false) live-registry-verified probe cache (cross-OS)
+  const npmFullCnt = join(base, 'npm-full.count');
+  const npmProbeCnt = join(base, 'npm-probe.count');
+  const wsCntFile = join(base, 'ws.count');
+  const mockRegVer = join(base, 'mock-reg.ver');
+  await writeFile(npmFullCnt, '');
+  await writeFile(npmProbeCnt, '');
+  await writeFile(wsCntFile, '');
+  await writeFile(mockRegVer, '1.0.0');
+  const npmDriver = join(shims, 'npm-driver.mjs');
+  await writeFile(npmDriver, `
+import { appendFileSync, mkdirSync, writeFileSync, readFileSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+const ver = readFileSync(${JSON.stringify(mockRegVer)}, 'utf8').trim();
+const lockObj = {
+  lockfileVersion: 3,
+  packages: {
+    '': { name: 'u-test', version: '1.0.0' },
+    'node_modules/foo': { version: ver, integrity: 'sha512-fake-' + ver, resolved: 'https://registry.npmjs.org/foo/-/foo-' + ver + '.tgz' },
+    'node_modules/foreign-opt': { version: '1.0.0', optional: true, os: ['freebsd'], integrity: 'sha512-fb', resolved: 'https://registry.npmjs.org/foreign-opt.tgz' },
+  },
+};
+if (args.includes('--package-lock-only')) {
+  appendFileSync(${JSON.stringify(npmProbeCnt)}, '1\\n');
+  writeFileSync('package-lock.json', JSON.stringify(lockObj));
+  process.exit(0);
+}
+if (args[0] === 'ci') {
+  appendFileSync(${JSON.stringify(wsCntFile)}, '1\\n');
+  const wp = JSON.parse(readFileSync(join('packages', 'app', 'package.json'), 'utf8'));
+  mkdirSync(join('node_modules', 'ext'), { recursive: true });
+  writeFileSync(join('node_modules', 'ext', 'v.txt'), wp.version);
+  symlinkSync('../packages/app', join('node_modules', 'app'));
+  mkdirSync(join('packages', 'app', 'node_modules', 'nested'), { recursive: true });
+  writeFileSync(join('packages', 'app', 'node_modules', 'nested', 'n.txt'), 'nested-' + wp.version);
+  process.exit(0);
+}
+appendFileSync(${JSON.stringify(npmFullCnt)}, '1\\n');
+mkdirSync(join('node_modules', 'foo'), { recursive: true });
+writeFileSync(join('node_modules', 'foo', 'ver.txt'), ver);
+writeFileSync(join('node_modules', '.package-lock.json'), JSON.stringify({
+  lockfileVersion: 3,
+  packages: { 'node_modules/foo': lockObj.packages['node_modules/foo'] },
+}));
+`);
+  if (isWin) {
+    await writeFile(join(shims, 'npm.cmd'), `@echo off\r\n"${process.execPath}" "${npmDriver}" %*\r\n`);
+  } else {
+    await writeFile(join(shims, 'npm'), `#!/bin/sh\nexec "${process.execPath}" "${npmDriver}" "$@"\n`, { mode: 0o755 });
+  }
+  const uRepo = join(base, 'unlock-repo');
+  await mkdir(join(uRepo, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(uRepo, 'package.json'), JSON.stringify({ name: 'u-test', version: '1.0.0', dependencies: { foo: '^1.0.0' } }));
+  await writeFile(join(uRepo, '.npmrc'), 'package-lock=false\n');
+  await writeFile(join(uRepo, 'src.js'), 'export const x = 1;\n');
+  await writeFile(join(uRepo, '.github', 'workflows', 'u.yml'), `name: T205Unlock
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      ver: \${{ steps.chk.outputs.ver }}
+    steps:
+      - run: npm install
+      - id: chk
+        shell: bash
+        run: echo "ver=$(cat node_modules/foo/ver.txt)" >> "$GITHUB_OUTPUT"
+`);
+  await initGitRepo(uRepo);
+  const ru1 = await runBr(['run', '.github/workflows/u.yml', '-C', uRepo, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env: runEnv });
+  assert.equal(ru1.code, 0, ru1.stderr + ru1.stdout);
+  assert.equal(JSON.parse(ru1.stdout).workflows[0].jobs[0].outputs.ver, '1.0.0');
+  assert.equal((await readFile(npmFullCnt, 'utf8')).trim().split('\n').filter(Boolean).length, 1);
+  assert.equal((await readFile(npmProbeCnt, 'utf8')).trim().split('\n').filter(Boolean).length, 0);
+
+  await writeFile(join(uRepo, 'src.js'), 'export const x = 2;\n');
+  const ru2 = await runBr(['run', '.github/workflows/u.yml', '-C', uRepo, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env: runEnv });
+  assert.equal(ru2.code, 0, ru2.stderr + ru2.stdout);
+  assert.equal(JSON.parse(ru2.stdout).workflows[0].jobs[0].outputs.ver, '1.0.0');
+  assert.equal((await readFile(npmFullCnt, 'utf8')).trim().split('\n').filter(Boolean).length, 1, 'unlocked npm hit must skip full install');
+  assert.equal((await readFile(npmProbeCnt, 'utf8')).trim().split('\n').filter(Boolean).length, 1, 'unlocked npm hit must verify via lock-only probe');
+
+  await writeFile(mockRegVer, '1.0.1');
+  await writeFile(join(uRepo, 'src.js'), 'export const x = 3;\n');
+  const ru3 = await runBr(['run', '.github/workflows/u.yml', '-C', uRepo, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env: runEnv });
+  assert.equal(ru3.code, 0, ru3.stderr + ru3.stdout);
+  assert.equal(JSON.parse(ru3.stdout).workflows[0].jobs[0].outputs.ver, '1.0.1');
+  assert.equal((await readFile(npmFullCnt, 'utf8')).trim().split('\n').filter(Boolean).length, 2, 'upstream registry publish MUST miss unlocked npm cache');
+
+  // 3) POSIX npm workspaces `npm ci` cache: restores symlinks + nested node_modules + invalidates on member package.json edit
+  if (!isWin) {
+    const wRepo = join(base, 'ws-repo');
+    await mkdir(join(wRepo, '.github', 'workflows'), { recursive: true });
+    await mkdir(join(wRepo, 'packages', 'app'), { recursive: true });
+    await writeFile(join(wRepo, 'package.json'), JSON.stringify({ name: 'ws-root', private: true, workspaces: ['packages/app'] }));
+    await writeFile(join(wRepo, 'packages', 'app', 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0' }));
+    await writeFile(join(wRepo, 'packages', 'app', 'index.js'), 'export const a = 1;\n');
+    await writeFile(join(wRepo, 'package-lock.json'), JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'ws-root', workspaces: ['packages/app'] },
+        'packages/app': { version: '1.0.0' },
+        'node_modules/app': { resolved: 'packages/app', link: true },
+      },
+    }));
+    await writeFile(join(wRepo, '.github', 'workflows', 'ws.yml'), `name: T205Ws
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    outputs:
+      res: \${{ steps.chk.outputs.res }}
+    steps:
+      - run: npm ci
+      - id: chk
+        shell: bash
+        run: |
+          lt=$(readlink node_modules/app)
+          ev=$(cat node_modules/ext/v.txt)
+          nv=$(cat packages/app/node_modules/nested/n.txt)
+          echo "res=$lt|$ev|$nv" >> "$GITHUB_OUTPUT"
+`);
+    await initGitRepo(wRepo);
+    const rw1 = await runBr(['run', '.github/workflows/ws.yml', '-C', wRepo, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env: runEnv });
+    assert.equal(rw1.code, 0, rw1.stderr + rw1.stdout);
+    assert.equal(JSON.parse(rw1.stdout).workflows[0].jobs[0].outputs.res, '../packages/app|1.0.0|nested-1.0.0');
+    assert.equal((await readFile(wsCntFile, 'utf8')).trim().split('\n').filter(Boolean).length, 1);
+
+    await writeFile(join(wRepo, 'packages', 'app', 'index.js'), 'export const a = 2;\n');
+    const rw2 = await runBr(['run', '.github/workflows/ws.yml', '-C', wRepo, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env: runEnv });
+    assert.equal(rw2.code, 0, rw2.stderr + rw2.stdout);
+    assert.equal(JSON.parse(rw2.stdout).workflows[0].jobs[0].outputs.res, '../packages/app|1.0.0|nested-1.0.0');
+    assert.equal((await readFile(wsCntFile, 'utf8')).trim().split('\n').filter(Boolean).length, 1, 'workspace source edit must hit npm ci cache');
+
+    await writeFile(join(wRepo, 'packages', 'app', 'package.json'), JSON.stringify({ name: 'app', version: '2.0.0' }));
+    const rw3 = await runBr(['run', '.github/workflows/ws.yml', '-C', wRepo, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json'], { env: runEnv });
+    assert.equal(rw3.code, 0, rw3.stderr + rw3.stdout);
+    assert.equal(JSON.parse(rw3.stdout).workflows[0].jobs[0].outputs.res, '../packages/app|2.0.0|nested-2.0.0');
+    assert.equal((await readFile(wsCntFile, 'utf8')).trim().split('\n').filter(Boolean).length, 2, 'workspace member package.json edit must invalidate cache');
+  }
+});
