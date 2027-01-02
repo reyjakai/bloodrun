@@ -1932,6 +1932,801 @@ priv fn maybe_scoped_poetry_venv_dir(
     ensure_scoped_tool_cache_subdir(cache_dir, "poetry-venv", scope32)
 }
 
+priv fn is_go_compiler_env_key(kl: str) -> bool {
+    if kl == "gocache" || kl == "gomodcache" || kl == "gopath" { return false }
+    kl == "goos" || kl == "goarch" || kl == "cgo_enabled" || kl == "cgo_cflags" || kl == "cgo_cxxflags" ||
+    kl == "cgo_ldflags" || kl == "cgo_cppflags" || kl == "goflags" || kl == "goexperiment" ||
+    kl == "gotoolchain" || kl == "goarm" || kl == "goarm64" || kl == "goamd64" || kl == "go386" ||
+    kl == "gomips" || kl == "gomips64" || kl == "goppc64" || kl == "goriscv64" || kl == "gowasm" ||
+    kl == "go111module" || kl == "gowork" || kl == "cc" || kl == "cxx" || kl == "ar" || kl == "ld" ||
+    kl == "cflags" || kl == "cxxflags" || kl == "cppflags" || kl == "ldflags" || kl == "pkg_config_path"
+}
+
+priv fn go_compiler_env_sig(step_env: KvMap) -> str {
+    let kvs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < step_env.items.len() {
+        let kl = std.text.ascii_lower_str(step_env.items[i].key)
+        if is_go_compiler_env_key(kl) {
+            kvs.push("${kl}=${step_env.items[i].val}")
+        }
+        i += 1u64
+    }
+    kvs.sort()
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "go-env-v1")
+    let j: u64 = 0u64
+    while j < kvs.len() { sha_update_len(mut h, kvs[j]); j += 1u64 }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn job_refs_go_build_cache(job: Job, wf_env: KvMap) -> bool {
+    if kv_get_ci(wf_env, "GOCACHE").is_some() || kv_get_ci(wf_env, "GOENV").is_some() { return true }
+    if kv_get_ci(job.env, "GOCACHE").is_some() || kv_get_ci(job.env, "GOENV").is_some() { return true }
+    let i: u64 = 0u64
+    while i < job.steps.len() {
+        if kv_get_ci(job.steps[i].env, "GOCACHE").is_some() || kv_get_ci(job.steps[i].env, "GOENV").is_some() {
+            return true
+        }
+        let lo = std.text.ascii_lower_str(job.steps[i].run)
+        if lo.contains("gocache") || lo.contains("go env -w") || lo.contains("go env -u") {
+            return true
+        }
+        // `go clean -testcache` preserves compiled objects in GOCACHE, whereas `-cache` wipes GOCACHE itself.
+        if lo.contains("go clean") && (lo.contains(" -cache") || lo.contains("\t-cache") || lo.contains(" --cache") || lo.contains("\t--cache")) {
+            return true
+        }
+        let wi: u64 = 0u64
+        while wi < job.steps[i].with.items.len() {
+            let wv = std.text.ascii_lower_str(job.steps[i].with.items[wi].val)
+            if wv.contains("gocache") || wv.contains("go-build") { return true }
+            wi += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cmd_is_go_build_step(cmd_str: str, workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
+    if str_invokes_go(cmd_str) { return true }
+    if (str_invokes_cmd(cmd_str, "make") || str_invokes_cmd(cmd_str, "golangci-lint") || str_invokes_cmd(cmd_str, "staticcheck")) &&
+       (file_exists(std.path.join(workdir, "go.mod")) || file_exists(std.path.join(workspace, "go.mod"))) {
+        return true
+    }
+    false
+}
+
+// Scoped persistent `GOCACHE` for non-traced Go steps (e.g. GOPATH-isolated jobs, Windows/macOS, Make-driven Go builds).
+// Keyed by platform, workflow/job scope, toolchain PATH, and all Go/CGO compiler & flag env vars so any change cleanly misses.
+priv fn maybe_scoped_go_build_cache(
+    plat: str,
+    cache_scope: str,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    logical_wd: str,
+    job: Job,
+    eff_job_name: str,
+    wf_env: KvMap,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+) -> str needs { std.sys.Fs, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return "" }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return "" }
+    if kv_get_ci(step_env, "GOCACHE").is_some() || kv_get_ci(step_env, "GOENV").is_some() || kv_get_ci(step_env, "XDG_CACHE_HOME").is_some() {
+        return ""
+    }
+    if job_refs_go_build_cache(job, wf_env) { return "" }
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "go-build-v1")
+    sha_update_len(mut h, plat)
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, logical_wd)
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let pi: u64 = 0u64
+    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
+    sha_update_len(mut h, go_compiler_env_sig(step_env))
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    ensure_scoped_tool_cache_subdir(cache_dir, "go-build", scope32)
+}
+
+priv fn str_invokes_local_script(s: str, workdir: str) -> bool needs { std.sys.Fs, BrCore } {
+    if workdir.is_empty() { return false }
+    let n = s.len()
+    let i: u64 = 0u64
+    let at_cmd: bool = true
+    while i < n {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 { i += 1u64; continue }
+        if b == 10u8 || b == 13u8 || b == 59u8 || b == 38u8 || b == 124u8 || b == 40u8 || b == 41u8 {
+            at_cmd = true
+            i += 1u64
+            continue
+        }
+        if b == 35u8 {
+            while i < n && s.byte(i) != 10u8 { i += 1u64 }
+            at_cmd = true
+            continue
+        }
+        let tok_buf = std.bytes.Bytes.new()
+        let in_sq: bool = false
+        let in_dq: bool = false
+        while i < n {
+            let c = s.byte(i)
+            if in_sq {
+                i += 1u64
+                if c == 39u8 { in_sq = false } else { tok_buf.push_byte(c) }
+            } else if in_dq {
+                i += 1u64
+                if c == 92u8 && i < n { tok_buf.push_byte(s.byte(i)); i += 1u64 }
+                else if c == 34u8 { in_dq = false }
+                else { tok_buf.push_byte(c) }
+            } else {
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 59u8 || c == 38u8 || c == 124u8 || c == 40u8 || c == 41u8 {
+                    break
+                }
+                i += 1u64
+                if c == 39u8 { in_sq = true }
+                else if c == 34u8 { in_dq = true }
+                else { tok_buf.push_byte(c) }
+            }
+        }
+        let tok = tok_buf.to_str() ?? ""
+        if tok.is_empty() { continue }
+        if at_cmd {
+            let tlo = std.text.ascii_lower_str(tok)
+            if is_env_assign_tok(tlo) || tlo == "then" || tlo == "else" || tlo == "do" || tlo == "!" || tlo == "sh" || tlo == "bash" {
+                continue
+            }
+            if (tok.contains("/") || tok.contains("\\")) &&
+               !tok.starts_with("/") && !tok.starts_with("\\") && !tok.contains("..") {
+                if ffi_resolve_confined(workdir, tok) is .Some(full) {
+                    if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+                        if st.kind == .File { return true }
+                    }
+                }
+            }
+            at_cmd = false
+        }
+    }
+    false
+}
+
+priv fn has_python_project_marker(workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
+    let files: [str; 8] = ["pyproject.toml", "setup.py", "setup.cfg", "mypy.ini", ".mypy.ini", "ruff.toml", ".ruff.toml", "tox.ini"]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if file_exists(std.path.join(workdir, files[i])) { return true }
+        if workspace != workdir && file_exists(std.path.join(workspace, files[i])) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cmd_is_python_step(cmd_str: str, workdir: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if str_invokes_cmd(cmd_str, "python") || str_invokes_cmd(cmd_str, "python3") || str_invokes_cmd(cmd_str, "py") ||
+       str_invokes_cmd(cmd_str, "pytest") || str_invokes_cmd(cmd_str, "mypy") || str_invokes_cmd(cmd_str, "ruff") ||
+       str_invokes_cmd(cmd_str, "pip") || str_invokes_cmd(cmd_str, "pip3") || str_invokes_cmd(cmd_str, "tox") ||
+       str_invokes_cmd(cmd_str, "uv") || str_invokes_cmd(cmd_str, "poetry") || str_invokes_cmd(cmd_str, "nox") ||
+       str_invokes_cmd(cmd_str, "hatch") || str_invokes_cmd(cmd_str, "pdm") || str_invokes_cmd(cmd_str, "flake8") ||
+       str_invokes_cmd(cmd_str, "pylint") || str_invokes_cmd(cmd_str, "coverage") || str_invokes_cmd(cmd_str, "twine") ||
+       str_invokes_cmd(cmd_str, "mkdocs") {
+        return true
+    }
+    has_python_project_marker(workdir, workspace) && str_invokes_local_script(cmd_str, workdir)
+}
+
+priv fn confined_cfg_contains_ci(workdir: str, workspace: str, rel: str, needle_lo: str) -> bool needs { std.sys.Fs, BrCore } {
+    let p1 = std.path.join(workdir, rel)
+    if (try std.sys.Fs.lstat(p1)).is_ok() {
+        let .Some(txt) = read_confined_regular_text(workdir, rel, 262144u64) else { return true }
+        if std.text.ascii_lower_str(txt).contains(needle_lo) { return true }
+    }
+    if workspace != workdir {
+        let p2 = std.path.join(workspace, rel)
+        if (try std.sys.Fs.lstat(p2)).is_ok() {
+            let .Some(txt2) = read_confined_regular_text(workspace, rel, 262144u64) else { return true }
+            if std.text.ascii_lower_str(txt2).contains(needle_lo) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_py_cache_env_key(kl: str) -> bool {
+    if kl == "mypy_cache_dir" || kl == "ruff_cache_dir" || kl == "pythonpycacheprefix" ||
+       kl == "pip_cache_dir" || kl == "pip_disable_pip_version_check" {
+        return false
+    }
+    kl.starts_with("python") || kl.starts_with("mypy") || kl.starts_with("ruff") ||
+    kl.starts_with("pip_") || kl == "virtual_env" || kl == "uv_project_environment" ||
+    kl == "conda_prefix" || kl.starts_with("poetry_")
+}
+
+priv fn py_cache_scope_hash(
+    plat: str,
+    cache_scope: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+    cg_ref: str,
+    job_instance_id: str,
+    logical_wd: str,
+    workdir: str,
+    cur_env: KvMap,
+    extra_path: [str],
+) -> Option<str> needs { std.sys.Fs, BrCore } {
+    let .Some(h_pyp) = hash_confined_regular_opt(workdir, "pyproject.toml", 4194304u64) else { return .None }
+    let .Some(h_scfg) = hash_confined_regular_opt(workdir, "setup.cfg", 4194304u64) else { return .None }
+    let .Some(h_m1) = hash_confined_regular_opt(workdir, "mypy.ini", 262144u64) else { return .None }
+    let .Some(h_m2) = hash_confined_regular_opt(workdir, ".mypy.ini", 262144u64) else { return .None }
+    let .Some(h_r1) = hash_confined_regular_opt(workdir, "ruff.toml", 262144u64) else { return .None }
+    let .Some(h_r2) = hash_confined_regular_opt(workdir, ".ruff.toml", 262144u64) else { return .None }
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "py-cache-v1")
+    sha_update_len(mut h, plat)
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job_instance_id)
+    sha_update_len(mut h, logical_wd)
+    sha_update_len(mut h, h_pyp)
+    sha_update_len(mut h, h_scfg)
+    sha_update_len(mut h, h_m1)
+    sha_update_len(mut h, h_m2)
+    sha_update_len(mut h, h_r1)
+    sha_update_len(mut h, h_r2)
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let pi: u64 = 0u64
+    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
+    let kvs: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < cur_env.items.len() {
+        let kl = std.text.ascii_lower_str(cur_env.items[ei].key)
+        if is_py_cache_env_key(kl) { kvs.push("${kl}=${cur_env.items[ei].val}") }
+        ei += 1u64
+    }
+    kvs.sort()
+    let ki: u64 = 0u64
+    while ki < kvs.len() { sha_update_len(mut h, kvs[ki]); ki += 1u64 }
+    .Some(str_own(std.enc.hex_32(h.finish())[0u64..32u64]))
+}
+
+priv fn cmd_is_python_install_step(cmd_str: str) -> bool {
+    let lo = std.text.ascii_lower_str(cmd_str)
+    if lo.contains("pip install") || lo.contains("pip3 install") || lo.contains("pip download") || lo.contains("pip3 download") ||
+       lo.contains("-m pip install") || lo.contains("-m pip download") ||
+       lo.contains("scripts/install") || lo.contains("scripts\\install") ||
+       lo.contains("script/install") || lo.contains("script\\install") ||
+       lo.contains("tools/install") || lo.contains("tools\\install") {
+        return true
+    }
+    false
+}
+
+// Scoped persistent Python caches (`MYPY_CACHE_DIR`, `RUFF_CACHE_DIR`, `PYTHONPYCACHEPREFIX`, `PIP_CACHE_DIR`)
+// for non-traced push jobs, keyed by platform, Python toolchain PATH, Python/tool env vars, and tool configs.
+priv fn maybe_apply_python_caches(
+    cmd_str: str,
+    plat: str,
+    cache_scope: str,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    workdir: str,
+    workspace: str,
+    logical_wd: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+    mut exec_env: KvMap,
+    mut has_exec_env: bool,
+) -> bool needs { std.sys.Fs, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return false }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return false }
+    let base_env = if has_exec_env { exec_env } else { step_env }
+    let is_py_inst = cmd_is_python_install_step(cmd_str)
+    let allow_mypy = !is_py_inst && kv_get_ci(base_env, "MYPY_CACHE_DIR").is_none()
+    let allow_ruff = !is_py_inst && kv_get_ci(base_env, "RUFF_CACHE_DIR").is_none()
+    let allow_pyc = !is_py_inst && kv_get_ci(base_env, "PYTHONPYCACHEPREFIX").is_none() && kv_get_ci(base_env, "PYTHONDONTWRITEBYTECODE").is_none()
+    let allow_pip = kv_get_ci(base_env, "PIP_CACHE_DIR").is_none() && kv_get_ci(base_env, "PIP_NO_CACHE_DIR").is_none()
+    if !allow_mypy && !allow_ruff && !allow_pyc && !allow_pip { return false }
+
+    let i: u64 = 0u64
+    while i < job.steps.len() {
+        let raw_run = job.steps[i].run
+        let lo = std.text.ascii_lower_str(raw_run)
+        if allow_mypy && (lo.contains(".mypy_cache") || lo.contains("mypy_cache_dir") || lo.contains("--cache-dir") || lo.contains("--no-incremental") || lo.contains("--sqlite-cache")) {
+            allow_mypy = false
+        }
+        if allow_ruff && (lo.contains(".ruff_cache") || lo.contains("ruff_cache_dir") || lo.contains("--cache-dir") || lo.contains("--no-cache")) {
+            allow_ruff = false
+        }
+        if allow_pyc && (lo.contains("__pycache__") || lo.contains(".pyc") || lo.contains("pythonpycacheprefix") || lo.contains("pythondontwritebytecode") || lo.contains("compileall") || raw_run.contains(" -B")) {
+            allow_pyc = false
+        }
+        if allow_pip && (lo.contains("pip_cache_dir") || lo.contains("--cache-dir") || lo.contains("--no-cache-dir") || lo.contains(".cache/pip")) {
+            allow_pip = false
+        }
+        let wi: u64 = 0u64
+        while wi < job.steps[i].with.items.len() {
+            let wv = std.text.ascii_lower_str(job.steps[i].with.items[wi].val)
+            if allow_mypy && wv.contains(".mypy_cache") { allow_mypy = false }
+            if allow_ruff && wv.contains(".ruff_cache") { allow_ruff = false }
+            if allow_pyc && (wv.contains("__pycache__") || wv.contains(".pyc")) { allow_pyc = false }
+            if allow_pip && wv.contains(".cache/pip") { allow_pip = false }
+            wi += 1u64
+        }
+        i += 1u64
+    }
+    if allow_mypy && (confined_cfg_contains_ci(workdir, workspace, "pyproject.toml", "cache_dir") ||
+                      confined_cfg_contains_ci(workdir, workspace, "mypy.ini", "cache_dir") ||
+                      confined_cfg_contains_ci(workdir, workspace, ".mypy.ini", "cache_dir") ||
+                      confined_cfg_contains_ci(workdir, workspace, "setup.cfg", "cache_dir")) {
+        allow_mypy = false
+    }
+    if allow_ruff && (confined_cfg_contains_ci(workdir, workspace, "pyproject.toml", "cache-dir") ||
+                      confined_cfg_contains_ci(workdir, workspace, "ruff.toml", "cache-dir") ||
+                      confined_cfg_contains_ci(workdir, workspace, ".ruff.toml", "cache-dir")) {
+        allow_ruff = false
+    }
+    if !allow_mypy && !allow_ruff && !allow_pyc && !allow_pip { return false }
+
+    let .Some(scope32) = py_cache_scope_hash(plat, cache_scope, repo_root, gh_ctx, wf_path, cg_ref, job.instance_id, logical_wd, workdir, base_env, extra_path) else {
+        return false
+    }
+    let applied: bool = false
+    if allow_mypy {
+        let d = ensure_scoped_tool_cache_subdir(cache_dir, "py-mypy", scope32)
+        if !d.is_empty() {
+            if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+            kv_set(mut exec_env, "MYPY_CACHE_DIR", d)
+            applied = true
+        }
+    }
+    if allow_ruff {
+        let d = ensure_scoped_tool_cache_subdir(cache_dir, "py-ruff", scope32)
+        if !d.is_empty() {
+            if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+            kv_set(mut exec_env, "RUFF_CACHE_DIR", d)
+            applied = true
+        }
+    }
+    if allow_pyc {
+        let d = ensure_scoped_tool_cache_subdir(cache_dir, "py-pycache", scope32)
+        if !d.is_empty() {
+            if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+            kv_set(mut exec_env, "PYTHONPYCACHEPREFIX", d)
+            applied = true
+        }
+    }
+    if allow_pip {
+        let d = ensure_scoped_tool_cache_subdir(cache_dir, "py-pip", scope32)
+        if !d.is_empty() {
+            if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+            kv_set(mut exec_env, "PIP_CACHE_DIR", d)
+            applied = true
+        }
+    }
+    applied
+}
+
+priv fn dir_has_dotnet_marker_shallow(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let lo = std.text.ascii_lower_str(entries[i].name)
+        if lo.ends_with(".sln") || lo.ends_with(".slnx") || lo.ends_with(".csproj") || lo.ends_with(".fsproj") ||
+           lo.ends_with(".vbproj") || lo == "global.json" || lo == "directory.build.props" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cmd_is_dotnet_step(cmd_str: str, workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
+    if str_invokes_cmd(cmd_str, "dotnet") || str_invokes_cmd(cmd_str, "msbuild") { return true }
+    let has_dn = dir_has_dotnet_marker_shallow(workdir) || (workspace != workdir && dir_has_dotnet_marker_shallow(workspace))
+    if !has_dn { return false }
+    let lo = std.text.ascii_lower_str(cmd_str)
+    str_invokes_cmd(cmd_str, "pwsh") || str_invokes_cmd(cmd_str, "powershell") || lo.contains("build.ps1") || lo.contains("build.sh")
+}
+
+priv fn nuget_cfg_sets_global_folder(workdir: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    confined_cfg_contains_ci(workdir, workspace, "NuGet.Config", "globalpackagesfolder") ||
+    confined_cfg_contains_ci(workdir, workspace, "nuget.config", "globalpackagesfolder") ||
+    confined_cfg_contains_ci(workdir, workspace, "NuGet.config", "globalpackagesfolder")
+}
+
+priv fn dotnet_props_disable_local_cache(workdir: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    let files: [str; 4] = ["Directory.Build.props", "Directory.Build.targets", "directory.build.props", "directory.build.targets"]
+    let needles: [str; 4] = ["useartifactsoutput", "baseintermediateoutputpath", "baseoutputpath", "intermediateoutputpath"]
+    let fi: u64 = 0u64
+    while fi < 4u64 {
+        let ni: u64 = 0u64
+        while ni < 4u64 {
+            if confined_cfg_contains_ci(workdir, workspace, files[fi], needles[ni]) { return true }
+            ni += 1u64
+        }
+        fi += 1u64
+    }
+    false
+}
+
+priv fn is_dotnet_compiler_env_key(kl: str) -> bool {
+    if kl == "nuget_packages" || kl == "dotnet_cli_telemetry_optout" || kl == "dotnet_nologo" || kl == "dotnet_skip_first_time_experience" {
+        return false
+    }
+    kl.starts_with("dotnet_") || kl.starts_with("msbuild") || kl == "configuration" ||
+    kl.starts_with("minver") || kl.starts_with("targetframework") || kl.starts_with("nuget_")
+}
+
+priv fn dotnet_compiler_env_sig(step_env: KvMap) -> str {
+    let kvs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < step_env.items.len() {
+        let kl = std.text.ascii_lower_str(step_env.items[i].key)
+        if is_dotnet_compiler_env_key(kl) { kvs.push("${kl}=${step_env.items[i].val}") }
+        i += 1u64
+    }
+    kvs.sort()
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "dotnet-env-v1")
+    let j: u64 = 0u64
+    while j < kvs.len() { sha_update_len(mut h, kvs[j]); j += 1u64 }
+    std.enc.hex_32(h.finish())
+}
+
+// Scoped persistent `NUGET_PACKAGES` cache for .NET push jobs, isolated per workflow/job/toolchain/NuGet config.
+priv fn maybe_scoped_nuget_packages_dir(
+    plat: str,
+    cache_scope: str,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    workdir: str,
+    workspace: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+) -> str needs { std.sys.Fs, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return "" }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return "" }
+    if kv_get_ci(step_env, "NUGET_PACKAGES").is_some() || kv_get_ci(step_env, "NUGET_HTTP_CACHE_PATH").is_some() || kv_get_ci(step_env, "NUGET_SCRATCH").is_some() {
+        return ""
+    }
+    if nuget_cfg_sets_global_folder(workdir, workspace) { return "" }
+    let i: u64 = 0u64
+    while i < job.steps.len() {
+        let lo = std.text.ascii_lower_str(job.steps[i].run)
+        if lo.contains("nuget_packages") || lo.contains(".nuget/packages") || lo.contains(".nuget\\packages") ||
+           lo.contains("--packages") || lo.contains("restorepackagespath") || lo.contains("nuget locals") {
+            return ""
+        }
+        let wi: u64 = 0u64
+        while wi < job.steps[i].with.items.len() {
+            let wv = std.text.ascii_lower_str(job.steps[i].with.items[wi].val)
+            if wv.contains(".nuget/packages") || wv.contains(".nuget\\packages") || wv.contains("nuget_packages") {
+                return ""
+            }
+            wi += 1u64
+        }
+        i += 1u64
+    }
+    let .Some(h_nc1) = hash_confined_regular_opt(workdir, "NuGet.Config", 262144u64) else { return "" }
+    let .Some(h_nc2) = hash_confined_regular_opt(workdir, "nuget.config", 262144u64) else { return "" }
+    let .Some(h_dp) = hash_confined_regular_opt(workdir, "Directory.Packages.props", 1048576u64) else { return "" }
+    let .Some(h_gj) = hash_confined_regular_opt(workdir, "global.json", 262144u64) else { return "" }
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "nuget-pkgs-v1")
+    sha_update_len(mut h, plat)
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, h_nc1)
+    sha_update_len(mut h, h_nc2)
+    sha_update_len(mut h, h_dp)
+    sha_update_len(mut h, h_gj)
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let pi: u64 = 0u64
+    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    ensure_scoped_tool_cache_subdir(cache_dir, "nuget-pkgs", scope32)
+}
+
+priv fn discover_dotnet_proj_dirs_rec(
+    cur_abs: str,
+    rel_prefix: str,
+    depth: i64,
+    mut out: Vec<str>,
+    mut overflow: bool,
+) needs { std.sys.Fs } {
+    if overflow || depth > 4 { return }
+    let entries = std.sys.Fs.list(cur_abs) catch { _ => { overflow = true; return } }
+    let has_proj: bool = false
+    let subdirs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        let lo = std.text.ascii_lower_str(nm)
+        if nm == "." || nm == ".." || nm == ".git" || lo == "node_modules" || lo == ".vs" ||
+           lo == "obj" || lo == "bin" || lo == "packages" || lo == "artifacts" || lo == ".build" || lo == "testresults" {
+            i += 1u64; continue
+        }
+        let full = std.path.join(cur_abs, nm)
+        let .Ok(st) = (try std.sys.Fs.lstat(full)) else { i += 1u64; continue }
+        if st.kind == .File {
+            if lo.ends_with(".csproj") || lo.ends_with(".fsproj") || lo.ends_with(".vbproj") {
+                has_proj = true
+            }
+        } else if st.kind == .Dir {
+            subdirs.push(nm.clone())
+        }
+        i += 1u64
+    }
+    if has_proj {
+        if out.len() >= 64u64 { overflow = true; return }
+        out.push(if rel_prefix.is_empty() { "." } else { rel_prefix.clone() })
+    }
+    let si: u64 = 0u64
+    while si < subdirs.len() {
+        let sn = subdirs[si]
+        let next_rel = if rel_prefix.is_empty() { sn.clone() } else { "${rel_prefix}/${sn}" }
+        discover_dotnet_proj_dirs_rec(std.path.join(cur_abs, sn), next_rel, depth + 1, mut out, mut overflow)
+        if overflow { return }
+        si += 1u64
+    }
+}
+
+priv fn discover_dotnet_proj_dirs(workdir: str, isolated_ws: str) -> Vec<str> needs { std.sys.Fs, BrCore } {
+    let wd_norm = norm_cmp_path(workdir)
+    let iw_norm = norm_cmp_path(isolated_ws)
+    if wd_norm.is_empty() || iw_norm.is_empty() { return [] }
+    let base_rel: str = ""
+    if wd_norm == iw_norm {
+        base_rel = ""
+    } else if wd_norm.starts_with("${iw_norm}/") {
+        base_rel = str_own(wd_norm[iw_norm.len() + 1u64..wd_norm.len()])
+    } else {
+        return []
+    }
+    let out: Vec<str> = []
+    let overflow: bool = false
+    discover_dotnet_proj_dirs_rec(workdir, base_rel, 0, mut out, mut overflow)
+    if overflow || out.is_empty() || out.len() > 64u64 { return [] }
+    out.sort()
+    out
+}
+
+// Content-verified, flock-guarded multi-project `.NET` `obj/` + `bin/` move-in cache for isolated push jobs.
+// Restores saved mtimes on unchanged files and bumps modified/backdated files via `inc_manifest_prepare_ws`
+// so MSBuild incremental compilation & NuGet restore stay 100% sound and fail closed on deletions or flag changes.
+priv fn maybe_attach_local_dotnet_build(
+    plat: str,
+    eff_use_cache: bool,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    cache_scope: str,
+    isolated_ws: str,
+    isolated_materialized: bool,
+    repo_idx: RepoIndex,
+    job_start_ns: i64,
+    step_env: KvMap,
+    extra_path: [str],
+    workdir: str,
+    workspace: str,
+    logical_wd: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+    mut lock_fd_out: i32,
+    mut slot_dir_out: str,
+    mut proj_dirs_out: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if lock_fd_out >= 0 { return true }
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if !eff_use_cache || event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return false }
+    if isolated_ws.is_empty() || !isolated_materialized || !repo_idx.valid { return false }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return false }
+    if dotnet_props_disable_local_cache(workdir, workspace) { return false }
+    let ji: u64 = 0u64
+    while ji < job.steps.len() {
+        let lo = std.text.ascii_lower_str(job.steps[ji].run)
+        if lo.contains("dotnet clean") || lo.contains("baseintermediateoutputpath") || lo.contains("useartifactsoutput") {
+            return false
+        }
+        if uses_matches(job.steps[ji].uses, "actions/upload-artifact") {
+            let wi: u64 = 0u64
+            while wi < job.steps[ji].with.items.len() {
+                if std.text.ascii_lower_str(job.steps[ji].with.items[wi].key.trim()) == "path" {
+                    let pv = std.text.ascii_lower_str(job.steps[ji].with.items[wi].val)
+                    if pv.contains("/bin") || pv.contains("\\bin") || pv.contains("/obj") || pv.contains("\\obj") {
+                        return false
+                    }
+                }
+                wi += 1u64
+            }
+        }
+        ji += 1u64
+    }
+    let projs = discover_dotnet_proj_dirs(workdir, isolated_ws)
+    if projs.is_empty() { return false }
+    // Refuse if any project already has tracked/pre-existing `obj` or `bin` in workspace!
+    let pi: u64 = 0u64
+    while pi < projs.len() {
+        let pd = if projs[pi] == "." { isolated_ws.clone() } else { std.path.join(isolated_ws, projs[pi]) }
+        if (try std.sys.Fs.lstat(std.path.join(pd, "obj"))).is_ok() || (try std.sys.Fs.lstat(std.path.join(pd, "bin"))).is_ok() {
+            return false
+        }
+        pi += 1u64
+    }
+
+    let .Some(h_gj) = hash_confined_regular_opt(workdir, "global.json", 262144u64) else { return false }
+    let .Some(h_dbp) = hash_confined_regular_opt(workdir, "Directory.Build.props", 262144u64) else { return false }
+    let .Some(h_dbt) = hash_confined_regular_opt(workdir, "Directory.Build.targets", 262144u64) else { return false }
+    let .Some(h_dpp) = hash_confined_regular_opt(workdir, "Directory.Packages.props", 1048576u64) else { return false }
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "dotnet-build-v1")
+    sha_update_len(mut h, plat)
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, logical_wd)
+    sha_update_len(mut h, h_gj)
+    sha_update_len(mut h, h_dbp)
+    sha_update_len(mut h, h_dbt)
+    sha_update_len(mut h, h_dpp)
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let epi: u64 = 0u64
+    while epi < norm_ep.len() { sha_update_len(mut h, norm_ep[epi]); epi += 1u64 }
+    sha_update_len(mut h, dotnet_compiler_env_sig(step_env))
+    let pki: u64 = 0u64
+    while pki < projs.len() { sha_update_len(mut h, projs[pki]); pki += 1u64 }
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    let slot_dir = ensure_scoped_tool_cache_subdir(cache_dir, "dotnet-build", scope32)
+    if slot_dir.is_empty() { return false }
+
+    let lock_p = std.path.join(slot_dir, "lock")
+    let lfd = ffi_flock_acquire(lock_p, 0)
+    if lfd < 0 { return false }
+
+    let items_dir = std.path.join(slot_dir, "items")
+    let man_p = std.path.join(slot_dir, "manifest.txt")
+    if dir_exists(items_dir) && file_exists(man_p) && ffi_path_owned_no_symlink(items_dir, true, false) {
+        if inc_manifest_prepare_ws(man_p, isolated_ws, repo_idx, job_start_ns) {
+            let move_ok: bool = true
+            let mi: u64 = 0u64
+            while mi < projs.len() {
+                let p_slot = std.path.join(items_dir, "p${mi}")
+                let p_ws = if projs[mi] == "." { isolated_ws.clone() } else { std.path.join(isolated_ws, projs[mi]) }
+                let s_obj = std.path.join(p_slot, "obj")
+                if dir_exists(s_obj) && ffi_path_owned_no_symlink(s_obj, true, false) {
+                    if !ffi_move_dir_fast(s_obj, std.path.join(p_ws, "obj")) { move_ok = false; break }
+                }
+                let s_bin = std.path.join(p_slot, "bin")
+                if dir_exists(s_bin) && ffi_path_owned_no_symlink(s_bin, true, false) {
+                    if !ffi_move_dir_fast(s_bin, std.path.join(p_ws, "bin")) { move_ok = false; break }
+                }
+                mi += 1u64
+            }
+            if !move_ok {
+                let ci: u64 = 0u64
+                while ci < projs.len() {
+                    let p_ws = if projs[ci] == "." { isolated_ws.clone() } else { std.path.join(isolated_ws, projs[ci]) }
+                    let _ = ffi_rm_rf(std.path.join(p_ws, "obj"))
+                    let _ = ffi_rm_rf(std.path.join(p_ws, "bin"))
+                    ci += 1u64
+                }
+                let _ = ffi_rm_rf(items_dir)
+                let _ = ffi_rm_rf(man_p)
+            }
+        } else {
+            let _ = ffi_rm_rf(items_dir)
+            let _ = ffi_rm_rf(man_p)
+        }
+    } else {
+        let _ = ffi_rm_rf(items_dir)
+        let _ = ffi_rm_rf(man_p)
+    }
+
+    lock_fd_out = lfd
+    slot_dir_out = slot_dir
+    proj_dirs_out = projs
+    true
+}
+
+priv fn detach_local_dotnet_build(
+    mut lock_fd: i32,
+    slot_dir: str,
+    proj_dirs: [str],
+    isolated_ws: str,
+    repo_idx: RepoIndex,
+    save_ok: bool,
+) needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if lock_fd < 0 { return }
+    if !slot_dir.is_empty() {
+        let items_dir = std.path.join(slot_dir, "items")
+        let man_p = std.path.join(slot_dir, "manifest.txt")
+        let _ = ffi_rm_rf(items_dir)
+        let _ = ffi_rm_rf(man_p)
+        if save_ok && !proj_dirs.is_empty() && !isolated_ws.is_empty() {
+            if (try std.sys.Fs.make_dir_all(items_dir)).is_ok() && ffi_path_owned_no_symlink(items_dir, true, true) {
+                let moved_any: bool = false
+                let all_ok: bool = true
+                let i: u64 = 0u64
+                while i < proj_dirs.len() {
+                    let p_ws = if proj_dirs[i] == "." { isolated_ws.clone() } else { std.path.join(isolated_ws, proj_dirs[i]) }
+                    let w_obj = std.path.join(p_ws, "obj")
+                    let w_bin = std.path.join(p_ws, "bin")
+                    let has_obj = dir_exists(w_obj) && ffi_path_owned_no_symlink(w_obj, true, false)
+                    let has_bin = dir_exists(w_bin) && ffi_path_owned_no_symlink(w_bin, true, false)
+                    if has_obj || has_bin {
+                        let p_slot = std.path.join(items_dir, "p${i}")
+                        if (try std.sys.Fs.make_dir_all(p_slot)).is_err() { all_ok = false; break }
+                        if has_obj {
+                            if !ffi_move_dir_fast(w_obj, std.path.join(p_slot, "obj")) { all_ok = false; break }
+                            moved_any = true
+                        }
+                        if has_bin {
+                            if !ffi_move_dir_fast(w_bin, std.path.join(p_slot, "bin")) { all_ok = false; break }
+                            moved_any = true
+                        }
+                    }
+                    i += 1u64
+                }
+                if !all_ok || !moved_any || !inc_manifest_save(man_p, isolated_ws, repo_idx) {
+                    let _ = ffi_rm_rf(items_dir)
+                    let _ = ffi_rm_rf(man_p)
+                }
+            }
+        }
+    }
+    ffi_flock_release(lock_fd)
+    lock_fd = -1
+}
+
 priv fn parse_nonneg_i64(s: str) -> Option<i64> {
     if s.is_empty() || s.len() > 19u64 { return .None }
     let acc: i64 = 0
@@ -5722,6 +6517,9 @@ priv fn execute_single_job(
     let local_cg_lock_fd: i32 = -1
     let local_cg_slot_dir: str = ""
     let local_cg_ws_target: str = ""
+    let local_dn_lock_fd: i32 = -1
+    let local_dn_slot_dir: str = ""
+    let local_dn_proj_dirs: Vec<str> = []
 
     if !opts.dry_run {
         if (try std.sys.Fs.make_dir_all(job_rt_dir)).is_ok() {
@@ -9073,8 +9871,41 @@ priv fn execute_single_job(
                                             py_tool_applied = true
                                         }
                                     }
+                                    let has_exec_env: bool = cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied || py_tool_applied
+                                    let allow_inc_env = !can_traced_cache || has_exec_env || is_windows_target() || local_cg_lock_fd >= 0 || local_dn_lock_fd >= 0
+                                    let gocache_applied: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied &&
+                                       eff_use_cache && allow_inc_env && cmd_is_go_build_step(cmd_str, workdir, workspace) {
+                                        let gc_base = if has_exec_env { exec_env } else { step_env }
+                                        let gc_dir = maybe_scoped_go_build_cache(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, gc_base, extra_path.view_of(), logical_wd, job, eff_job_name, wf.env, repo_root, ectx.github, wf.path)
+                                        if !gc_dir.is_empty() {
+                                            if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+                                            kv_set(mut exec_env, "GOCACHE", gc_dir)
+                                            gocache_applied = true
+                                        }
+                                    }
+                                    let py_cache_applied: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !gocache_applied &&
+                                       eff_use_cache && !wd_is_external && allow_inc_env && cmd_is_python_step(cmd_str, workdir, workspace) {
+                                        py_cache_applied = maybe_apply_python_caches(cmd_str, plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut exec_env, mut has_exec_env)
+                                    }
+                                    let nuget_applied: bool = false
+                                    let ws_dotnet_step: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied &&
+                                       eff_use_cache && !wd_is_external && cmd_is_dotnet_step(cmd_str, workdir, workspace) {
+                                        let nu_dir = maybe_scoped_nuget_packages_dir(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, extra_path.view_of(), workdir, workspace, job, eff_job_name, repo_root, ectx.github, wf.path)
+                                        if !nu_dir.is_empty() {
+                                            if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+                                            kv_set(mut exec_env, "NUGET_PACKAGES", nu_dir)
+                                            nuget_applied = true
+                                        }
+                                        let dn_env = if has_exec_env { exec_env } else { step_env }
+                                        if maybe_attach_local_dotnet_build(plat, eff_use_cache, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, dn_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_dn_lock_fd, mut local_dn_slot_dir, mut local_dn_proj_dirs) {
+                                            ws_dotnet_step = true
+                                        }
+                                    }
                                     let trace_dep_file: str = ""
-                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !ws_cargo_step && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && local_cg_lock_fd < 0
+                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !has_exec_env && !ws_cargo_step && !ws_dotnet_step && local_cg_lock_fd < 0 && local_dn_lock_fd < 0
                                     if run_with_trace {
                                         let tr_tmp_dir = std.path.join(cache_dir, ".trace-tmp")
                                         let _ = try std.sys.Fs.make_dir_all(tr_tmp_dir)
@@ -9084,7 +9915,7 @@ priv fn execute_single_job(
                                     }
                                     let py_fb_applied: bool = false
                                     if job_rt_created {
-                                        let py_fb_env = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied || py_tool_applied { exec_env } else { step_env }
+                                        let py_fb_env = if has_exec_env { exec_env } else { step_env }
                                         if ensure_job_python_fallback_dir(job_rt_dir, py_fb_env, exec_ep.view_of(), host_path, opts.sandbox, opts.sandbox_strict) is .Some(py_fb) {
                                             let fb_ep: Vec<str> = [py_fb]
                                             let fbi: u64 = 0u64
@@ -9093,7 +9924,7 @@ priv fn execute_single_job(
                                             py_fb_applied = true
                                         }
                                     }
-                                    let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied || py_tool_applied {
+                                    let er = if has_exec_env {
                                         ffi_exec_run_ws_ev(exec_cmd, shell, workdir, workspace, eff_event_path, exec_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     } else if !trace_dep_file.is_empty() {
                                         let tr_ep = if py_fb_applied { exec_ep.view_of() } else { extra_path.view_of() }
@@ -9104,8 +9935,8 @@ priv fn execute_single_job(
                                         ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
-                                    // External working-directory, CARGO_TARGET_DIR, workspace target/ cache, GOMODCACHE, UV_PROJECT_ENVIRONMENT/TOX_WORK_DIR/POETRY_VIRTUALENVS_PATH, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || uv_env_applied || py_tool_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
+                                    // External working-directory, compiler/tool env caches, workspace build caches, or ephemeral per-job npm-global prefix must never be step-cached.
+                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || gocache_applied || uv_env_applied || py_tool_applied || py_cache_applied || nuget_applied || ws_dotnet_step || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
@@ -9485,6 +10316,10 @@ priv fn execute_single_job(
     if local_cg_lock_fd >= 0 {
         let save_cg_ok = job_ok && !job_cancelled && !job_timed_out && !job_hard_fail
         detach_local_cargo_target(mut local_cg_lock_fd, local_cg_slot_dir, local_cg_ws_target, isolated_ws, repo_idx, save_cg_ok)
+    }
+    if local_dn_lock_fd >= 0 {
+        let save_dn_ok = job_ok && !job_cancelled && !job_timed_out && !job_hard_fail
+        detach_local_dotnet_build(mut local_dn_lock_fd, local_dn_slot_dir, local_dn_proj_dirs.view_of(), isolated_ws, repo_idx, save_dn_ok)
     }
 
     if !isolated_ws.is_empty() {

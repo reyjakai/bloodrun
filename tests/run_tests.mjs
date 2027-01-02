@@ -16509,3 +16509,244 @@ jobs:
     assert.equal((await readFile(logW, 'utf8')).trim().split('\n').length, 1, 'workspace volta-only edit must hit cache and preserve .bin symlinks (including dangling)');
   }
 });
+
+test('212. Scoped GOCACHE, Python MYPY/RUFF/pycache/pip caches, and .NET NUGET_PACKAGES + content-verified multi-project obj/bin reuse', async (t) => {
+  // Part A: Go GOCACHE coexists with GOMODCACHE, allows `go clean -testcache`, rotates on GOFLAGS, backs off on `go clean -cache` & PRs.
+  const wGo = await mkWork(t);
+  const cGo = await mkWork(t);
+  const binGo = await mkWork(t);
+  await mkdir(join(wGo, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wGo, 'go.mod'), 'module example.com/t210\n\ngo 1.24\n');
+  await writeFile(join(wGo, 'main.go'), 'package main\nfunc main() {}\n');
+  await writeFile(join(binGo, 'go-stub.mjs'), `
+console.log('GO_ENV:GC=' + (process.env.GOCACHE || '') + '|MC=' + (process.env.GOMODCACHE || ''));
+`);
+  if (isWin) {
+    await writeFile(join(binGo, 'go.cmd'), `@echo off\r\nnode "%~dp0go-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(binGo, 'go'), `#!/bin/sh\nexec node "$(dirname "$0")/go-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  const mkGoWf = (goflags, extraCmd, onEv = 'push') => `name: T210Go
+on: ${onEv}
+jobs:
+  test:
+    runs-on: ${RUNS_ON}
+    env:
+      GOPATH: \${{ github.workspace }}
+      GOFLAGS: ${JSON.stringify(goflags)}
+      PATH: ${JSON.stringify(binGo + (isWin ? ';' : ':') + (process.env.PATH || ''))}
+    steps:
+      - shell: ${SHELL}
+        run: |
+          ${extraCmd}
+          go test -race .
+`;
+  await writeFile(join(wGo, '.github', 'workflows', 'go.yml'), mkGoWf('-tags=v1', 'go clean -testcache'));
+  await initGitRepo(wGo);
+
+  const g1 = await runBr(['run', '.github/workflows/go.yml', '-C', wGo, '--cache', '--cache-dir', cGo]);
+  assert.equal(g1.code, 0, g1.stderr + g1.stdout);
+  const gm1 = g1.stdout.match(/GO_ENV:GC=([^|\r\n]*)\|MC=([^\r\n]*)/);
+  assert.ok(gm1 && gm1[1].includes('go-build') && gm1[2].includes('go-mod'), `expected scoped GOCACHE + GOMODCACHE with go clean -testcache: ${g1.stdout}`);
+
+  await writeFile(join(wGo, '.github', 'workflows', 'go.yml'), mkGoWf('-tags=v2', 'go clean -testcache'));
+  const g2 = await runBr(['run', '.github/workflows/go.yml', '-C', wGo, '--cache', '--cache-dir', cGo]);
+  assert.equal(g2.code, 0, g2.stderr + g2.stdout);
+  const gm2 = g2.stdout.match(/GO_ENV:GC=([^|\r\n]*)\|MC=([^\r\n]*)/);
+  assert.ok(gm2 && gm2[1].includes('go-build') && gm2[1] !== gm1[1], `GOFLAGS change must rotate GOCACHE: ${gm1[1]} vs ${gm2 && gm2[1]}`);
+
+  await writeFile(join(wGo, '.github', 'workflows', 'go.yml'), mkGoWf('-tags=v1', 'go clean -cache'));
+  const g3 = await runBr(['run', '.github/workflows/go.yml', '-C', wGo, '--cache', '--cache-dir', cGo]);
+  assert.equal(g3.code, 0, g3.stderr + g3.stdout);
+  const gm3 = g3.stdout.match(/GO_ENV:GC=([^|\r\n]*)\|MC=([^\r\n]*)/);
+  assert.ok(gm3 && !gm3[1].includes('go-build'), `go clean -cache must disable GOCACHE injection: ${g3.stdout}`);
+
+  await writeFile(join(wGo, '.github', 'workflows', 'go.yml'), mkGoWf('-tags=v1', 'go clean -testcache', '[push, pull_request]'));
+  const gPr = await runBr(['run', '.github/workflows/go.yml', '-C', wGo, '--event', 'pull_request', '--cache', '--cache-dir', cGo]);
+  assert.equal(gPr.code, 0, gPr.stderr + gPr.stdout);
+  const gmPr = gPr.stdout.match(/GO_ENV:GC=([^|\r\n]*)\|MC=([^\r\n]*)/);
+  assert.ok(gmPr && !gmPr[1].includes('go-build'), `PR must not inject scoped GOCACHE: ${gPr.stdout}`);
+
+  // Part B: Python MYPY_CACHE_DIR / RUFF_CACHE_DIR / PYTHONPYCACHEPREFIX / PIP_CACHE_DIR on repo scripts, config rotation, opt-outs & PR refusal.
+  const wPy = await mkWork(t);
+  const cPy = await mkWork(t);
+  await mkdir(join(wPy, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wPy, 'scripts'), { recursive: true });
+  await writeFile(join(wPy, 'pyproject.toml'), '[project]\nname = "t210py"\nversion = "0.1.0"\n');
+  await writeFile(join(wPy, 'scripts', 'check'), `#!/bin/sh\necho "PY_ENV:M=$MYPY_CACHE_DIR|R=$RUFF_CACHE_DIR|P=$PYTHONPYCACHEPREFIX|I=$PIP_CACHE_DIR"\n`, { mode: 0o755 });
+  await writeFile(join(wPy, 'scripts', 'check.cmd'), `@echo off\r\necho PY_ENV:M=%MYPY_CACHE_DIR%^|R=%RUFF_CACHE_DIR%^|P=%PYTHONPYCACHEPREFIX%^|I=%PIP_CACHE_DIR%\r\n`);
+  await writeFile(join(wPy, 'scripts', 'install'), `#!/bin/sh\necho "PY_INST:M=$MYPY_CACHE_DIR|R=$RUFF_CACHE_DIR|P=$PYTHONPYCACHEPREFIX|I=$PIP_CACHE_DIR"\n`, { mode: 0o755 });
+  await writeFile(join(wPy, 'scripts', 'install.cmd'), `@echo off\r\necho PY_INST:M=%MYPY_CACHE_DIR%^|R=%RUFF_CACHE_DIR%^|P=%PYTHONPYCACHEPREFIX%^|I=%PIP_CACHE_DIR%\r\n`);
+  await writeFile(join(wPy, '.github', 'workflows', 'py.yml'), `name: T212Py
+on: [push, pull_request]
+jobs:
+  plain:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: bash
+        run: echo "PLAIN:M=$MYPY_CACHE_DIR|R=$RUFF_CACHE_DIR|P=$PYTHONPYCACHEPREFIX|I=$PIP_CACHE_DIR"
+  install:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: bash
+        run: scripts/install
+  check:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: bash
+        run: scripts/check
+  optout_mypy:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: bash
+        run: echo ".mypy_cache" > /dev/null
+      - shell: bash
+        run: scripts/check
+`);
+  await initGitRepo(wPy);
+
+  // On Linux, scripts/check is kernel-trace-eligible (yields to br_trace under default smart-cache), while scripts/install is not; use --no-smart-cache on Linux to exercise the incremental Python env caches on scripts/check directly (Windows always activates them on default --cache).
+  const pyFlags = isWin ? [] : ['--no-smart-cache'];
+
+  const pPlain = await runBr(['run', '.github/workflows/py.yml', '-C', wPy, '-j', 'plain', '--cache', ...pyFlags, '--cache-dir', cPy]);
+  assert.equal(pPlain.code, 0, pPlain.stderr + pPlain.stdout);
+  assert.ok(pPlain.stdout.includes('PLAIN:M=|R=|P=|I='), `non-Python echo step must not receive Python cache vars: ${pPlain.stdout}`);
+
+  if (!isWin) {
+    const pInst = await runBr(['run', '.github/workflows/py.yml', '-C', wPy, '-j', 'install', '--cache', '--cache-dir', cPy]);
+    assert.equal(pInst.code, 0, pInst.stderr + pInst.stdout);
+    const pmInst = pInst.stdout.match(/PY_INST:M=([^|\r\n]*)\|R=([^|\r\n]*)\|P=([^|\r\n]*)\|I=([^\r\n]*)/);
+    assert.ok(pmInst && pmInst[4].includes('py-pip') && pmInst[3] === '', `non-traced scripts/install must inject PIP_CACHE_DIR without PYTHONPYCACHEPREFIX so pip pre-compiles site-packages bytecode: ${pInst.stdout}`);
+    const pTr = await runBr(['run', '.github/workflows/py.yml', '-C', wPy, '-j', 'check', '--cache', '--cache-dir', cPy]);
+    assert.equal(pTr.code, 0, pTr.stderr + pTr.stdout);
+    assert.ok(pTr.stdout.includes('PY_ENV:M=|R=|P=|I='), `trace-eligible scripts/check must yield to Linux br_trace under default --cache: ${pTr.stdout}`);
+  }
+
+  const p1 = await runBr(['run', '.github/workflows/py.yml', '-C', wPy, '-j', 'check', '--cache', ...pyFlags, '--cache-dir', cPy]);
+  assert.equal(p1.code, 0, p1.stderr + p1.stdout);
+  const pm1 = p1.stdout.match(/PY_ENV:M=([^|\r\n]*)\|R=([^|\r\n]*)\|P=([^|\r\n]*)\|I=([^\r\n]*)/);
+  assert.ok(pm1 && pm1[1].includes('py-mypy') && pm1[2].includes('py-ruff') && pm1[3].includes('py-pycache') && pm1[4].includes('py-pip'), `expected all 4 Python cache dirs: ${p1.stdout}`);
+
+  await writeFile(join(wPy, 'pyproject.toml'), '[project]\nname = "t210py"\nversion = "0.2.0"\n');
+  const p2 = await runBr(['run', '.github/workflows/py.yml', '-C', wPy, '-j', 'check', '--cache', ...pyFlags, '--cache-dir', cPy]);
+  assert.equal(p2.code, 0, p2.stderr + p2.stdout);
+  const pm2 = p2.stdout.match(/PY_ENV:M=([^|\r\n]*)\|R=([^|\r\n]*)\|P=([^|\r\n]*)\|I=([^\r\n]*)/);
+  assert.ok(pm2 && pm2[1].includes('py-mypy') && pm2[1] !== pm1[1], `pyproject.toml edit must rotate Python cache dirs: ${pm1[1]} vs ${pm2 && pm2[1]}`);
+
+  const pOpt = await runBr(['run', '.github/workflows/py.yml', '-C', wPy, '-j', 'optout_mypy', '--cache', ...pyFlags, '--cache-dir', cPy]);
+  assert.equal(pOpt.code, 0, pOpt.stderr + pOpt.stdout);
+  const pmOpt = pOpt.stdout.match(/PY_ENV:M=([^|\r\n]*)\|R=([^|\r\n]*)\|P=([^|\r\n]*)\|I=([^\r\n]*)/);
+  assert.ok(pmOpt && pmOpt[1] === '' && pmOpt[2].includes('py-ruff') && pmOpt[3].includes('py-pycache'), `job referencing .mypy_cache must skip MYPY_CACHE_DIR only: ${pOpt.stdout}`);
+
+  await writeFile(join(wPy, 'pyproject.toml'), '[tool.mypy]\ncache_dir = "/dev/null"\n');
+  const pCfg = await runBr(['run', '.github/workflows/py.yml', '-C', wPy, '-j', 'check', '--cache', ...pyFlags, '--cache-dir', cPy]);
+  assert.equal(pCfg.code, 0, pCfg.stderr + pCfg.stdout);
+  const pmCfg = pCfg.stdout.match(/PY_ENV:M=([^|\r\n]*)\|R=([^|\r\n]*)\|P=([^|\r\n]*)\|I=([^\r\n]*)/);
+  assert.ok(pmCfg && pmCfg[1] === '' && pmCfg[2].includes('py-ruff'), `pyproject.toml cache_dir must disable MYPY_CACHE_DIR: ${pCfg.stdout}`);
+
+  await writeFile(join(wPy, 'pyproject.toml'), '[project]\nname = "t210py"\nversion = "0.2.0"\n');
+  const pPr = await runBr(['run', '.github/workflows/py.yml', '-C', wPy, '-j', 'check', '--event', 'pull_request', '--cache', ...pyFlags, '--cache-dir', cPy]);
+  assert.equal(pPr.code, 0, pPr.stderr + pPr.stdout);
+  assert.ok(pPr.stdout.includes('PY_ENV:M=|R=|P=|I='), `PR must not inject Python cache dirs: ${pPr.stdout}`);
+
+  // Part C: .NET NUGET_PACKAGES + content-verified multi-project obj/ & bin/ reuse, backdated-edit rebuild, deletion/env/failure/PR/props fail-closed.
+  const wDn = await mkWork(t);
+  const cDn = await mkWork(t);
+  const binDn = await mkWork(t);
+  await mkdir(join(wDn, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wDn, 'src', 'Lib'), { recursive: true });
+  await mkdir(join(wDn, 'src', 'App'), { recursive: true });
+  await writeFile(join(wDn, 'Demo.sln'), 'Microsoft Visual Studio Solution File\n');
+  await writeFile(join(wDn, 'src', 'Lib', 'Lib.csproj'), '<Project Sdk="Microsoft.NET.Sdk"></Project>\n');
+  await writeFile(join(wDn, 'src', 'Lib', 'Lib.cs'), 'public class Lib { public const int V = 1; }\n');
+  await writeFile(join(wDn, 'src', 'App', 'App.csproj'), '<Project Sdk="Microsoft.NET.Sdk"></Project>\n');
+  await writeFile(join(wDn, 'src', 'App', 'App.cs'), 'public class App {}\n');
+  await writeFile(join(wDn, 'src', 'App', 'Extra.cs'), 'public class Extra {}\n');
+  await writeFile(join(binDn, 'dotnet-stub.mjs'), `
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const libSrc = join('src', 'Lib', 'Lib.cs');
+const libObj = join('src', 'Lib', 'obj', 'stamp.txt');
+const appBin = join('src', 'App', 'bin', 'stamp.txt');
+let state = 'COLD';
+if (existsSync(libObj) && existsSync(appBin)) {
+  const sMt = statSync(libSrc).mtimeMs;
+  const oMt = statSync(libObj).mtimeMs;
+  state = sMt > oMt ? 'REBUILD' : 'WARM';
+}
+mkdirSync(join('src', 'Lib', 'obj'), { recursive: true });
+mkdirSync(join('src', 'App', 'bin'), { recursive: true });
+const txt = readFileSync(libSrc, 'utf8').trim();
+if (state !== 'WARM') {
+  writeFileSync(libObj, txt);
+  writeFileSync(appBin, txt);
+}
+console.log('DN:' + state + ':' + readFileSync(libObj, 'utf8').trim() + ':NUGET=' + (process.env.NUGET_PACKAGES || ''));
+if (process.env.FAIL_STEP === '1') process.exit(1);
+`);
+  if (isWin) {
+    await writeFile(join(binDn, 'dotnet.cmd'), `@echo off\r\nnode "%~dp0dotnet-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(binDn, 'dotnet'), `#!/bin/sh\nexec node "$(dirname "$0")/dotnet-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  const mkDnWf = (cfg, failStep = '0', onEv = 'push') => `name: T210Dotnet
+on: ${onEv}
+jobs:
+  build:
+    runs-on: ${RUNS_ON}
+    env:
+      CONFIGURATION: ${JSON.stringify(cfg)}
+      FAIL_STEP: ${JSON.stringify(failStep)}
+      PATH: ${JSON.stringify(binDn + (isWin ? ';' : ':') + (process.env.PATH || ''))}
+    steps:
+      - shell: ${SHELL}
+        run: dotnet build Demo.sln
+`;
+  await writeFile(join(wDn, '.github', 'workflows', 'dn.yml'), mkDnWf('Release'));
+  await initGitRepo(wDn);
+
+  const d1 = await runBr(['run', '.github/workflows/dn.yml', '-C', wDn, '--cache', '--isolate-jobs', '--cache-dir', cDn]);
+  assert.equal(d1.code, 0, d1.stderr + d1.stdout);
+  assert.ok(d1.stdout.includes('DN:COLD:public class Lib { public const int V = 1; }:NUGET=') && d1.stdout.includes('nuget-pkgs'), `run 1 must be cold with scoped NUGET_PACKAGES: ${d1.stdout}`);
+  assert.equal(existsSync(join(wDn, 'src', 'Lib', 'obj')), false, 'isolated .NET build cache must never write into repo_root');
+
+  const d2 = await runBr(['run', '.github/workflows/dn.yml', '-C', wDn, '--cache', '--isolate-jobs', '--cache-dir', cDn]);
+  assert.equal(d2.code, 0, d2.stderr + d2.stdout);
+  assert.ok(d2.stdout.includes('DN:WARM:public class Lib { public const int V = 1; }'), `run 2 must hydrate multi-project obj/bin warm: ${d2.stdout}`);
+
+  const libCs = join(wDn, 'src', 'Lib', 'Lib.cs');
+  await writeFile(libCs, 'public class Lib { public const int V = 2; }\n');
+  const oldDt = new Date(Date.now() - 3600_000);
+  await utimes(libCs, oldDt, oldDt);
+  const d3 = await runBr(['run', '.github/workflows/dn.yml', '-C', wDn, '--cache', '--isolate-jobs', '--cache-dir', cDn]);
+  assert.equal(d3.code, 0, d3.stderr + d3.stdout);
+  assert.ok(d3.stdout.includes('DN:REBUILD:public class Lib { public const int V = 2; }'), `backdated edit must trigger rebuild via manifest mtime bump: ${d3.stdout}`);
+
+  await rm(join(wDn, 'src', 'App', 'Extra.cs'));
+  const d4 = await runBr(['run', '.github/workflows/dn.yml', '-C', wDn, '--cache', '--isolate-jobs', '--cache-dir', cDn]);
+  assert.equal(d4.code, 0, d4.stderr + d4.stdout);
+  assert.ok(d4.stdout.includes('DN:COLD:public class Lib { public const int V = 2; }'), `file deletion must discard .NET obj/bin cache: ${d4.stdout}`);
+
+  await writeFile(join(wDn, '.github', 'workflows', 'dn.yml'), mkDnWf('Debug'));
+  const d5 = await runBr(['run', '.github/workflows/dn.yml', '-C', wDn, '--cache', '--isolate-jobs', '--cache-dir', cDn]);
+  assert.equal(d5.code, 0, d5.stderr + d5.stdout);
+  assert.ok(d5.stdout.includes('DN:COLD:public class Lib { public const int V = 2; }'), `CONFIGURATION change must miss .NET obj/bin cache: ${d5.stdout}`);
+
+  await writeFile(join(wDn, '.github', 'workflows', 'dn.yml'), mkDnWf('Debug', '1'));
+  const dFail = await runBr(['run', '.github/workflows/dn.yml', '-C', wDn, '--cache', '--isolate-jobs', '--cache-dir', cDn]);
+  assert.notEqual(dFail.code, 0);
+  await writeFile(join(wDn, '.github', 'workflows', 'dn.yml'), mkDnWf('Debug', '0'));
+  const dAfterFail = await runBr(['run', '.github/workflows/dn.yml', '-C', wDn, '--cache', '--isolate-jobs', '--cache-dir', cDn]);
+  assert.equal(dAfterFail.code, 0, dAfterFail.stderr + dAfterFail.stdout);
+  assert.ok(dAfterFail.stdout.includes('DN:COLD:public class Lib { public const int V = 2; }'), `failed job must discard .NET obj/bin cache: ${dAfterFail.stdout}`);
+
+  await writeFile(join(wDn, '.github', 'workflows', 'dn.yml'), mkDnWf('Debug', '0', '[push, pull_request]'));
+  const dPr = await runBr(['run', '.github/workflows/dn.yml', '-C', wDn, '--event', 'pull_request', '--cache', '--isolate-jobs', '--cache-dir', cDn]);
+  assert.equal(dPr.code, 0, dPr.stderr + dPr.stdout);
+  assert.ok(dPr.stdout.includes('DN:COLD:') && !dPr.stdout.includes('nuget-pkgs'), `PR must not hydrate .NET obj/bin or inject NUGET_PACKAGES: ${dPr.stdout}`);
+
+  await writeFile(join(wDn, 'Directory.Build.props'), '<Project><PropertyGroup><UseArtifactsOutput>true</UseArtifactsOutput></PropertyGroup></Project>\n');
+  const dProps = await runBr(['run', '.github/workflows/dn.yml', '-C', wDn, '--cache', '--isolate-jobs', '--cache-dir', cDn]);
+  assert.equal(dProps.code, 0, dProps.stderr + dProps.stdout);
+  assert.ok(dProps.stdout.includes('DN:COLD:'), `UseArtifactsOutput=true must disable local obj/bin cache: ${dProps.stdout}`);
+});
