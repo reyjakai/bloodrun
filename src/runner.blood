@@ -1403,6 +1403,130 @@ priv fn maybe_scoped_cargo_target_dir(
     cg_dir
 }
 
+priv fn job_uploads_cargo_target(job: Job) -> bool {
+    let i: u64 = 0u64
+    while i < job.steps.len() {
+        if uses_matches(job.steps[i].uses, "actions/upload-artifact") {
+            let wi: u64 = 0u64
+            while wi < job.steps[i].with.items.len() {
+                let k = std.text.ascii_lower_str(job.steps[i].with.items[wi].key.trim())
+                if k == "path" && std.text.ascii_lower_str(job.steps[i].with.items[wi].val).contains("target") {
+                    return true
+                }
+                wi += 1u64
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// O(1) flock-guarded local `./target` move-in for isolated non-PR push jobs where `CARGO_TARGET_DIR`
+// cannot be injected because a step inspects `./target` (e.g. `burntsushi-ripgrep`, `burntsushi-memchr`).
+// Never sets `CARGO_TARGET_DIR`, never touches `repo_root`, and falls back cleanly on lock contention or EXDEV.
+priv fn maybe_attach_local_cargo_target(
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    cache_scope: str,
+    isolated_ws: str,
+    isolated_materialized: bool,
+    step_env: KvMap,
+    extra_path: [str],
+    workdir: str,
+    workspace: str,
+    logical_wd: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+    mut lock_fd_out: i32,
+    mut slot_target_out: str,
+    mut ws_target_out: str,
+) -> bool needs { std.sys.Fs, BrCore } {
+    if lock_fd_out >= 0 { return true }
+    let cg_is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || cg_is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return false }
+    if isolated_ws.is_empty() || !isolated_materialized { return false }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return false }
+    if kv_get_ci(step_env, "CARGO_TARGET_DIR").is_some() || kv_get_ci(step_env, "CARGO_BUILD_TARGET_DIR").is_some() { return false }
+    if !file_exists(std.path.join(workdir, "Cargo.toml")) { return false }
+    if cargo_config_sets_target_dir(workdir, workspace) { return false }
+    if job_uploads_cargo_target(job) { return false }
+    let ws_target = std.path.join(workdir, "target")
+    if (try std.sys.Fs.lstat(ws_target)).is_ok() { return false }
+    let wd_norm = norm_cmp_path(workdir)
+    let iw_norm = norm_cmp_path(isolated_ws)
+    if iw_norm.is_empty() || (wd_norm != iw_norm && !wd_norm.starts_with("${iw_norm}/")) { return false }
+
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "cargo-target-local-v1")
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, logical_wd)
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let pi: u64 = 0u64
+    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    let slot_dir = ensure_scoped_tool_cache_subdir(cache_dir, "cargo-target-local", scope32)
+    if slot_dir.is_empty() { return false }
+
+    let lock_p = std.path.join(slot_dir, "lock")
+    let lfd = ffi_flock_acquire(lock_p, 0)
+    if lfd < 0 { return false }
+
+    let slot_target = std.path.join(slot_dir, "target")
+    if (try std.sys.Fs.lstat(slot_target)) is .Ok(st) {
+        if st.kind == .Dir && ffi_path_owned_no_symlink(slot_target, true, false) {
+            if (try std.sys.Fs.rename(slot_target, ws_target)).is_err() {
+                ffi_flock_release(lfd)
+                return false
+            }
+        } else {
+            let _ = ffi_rm_rf(slot_target)
+        }
+    } else {
+        // Fast O(1) same-filesystem probe before committing so EXDEV never taints `tainted_ws`.
+        let p_src = std.path.join(slot_dir, ".fs-probe-${ffi_random_hex(4)}")
+        let p_dst = std.path.join(workdir, ".br-fs-probe-${ffi_random_hex(4)}")
+        let same_fs = ffi_write_file_private(p_src, "1") && (try std.sys.Fs.rename(p_src, p_dst)).is_ok()
+        let _ = ffi_rm_rf(p_src)
+        let _ = ffi_rm_rf(p_dst)
+        if !same_fs {
+            ffi_flock_release(lfd)
+            return false
+        }
+    }
+    lock_fd_out = lfd
+    slot_target_out = slot_target
+    ws_target_out = ws_target
+    true
+}
+
+priv fn detach_local_cargo_target(mut lock_fd: i32, slot_target: str, ws_target: str) needs { std.sys.Fs, BrCore } {
+    if lock_fd < 0 { return }
+    if !ws_target.is_empty() && !slot_target.is_empty() {
+        if (try std.sys.Fs.lstat(ws_target)) is .Ok(st) {
+            if st.kind == .Dir && ffi_path_owned_no_symlink(ws_target, true, false) {
+                let _ = ffi_rm_rf(slot_target)
+                let _ = try std.sys.Fs.rename(ws_target, slot_target)
+            }
+        } else {
+            let _ = ffi_rm_rf(slot_target)
+        }
+    }
+    ffi_flock_release(lock_fd)
+    lock_fd = -1
+}
+
 priv fn is_env_assign_tok(tok: str) -> bool {
     let n = tok.len()
     let eq: u64 = n
@@ -5135,6 +5259,9 @@ priv fn execute_single_job(
     let last_nm_step: u64 = 0u64
     let last_nm_valid: bool = false
     let job_timed_out: bool = false
+    let local_cg_lock_fd: i32 = -1
+    let local_cg_slot_target: str = ""
+    let local_cg_ws_target: str = ""
 
     if !opts.dry_run {
         if (try std.sys.Fs.make_dir_all(job_rt_dir)).is_ok() {
@@ -7757,7 +7884,11 @@ priv fn execute_single_job(
                                     if batch_is_cargo {
                                         let cg_ref_b = kv_get(ectx.github, "ref") ?? ""
                                         let cg_td = maybe_scoped_cargo_target_dir(event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, workdir, workspace, job, repo_root, ectx.github, wf.path)
-                                        if !cg_td.is_empty() { kv_set(mut cg_env, "CARGO_TARGET_DIR", cg_td) }
+                                        if !cg_td.is_empty() {
+                                            kv_set(mut cg_env, "CARGO_TARGET_DIR", cg_td)
+                                        } else {
+                                            let _ = maybe_attach_local_cargo_target(event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_cg_lock_fd, mut local_cg_slot_target, mut local_cg_ws_target)
+                                        }
                                     }
                                     let cg_ep: Vec<str> = []
                                     let cep_i: u64 = 0u64
@@ -8198,6 +8329,8 @@ priv fn execute_single_job(
                                             kv_copy(mut exec_env, step_env)
                                             kv_set(mut exec_env, "CARGO_TARGET_DIR", cg_dir)
                                             cargo_env_applied = true
+                                        } else if maybe_attach_local_cargo_target(event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_cg_lock_fd, mut local_cg_slot_target, mut local_cg_ws_target) {
+                                            tainted_ws = true
                                         }
                                     }
                                     if !cp_applied && !cargo_env_applied && !(opts.sandbox || opts.sandbox_strict) && job_rt_created && cmd_has_npm_global_install(cmd_str) {
@@ -8441,7 +8574,7 @@ priv fn execute_single_job(
                                         }
                                     }
                                     let trace_dep_file: str = ""
-                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied
+                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && local_cg_lock_fd < 0
                                     if run_with_trace {
                                         let tr_tmp_dir = std.path.join(cache_dir, ".trace-tmp")
                                         let _ = try std.sys.Fs.make_dir_all(tr_tmp_dir)
@@ -8847,6 +8980,10 @@ priv fn execute_single_job(
 
     if !started_compose.is_empty() {
         stop_job_compose(started_compose.view_of(), masks.view_of(), opts.sandbox, opts.sandbox_strict)
+    }
+
+    if local_cg_lock_fd >= 0 {
+        detach_local_cargo_target(mut local_cg_lock_fd, local_cg_slot_target, local_cg_ws_target)
     }
 
     if !isolated_ws.is_empty() {

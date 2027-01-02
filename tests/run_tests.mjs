@@ -15605,3 +15605,50 @@ jobs:
     assert.equal(JSON.parse(r3.stdout).workflows[0].jobs[0].steps[1].cached, false, 'mutating cached Go toolchain version must invalidate setup-v2 ws_state_sig');
   }
 });
+
+test('207. O(1) flock-guarded local Cargo target/ reuse persists ./target across --isolate-jobs push runs without setting CARGO_TARGET_DIR and skips PRs', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(work, 'Cargo.toml'), '[package]\nname = "t207"\nversion = "0.1.0"\nedition = "2021"\n');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't207.yml'), `name: LocalCargoTarget207
+on: [push, pull_request]
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      had_prev: \${{ steps.bld.outputs.had_prev }}
+      env_empty: \${{ steps.bld.outputs.env_empty }}
+    steps:
+      - id: bld
+        shell: bash
+        run: |
+          # cargo build
+          if [ -z "$CARGO_TARGET_DIR" ]; then echo "env_empty=yes" >> "$GITHUB_OUTPUT"; else echo "env_empty=no" >> "$GITHUB_OUTPUT"; fi
+          if [ -f target/debug/stamp.txt ]; then echo "had_prev=$(cat target/debug/stamp.txt)" >> "$GITHUB_OUTPUT"; else echo "had_prev=none" >> "$GITHUB_OUTPUT"; fi
+          mkdir -p target/debug
+          echo "built-once" > target/debug/stamp.txt
+      - shell: bash
+        run: test -f target/debug/stamp.txt
+`);
+  await initGitRepo(work);
+
+  const r1 = await runBr(['run', '.github/workflows/t207.yml', '-C', work, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const o1 = JSON.parse(r1.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(o1.env_empty, 'yes', 'CARGO_TARGET_DIR must stay unset when job references target/');
+  assert.equal(o1.had_prev, 'none');
+  assert.equal(existsSync(join(work, 'target')), false, 'repo root must never be mutated by isolated local target reuse');
+
+  // Run 2 (push): local ./target moved in via atomic rename so target/debug/stamp.txt is reused!
+  const r2 = await runBr(['run', '.github/workflows/t207.yml', '-C', work, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const o2 = JSON.parse(r2.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(o2.env_empty, 'yes');
+  assert.equal(o2.had_prev, 'built-once', 'second isolated push run must reuse ./target via atomic move-in');
+
+  // Run 3 (pull_request): PRs must NOT attach persistent local ./target!
+  const rPr = await runBr(['run', '.github/workflows/t207.yml', '-C', work, '--event', 'pull_request', '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json']);
+  assert.equal(rPr.code, 0, rPr.stderr + rPr.stdout);
+  assert.equal(JSON.parse(rPr.stdout).workflows[0].jobs[0].outputs.had_prev, 'none', 'pull_request must not attach persistent local ./target');
+});
