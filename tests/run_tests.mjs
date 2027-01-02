@@ -15555,3 +15555,53 @@ jobs:
     assert.equal((await readFile(wsCntFile, 'utf8')).trim().split('\n').filter(Boolean).length, 2, 'workspace member package.json edit must invalidate cache');
   }
 });
+
+test('206. Native setup-go exports GOTOOLCHAIN=local and folds setup-v2 toolchain sig into ws_state_sig for step-cache parity', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const goBin = join(cdir, 'go', '1.24.9', arch, 'bin');
+  await mkdir(goBin, { recursive: true });
+  await writeFile(join(cdir, 'go', '1.24.9', `${arch}.complete`), '');
+  if (isWin) {
+    await writeFile(join(goBin, 'go.exe'), 'fake-exe');
+  } else {
+    await writeFile(join(goBin, 'go'), '#!/bin/sh\necho "go version go1.24.9 linux/amd64"\n', { mode: 0o755 });
+  }
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't206.yml'), `name: SetupGoV2Parity206
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      tc: \${{ steps.chk.outputs.tc }}
+      gv: \${{ steps.sg.outputs.go-version }}
+    steps:
+      - id: sg
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.24'
+      - id: chk
+        shell: ${SHELL}
+        run: ${isWin ? `Add-Content -Path $env:GITHUB_OUTPUT -Value ("tc=" + $env:GOTOOLCHAIN)` : `echo "tc=$GOTOOLCHAIN" >> "$GITHUB_OUTPUT"`}
+`);
+  await initGitRepo(work);
+
+  const r1 = await runBr(['run', '.github/workflows/t206.yml', '-C', work, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const j1 = JSON.parse(r1.stdout).workflows[0].jobs[0];
+  assert.equal(j1.outputs.gv, '1.24.9');
+  assert.equal(j1.outputs.tc, 'local', 'native setup-go must export GOTOOLCHAIN=local');
+
+  const r2 = await runBr(['run', '.github/workflows/t206.yml', '-C', work, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.equal(JSON.parse(r2.stdout).workflows[0].jobs[0].steps[1].cached, true, 'unchanged setup-go must hit downstream step cache');
+
+  if (!isWin) {
+    await writeFile(join(goBin, 'go'), '#!/bin/sh\necho "go version go1.24.9-patched linux/amd64"\n', { mode: 0o755 });
+    const r3 = await runBr(['run', '.github/workflows/t206.yml', '-C', work, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json']);
+    assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+    assert.equal(JSON.parse(r3.stdout).workflows[0].jobs[0].steps[1].cached, false, 'mutating cached Go toolchain version must invalidate setup-v2 ws_state_sig');
+  }
+});

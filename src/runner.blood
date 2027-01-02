@@ -201,6 +201,36 @@ priv fn is_ephemeral_setup_env_key(k: str) -> bool {
     k == "GITHUB_EVENT_PATH" || k == "GITHUB_RUN_ID" || k == "GITHUB_RUN_NUMBER"
 }
 
+priv fn fold_clean_setup_v2_ws_sig(
+    ws_state_sig: str,
+    uses: str,
+    with_res: KvMap,
+    step_env: KvMap,
+    out_outputs: KvMap,
+    out_env: KvMap,
+    out_path: [str],
+    host_path: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let tc_sig = probe_setup_toolchain_sig(uses, with_res, out_path, host_path)
+    if tc_sig.is_empty() { return .None }
+    let sh = std.crypto.Sha256.new()
+    sha_update_len(mut sh, "setup-v2")
+    sha_update_len(mut sh, ws_state_sig)
+    sha_update_len(mut sh, uses)
+    sha_update_len(mut sh, kv_sorted_digest(with_res))
+    sha_update_len(mut sh, kv_sorted_digest_filtered(step_env, true))
+    sha_update_len(mut sh, kv_sorted_digest(out_outputs))
+    sha_update_len(mut sh, kv_sorted_digest(out_env))
+    sha_update_len(mut sh, "${out_path.len()}")
+    let pi_s: u64 = 0u64
+    while pi_s < out_path.len() {
+        sha_update_len(mut sh, out_path[pi_s])
+        pi_s += 1u64
+    }
+    sha_update_len(mut sh, tc_sig)
+    .Some(std.enc.hex_32(sh.finish()))
+}
+
 priv fn kv_sorted_digest_filtered(m: KvMap, skip_ephemeral: bool) -> str {
     let encs: Vec<str> = []
     let i: u64 = 0u64
@@ -4077,6 +4107,13 @@ priv fn peek_downstream_all_cached(
                 }
                 let nr = action_try_native(dst.uses, norm_with, sim_ectx.github, repo_root, repo_root, cache_dir, artifact_dir, true, true, opts.sandbox, opts.sandbox_strict, 0, opts.cancel_file, host_path, locks)
                 if !nr.handled || !nr.ok { return false }
+                if !opts.sandbox && !opts.sandbox_strict &&
+                   (uses_matches(dst.uses, "actions/setup-go") || uses_matches(dst.uses, "actions/setup-java") || uses_matches(dst.uses, "dtolnay/rust-toolchain")) &&
+                   is_clean_setup_with_ok(dst.uses, with_res) && eval_step_own_env(dst, sim_ectx).items.is_empty() {
+                    if fold_clean_setup_v2_ws_sig(sim_ws_sig, dst.uses, with_res, d_step_env, nr.out_outputs, nr.out_env, nr.out_path.view_of(), host_path) is .Some(new_sig) {
+                        sim_ws_sig = new_sig
+                    }
+                }
                 kv_copy(mut sim_ectx.env, nr.out_env)
                 let npi: u64 = 0u64
                 while npi < nr.out_path.len() { extra_path_push(mut sim_path, nr.out_path[npi], opts.server_bin_dir); npi += 1u64 }
@@ -5740,18 +5777,23 @@ priv fn execute_single_job(
                 job_err = "deferred setup/service replay failed"
             } else {
             let eff_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
-            if setup_reads_ws_file && !isolated_ws.is_empty() && !isolated_materialized {
-                // Normalize `${{ github.workspace }}/...` version files to workspace-relative so `eff_ws == repo_root` reads them cleanly!
+            let nat_with_res = if setup_reads_ws_file && !isolated_ws.is_empty() && !isolated_materialized {
+                // Normalize `${{ github.workspace }}/...` version files to workspace-relative so `eff_ws == repo_root` reads them cleanly
+                // without mutating `with_res` (which `fold_clean_setup_v2_ws_sig` hashes to match external JS setup actions).
+                let nw = kv_clone(with_res)
                 let swi: u64 = 0u64
-                while swi < with_res.items.len() {
-                    let swk = with_res.items[swi].key
-                    if std.text.eq_ignore_ascii_case(swk, "node-version-file") || std.text.eq_ignore_ascii_case(swk, "python-version-file") || std.text.eq_ignore_ascii_case(swk, "go-version-file") || std.text.eq_ignore_ascii_case(swk, "java-version-file") || std.text.eq_ignore_ascii_case(swk, "package_json_file") {
-                        if extract_rel_within_dir(workspace, with_res.items[swi].val) is .Some(rel_vf) {
-                            with_res.items[swi].val = rel_vf
+                while swi < nw.items.len() {
+                    let swk = nw.items[swi].key
+                    if std.text.eq_ignore_ascii_case(swk, "node-version-file") || std.text.eq_ignore_ascii_case(swk, "python-version-file") || std.text.eq_ignore_ascii_case(swk, "go-version-file") || std.text.eq_ignore_ascii_case(swk, "java-version-file") || std.text.eq_ignore_ascii_case(swk, "bun-version-file") || std.text.eq_ignore_ascii_case(swk, "package_json_file") {
+                        if extract_rel_within_dir(workspace, nw.items[swi].val) is .Some(rel_vf) {
+                            nw.items[swi].val = rel_vf
                         }
                     }
                     swi += 1u64
                 }
+                nw
+            } else {
+                kv_clone(with_res)
             }
             let skip_node_dl: bool = false
             if opts.native_actions && eff_use_cache && !tainted_ws && !opts.remote_cache.is_empty() && uses_matches(st.uses, "actions/setup-node") && si + 1u64 < job.steps.len() {
@@ -5765,7 +5807,7 @@ priv fn execute_single_job(
             }
             let nat_tmo = clamp_timeout_to_deadline(effective_step_timeout_ms(step_tmo_min, job_tmo_min, opts.default_timeout_min), job_deadline_ms, job_cancelled || job_timed_out)
             let nr_gcl = if opts.native_actions {
-                maybe_run_golangci_lint_native(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, step_env, extra_path.view_of(), host_path, eff_event_path, masks.view_of(), nat_tmo, opts.sandbox, opts.sandbox_strict, !opts.quiet && !opts.json_out, "[${job.instance_id}] ", step_cancel_file, locks)
+                maybe_run_golangci_lint_native(st.uses, nat_with_res, ectx.github, repo_root, eff_ws, cache_dir, step_env, extra_path.view_of(), host_path, eff_event_path, masks.view_of(), nat_tmo, opts.sandbox, opts.sandbox_strict, !opts.quiet && !opts.json_out, "[${job.instance_id}] ", step_cancel_file, locks)
             } else {
                 ActionResult { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
             }
@@ -5774,7 +5816,7 @@ priv fn execute_single_job(
                 tainted_ws = true
                 nr_gcl
             } else {
-                action_try_native_with_remote(st.uses, with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks, remote_checkout_cfg_none(), masks.view_of(), !opts.quiet && !opts.json_out, "[${job.instance_id}] ", if job_rt_created { job_rt_dir } else { "" })
+                action_try_native_with_remote(st.uses, nat_with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks, remote_checkout_cfg_none(), masks.view_of(), !opts.quiet && !opts.json_out, "[${job.instance_id}] ", if job_rt_created { job_rt_dir } else { "" })
             }
             if nr.handled {
                 step_native = true
@@ -5793,6 +5835,13 @@ priv fn execute_single_job(
                 kv_copy(mut out_outputs, nr.out_outputs)
                 let pi: u64 = 0u64
                 while pi < nr.out_path.len() { extra_path_push(mut extra_path, nr.out_path[pi], opts.server_bin_dir); pi += 1u64 }
+                if step_ok && eff_use_cache && !tainted_ws && !opts.sandbox && !opts.sandbox_strict &&
+                   (uses_matches(st.uses, "actions/setup-go") || uses_matches(st.uses, "actions/setup-java") || uses_matches(st.uses, "dtolnay/rust-toolchain")) &&
+                   is_clean_setup_with_ok(st.uses, with_res) && eval_step_own_env(st, ectx).items.is_empty() {
+                    if fold_clean_setup_v2_ws_sig(ws_state_sig, st.uses, with_res, step_env, nr.out_outputs, nr.out_env, nr.out_path.view_of(), host_path) is .Some(new_sig) {
+                        ws_state_sig = new_sig
+                    }
+                }
                 if step_ok && uses_matches(st.uses, "actions/upload-artifact") && !eff_persist_arts.is_empty() && !opts.sandbox_strict {
                     let aid = kv_get_ci(out_outputs, "artifact-id") ?? ""
                     if !aid.is_empty() {
@@ -6026,24 +6075,8 @@ priv fn execute_single_job(
                             }
                             let ws_unchanged: bool = take_loc_snap && !loc_pre_inc && !s_nm_chg && !s_git_chg && workspace_is_unchanged(xws, loc_pre_snap.view_of())
                             if ws_unchanged {
-                                let tc_sig = probe_setup_toolchain_sig(st.uses, with_res, xr.out_path.view_of(), host_path)
-                                if !tc_sig.is_empty() {
-                                    let sh = std.crypto.Sha256.new()
-                                    sha_update_len(mut sh, "setup-v2")
-                                    sha_update_len(mut sh, ws_state_sig)
-                                    sha_update_len(mut sh, st.uses)
-                                    sha_update_len(mut sh, kv_sorted_digest(with_res))
-                                    sha_update_len(mut sh, kv_sorted_digest_filtered(step_env, true))
-                                    sha_update_len(mut sh, kv_sorted_digest(xr.out_outputs))
-                                    sha_update_len(mut sh, kv_sorted_digest(xr.out_env))
-                                    sha_update_len(mut sh, "${xr.out_path.len()}")
-                                    let pi_s: u64 = 0u64
-                                    while pi_s < xr.out_path.len() {
-                                        sha_update_len(mut sh, xr.out_path[pi_s])
-                                        pi_s += 1u64
-                                    }
-                                    sha_update_len(mut sh, tc_sig)
-                                    ws_state_sig = std.enc.hex_32(sh.finish())
+                                if fold_clean_setup_v2_ws_sig(ws_state_sig, st.uses, with_res, step_env, xr.out_outputs, xr.out_env, xr.out_path.view_of(), host_path) is .Some(new_sig) {
+                                    ws_state_sig = new_sig
                                 } else {
                                     tainted_ws = true
                                 }
