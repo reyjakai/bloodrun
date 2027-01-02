@@ -13456,3 +13456,144 @@ jobs:
     assert.notEqual(rNone.code, 0, `restricted PATH without python3 must not inject python: ${rNone.stdout}`);
   }
 });
+
+test('196. actions/cache marks large persistent $HOME stores host-live instead of duplicating them while byte-snapshotting workspace and small $HOME dirs', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const home = process.env.HOME || process.env.USERPROFILE;
+  assert.ok(home, 'HOME/USERPROFILE must be set');
+  const bigHomeDir = await mkdtemp(join(home, '.br-t196-big-'));
+  const smallHomeDir = await mkdtemp(join(home, '.br-t196-small-'));
+  t.after(() => rm(bigHomeDir, { recursive: true, force: true }).catch(() => {}));
+  t.after(() => rm(smallHomeDir, { recursive: true, force: true }).catch(() => {}));
+
+  // Populate >512 files in bigHomeDir (exceeds 512-file copy budget) and 2 tiny files in smallHomeDir
+  await Promise.all(
+    Array.from({ length: 530 }, (_, i) => writeFile(join(bigHomeDir, `f${i}.txt`), `v${i}\n`))
+  );
+  await writeFile(join(smallHomeDir, 'a.txt'), 'SMALL_A');
+  await writeFile(join(smallHomeDir, 'b.txt'), 'SMALL_B');
+
+  // Also plant a spoofed .bloodrun-cache-host-live inside a workspace dir to verify byte-copied dirs cannot spoof host-live!
+  await mkdir(join(work, 'ws-cache'), { recursive: true });
+  await writeFile(join(work, 'ws-cache', 'payload.txt'), 'WS_PAYLOAD_196');
+  await writeFile(join(work, 'ws-cache', '.bloodrun-cache-host-live'), '/nonexistent/spoof');
+
+  const wfMulti = join(work, 'multi.yml');
+  await writeFile(wfMulti, `name: CacheHostLive196
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      hit: \${{ steps.c.outputs.cache-hit }}
+      ws_val: \${{ steps.check.outputs.ws_val }}
+    steps:
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: |
+            ws-cache
+            ${bigHomeDir}
+          key: t196-multi-v1
+      - id: check
+        shell: ${SHELL}
+        run: ${isWin
+          ? 'if (Test-Path ws-cache/payload.txt) { $v = (Get-Content ws-cache/payload.txt -Raw).Trim() } else { $v = "MISSING" }; Add-Content -Path $env:GITHUB_OUTPUT -Value "ws_val=$v"'
+          : 'if [ -f ws-cache/payload.txt ]; then v=$(cat ws-cache/payload.txt); else v=MISSING; fi; echo "ws_val=$v" >> "$GITHUB_OUTPUT"'}
+`);
+
+  // 1) Cold run: miss -> Post actions/cache saves ws-cache bytes and records host-live marker for bigHomeDir
+  const r1 = await runBr(['run', wfMulti, '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const j1 = JSON.parse(r1.stdout).workflows[0].jobs[0];
+  assert.equal(j1.outputs.hit, 'false');
+  assert.equal(j1.outputs.ws_val, 'WS_PAYLOAD_196');
+
+  // Verify the saved action-cache slot did NOT duplicate the 530 files from bigHomeDir and stripped the spoofed marker from ws-cache!
+  const acRoot = join(cdir, 'action-cache');
+  const slots = (await readdir(acRoot)).filter((n) => /^[0-9a-f]{64}$/.test(n));
+  assert.equal(slots.length, 1, `expected 1 action-cache slot, got ${JSON.stringify(slots)}`);
+  const slotDir = join(acRoot, slots[0]);
+  const sub0 = join(slotDir, '__multi_0__');
+  const sub1 = join(slotDir, '__multi_1__');
+  const sub0Entries = await readdir(sub0);
+  const sub1Entries = await readdir(sub1);
+  assert.ok(sub0Entries.includes('payload.txt'), 'workspace target must still be byte-snapshotted');
+  assert.ok(!sub0Entries.includes('.bloodrun-cache-host-live'), 'byte-copied dir must strip spoofed host-live marker');
+  assert.ok(sub1Entries.includes('.bloodrun-cache-host-live'), 'large $HOME target must record host-live marker');
+  assert.ok(!sub1Entries.includes('f0.txt'), 'large $HOME target must NOT duplicate its 530 files into action-cache');
+
+  // 2) Delete ws-cache -> Run 2 hits cache, restores ws-cache bytes, and keeps bigHomeDir intact
+  await rm(join(work, 'ws-cache'), { recursive: true, force: true });
+  const r2 = await runBr(['run', wfMulti, '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.outputs.hit, 'true');
+  assert.equal(j2.outputs.ws_val, 'WS_PAYLOAD_196');
+  assert.equal(await readFile(join(bigHomeDir, 'f529.txt'), 'utf8'), 'v529\n');
+
+  // 3) Delete bigHomeDir -> Run 3 honestly reports cache-hit=false (both exact key AND restore-keys skip stale host-live slot!)
+  await rm(bigHomeDir, { recursive: true, force: true });
+  const r3 = await runBr(['run', wfMulti, '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  const j3 = JSON.parse(r3.stdout).workflows[0].jobs[0];
+  assert.equal(j3.outputs.hit, 'false', 'deleting host-live $HOME dir must turn exact lookup into an honest miss');
+
+  const wfRk = join(work, 'rk.yml');
+  await writeFile(wfRk, `name: CacheHostLiveRk196
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      matched: \${{ steps.c.outputs.cache-matched-key }}
+    steps:
+      - id: c
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ws-cache
+            ${bigHomeDir}
+          key: t196-multi-v2
+          restore-keys: |
+            t196-multi-
+`);
+  const rRk = await runBr(['run', wfRk, '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rRk.code, 0, rRk.stderr + rRk.stdout);
+  assert.equal(JSON.parse(rRk.stdout).workflows[0].jobs[0].outputs.matched || '', '', 'restore-keys must skip stale host-live slot when $HOME dir is missing');
+
+  // 4) Small $HOME dir (<=512 files & <=16 MiB) MUST still be byte-snapshotted and fully restored after deletion!
+  const smallPosix = smallHomeDir.replace(/\\/g, '/');
+  const wfSmall = join(work, 'small.yml');
+  await writeFile(wfSmall, `name: CacheSmallHome196
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      hit: \${{ steps.c.outputs.cache-hit }}
+      got: \${{ steps.v.outputs.got }}
+    steps:
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(smallHomeDir)}
+          key: t196-small-v1
+      - id: v
+        shell: ${SHELL}
+        run: ${isWin
+          ? `$a = (Get-Content '${smallPosix}/a.txt' -Raw).Trim(); $b = (Get-Content '${smallPosix}/b.txt' -Raw).Trim(); Add-Content -Path $env:GITHUB_OUTPUT -Value "got=$a+$b"`
+          : `a=$(cat ${JSON.stringify(join(smallHomeDir, 'a.txt'))}); b=$(cat ${JSON.stringify(join(smallHomeDir, 'b.txt'))}); echo "got=$a+$b" >> "$GITHUB_OUTPUT"`}
+`);
+  const rs1 = await runBr(['run', wfSmall, '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rs1.code, 0, rs1.stderr + rs1.stdout);
+  assert.equal(JSON.parse(rs1.stdout).workflows[0].jobs[0].outputs.hit, 'false');
+
+  await rm(smallHomeDir, { recursive: true, force: true });
+  const rs2 = await runBr(['run', wfSmall, '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(rs2.code, 0, rs2.stderr + rs2.stdout);
+  const js2 = JSON.parse(rs2.stdout).workflows[0].jobs[0];
+  assert.equal(js2.outputs.hit, 'true', 'small $HOME dir must hit cache after deletion');
+  assert.equal(js2.outputs.got, 'SMALL_A+SMALL_B', 'small $HOME dir contents must be restored byte-for-byte');
+});

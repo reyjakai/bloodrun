@@ -3075,8 +3075,121 @@ priv fn slot_is_legacy_single_file(slot_dir: str) -> bool needs { std.sys.Fs } {
     has_file
 }
 
+priv fn dir_has_any_entry(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm != "." && nm != ".." { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_persistent_host_home_dir(
+    target: str,
+    repo_root: str,
+    workspace: str,
+    cache_dir: str,
+    runner_temp: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+) -> bool needs { std.sys.Fs, BrCore } {
+    if sandbox || sandbox_strict || target.is_empty() { return false }
+    let is_real_dir = if (try std.sys.Fs.lstat(target)) is .Ok(st) { st.kind == .Dir } else { false }
+    if !is_real_dir { return false }
+    let home = ffi_home_dir()
+    if home.is_empty() { return false }
+    let h_norm = norm_cmp_path(home)
+    let r_norm = norm_cmp_path(target)
+    if h_norm.is_empty() || r_norm.is_empty() || !r_norm.starts_with("${h_norm}/") {
+        return false
+    }
+    let w_norm = norm_cmp_path(workspace)
+    if !w_norm.is_empty() && path_overlaps_dir(r_norm, w_norm) { return false }
+    let rr_norm = norm_cmp_path(repo_root)
+    if !rr_norm.is_empty() && path_overlaps_dir(r_norm, rr_norm) { return false }
+    let tmp_base = ffi_temp_dir()
+    let t_norm = if !tmp_base.is_empty() { norm_cmp_path(tmp_base) } else { "" }
+    if !t_norm.is_empty() && path_overlaps_dir(r_norm, t_norm) { return false }
+    let rt_norm = if !runner_temp.is_empty() { norm_cmp_path(runner_temp) } else { "" }
+    if !rt_norm.is_empty() && path_overlaps_dir(r_norm, rt_norm) { return false }
+    let c_norm = if !cache_dir.is_empty() { norm_cmp_path(cache_dir) } else { "" }
+    if !c_norm.is_empty() && path_overlaps_dir(r_norm, c_norm) { return false }
+    true
+}
+
+priv fn dir_exceeds_copy_budget(root: str, max_files: u64, max_bytes: u64) -> bool needs { std.sys.Fs } {
+    let queue: Vec<str> = [root.clone()]
+    let qi: u64 = 0u64
+    let files: u64 = 0u64
+    let bytes: u64 = 0u64
+    while qi < queue.len() {
+        if qi >= 512u64 { return true }
+        let cur = queue[qi].clone()
+        qi += 1u64
+        let entries = std.sys.Fs.list(cur) catch { _ => continue }
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let nm = entries[i].name
+            if nm == "." || nm == ".." { i += 1u64; continue }
+            let child = std.path.join(cur, nm)
+            if (try std.sys.Fs.lstat(child)) is .Ok(st) {
+                if st.kind == .Dir {
+                    queue.push(child)
+                    if queue.len() > 512u64 { return true }
+                } else {
+                    files += 1u64
+                    if st.kind == .File {
+                        bytes += st.len
+                    }
+                    if files > max_files || bytes > max_bytes { return true }
+                }
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn cache_slot_host_live_valid(
+    slot_dir: str,
+    targets: [str],
+    sandbox: bool,
+    sandbox_strict: bool,
+) -> bool needs { std.sys.Fs, BrCore } {
+    if !dir_exists(slot_dir) { return false }
+    let is_multi = file_exists(std.path.join(slot_dir, ".bloodrun-cache-multi"))
+    if is_multi {
+        let ti: u64 = 0u64
+        while ti < targets.len() {
+            let sub = std.path.join(slot_dir, "__multi_${ti}__")
+            let hlf = std.path.join(sub, ".bloodrun-cache-host-live")
+            if file_exists(hlf) && !file_exists(std.path.join(sub, ".bloodrun-cache-dir")) && !file_exists(std.path.join(sub, ".bloodrun-cache-file")) {
+                if sandbox || sandbox_strict { return false }
+                let rec = (std.sys.Fs.read_text(hlf) catch { _ => "" }).trim()
+                if rec.is_empty() || rec != norm_cmp_path(targets[ti]) { return false }
+                let is_real_dir = if (try std.sys.Fs.lstat(targets[ti])) is .Ok(st) { st.kind == .Dir } else { false }
+                if !is_real_dir || !dir_has_any_entry(targets[ti]) { return false }
+            }
+            ti += 1u64
+        }
+        return true
+    }
+    let hlf = std.path.join(slot_dir, ".bloodrun-cache-host-live")
+    if file_exists(hlf) && !file_exists(std.path.join(slot_dir, ".bloodrun-cache-dir")) && !file_exists(std.path.join(slot_dir, ".bloodrun-cache-file")) {
+        if sandbox || sandbox_strict || targets.is_empty() { return false }
+        let rec = (std.sys.Fs.read_text(hlf) catch { _ => "" }).trim()
+        if rec.is_empty() || rec != norm_cmp_path(targets[0u64]) { return false }
+        let is_real_dir = if (try std.sys.Fs.lstat(targets[0u64])) is .Ok(st) { st.kind == .Dir } else { false }
+        if !is_real_dir || !dir_has_any_entry(targets[0u64]) { return false }
+    }
+    true
+}
+
 priv fn atomic_save_cache_slot_multi(
     targets: [str],
+    host_live_flags: [bool],
     raw_key: str,
     scope_meta: str,
     slot_dir: str,
@@ -3089,11 +3202,19 @@ priv fn atomic_save_cache_slot_multi(
     let ok: bool = false
     if targets.len() == 1u64 {
         let target = targets[0u64]
-        if dir_exists(target) {
+        let is_hl = host_live_flags.len() > 0u64 && host_live_flags[0u64]
+        if is_hl && dir_exists(target) {
+            if (try std.sys.Fs.make_dir_all(stage)) is .Ok(_) {
+                ok = ffi_write_file_private(std.path.join(stage, ".bloodrun-cache-host-live"), norm_cmp_path(target))
+            }
+        } else if dir_exists(target) {
             // Never chmod 0444 cached slots (copies are never hardlinked into workspaces; RO modes break patch-package/prisma!)
             let _ = make_ro_hl
             ok = ffi_copy_tree_fast(target, stage, false, false)
-            if ok { let _ = ffi_write_file_private(std.path.join(stage, ".bloodrun-cache-dir"), "1") }
+            if ok {
+                let _ = ffi_rm_rf(std.path.join(stage, ".bloodrun-cache-host-live"))
+                let _ = ffi_write_file_private(std.path.join(stage, ".bloodrun-cache-dir"), "1")
+            }
         } else if file_exists(target) {
             if (try std.sys.Fs.make_dir_all(stage)) is .Ok(_) {
                 let dstf = std.path.join(stage, "__file__")
@@ -3109,8 +3230,14 @@ priv fn atomic_save_cache_slot_multi(
             while ti < targets.len() {
                 let t = targets[ti]
                 let sub = std.path.join(stage, "__multi_${ti}__")
-                if dir_exists(t) {
+                let is_hl = ti < host_live_flags.len() && host_live_flags[ti]
+                if is_hl && dir_exists(t) {
+                    if (try std.sys.Fs.make_dir_all(sub)).is_err() { ok = false; break }
+                    if !ffi_write_file_private(std.path.join(sub, ".bloodrun-cache-host-live"), norm_cmp_path(t)) { ok = false; break }
+                    saved_any = true
+                } else if dir_exists(t) {
                     if !ffi_copy_tree_fast(t, sub, false, false) { ok = false; break }
+                    let _ = ffi_rm_rf(std.path.join(sub, ".bloodrun-cache-host-live"))
                     let _ = ffi_write_file_private(std.path.join(sub, ".bloodrun-cache-dir"), "1")
                     saved_any = true
                 } else if file_exists(t) {
@@ -3151,6 +3278,8 @@ priv fn restore_cache_slot_multi(
     slot_dir: str,
     targets: [str],
     is_isolated_ws: bool,
+    sandbox: bool,
+    sandbox_strict: bool,
 ) -> bool needs { std.sys.Fs, BrCore } {
     if targets.is_empty() || !dir_exists(slot_dir) { return false }
     let is_multi = file_exists(std.path.join(slot_dir, ".bloodrun-cache-multi"))
@@ -3160,6 +3289,15 @@ priv fn restore_cache_slot_multi(
             let sub = std.path.join(slot_dir, "__multi_${ti}__")
             let t = targets[ti]
             if dir_exists(sub) {
+                let hlf = std.path.join(sub, ".bloodrun-cache-host-live")
+                if file_exists(hlf) && !file_exists(std.path.join(sub, ".bloodrun-cache-dir")) && !file_exists(std.path.join(sub, ".bloodrun-cache-file")) {
+                    if sandbox || sandbox_strict { return false }
+                    let rec = (std.sys.Fs.read_text(hlf) catch { _ => "" }).trim()
+                    let is_real_dir = if (try std.sys.Fs.lstat(t)) is .Ok(st) { st.kind == .Dir } else { false }
+                    if rec.is_empty() || rec != norm_cmp_path(t) || !is_real_dir || !dir_has_any_entry(t) { return false }
+                    ti += 1u64
+                    continue
+                }
                 let sf = std.path.join(sub, "__file__")
                 let sub_is_file = file_exists(std.path.join(sub, ".bloodrun-cache-file")) ||
                     (!file_exists(std.path.join(sub, ".bloodrun-cache-dir")) && slot_is_legacy_single_file(sub))
@@ -3178,6 +3316,14 @@ priv fn restore_cache_slot_multi(
         return true
     }
     let target = targets[0u64]
+    let hlf = std.path.join(slot_dir, ".bloodrun-cache-host-live")
+    if file_exists(hlf) && !file_exists(std.path.join(slot_dir, ".bloodrun-cache-dir")) && !file_exists(std.path.join(slot_dir, ".bloodrun-cache-file")) {
+        if sandbox || sandbox_strict { return false }
+        let rec = (std.sys.Fs.read_text(hlf) catch { _ => "" }).trim()
+        let is_real_dir = if (try std.sys.Fs.lstat(target)) is .Ok(st) { st.kind == .Dir } else { false }
+        if rec.is_empty() || rec != norm_cmp_path(target) || !is_real_dir || !dir_has_any_entry(target) { return false }
+        return true
+    }
     let single_file = std.path.join(slot_dir, "__file__")
     let is_ro_slot = file_exists(std.path.join(slot_dir, ".bloodrun-cache-ro"))
     let is_single_file = file_exists(std.path.join(slot_dir, ".bloodrun-cache-file")) ||
@@ -3203,7 +3349,14 @@ priv fn restore_cache_slot_multi(
     rest_ok
 }
 
-priv fn find_restore_key_slot(store_root: str, restore_keys_raw: str, expected_scope_meta: str) -> Option<(str, str)> needs { std.sys.Fs } {
+priv fn find_restore_key_slot(
+    store_root: str,
+    restore_keys_raw: str,
+    expected_scope_meta: str,
+    targets: [str],
+    sandbox: bool,
+    sandbox_strict: bool,
+) -> Option<(str, str)> needs { std.sys.Fs, BrCore } {
     if restore_keys_raw.trim().is_empty() || !dir_exists(store_root) { return .None }
     let rk_lines = restore_keys_raw.lines()
     let entries = std.sys.Fs.list(store_root) catch { _ => return .None }
@@ -3225,7 +3378,7 @@ priv fn find_restore_key_slot(store_root: str, restore_keys_raw: str, expected_s
                     let smeta = (std.sys.Fs.read_text(sf) catch { _ => "" }).trim()
                     if smeta != expected_scope_meta { ei += 1u64; continue }
                     let ktxt = (std.sys.Fs.read_text(kf) catch { _ => "" }).trim()
-                    if !ktxt.is_empty() && ktxt.starts_with(pfx) {
+                    if !ktxt.is_empty() && ktxt.starts_with(pfx) && cache_slot_host_live_valid(sdir, targets, sandbox, sandbox_strict) {
                         let mt: i64 = if (try std.sys.Fs.lstat(kf)) is .Ok(st) { st.modified.ns } else { 0 }
                         if best_dir.is_empty() || mt > best_mtime {
                             best_dir = sdir
@@ -3870,7 +4023,20 @@ pub fn action_try_native_with_remote(
             let ok_save: bool = if already {
                 true
             } else {
-                let res = atomic_save_cache_slot_multi(targets.view_of(), key, scope_meta, slot_dir, ro_nm)
+                // Large persistent host $HOME tool/package stores (e.g. ~/.local/share/nub, ~/.cargo, ~/.m2)
+                // already persist across local runs on the host; duplicating gigabytes of them into action-cache
+                // wastes disk and causes >300s Post-cache timeouts. Record a host-live marker instead when >512
+                // files/dirs or >16 MiB, while continuing to byte-snapshot workspace/temp and small $HOME dirs.
+                let hl_flags: Vec<bool> = []
+                let hli: u64 = 0u64
+                while hli < targets.len() {
+                    let is_hl = is_persistent_host_home_dir(
+                        targets[hli], repo_root, workspace, cache_dir, runner_temp, sandbox, sandbox_strict
+                    ) && dir_exceeds_copy_budget(targets[hli], 512u64, 16777216u64)
+                    hl_flags.push(is_hl)
+                    hli += 1u64
+                }
+                let res = atomic_save_cache_slot_multi(targets.view_of(), hl_flags.view_of(), key, scope_meta, slot_dir, ro_nm)
                 std.sync.Shared.with_mutex(locks) { mut st =>
                     st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), key_hash)
                 }
@@ -3892,9 +4058,9 @@ pub fn action_try_native_with_remote(
             }
         }
 
-        if dir_exists(slot_dir) {
+        if dir_exists(slot_dir) && cache_slot_host_live_valid(slot_dir, targets.view_of(), sandbox, sandbox_strict) {
             if !lookup_only {
-                if !restore_cache_slot_multi(slot_dir, targets.view_of(), is_isolated_ws) {
+                if !restore_cache_slot_multi(slot_dir, targets.view_of(), is_isolated_ws, sandbox, sandbox_strict) {
                     return ActionResult {
                         handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/cache restore failed for '${raw_paths[0u64]}'",
                         out_env: out_env, out_path: out_path, out_outputs: out_outputs,
@@ -3914,9 +4080,9 @@ pub fn action_try_native_with_remote(
         }
 
         // Prefix match via restore-keys (exact GitHub Actions semantics + repo/path scope binding!)
-        if find_restore_key_slot(store_root, restore_keys, scope_meta) is .Some((rk_dir, rk_key)) {
+        if find_restore_key_slot(store_root, restore_keys, scope_meta, targets.view_of(), sandbox, sandbox_strict) is .Some((rk_dir, rk_key)) {
             if !lookup_only {
-                if !restore_cache_slot_multi(rk_dir, targets.view_of(), is_isolated_ws) {
+                if !restore_cache_slot_multi(rk_dir, targets.view_of(), is_isolated_ws, sandbox, sandbox_strict) {
                     return ActionResult {
                         handled: true, ok: false, ms: now_ms_f64() - t0, err: "actions/cache restore-keys restore failed for '${rk_key}'",
                         out_env: out_env, out_path: out_path, out_outputs: out_outputs,
