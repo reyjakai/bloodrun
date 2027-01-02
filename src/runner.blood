@@ -2727,6 +2727,837 @@ priv fn detach_local_dotnet_build(
     lock_fd = -1
 }
 
+priv fn path_same_or_inside_norm(p_norm: str, root_norm: str) -> bool {
+    if p_norm.is_empty() || root_norm.is_empty() { return false }
+    p_norm == root_norm || p_norm.starts_with("${root_norm}/")
+}
+
+priv fn is_abs_path_str(p: str) -> bool {
+    if p.starts_with("/") { return true }
+    if p.len() >= 2u64 && p.byte(0u64) == 92u8 && p.byte(1u64) == 92u8 { return true }
+    if p.len() >= 3u64 && p.byte(1u64) == 58u8 && (p.byte(2u64) == 47u8 || p.byte(2u64) == 92u8) {
+        let b0 = p.byte(0u64)
+        if (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) { return true }
+    }
+    false
+}
+
+priv fn strip_outer_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
+        return str_own(t[1u64..t.len() - 1u64])
+    }
+    str_own(t)
+}
+
+priv fn find_exe_in_dir_os(dir: str, exe_base: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() || exe_base.is_empty() { return .None }
+    if is_windows_target() {
+        let exts: [str; 3] = [".exe", ".cmd", ".bat"]
+        let ei: u64 = 0u64
+        while ei < 3u64 {
+            let cand = std.path.join(dir, "${exe_base}${exts[ei]}")
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))) is .Ok(st) {
+                if st.kind == .File { return .Some(cand) }
+            }
+            ei += 1u64
+        }
+        return .None
+    }
+    let cand = std.path.join(dir, exe_base)
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))) is .Ok(st) {
+        if st.kind == .File && (st.mode & 0x49u16) != 0u16 { return .Some(cand) }
+    }
+    .None
+}
+
+// SC11-safe external executable lookup across effective step PATH (`extra_path` reversed, then `base_path`).
+// Fails closed (returns .None) if the highest-precedence matching binary lives inside `workspace`, `workdir`,
+// or `repo_root`, or inside a relative PATH entry — never trusts or bypasses repo-local binaries!
+priv fn find_external_exe_in_step_paths(
+    exe_base: str,
+    extra_path: [str],
+    base_path: str,
+    workspace: str,
+    workdir: str,
+    repo_root: str,
+) -> Option<str> needs { std.sys.Fs, BrCore } {
+    let ws_n = norm_cmp_path(workspace)
+    let wd_n = norm_cmp_path(workdir)
+    let rr_n = norm_cmp_path(repo_root)
+    let i = extra_path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let d = strip_outer_quotes(extra_path[i])
+        if d.is_empty() { continue }
+        if find_exe_in_dir_os(d, exe_base) is .Some(cand) {
+            if !is_abs_path_str(d) { return .None }
+            let dn = norm_cmp_path(d)
+            let rn = norm_cmp_path(ffi_realpath(cand))
+            if path_same_or_inside_norm(dn, ws_n) || path_same_or_inside_norm(dn, wd_n) || path_same_or_inside_norm(dn, rr_n) {
+                return .None
+            }
+            if !rn.is_empty() && (path_same_or_inside_norm(rn, ws_n) || path_same_or_inside_norm(rn, wd_n) || path_same_or_inside_norm(rn, rr_n)) {
+                return .None
+            }
+            return .Some(cand)
+        }
+    }
+    if base_path.is_empty() { return .None }
+    let sep = if is_windows_target() { ";" } else { ":" }
+    let parts = base_path.split(sep)
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        let d = strip_outer_quotes(parts[pi])
+        pi += 1u64
+        if d.is_empty() { continue }
+        if find_exe_in_dir_os(d, exe_base) is .Some(cand) {
+            if !is_abs_path_str(d) { return .None }
+            let dn = norm_cmp_path(d)
+            let rn = norm_cmp_path(ffi_realpath(cand))
+            if path_same_or_inside_norm(dn, ws_n) || path_same_or_inside_norm(dn, wd_n) || path_same_or_inside_norm(dn, rr_n) {
+                return .None
+            }
+            if !rn.is_empty() && (path_same_or_inside_norm(rn, ws_n) || path_same_or_inside_norm(rn, wd_n) || path_same_or_inside_norm(rn, rr_n)) {
+                return .None
+            }
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn cmd_is_maven_step(cmd_str: str) -> bool {
+    str_invokes_cmd(cmd_str, "mvn") || str_invokes_cmd(cmd_str, "mvnw") || str_invokes_cmd(cmd_str, "mvnd")
+}
+
+priv fn maven_run_disqualifies_cache(run_str: str) -> bool {
+    let lo = std.text.ascii_lower_str(run_str)
+    if lo.contains("project.build.directory") || lo.contains("maven.build.directory") { return true }
+    if !cmd_is_maven_step(run_str) { return false }
+    let norm = lo.replace("\t", " ").replace("\r", " ").replace("\n", " ").replace(";", " ").replace("&", " ").replace("|", " ").replace("\"", " ").replace("'", " ")
+    let raw_toks = norm.split(" ")
+    let toks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_toks.len() {
+        let t = raw_toks[i].trim()
+        if !t.is_empty() { toks.push(str_own(t)) }
+        i += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < toks.len() {
+        let t = toks[ti]
+        if t == "clean" || t.ends_with(":clean") { return true }
+        if t == "-f" || t == "--file" {
+            if ti + 1u64 >= toks.len() { return true }
+            let fv = toks[ti + 1u64]
+            if fv != "pom.xml" && fv != "./pom.xml" && fv != ".\\pom.xml" { return true }
+        } else if t.starts_with("--file=") {
+            let fv = str_own(t[7u64..t.len()])
+            if fv != "pom.xml" && fv != "./pom.xml" && fv != ".\\pom.xml" { return true }
+        }
+        ti += 1u64
+    }
+    false
+}
+
+priv fn find_sub_from(hay: str, needle: str, start: u64) -> Option<u64> {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 { return .Some(start) }
+    if start + m > n { return .None }
+    let i = start
+    while i + m <= n {
+        let j: u64 = 0u64
+        while j < m && hay.byte(i + j) == needle.byte(j) { j += 1u64 }
+        if j == m { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+// Reject custom Maven output directories (`<outputDirectory>`, `<testOutputDirectory>`, or direct `<build><directory>`)
+// while ALLOWING `<build><resources><resource><directory>...</directory></resource></resources></build>`.
+priv fn pom_xml_customizes_target_dir(txt: str) -> bool {
+    let lo = std.text.ascii_lower_str(txt)
+    if lo.contains("<outputdirectory") || lo.contains("<testoutputdirectory") { return true }
+    let n = lo.len()
+    let i: u64 = 0u64
+    let build_depth: i64 = 0
+    while i < n {
+        if lo.byte(i) != 60u8 { i += 1u64; continue }
+        if i + 4u64 <= n && lo[i..i + 4u64] == "<!--" {
+            let .Some(end_c) = find_sub_from(lo, "-->", i + 4u64) else { return true }
+            i = end_c + 3u64
+            continue
+        }
+        if i + 9u64 <= n && lo[i..i + 9u64] == "<![cdata[" {
+            let .Some(end_cd) = find_sub_from(lo, "]]>", i + 9u64) else { return true }
+            i = end_cd + 3u64
+            continue
+        }
+        let .Some(gt) = find_sub_from(lo, ">", i + 1u64) else { return true }
+        if i + 1u64 < gt && (lo.byte(i + 1u64) == 63u8 || lo.byte(i + 1u64) == 33u8) {
+            i = gt + 1u64
+            continue
+        }
+        let p = i + 1u64
+        while p < gt && (lo.byte(p) == 32u8 || lo.byte(p) == 9u8 || lo.byte(p) == 10u8 || lo.byte(p) == 13u8) { p += 1u64 }
+        let is_close: bool = false
+        if p < gt && lo.byte(p) == 47u8 { is_close = true; p += 1u64 }
+        while p < gt && (lo.byte(p) == 32u8 || lo.byte(p) == 9u8 || lo.byte(p) == 10u8 || lo.byte(p) == 13u8) { p += 1u64 }
+        let ns = p
+        while p < gt {
+            let c = lo.byte(p)
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 47u8 { break }
+            p += 1u64
+        }
+        let tag = str_own(lo[ns..p])
+        let q = gt
+        while q > i + 1u64 {
+            let c = lo.byte(q - 1u64)
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { q -= 1u64 } else { break }
+        }
+        let is_self = !is_close && q > i + 1u64 && lo.byte(q - 1u64) == 47u8
+        if !tag.is_empty() {
+            if is_close {
+                if tag == "build" && build_depth > 0 {
+                    build_depth = 0
+                } else if build_depth > 1 {
+                    build_depth -= 1
+                }
+            } else {
+                if build_depth == 0 {
+                    if tag == "build" && !is_self { build_depth = 1 }
+                } else {
+                    if build_depth == 1 && tag == "directory" { return true }
+                    if !is_self { build_depth += 1 }
+                }
+            }
+        }
+        i = gt + 1u64
+    }
+    false
+}
+
+priv fn discover_maven_module_dirs_rec(
+    cur_abs: str,
+    rel_prefix: str,
+    depth: i64,
+    mut out: Vec<str>,
+    mut overflow: bool,
+) needs { std.sys.Fs } {
+    if overflow || depth > 3 { return }
+    let entries = std.sys.Fs.list(cur_abs) catch { _ => { overflow = true; return } }
+    let has_pom: bool = false
+    let subdirs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        let lo = std.text.ascii_lower_str(nm)
+        if nm == "." || nm == ".." || nm == ".git" || lo == "node_modules" || lo == "target" ||
+           lo == ".mvn" || lo == "build" || lo == "out" || lo == ".gradle" || lo == ".idea" || lo == "src" {
+            i += 1u64; continue
+        }
+        let full = std.path.join(cur_abs, nm)
+        let .Ok(st) = (try std.sys.Fs.lstat(full)) else { i += 1u64; continue }
+        if st.kind == .File {
+            if nm == "pom.xml" { has_pom = true }
+        } else if st.kind == .Dir {
+            subdirs.push(nm.clone())
+        }
+        i += 1u64
+    }
+    if has_pom {
+        if out.len() >= 64u64 { overflow = true; return }
+        out.push(if rel_prefix.is_empty() { "." } else { rel_prefix.clone() })
+    }
+    let si: u64 = 0u64
+    while si < subdirs.len() {
+        let sn = subdirs[si]
+        let next_rel = if rel_prefix.is_empty() { sn.clone() } else { "${rel_prefix}/${sn}" }
+        discover_maven_module_dirs_rec(std.path.join(cur_abs, sn), next_rel, depth + 1, mut out, mut overflow)
+        if overflow { return }
+        si += 1u64
+    }
+}
+
+priv fn discover_maven_module_dirs(workdir: str, isolated_ws: str) -> Vec<str> needs { std.sys.Fs, BrCore } {
+    let wd_norm = norm_cmp_path(workdir)
+    let iw_norm = norm_cmp_path(isolated_ws)
+    if wd_norm.is_empty() || iw_norm.is_empty() { return [] }
+    let base_rel: str = ""
+    if wd_norm == iw_norm {
+        base_rel = ""
+    } else if wd_norm.starts_with("${iw_norm}/") {
+        base_rel = str_own(wd_norm[iw_norm.len() + 1u64..wd_norm.len()])
+    } else {
+        return []
+    }
+    let out: Vec<str> = []
+    let overflow: bool = false
+    discover_maven_module_dirs_rec(workdir, base_rel, 0, mut out, mut overflow)
+    if overflow || out.is_empty() || out.len() > 64u64 { return [] }
+    out.sort()
+    out
+}
+
+priv fn is_maven_compiler_env_key(kl: str) -> bool {
+    kl == "java_home" || kl == "jdk_home" || kl == "jre_home" || kl == "m2_home" || kl == "maven_home" ||
+    kl == "maven_opts" || kl == "maven_args" || kl == "maven_config" || kl == "_java_options" ||
+    kl == "java_tool_options" || kl == "jdk_java_options" || kl.starts_with("maven_") || kl.starts_with("mvn_")
+}
+
+priv fn maven_compiler_env_sig(step_env: KvMap) -> str {
+    let kvs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < step_env.items.len() {
+        let kl = std.text.ascii_lower_str(step_env.items[i].key)
+        if is_maven_compiler_env_key(kl) { kvs.push("${kl}=${step_env.items[i].val}") }
+        i += 1u64
+    }
+    kvs.sort()
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "maven-env-v1")
+    let j: u64 = 0u64
+    while j < kvs.len() { sha_update_len(mut h, kvs[j]); j += 1u64 }
+    std.enc.hex_32(h.finish())
+}
+
+// Content-verified, flock-guarded multi-module Maven `target/` move-in cache for isolated push jobs.
+// Hashes all discovered `pom.xml` + `.mvn/*` configs into the slot key so POM/flag/dep edits cleanly rotate,
+// and uses `inc_manifest_prepare_ws` to keep `javac` timestamps 100% sound across source edits & deletions.
+priv fn maybe_attach_local_maven_target(
+    plat: str,
+    eff_use_cache: bool,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    cache_scope: str,
+    isolated_ws: str,
+    isolated_materialized: bool,
+    repo_idx: RepoIndex,
+    job_start_ns: i64,
+    step_env: KvMap,
+    extra_path: [str],
+    workdir: str,
+    logical_wd: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+    mut lock_fd_out: i32,
+    mut slot_dir_out: str,
+    mut mod_dirs_out: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if lock_fd_out >= 0 { return true }
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if !eff_use_cache || event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return false }
+    if isolated_ws.is_empty() || !isolated_materialized || !repo_idx.valid { return false }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return false }
+    let ji: u64 = 0u64
+    while ji < job.steps.len() {
+        if maven_run_disqualifies_cache(job.steps[ji].run) { return false }
+        if uses_matches(job.steps[ji].uses, "actions/upload-artifact") {
+            let wi: u64 = 0u64
+            while wi < job.steps[ji].with.items.len() {
+                if std.text.ascii_lower_str(job.steps[ji].with.items[wi].key.trim()) == "path" {
+                    let pv = std.text.ascii_lower_str(job.steps[ji].with.items[wi].val)
+                    if pv.contains("target") { return false }
+                }
+                wi += 1u64
+            }
+        }
+        ji += 1u64
+    }
+    let mods = discover_maven_module_dirs(workdir, isolated_ws)
+    if mods.is_empty() { return false }
+
+    let pom_hashes: Vec<str> = []
+    let mi0: u64 = 0u64
+    while mi0 < mods.len() {
+        let md = if mods[mi0] == "." { isolated_ws.clone() } else { std.path.join(isolated_ws, mods[mi0]) }
+        // Refuse if any module already has a pre-existing/tracked `target` in workspace!
+        if (try std.sys.Fs.lstat(std.path.join(md, "target"))).is_ok() { return false }
+        let pom_rel = if mods[mi0] == "." { "pom.xml" } else { "${mods[mi0]}/pom.xml" }
+        let .Some(pom_txt) = read_confined_regular_text(isolated_ws, pom_rel, 1048576u64) else { return false }
+        if pom_xml_customizes_target_dir(pom_txt) { return false }
+        let .Some(ph) = hash_confined_regular_opt(isolated_ws, pom_rel, 1048576u64) else { return false }
+        pom_hashes.push(ph)
+        mi0 += 1u64
+    }
+    let .Some(h_mc) = hash_confined_regular_opt(workdir, ".mvn/maven.config", 262144u64) else { return false }
+    let .Some(h_jc) = hash_confined_regular_opt(workdir, ".mvn/jvm.config", 262144u64) else { return false }
+    let .Some(h_ex) = hash_confined_regular_opt(workdir, ".mvn/extensions.xml", 262144u64) else { return false }
+
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "maven-target-v1")
+    sha_update_len(mut h, plat)
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, logical_wd)
+    sha_update_len(mut h, h_mc)
+    sha_update_len(mut h, h_jc)
+    sha_update_len(mut h, h_ex)
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let epi: u64 = 0u64
+    while epi < norm_ep.len() { sha_update_len(mut h, norm_ep[epi]); epi += 1u64 }
+    sha_update_len(mut h, maven_compiler_env_sig(step_env))
+    let mki: u64 = 0u64
+    while mki < mods.len() {
+        sha_update_len(mut h, mods[mki])
+        sha_update_len(mut h, pom_hashes[mki])
+        mki += 1u64
+    }
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    let slot_dir = ensure_scoped_tool_cache_subdir(cache_dir, "maven-target", scope32)
+    if slot_dir.is_empty() { return false }
+
+    let lock_p = std.path.join(slot_dir, "lock")
+    let lfd = ffi_flock_acquire(lock_p, 0)
+    if lfd < 0 { return false }
+
+    let items_dir = std.path.join(slot_dir, "items")
+    let man_p = std.path.join(slot_dir, "manifest.txt")
+    if dir_exists(items_dir) && file_exists(man_p) && ffi_path_owned_no_symlink(items_dir, true, false) {
+        if inc_manifest_prepare_ws(man_p, isolated_ws, repo_idx, job_start_ns) {
+            let move_ok: bool = true
+            let mi: u64 = 0u64
+            while mi < mods.len() {
+                let s_tgt = std.path.join(std.path.join(items_dir, "m${mi}"), "target")
+                let m_ws = if mods[mi] == "." { isolated_ws.clone() } else { std.path.join(isolated_ws, mods[mi]) }
+                if dir_exists(s_tgt) && ffi_path_owned_no_symlink(s_tgt, true, false) {
+                    if !ffi_move_dir_fast(s_tgt, std.path.join(m_ws, "target")) { move_ok = false; break }
+                }
+                mi += 1u64
+            }
+            if !move_ok {
+                let ci: u64 = 0u64
+                while ci < mods.len() {
+                    let m_ws = if mods[ci] == "." { isolated_ws.clone() } else { std.path.join(isolated_ws, mods[ci]) }
+                    let _ = ffi_rm_rf(std.path.join(m_ws, "target"))
+                    ci += 1u64
+                }
+                let _ = ffi_rm_rf(items_dir)
+                let _ = ffi_rm_rf(man_p)
+            }
+        } else {
+            let _ = ffi_rm_rf(items_dir)
+            let _ = ffi_rm_rf(man_p)
+        }
+    } else {
+        let _ = ffi_rm_rf(items_dir)
+        let _ = ffi_rm_rf(man_p)
+    }
+
+    lock_fd_out = lfd
+    slot_dir_out = slot_dir
+    mod_dirs_out = mods
+    true
+}
+
+priv fn detach_local_maven_target(
+    mut lock_fd: i32,
+    slot_dir: str,
+    mod_dirs: [str],
+    isolated_ws: str,
+    repo_idx: RepoIndex,
+    save_ok: bool,
+) needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if lock_fd < 0 { return }
+    if !slot_dir.is_empty() {
+        let items_dir = std.path.join(slot_dir, "items")
+        let man_p = std.path.join(slot_dir, "manifest.txt")
+        let _ = ffi_rm_rf(items_dir)
+        let _ = ffi_rm_rf(man_p)
+        if save_ok && !mod_dirs.is_empty() && !isolated_ws.is_empty() {
+            if (try std.sys.Fs.make_dir_all(items_dir)).is_ok() && ffi_path_owned_no_symlink(items_dir, true, true) {
+                let moved_any: bool = false
+                let all_ok: bool = true
+                let i: u64 = 0u64
+                while i < mod_dirs.len() {
+                    let m_ws = if mod_dirs[i] == "." { isolated_ws.clone() } else { std.path.join(isolated_ws, mod_dirs[i]) }
+                    let w_tgt = std.path.join(m_ws, "target")
+                    if dir_exists(w_tgt) && ffi_path_owned_no_symlink(w_tgt, true, false) {
+                        let m_slot = std.path.join(items_dir, "m${i}")
+                        if (try std.sys.Fs.make_dir_all(m_slot)).is_err() { all_ok = false; break }
+                        if !ffi_move_dir_fast(w_tgt, std.path.join(m_slot, "target")) { all_ok = false; break }
+                        moved_any = true
+                    }
+                    i += 1u64
+                }
+                if !all_ok || !moved_any || !inc_manifest_save(man_p, isolated_ws, repo_idx) {
+                    let _ = ffi_rm_rf(items_dir)
+                    let _ = ffi_rm_rf(man_p)
+                }
+            }
+        }
+    }
+    ffi_flock_release(lock_fd)
+    lock_fd = -1
+}
+
+priv fn cmd_is_gradle_step(cmd_str: str) -> bool {
+    str_invokes_cmd(cmd_str, "gradle") || str_invokes_cmd(cmd_str, "gradlew")
+}
+
+priv fn is_gradle_env_key(kl: str) -> bool {
+    kl == "java_home" || kl == "jdk_home" || kl == "jre_home" || kl == "gradle_opts" ||
+    kl == "_java_options" || kl == "java_tool_options" || kl == "jdk_java_options" || kl == "org_gradle_jvmargs"
+}
+
+priv fn gradle_env_sig(step_env: KvMap) -> str {
+    let kvs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < step_env.items.len() {
+        let kl = std.text.ascii_lower_str(step_env.items[i].key)
+        if is_gradle_env_key(kl) { kvs.push("${kl}=${step_env.items[i].val}") }
+        i += 1u64
+    }
+    kvs.sort()
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "gradle-env-v1")
+    let j: u64 = 0u64
+    while j < kvs.len() { sha_update_len(mut h, kvs[j]); j += 1u64 }
+    std.enc.hex_32(h.finish())
+}
+
+// Scoped persistent `GRADLE_USER_HOME` with Gradle build cache & daemon enabled (respecting project gradle.properties).
+priv fn maybe_scoped_gradle_user_home(
+    plat: str,
+    cache_scope: str,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    workdir: str,
+    workspace: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+) -> str needs { std.sys.Fs, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return "" }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return "" }
+    if kv_get_ci(step_env, "GRADLE_USER_HOME").is_some() { return "" }
+    if kv_get_ci(step_env, "GRADLE_OPTS") is .Some(go_v) {
+        let glo = std.text.ascii_lower_str(go_v)
+        if glo.contains("org.gradle.caching=false") || glo.contains("org.gradle.daemon=false") || glo.contains("gradle.user.home") {
+            return ""
+        }
+    }
+    let i: u64 = 0u64
+    while i < job.steps.len() {
+        let u = job.steps[i].uses
+        if uses_matches(u, "gradle/actions/setup-gradle") || uses_matches(u, "gradle/gradle-build-action") {
+            return ""
+        }
+        let lo = std.text.ascii_lower_str(job.steps[i].run)
+        if lo.contains("gradle_user_home") || lo.contains("--gradle-user-home") || lo.contains(" -g ") ||
+           lo.contains("--no-build-cache") || lo.contains("--no-daemon") ||
+           lo.contains(".gradle/caches") || lo.contains(".gradle\\caches") ||
+           lo.contains(".gradle/wrapper") || lo.contains(".gradle\\wrapper") {
+            return ""
+        }
+        let wi: u64 = 0u64
+        while wi < job.steps[i].with.items.len() {
+            let wv = std.text.ascii_lower_str(job.steps[i].with.items[wi].val)
+            if wv.contains("gradle_user_home") || wv.contains(".gradle/caches") || wv.contains(".gradle\\caches") ||
+               wv.contains(".gradle/wrapper") || wv.contains(".gradle\\wrapper") {
+                return ""
+            }
+            wi += 1u64
+        }
+        i += 1u64
+    }
+    let .Some(h_gw) = hash_confined_regular_opt(workdir, "gradle/wrapper/gradle-wrapper.properties", 262144u64) else { return "" }
+    let .Some(h_gp) = hash_confined_regular_opt(workdir, "gradle.properties", 262144u64) else { return "" }
+    let .Some(h_sg) = hash_confined_regular_opt(workdir, "settings.gradle", 262144u64) else { return "" }
+    let .Some(h_sk) = hash_confined_regular_opt(workdir, "settings.gradle.kts", 262144u64) else { return "" }
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "gradle-home-v1")
+    sha_update_len(mut h, plat)
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, h_gw)
+    sha_update_len(mut h, h_gp)
+    sha_update_len(mut h, h_sg)
+    sha_update_len(mut h, h_sk)
+    sha_update_len(mut h, gradle_env_sig(step_env))
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let pi: u64 = 0u64
+    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    let gh_dir = ensure_scoped_tool_cache_subdir(cache_dir, "gradle-home", scope32)
+    if gh_dir.is_empty() { return "" }
+
+    let props_b = std.bytes.Bytes.new()
+    if !confined_cfg_contains_ci(workdir, workspace, "gradle.properties", "org.gradle.caching") {
+        props_b.push_str("org.gradle.caching=true\n")
+    }
+    if !confined_cfg_contains_ci(workdir, workspace, "gradle.properties", "org.gradle.daemon") {
+        props_b.push_str("org.gradle.daemon=true\norg.gradle.daemon.idletimeout=300000\n")
+    }
+    let props_txt = props_b.to_str() ?? ""
+    if !props_txt.is_empty() {
+        let gp_path = std.path.join(gh_dir, "gradle.properties")
+        if (try std.sys.Fs.lstat(gp_path)) is .Ok(st) {
+            if st.kind != .File { return "" }
+        }
+        let _ = ffi_write_file_private(gp_path, props_txt)
+    }
+    gh_dir
+}
+
+// External-only `sccache` auto-wiring for Rust `cargo` push steps (`RUSTC_WRAPPER` + scoped `SCCACHE_DIR`).
+priv fn maybe_apply_sccache_rust(
+    plat: str,
+    cache_scope: str,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    step_env: KvMap,
+    wf_env: KvMap,
+    extra_path: [str],
+    host_path: str,
+    workdir: str,
+    workspace: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+    mut exec_env: KvMap,
+    mut has_exec_env: bool,
+) -> bool needs { std.sys.Fs, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return false }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return false }
+    let blocked_keys: [str; 10] = [
+        "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "SCCACHE_DIR",
+        "SCCACHE_GCS_BUCKET", "SCCACHE_BUCKET", "SCCACHE_REDIS", "SCCACHE_MEMCACHED",
+        "SCCACHE_WEBDAV_ENDPOINT", "SCCACHE_GHA_ENABLED",
+    ]
+    let bi: u64 = 0u64
+    while bi < 10u64 {
+        if kv_get_ci(step_env, blocked_keys[bi]).is_some() || kv_get_ci(wf_env, blocked_keys[bi]).is_some() { return false }
+        bi += 1u64
+    }
+    if confined_cfg_contains_ci(workdir, workspace, ".cargo/config.toml", "rustc-wrapper") ||
+       confined_cfg_contains_ci(workdir, workspace, ".cargo/config", "rustc-wrapper") {
+        return false
+    }
+    let ji: u64 = 0u64
+    while ji < job.steps.len() {
+        let lo = std.text.ascii_lower_str(job.steps[ji].run)
+        if lo.contains("rustc_wrapper") || lo.contains("sccache") { return false }
+        ji += 1u64
+    }
+    let base_path = kv_get_ci(step_env, "PATH") ?? host_path
+    let .Some(sc_exe) = find_external_exe_in_step_paths("sccache", extra_path, base_path, workspace, workdir, repo_root) else {
+        return false
+    }
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "sccache-v1")
+    sha_update_len(mut h, plat)
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, sc_exe)
+    sha_update_len(mut h, cargo_compiler_env_sig(step_env))
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let pi: u64 = 0u64
+    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    let sc_dir = ensure_scoped_tool_cache_subdir(cache_dir, "sccache", scope32)
+    if sc_dir.is_empty() { return false }
+    if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+    kv_set(mut exec_env, "SCCACHE_DIR", sc_dir)
+    kv_set(mut exec_env, "RUSTC_WRAPPER", sc_exe)
+    true
+}
+
+priv fn cmd_is_cc_build_step(cmd_str: str, workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
+    if cmd_is_go_build_step(cmd_str, workdir, workspace) { return false }
+    str_invokes_cmd(cmd_str, "cmake") || str_invokes_cmd(cmd_str, "make") || str_invokes_cmd(cmd_str, "gmake") ||
+    str_invokes_cmd(cmd_str, "ninja") || str_invokes_cmd(cmd_str, "meson") || str_invokes_cmd(cmd_str, "gcc") ||
+    str_invokes_cmd(cmd_str, "g++") || str_invokes_cmd(cmd_str, "clang") || str_invokes_cmd(cmd_str, "clang++") ||
+    str_invokes_cmd(cmd_str, "cc") || str_invokes_cmd(cmd_str, "c++") || str_invokes_cmd(cmd_str, "nmake") ||
+    str_invokes_cmd(cmd_str, "configure")
+}
+
+priv fn is_cc_compiler_env_key(kl: str) -> bool {
+    kl == "cflags" || kl == "cxxflags" || kl == "cppflags" || kl == "ldflags" ||
+    kl == "cmake_build_type" || kl == "cmake_toolchain_file" || kl == "cmake_generator" ||
+    kl == "pkg_config_path" || kl == "sysroot" || kl == "target" || kl == "arch"
+}
+
+priv fn cc_compiler_env_sig(step_env: KvMap) -> str {
+    let kvs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < step_env.items.len() {
+        let kl = std.text.ascii_lower_str(step_env.items[i].key)
+        if is_cc_compiler_env_key(kl) { kvs.push("${kl}=${step_env.items[i].val}") }
+        i += 1u64
+    }
+    kvs.sort()
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "cc-env-v1")
+    let j: u64 = 0u64
+    while j < kvs.len() { sha_update_len(mut h, kvs[j]); j += 1u64 }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn ensure_job_ccache_bin_dir(
+    job_rt_dir: str,
+    cc_exe: str,
+    extra_path: [str],
+    base_path: str,
+    workspace: str,
+    workdir: str,
+    repo_root: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if is_windows_target() || job_rt_dir.is_empty() || !cc_exe.starts_with("/") { return .None }
+    if !ffi_path_owned_no_symlink(job_rt_dir, true, true) { return .None }
+    let cbin = std.path.join(job_rt_dir, "ccache-bin")
+    if (try std.sys.Fs.make_dir_all(cbin)).is_err() { return .None }
+    let _ = ffi_chmod(cbin, 0o700u32)
+    if !ffi_path_owned_no_symlink(cbin, true, true) { return .None }
+    let want_real = ffi_realpath(cc_exe)
+    let names: [str; 6] = ["cc", "gcc", "g++", "c++", "clang", "clang++"]
+    let created: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < 6u64 {
+        let nm = names[ni]
+        if find_external_exe_in_step_paths(nm, extra_path, base_path, workspace, workdir, repo_root).is_some() {
+            let lpath = std.path.join(cbin, nm)
+            let need_ln = !(file_exists(lpath) && !want_real.is_empty() && ffi_realpath(lpath) == want_real)
+            if need_ln {
+                let tmp_l = std.path.join(cbin, ".${nm}.${ffi_random_hex(6)}.tmp")
+                let ln_cmd = std.sys.command("ln")
+                ln_cmd.args.push("-s")
+                ln_cmd.args.push("--")
+                ln_cmd.args.push(cc_exe.clone())
+                ln_cmd.args.push(tmp_l.clone())
+                let _ = try std.sys.Process.run_status(ln_cmd)
+                if (try std.sys.Fs.rename(tmp_l, lpath)).is_err() { let _ = ffi_rm_rf(tmp_l) }
+            }
+            if file_exists(lpath) { created += 1u64 }
+        }
+        ni += 1u64
+    }
+    if created == 0u64 { return .None }
+    .Some(cbin)
+}
+
+// External-only `ccache` auto-wiring for C/C++ push build steps (scoped `CCACHE_DIR`, `CCACHE_NOHASHDIR=1`,
+// `CCACHE_BASEDIR=<workspace>`, CMake compiler launchers, and ephemeral POSIX masquerade symlinks).
+priv fn maybe_apply_ccache_cc(
+    plat: str,
+    cache_scope: str,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    job_rt_created: bool,
+    job_rt_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    host_path: str,
+    workdir: str,
+    workspace: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+    mut exec_env: KvMap,
+    mut has_exec_env: bool,
+    mut exec_ep: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return false }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return false }
+    let blocked_keys: [str; 8] = [
+        "CCACHE_DIR", "CCACHE_DISABLE", "CC", "CXX",
+        "CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER",
+        "CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER",
+    ]
+    let bi: u64 = 0u64
+    while bi < 8u64 {
+        if kv_get_ci(step_env, blocked_keys[bi]).is_some() { return false }
+        bi += 1u64
+    }
+    let ji: u64 = 0u64
+    while ji < job.steps.len() {
+        let lo = std.text.ascii_lower_str(job.steps[ji].run)
+        if lo.contains("ccache") || lo.contains("sccache") ||
+           lo.contains("cmake_c_compiler_launcher") || lo.contains("cmake_cxx_compiler_launcher") {
+            return false
+        }
+        ji += 1u64
+    }
+    let base_path = kv_get_ci(step_env, "PATH") ?? host_path
+    let .Some(cc_exe) = find_external_exe_in_step_paths("ccache", extra_path, base_path, workspace, workdir, repo_root) else {
+        return false
+    }
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "ccache-v1")
+    sha_update_len(mut h, plat)
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, cc_exe)
+    sha_update_len(mut h, cc_compiler_env_sig(step_env))
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let pi: u64 = 0u64
+    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    let cc_dir = ensure_scoped_tool_cache_subdir(cache_dir, "ccache", scope32)
+    if cc_dir.is_empty() { return false }
+    if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+    kv_set(mut exec_env, "CCACHE_DIR", cc_dir)
+    kv_set(mut exec_env, "CCACHE_NOHASHDIR", "1")
+    if !workspace.is_empty() { kv_set(mut exec_env, "CCACHE_BASEDIR", workspace) }
+    kv_set(mut exec_env, "CMAKE_C_COMPILER_LAUNCHER", cc_exe)
+    kv_set(mut exec_env, "CMAKE_CXX_COMPILER_LAUNCHER", cc_exe)
+    if job_rt_created && !is_windows_target() {
+        if ensure_job_ccache_bin_dir(job_rt_dir, cc_exe, extra_path, base_path, workspace, workdir, repo_root) is .Some(cbin) {
+            exec_ep.push(cbin)
+        }
+    }
+    true
+}
+
 priv fn parse_nonneg_i64(s: str) -> Option<i64> {
     if s.is_empty() || s.len() > 19u64 { return .None }
     let acc: i64 = 0
@@ -6520,6 +7351,9 @@ priv fn execute_single_job(
     let local_dn_lock_fd: i32 = -1
     let local_dn_slot_dir: str = ""
     let local_dn_proj_dirs: Vec<str> = []
+    let local_mv_lock_fd: i32 = -1
+    let local_mv_slot_dir: str = ""
+    let local_mv_mod_dirs: Vec<str> = []
 
     if !opts.dry_run {
         if (try std.sys.Fs.make_dir_all(job_rt_dir)).is_ok() {
@@ -9176,8 +10010,16 @@ priv fn execute_single_job(
                                         } else {
                                             let _ = maybe_attach_local_cargo_target(plat, eff_use_cache, event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_cg_lock_fd, mut local_cg_slot_dir, mut local_cg_ws_target)
                                         }
+                                        let cg_has_env_b: bool = true
+                                        let _ = maybe_apply_sccache_rust(plat, opts.cache_scope, event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, wf.env, extra_path.view_of(), host_path, workdir, workspace, job, eff_job_name, repo_root, ectx.github, wf.path, mut cg_env, mut cg_has_env_b)
+                                        let eff_nw_cg: u64 = if wf.jobs.len() <= 1u64 { 1u64 } else { nworkers }
                                         let avail_cpus = BrCore.cpu_count().to_u64()
-                                        let per_slot = if avail_cpus >= cg_k { avail_cpus / cg_k } else { 1u64 }
+                                        let job_cpus = if eff_nw_cg > 1u64 {
+                                            if avail_cpus >= eff_nw_cg { avail_cpus / eff_nw_cg } else { 1u64 }
+                                        } else {
+                                            avail_cpus
+                                        }
+                                        let per_slot = if job_cpus >= cg_k { job_cpus / cg_k } else { 1u64 }
                                         let per_slot_s = "${per_slot}"
                                         if kv_get_ci(cg_env, "RUST_TEST_THREADS").is_none() {
                                             kv_set(mut cg_env, "RUST_TEST_THREADS", per_slot_s)
@@ -9630,6 +10472,12 @@ priv fn execute_single_job(
                                         } else if maybe_attach_local_cargo_target(plat, eff_use_cache, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_cg_lock_fd, mut local_cg_slot_dir, mut local_cg_ws_target) {
                                             ws_cargo_step = true
                                         }
+                                        if eff_use_cache {
+                                            let sc_has = cargo_env_applied
+                                            if maybe_apply_sccache_rust(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, wf.env, extra_path.view_of(), host_path, workdir, workspace, job, eff_job_name, repo_root, ectx.github, wf.path, mut exec_env, mut sc_has) {
+                                                cargo_env_applied = true
+                                            }
+                                        }
                                     }
                                     if !cp_applied && !cargo_env_applied && !(opts.sandbox || opts.sandbox_strict) && job_rt_created && cmd_has_npm_global_install(cmd_str) {
                                         if ensure_job_npm_global_prefix(job_rt_dir, step_env) is .Some(npfx) {
@@ -9872,7 +10720,7 @@ priv fn execute_single_job(
                                         }
                                     }
                                     let has_exec_env: bool = cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied || py_tool_applied
-                                    let allow_inc_env = !can_traced_cache || has_exec_env || is_windows_target() || local_cg_lock_fd >= 0 || local_dn_lock_fd >= 0
+                                    let allow_inc_env = !can_traced_cache || has_exec_env || is_windows_target() || local_cg_lock_fd >= 0 || local_dn_lock_fd >= 0 || local_mv_lock_fd >= 0
                                     let gocache_applied: bool = false
                                     if !cp_applied && !cargo_env_applied && !npmg_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied &&
                                        eff_use_cache && allow_inc_env && cmd_is_go_build_step(cmd_str, workdir, workspace) {
@@ -9904,8 +10752,30 @@ priv fn execute_single_job(
                                             ws_dotnet_step = true
                                         }
                                     }
+                                    let ws_maven_step: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !nuget_applied && !ws_dotnet_step &&
+                                       eff_use_cache && !wd_is_external && cmd_is_maven_step(cmd_str) {
+                                        if maybe_attach_local_maven_target(plat, eff_use_cache, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, step_env, extra_path.view_of(), workdir, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_mv_lock_fd, mut local_mv_slot_dir, mut local_mv_mod_dirs) {
+                                            ws_maven_step = true
+                                        }
+                                    }
+                                    let gradle_home_applied: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !nuget_applied && !ws_dotnet_step && !ws_maven_step &&
+                                       eff_use_cache && !wd_is_external && cmd_is_gradle_step(cmd_str) {
+                                        let gh_dir = maybe_scoped_gradle_user_home(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, extra_path.view_of(), workdir, workspace, job, eff_job_name, repo_root, ectx.github, wf.path)
+                                        if !gh_dir.is_empty() {
+                                            if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+                                            kv_set(mut exec_env, "GRADLE_USER_HOME", gh_dir)
+                                            gradle_home_applied = true
+                                        }
+                                    }
+                                    let ccache_applied: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !nuget_applied && !ws_dotnet_step && !ws_maven_step && !gradle_home_applied &&
+                                       eff_use_cache && !wd_is_external && cmd_is_cc_build_step(cmd_str, workdir, workspace) {
+                                        ccache_applied = maybe_apply_ccache_cc(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, job_rt_created, job_rt_dir, step_env, extra_path.view_of(), host_path, workdir, workspace, job, eff_job_name, repo_root, ectx.github, wf.path, mut exec_env, mut has_exec_env, mut exec_ep)
+                                    }
                                     let trace_dep_file: str = ""
-                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !has_exec_env && !ws_cargo_step && !ws_dotnet_step && local_cg_lock_fd < 0 && local_dn_lock_fd < 0
+                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !has_exec_env && !ws_cargo_step && !ws_dotnet_step && !ws_maven_step && local_cg_lock_fd < 0 && local_dn_lock_fd < 0 && local_mv_lock_fd < 0
                                     if run_with_trace {
                                         let tr_tmp_dir = std.path.join(cache_dir, ".trace-tmp")
                                         let _ = try std.sys.Fs.make_dir_all(tr_tmp_dir)
@@ -9936,7 +10806,7 @@ priv fn execute_single_job(
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
                                     // External working-directory, compiler/tool env caches, workspace build caches, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || gocache_applied || uv_env_applied || py_tool_applied || py_cache_applied || nuget_applied || ws_dotnet_step || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
+                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || gocache_applied || uv_env_applied || py_tool_applied || py_cache_applied || nuget_applied || ws_dotnet_step || ws_maven_step || gradle_home_applied || ccache_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
@@ -10320,6 +11190,10 @@ priv fn execute_single_job(
     if local_dn_lock_fd >= 0 {
         let save_dn_ok = job_ok && !job_cancelled && !job_timed_out && !job_hard_fail
         detach_local_dotnet_build(mut local_dn_lock_fd, local_dn_slot_dir, local_dn_proj_dirs.view_of(), isolated_ws, repo_idx, save_dn_ok)
+    }
+    if local_mv_lock_fd >= 0 {
+        let save_mv_ok = job_ok && !job_cancelled && !job_timed_out && !job_hard_fail
+        detach_local_maven_target(mut local_mv_lock_fd, local_mv_slot_dir, local_mv_mod_dirs.view_of(), isolated_ws, repo_idx, save_mv_ok)
     }
 
     if !isolated_ws.is_empty() {

@@ -16750,3 +16750,239 @@ jobs:
   assert.equal(dProps.code, 0, dProps.stderr + dProps.stdout);
   assert.ok(dProps.stdout.includes('DN:COLD:'), `UseArtifactsOutput=true must disable local obj/bin cache: ${dProps.stdout}`);
 });
+
+test('213. Maven multi-module target/ cache, Gradle build cache/daemon, and SC11-safe external ccache/sccache auto-wiring', async (t) => {
+  const pathSep = isWin ? ';' : ':';
+  const basePath = process.env.PATH || '';
+  const mkStub = async (dir, name, jsBody) => {
+    const jsPath = join(dir, `${name}.stub.mjs`);
+    await writeFile(jsPath, jsBody);
+    if (isWin) {
+      await writeFile(join(dir, `${name}.cmd`), `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`);
+    } else {
+      await writeFile(join(dir, name), `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`, { mode: 0o755 });
+    }
+  };
+
+  // --- Part A: Maven multi-module content-verified target/ reuse ---
+  const wMv = await mkWork(t);
+  const cMv = await mkWork(t);
+  const bMv = await mkWork(t);
+  await mkdir(join(wMv, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wMv, 'mod-a', 'src', 'main', 'java'), { recursive: true });
+  await mkdir(join(wMv, 'mod-b', 'src', 'main', 'java'), { recursive: true });
+  const rootPomOk = [
+    '<project>',
+    '  <modelVersion>4.0.0</modelVersion>',
+    '  <build><resources><resource><directory>src/main/resources</directory></resource></resources></build>',
+    '</project>',
+  ].join('\n');
+  await writeFile(join(wMv, 'pom.xml'), rootPomOk + '\n');
+  await writeFile(join(wMv, 'mod-a', 'pom.xml'), '<project><properties><v>1</v></properties></project>\n');
+  await writeFile(join(wMv, 'mod-b', 'pom.xml'), '<project><properties><v>1</v></properties></project>\n');
+  await writeFile(join(wMv, 'mod-a', 'src', 'main', 'java', 'A.java'), 'class A { int v = 1; }\n');
+  await writeFile(join(wMv, 'mod-b', 'src', 'main', 'java', 'B.java'), 'class B { int v = 1; }\n');
+  await writeFile(join(wMv, 'mod-b', 'src', 'main', 'java', 'Extra.java'), 'class Extra {}\n');
+  await mkStub(bMv, 'mvn', `
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const aSrc = join('mod-a', 'src', 'main', 'java', 'A.java');
+const aCls = join('mod-a', 'target', 'classes', 'A.class');
+const bCls = join('mod-b', 'target', 'classes', 'B.class');
+const body = readFileSync(aSrc, 'utf8').trim();
+let mode = 'COLD';
+if (existsSync(aCls) && existsSync(bCls)) {
+  const sm = statSync(aSrc).mtimeMs;
+  const cm = statSync(aCls).mtimeMs;
+  mode = sm > cm ? 'REBUILD' : 'WARM';
+}
+mkdirSync(join('mod-a', 'target', 'classes'), { recursive: true });
+mkdirSync(join('mod-b', 'target', 'classes'), { recursive: true });
+writeFileSync(aCls, body);
+writeFileSync(bCls, 'ok');
+console.log('MVN:' + mode + ':' + body);
+if (process.env.FORCE_FAIL === '1') process.exit(1);
+`);
+  const mkMvWf = (cmd = 'mvn -X compile -B --file pom.xml', fail = '0', onEv = 'push') => `name: mv
+on: ${onEv}
+jobs:
+  build:
+    runs-on: ${RUNS_ON}
+    env:
+      FORCE_FAIL: ${JSON.stringify(fail)}
+      PATH: ${JSON.stringify(bMv + pathSep + basePath)}
+    steps:
+      - shell: ${SHELL}
+        run: ${cmd}
+`;
+  await writeFile(join(wMv, '.github', 'workflows', 'mv.yml'), mkMvWf());
+  await initGitRepo(wMv);
+
+  const m1 = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.equal(m1.code, 0, m1.stderr + m1.stdout);
+  assert.ok(m1.stdout.includes('MVN:COLD:class A { int v = 1; }'), `run 1 must be cold: ${m1.stdout}`);
+
+  const m2 = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.equal(m2.code, 0, m2.stderr + m2.stdout);
+  assert.ok(m2.stdout.includes('MVN:WARM:class A { int v = 1; }'), `run 2 must hydrate multi-module target/ warm (allowing <resource><directory>): ${m2.stdout}`);
+
+  const aJava = join(wMv, 'mod-a', 'src', 'main', 'java', 'A.java');
+  await writeFile(aJava, 'class A { int v = 2; }\n');
+  const oldDt = new Date(Date.now() - 3600_000);
+  await utimes(aJava, oldDt, oldDt);
+  const m3 = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.equal(m3.code, 0, m3.stderr + m3.stdout);
+  assert.ok(m3.stdout.includes('MVN:REBUILD:class A { int v = 2; }'), `backdated edit must trigger rebuild via manifest mtime bump: ${m3.stdout}`);
+
+  await writeFile(join(wMv, 'mod-a', 'pom.xml'), '<project><properties><v>2</v></properties></project>\n');
+  const mPom = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.equal(mPom.code, 0, mPom.stderr + mPom.stdout);
+  assert.ok(mPom.stdout.includes('MVN:COLD:class A { int v = 2; }'), `pom.xml change must rotate Maven cache slot: ${mPom.stdout}`);
+
+  await rm(join(wMv, 'mod-b', 'src', 'main', 'java', 'Extra.java'));
+  const mDel = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.equal(mDel.code, 0, mDel.stderr + mDel.stdout);
+  assert.ok(mDel.stdout.includes('MVN:COLD:class A { int v = 2; }'), `source deletion must discard Maven target/ cache: ${mDel.stdout}`);
+
+  await writeFile(join(wMv, '.github', 'workflows', 'mv.yml'), mkMvWf('mvn -X compile -B --file pom.xml', '1'));
+  const mFail = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.notEqual(mFail.code, 0);
+  await writeFile(join(wMv, '.github', 'workflows', 'mv.yml'), mkMvWf());
+  const mAfterFail = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.equal(mAfterFail.code, 0, mAfterFail.stderr + mAfterFail.stdout);
+  assert.ok(mAfterFail.stdout.includes('MVN:COLD:class A { int v = 2; }'), `failed job must discard Maven target/ cache: ${mAfterFail.stdout}`);
+
+  await writeFile(join(wMv, '.github', 'workflows', 'mv.yml'), mkMvWf('mvn clean test'));
+  const mClean = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.equal(mClean.code, 0, mClean.stderr + mClean.stdout);
+  assert.ok(mClean.stdout.includes('MVN:COLD:'), `mvn clean must disable local target/ reuse: ${mClean.stdout}`);
+
+  await writeFile(join(wMv, '.github', 'workflows', 'mv.yml'), mkMvWf('mvn -X compile -B --file pom.xml', '0', '[push, pull_request]'));
+  const mPr = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--event', 'pull_request', '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.equal(mPr.code, 0, mPr.stderr + mPr.stdout);
+  assert.ok(mPr.stdout.includes('MVN:COLD:'), `PR must not hydrate Maven target/ cache: ${mPr.stdout}`);
+
+  await writeFile(join(wMv, 'pom.xml'), '<project><build><directory>custom-out</directory></build></project>\n');
+  await writeFile(join(wMv, '.github', 'workflows', 'mv.yml'), mkMvWf());
+  const mCustom = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
+  assert.equal(mCustom.code, 0, mCustom.stderr + mCustom.stdout);
+  assert.ok(mCustom.stdout.includes('MVN:COLD:'), `<build><directory> override must disable Maven target/ cache: ${mCustom.stdout}`);
+
+  // --- Part B: Gradle scoped GRADLE_USER_HOME + gradle.properties ---
+  const wGr = await mkWork(t);
+  const cGr = await mkWork(t);
+  const bGr = await mkWork(t);
+  await mkdir(join(wGr, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wGr, 'gradle', 'wrapper'), { recursive: true });
+  await writeFile(join(wGr, 'gradle', 'wrapper', 'gradle-wrapper.properties'), 'distributionUrl=https://example/gradle-8.10.zip\n');
+  await mkStub(bGr, 'gradle', `
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+const gh = process.env.GRADLE_USER_HOME || '';
+const gp = gh && existsSync(join(gh, 'gradle.properties')) ? readFileSync(join(gh, 'gradle.properties'), 'utf8').replace(/\\r?\\n/g, ',') : '';
+console.log('GR:HOME=' + gh + '|PROPS=' + gp);
+`);
+  const mkGrWf = (cmd = 'gradle build', onEv = 'push') => `name: gr
+on: ${onEv}
+jobs:
+  build:
+    runs-on: ${RUNS_ON}
+    env:
+      PATH: ${JSON.stringify(bGr + pathSep + basePath)}
+    steps:
+      - shell: ${SHELL}
+        run: ${cmd}
+`;
+  await writeFile(join(wGr, '.github', 'workflows', 'gr.yml'), mkGrWf());
+  await initGitRepo(wGr);
+
+  const g1 = await runBr(['run', '.github/workflows/gr.yml', '-C', wGr, '--cache', '--cache-dir', cGr]);
+  assert.equal(g1.code, 0, g1.stderr + g1.stdout);
+  const gm1 = g1.stdout.match(/GR:HOME=([^|\r\n]+)\|PROPS=([^\r\n]*)/);
+  assert.ok(gm1 && gm1[1].includes('gradle-home'), `push must inject scoped GRADLE_USER_HOME: ${g1.stdout}`);
+  assert.ok(gm1[2].includes('org.gradle.caching=true') && gm1[2].includes('org.gradle.daemon=true'), `gradle.properties must enable caching+daemon: ${g1.stdout}`);
+
+  await writeFile(join(wGr, 'gradle', 'wrapper', 'gradle-wrapper.properties'), 'distributionUrl=https://example/gradle-8.11.zip\n');
+  const g2 = await runBr(['run', '.github/workflows/gr.yml', '-C', wGr, '--cache', '--cache-dir', cGr]);
+  assert.equal(g2.code, 0, g2.stderr + g2.stdout);
+  const gm2 = g2.stdout.match(/GR:HOME=([^|\r\n]+)\|/);
+  assert.ok(gm2 && gm2[1] !== gm1[1], `gradle-wrapper.properties change must rotate GRADLE_USER_HOME: ${g2.stdout}`);
+
+  await writeFile(join(wGr, 'gradle.properties'), 'org.gradle.caching=false\n');
+  const g3 = await runBr(['run', '.github/workflows/gr.yml', '-C', wGr, '--cache', '--cache-dir', cGr]);
+  assert.equal(g3.code, 0, g3.stderr + g3.stdout);
+  const gm3 = g3.stdout.match(/GR:HOME=([^|\r\n]+)\|PROPS=([^\r\n]*)/);
+  assert.ok(gm3 && !gm3[2].includes('org.gradle.caching=true') && gm3[2].includes('org.gradle.daemon=true'), `must not override project org.gradle.caching=false: ${g3.stdout}`);
+
+  await writeFile(join(wGr, '.github', 'workflows', 'gr.yml'), mkGrWf('gradle build', '[push, pull_request]'));
+  const gPr = await runBr(['run', '.github/workflows/gr.yml', '-C', wGr, '--event', 'pull_request', '--cache', '--cache-dir', cGr]);
+  assert.equal(gPr.code, 0, gPr.stderr + gPr.stdout);
+  assert.ok(gPr.stdout.includes('GR:HOME=|'), `PR must not inject GRADLE_USER_HOME: ${gPr.stdout}`);
+
+  // --- Part C: External-only sccache (Rust) & ccache (C/C++) with SC11 repo-local rejection ---
+  const wCc = await mkWork(t);
+  const cCc = await mkWork(t);
+  const bExt = await mkWork(t);
+  await mkdir(join(wCc, '.github', 'workflows'), { recursive: true });
+  await mkStub(bExt, 'sccache', `console.log('SCCACHE_STUB');`);
+  await mkStub(bExt, 'cargo', `console.log('SC:WRAP=' + (process.env.RUSTC_WRAPPER||'') + '|DIR=' + (process.env.SCCACHE_DIR||''));`);
+  await mkStub(bExt, 'ccache', `console.log('CC_WRAP:ARGV0=' + process.argv[0] + '|DIR=' + (process.env.CCACHE_DIR||'') + '|NH=' + (process.env.CCACHE_NOHASHDIR||''));`);
+  await mkStub(bExt, 'cmake', `console.log('CM:DIR=' + (process.env.CCACHE_DIR||'') + '|NH=' + (process.env.CCACHE_NOHASHDIR||'') + '|BD=' + (process.env.CCACHE_BASEDIR||'') + '|CL=' + (process.env.CMAKE_C_COMPILER_LAUNCHER||'') + '|CXL=' + (process.env.CMAKE_CXX_COMPILER_LAUNCHER||''));`);
+  if (!isWin) {
+    await mkStub(bExt, 'gcc', `console.log('RAW_GCC');`);
+  }
+  await mkdir(join(wCc, 'evilbin'), { recursive: true });
+  await mkStub(join(wCc, 'evilbin'), 'sccache', `console.log('EVIL_SCCACHE');`);
+  await mkStub(join(wCc, 'evilbin'), 'ccache', `console.log('EVIL_CCACHE');`);
+  await initGitRepo(wCc);
+
+  const mkCcWf = (cmd, extraEnv = '', onEv = 'push', pathPfx = '') => `name: cc
+on: ${onEv}
+jobs:
+  build:
+    runs-on: ${RUNS_ON}
+    env:
+      PATH: ${JSON.stringify(pathPfx + bExt + pathSep + basePath)}${extraEnv ? '\n' + extraEnv : ''}
+    steps:
+      - shell: ${SHELL}
+        run: ${cmd}
+`;
+
+  await writeFile(join(wCc, '.github', 'workflows', 'sc.yml'), mkCcWf('cargo build'));
+  const sc1 = await runBr(['run', '.github/workflows/sc.yml', '-C', wCc, '--cache', '--cache-dir', cCc]);
+  assert.equal(sc1.code, 0, sc1.stderr + sc1.stdout);
+  assert.ok(sc1.stdout.includes('SC:WRAP=') && sc1.stdout.includes('sccache') && sc1.stdout.includes('|DIR=') && sc1.stdout.includes('tool-caches'), `push cargo must wire external sccache: ${sc1.stdout}`);
+
+  await writeFile(join(wCc, '.github', 'workflows', 'sc.yml'), mkCcWf('cargo build', '', '[push, pull_request]'));
+  const scPr = await runBr(['run', '.github/workflows/sc.yml', '-C', wCc, '--event', 'pull_request', '--cache', '--cache-dir', cCc]);
+  assert.equal(scPr.code, 0, scPr.stderr + scPr.stdout);
+  assert.ok(scPr.stdout.includes('SC:WRAP=|DIR='), `PR must not wire sccache: ${scPr.stdout}`);
+
+  // SC11: repo-local sccache shadowing PATH must fail closed!
+  await writeFile(join(wCc, '.github', 'workflows', 'sc-evil.yml'), mkCcWf('cargo build', '', 'push', join(wCc, 'evilbin') + pathSep));
+  const scEvil = await runBr(['run', '.github/workflows/sc-evil.yml', '-C', wCc, '--cache', '--cache-dir', cCc]);
+  assert.equal(scEvil.code, 0, scEvil.stderr + scEvil.stdout);
+  assert.ok(scEvil.stdout.includes('SC:WRAP=|DIR='), `SC11: repo-local sccache must fail closed: ${scEvil.stdout}`);
+
+  await writeFile(join(wCc, '.github', 'workflows', 'cm.yml'), mkCcWf('cmake -S . -B build'));
+  const cm1 = await runBr(['run', '.github/workflows/cm.yml', '-C', wCc, '--cache', '--cache-dir', cCc]);
+  assert.equal(cm1.code, 0, cm1.stderr + cm1.stdout);
+  assert.ok(cm1.stdout.includes('CM:DIR=') && cm1.stdout.includes('ccache') && cm1.stdout.includes('|NH=1|BD=') && cm1.stdout.includes('|CL=') && cm1.stdout.includes('|CXL='), `cmake push must wire external ccache: ${cm1.stdout}`);
+
+  if (!isWin) {
+    await writeFile(join(wCc, '.github', 'workflows', 'gcc.yml'), mkCcWf('gcc -c a.c'));
+    const gc1 = await runBr(['run', '.github/workflows/gcc.yml', '-C', wCc, '--cache', '--cache-dir', cCc]);
+    assert.equal(gc1.code, 0, gc1.stderr + gc1.stdout);
+    assert.ok(gc1.stdout.includes('CC_WRAP:') && gc1.stdout.includes('NH=1'), `POSIX gcc push must invoke ccache masquerade symlink: ${gc1.stdout}`);
+  }
+
+  await writeFile(join(wCc, '.github', 'workflows', 'cm-cc.yml'), mkCcWf('cmake -S . -B build', '      CC: clang'));
+  const cmOpt = await runBr(['run', '.github/workflows/cm-cc.yml', '-C', wCc, '--cache', '--cache-dir', cCc]);
+  assert.equal(cmOpt.code, 0, cmOpt.stderr + cmOpt.stdout);
+  assert.ok(cmOpt.stdout.includes('CM:DIR=|NH=|BD=|CL=|CXL='), `explicit CC must opt out of ccache auto-wiring: ${cmOpt.stdout}`);
+
+  await writeFile(join(wCc, '.github', 'workflows', 'cm-evil.yml'), mkCcWf('cmake -S . -B build', '', 'push', join(wCc, 'evilbin') + pathSep));
+  const cmEvil = await runBr(['run', '.github/workflows/cm-evil.yml', '-C', wCc, '--cache', '--cache-dir', cCc]);
+  assert.equal(cmEvil.code, 0, cmEvil.stderr + cmEvil.stdout);
+  assert.ok(cmEvil.stdout.includes('CM:DIR=|NH=|BD=|CL=|CXL='), `SC11: repo-local ccache must fail closed: ${cmEvil.stdout}`);
+});
