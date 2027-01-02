@@ -15603,6 +15603,67 @@ jobs:
     const r3 = await runBr(['run', '.github/workflows/t206.yml', '-C', work, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json']);
     assert.equal(r3.code, 0, r3.stderr + r3.stdout);
     assert.equal(JSON.parse(r3.stdout).workflows[0].jobs[0].steps[1].cached, false, 'mutating cached Go toolchain version must invalidate setup-v2 ws_state_sig');
+
+    // Cold external setup-go@v7 (emitting extra GOPATH/GOROOT/go-bin-path outputs) -> warm native setup-go
+    // must produce identical setup-v2 ws_state_sig so Run 2 hits downstream step cache!
+    const cdir2 = await mkWork(t);
+    const work2 = await mkWork(t);
+    const shaRef = 'd8cbb8045d7f43706b9177cceb36c1f91a6644d5';
+    const keyHex = createHash('sha256').update(`actions/setup-go@${shaRef}`).digest('hex');
+    const actGen = join(cdir2, 'actions', keyHex, 'gen1');
+    await mkdir(actGen, { recursive: true });
+    await writeFile(join(cdir2, 'actions', keyHex, 'CURRENT'), 'gen1');
+    await writeFile(join(actGen, '.bloodrun-ready'), '1');
+    const goVerDir = join(cdir2, 'go', '1.25.14', arch);
+    const goBin2 = join(goVerDir, 'bin');
+    const goComp2 = join(cdir2, 'go', '1.25.14', `${arch}.complete`);
+    const homeGoBin = join(userInfo().homedir, 'go', 'bin');
+    const setupScript = `mkdir -p ${JSON.stringify(goBin2)}
+          printf '#!/bin/sh\\necho "go version go1.25.14 linux/amd64"\\n' > ${JSON.stringify(join(goBin2, 'go'))}
+          chmod 755 ${JSON.stringify(join(goBin2, 'go'))}
+          : > ${JSON.stringify(goComp2)}
+          printf '%s\\n%s\\n' ${JSON.stringify(goBin2)} ${JSON.stringify(homeGoBin)} >> "$GITHUB_PATH"
+          printf 'GOTOOLCHAIN=local\\n' >> "$GITHUB_ENV"
+          printf 'go-version=1.25.14\\nGOROOT=fake-goroot\\nGOPATH=fake-gopath\\ngo-bin-path=fake-gobin\\n' >> "$GITHUB_OUTPUT"`;
+    await writeFile(join(actGen, 'action.yml'), `name: FakeSetupGoV7
+inputs:
+  go-version:
+    required: false
+runs:
+  using: composite
+  steps:
+    - shell: ${SHELL}
+      run: |
+        ${setupScript}
+`);
+    await mkdir(join(work2, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(work2, '.github', 'workflows', 't206-cold-warm.yml'), `name: SetupGoColdWarm206
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      tc: \${{ steps.chk.outputs.tc }}
+    steps:
+      - uses: actions/setup-go@${shaRef}
+        with:
+          go-version: '1.25'
+      - id: chk
+        shell: ${SHELL}
+        run: echo "tc=$GOTOOLCHAIN" >> "$GITHUB_OUTPUT"
+`);
+    await initGitRepo(work2);
+    const coldR = await runBr(['run', '.github/workflows/t206-cold-warm.yml', '-C', work2, '--cache', '--cache-dir', cdir2, '--isolate-jobs', '--json']);
+    assert.equal(coldR.code, 0, coldR.stderr + coldR.stdout);
+    const coldJ = JSON.parse(coldR.stdout).workflows[0].jobs[0];
+    assert.equal(coldJ.steps[0].native, false, 'Run 1 should fall through to cold external setup-go');
+    assert.equal(coldJ.steps[1].cached, false);
+
+    const warmR = await runBr(['run', '.github/workflows/t206-cold-warm.yml', '-C', work2, '--cache', '--cache-dir', cdir2, '--isolate-jobs', '--json']);
+    assert.equal(warmR.code, 0, warmR.stderr + warmR.stdout);
+    const warmJ = JSON.parse(warmR.stdout).workflows[0].jobs[0];
+    assert.equal(warmJ.steps[0].native, true, 'Run 2 should hit warm native setup-go fast-path');
+    assert.equal(warmJ.steps[1].cached, true, 'Run 2 after cold external setup-go@v7 must hit downstream step cache');
   }
 });
 
@@ -15705,6 +15766,43 @@ jobs:
   assert.equal(j.outputs.cen, 'true');
   assert.equal(j.outputs.path_ok.toLowerCase(), 'true', `expected managed Node ahead of nub on PATH, got ${j.outputs.path_ok}`);
   assert.ok(!existsSync(join(cdir, 'actions')), 'native setup-nub must not clone external composite action');
+
+  // On POSIX, npm global prefix installs `bin/nub` as a confined relative symlink (`../lib/node_modules/@nubjs/nub/bin/nub`).
+  // Verify confined relative symlinks with `..` are trusted while escaping symlinks are rejected!
+  if (!isWin) {
+    const cdirSym = await mkWork(t);
+    const symDest = join(cdirSym, 'tool-caches', 'nub', `0.11.6-${arch}`);
+    const symBin = join(symDest, 'bin');
+    const symTargetDir = join(symDest, 'lib', 'node_modules', '@nubjs', 'nub', 'bin');
+    await mkdir(symBin, { recursive: true });
+    await mkdir(symTargetDir, { recursive: true });
+    await writeFile(join(symTargetDir, 'nub'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "v0.11.6"; exit 0; fi\nif [ "$1" = "node" ] && [ "$2" = "which" ]; then echo "${fakeNodeExe}"; exit 0; fi\nexit 0\n`, { mode: 0o755 });
+    await symlink('../lib/node_modules/@nubjs/nub/bin/nub', join(symBin, 'nub'));
+    await writeFile(join(symDest, '.bloodrun-nub-ready'), '1');
+
+    const rSym = await runBr(['run', '.github/workflows/t208.yml', '-C', work, '--cache', '--cache-dir', cdirSym, '--isolate-jobs', '--json']);
+    assert.equal(rSym.code, 0, rSym.stderr + rSym.stdout);
+    const jSym = JSON.parse(rSym.stdout).workflows[0].jobs[0];
+    assert.equal(jSym.outputs.nubv, 'v0.11.6');
+    assert.equal(jSym.outputs.nodev, 'v24.1.0');
+    assert.ok(!existsSync(join(cdirSym, 'actions')), 'confined ../ symlink in setup-nub toolcache must hit native fast-path');
+
+    // Escaping symlink (../../../outside-nub) must be rejected by is_trusted_tc_ready and never executed
+    const cdirEsc = await mkWork(t);
+    const escDest = join(cdirEsc, 'tool-caches', 'nub', `0.11.6-${arch}`);
+    const escBin = join(escDest, 'bin');
+    await mkdir(escBin, { recursive: true });
+    const pwnMarker = join(cdirEsc, 'pwned.txt');
+    const outsideExe = join(cdirEsc, 'outside-nub');
+    await writeFile(outsideExe, `#!/bin/sh\necho pwned > ${JSON.stringify(pwnMarker)}\necho v0.11.6\n`, { mode: 0o755 });
+    await symlink('../../../outside-nub', join(escBin, 'nub'));
+    await writeFile(join(escDest, '.bloodrun-nub-ready'), '1');
+    const rEsc = await runBr(['run', '.github/workflows/t208.yml', '-C', work, '--no-cache', '--cache-dir', cdirEsc, '--json'], {
+      env: { ...process.env, PATH: '/nonexistent-path-only' },
+    });
+    assert.notEqual(rEsc.code, 0, 'escaping relative symlink in toolcache must be rejected by is_trusted_tc_ready');
+    assert.equal(existsSync(pwnMarker), false, 'escaping symlink target must never be executed');
+  }
 });
 
 test('209. Rust cargo target scoping ignores $TARGET/rustup/prose, hardens local target/ reuse with content-verified mtimes and failure discard, and gives pure parallel cargo batches lock-free slots', async (t) => {

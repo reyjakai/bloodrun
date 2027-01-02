@@ -206,7 +206,7 @@ priv fn fold_clean_setup_v2_ws_sig(
     uses: str,
     with_res: KvMap,
     step_env: KvMap,
-    out_outputs: KvMap,
+    _out_outputs: KvMap,
     out_env: KvMap,
     out_path: [str],
     host_path: str,
@@ -219,7 +219,6 @@ priv fn fold_clean_setup_v2_ws_sig(
     sha_update_len(mut sh, uses)
     sha_update_len(mut sh, kv_sorted_digest(with_res))
     sha_update_len(mut sh, kv_sorted_digest_filtered(step_env, true))
-    sha_update_len(mut sh, kv_sorted_digest(out_outputs))
     sha_update_len(mut sh, kv_sorted_digest(out_env))
     sha_update_len(mut sh, "${out_path.len()}")
     let pi_s: u64 = 0u64

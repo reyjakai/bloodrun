@@ -622,23 +622,23 @@ priv fn is_trusted_tc_ready(dest: str, ready: str, exe_path: str) -> bool needs 
     if ffi_path_owned_strict_no_symlink(exe_path, false) {
         return true
     }
-    // Allow internal confined relative symlinks inside `dest` (e.g. python-build-standalone `bin/python3 -> python3.11`),
-    // while strictly rejecting symlinks escaping `dest` or pointing to non-owned/writable targets!
+    // Allow internal confined relative symlinks inside `dest` (e.g. python-build-standalone `bin/python3 -> python3.11`
+    // or npm global prefix `bin/nub -> ../lib/node_modules/@nubjs/nub/bin/nub`),
+    // while strictly rejecting symlinks escaping `dest`, symlinked parent dirs, or non-owned/writable targets!
     let .Ok(st) = (try std.sys.Fs.lstat(exe_path)) else { return false }
     if st.kind != .Symlink { return false }
     let .Ok(ltgt) = (try std.sys.Fs.read_link(exe_path)) else { return false }
-    if ltgt.is_empty() || path_is_abs(ltgt) || ltgt.contains("..") { return false }
+    if ltgt.is_empty() || path_is_abs(ltgt) { return false }
     let e_norm = normalize_slashes(exe_path)
     let parent_dir = if (try e_norm.rfind("/")) is .Ok(sl) { str_own(e_norm[0u64..sl]) } else { return false }
     let d_norm = normalize_slashes(dest)
     let dpfx = "${d_norm}/"
     if !parent_dir.starts_with(dpfx) && parent_dir != d_norm { return false }
-    let target_full = std.path.join(parent_dir, ltgt)
-    let t_norm = normalize_slashes(target_full)
-    if !t_norm.starts_with(dpfx) { return false }
-    let rel_t = str_own(t_norm[dpfx.len()..t_norm.len()])
-    if ffi_resolve_confined(dest, rel_t).is_none() { return false }
-    ffi_path_owned_strict_no_symlink(target_full, false)
+    if !ffi_path_owned_strict_no_symlink(parent_dir, true) { return false }
+    let parent_rel = if parent_dir == d_norm { "" } else { str_own(parent_dir[dpfx.len()..parent_dir.len()]) }
+    let rel_t = if parent_rel.is_empty() { ltgt.clone() } else { "${parent_rel}/${ltgt}" }
+    let .Some(resolved) = ffi_resolve_confined(dest, rel_t) else { return false }
+    ffi_path_owned_strict_no_symlink(resolved, false)
 }
 
 priv fn node_tc_paths(cache_dir: str, tag_dir: str) -> (str, str, str, str) {
@@ -6395,19 +6395,23 @@ priv fn provision_nub_cli(
         }
         if claim == 1 { let _ = BrCore.sleep_ms(50) }
     }
+    let lpath = std.path.join(nub_root, ".lock-${ver}-${arch}")
+    let lfd = ffi_flock_acquire(lpath, 120000)
     if is_trusted_tc_ready(dest, ready_m, nub_exe) {
+        ffi_flock_release(lfd)
         std.sync.Shared.with_mutex(locks) { mut st => st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key) }
         return .Some((bin_dir, nub_exe))
     }
 
     let ok_inst: bool = false
     let npm_name = if is_windows_target() { "npm.cmd" } else { "npm" }
-    if find_exe_on_path(npm_name, host_path) is .Some(npm_dir) {
+    if lfd >= 0 && find_exe_on_path(npm_name, host_path) is .Some(npm_dir) {
         let npm_exe = std.path.join(npm_dir, npm_name)
-        let stage = std.path.join(nub_root, ".stage-${ver}-${ffi_random_hex(6)}")
-        let _ = ffi_rm_rf(stage)
-        let _ = try std.sys.Fs.make_dir_all(stage)
-        if ffi_path_owned_no_symlink(stage, true, true) {
+        // Install directly into the final `dest` prefix (guarded by cross-process flock + `.bloodrun-nub-ready`
+        // written last) because `@nubjs/nub`'s postinstall bakes the absolute `--prefix` path into its wrapper script.
+        let _ = ffi_rm_rf(dest)
+        let _ = try std.sys.Fs.make_dir_all(dest)
+        if ffi_path_owned_strict_no_symlink(dest, true) {
             let cmd = if is_windows_target() {
                 let c = std.sys.command("cmd.exe")
                 c.args.push("/c")
@@ -6421,31 +6425,27 @@ priv fn provision_nub_cli(
             cmd.args.push("--no-audit")
             cmd.args.push("--no-fund")
             cmd.args.push("--prefix")
-            cmd.args.push(stage.clone())
+            cmd.args.push(dest.clone())
             cmd.args.push("@nubjs/nub@${ver}")
             let ev = minimal_probe_env(npm_exe, host_path)
-            ev.push("NPM_CONFIG_PREFIX=${stage}")
+            ev.push("NPM_CONFIG_PREFIX=${dest}")
             cmd.env = .Some(ev)
             cmd.timeout_ns = 120000000000u64
             if (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status == (std.sys.Exit.Code { code: 0u8 }) {
-                let stage_bin = if is_windows_target() { stage.clone() } else { std.path.join(stage, "bin") }
-                let stage_nub = std.path.join(stage_bin, nub_name)
-                if file_exists(stage_nub) {
+                if file_exists(nub_exe) {
                     let va: Vec<str> = ["--version"]
                     let sep = if is_windows_target() { ";" } else { ":" }
-                    let (vok, vout, _) = run_nub_cmd(stage_nub, va.view_of(), stage, "${stage_bin}${sep}${host_path}", 10000000000u64)
+                    let (vok, vout, _) = run_nub_cmd(nub_exe, va.view_of(), dest, "${bin_dir}${sep}${host_path}", 10000000000u64)
                     if vok && vout.trim().starts_with("v${ver}") {
-                        let _ = ffi_rm_rf(dest)
-                        if (try std.sys.Fs.rename(stage, dest)).is_ok() && file_exists(nub_exe) {
-                            let _ = ffi_write_file_private(ready_m, "1")
-                            ok_inst = is_trusted_tc_ready(dest, ready_m, nub_exe)
-                        }
+                        let _ = ffi_write_file_private(ready_m, "1")
+                        ok_inst = is_trusted_tc_ready(dest, ready_m, nub_exe)
                     }
                 }
             }
         }
-        if !ok_inst { let _ = ffi_rm_rf(stage) }
+        if !ok_inst { let _ = ffi_rm_rf(dest) }
     }
+    ffi_flock_release(lfd)
     std.sync.Shared.with_mutex(locks) { mut st =>
         st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
     }
