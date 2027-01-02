@@ -64,6 +64,48 @@ void br_exec_set_non_dumpable(void) {
 }
 
 #ifdef __linux__
+/* Heap-allocated pre-fork Linux sandbox & trace path buffers (keeps br_exec_run stack frame < 64 KB
+ * so worker threads never hit stack overflow on constrained stacks / ulimit -s!). */
+typedef struct {
+    char sb_stg[4096];
+    char sb_ns[4096];
+    char sb_nt[4096];
+    char sb_nt2[4096];
+    char sb_wd_canon[4096];
+    char sb_wd_expose[4096];
+    char sb_extra_rw[4096];
+    char sb_tmp_root[4096];
+    char sb_slash_tmp_root[4096];
+    char sb_dev_shm_root[4096];
+    char sb_var_tmp_root[4096];
+    char sb_var_tmp_wd_rel[4096];
+    char sb_var_tmp_extra_rel[4096];
+    char sb_var_tmp_ev_rel[4096];
+    char sb_nt3[4096];
+    char sb_step_rel[4096];
+    char sb_wd_tmp_rel[4096];
+    char sb_extra_tmp_rel[4096];
+    char sb_ev_tmp_rel[4096];
+    char sb_slash_tmp_wd_rel[4096];
+    char sb_slash_tmp_extra_rel[4096];
+    char sb_slash_tmp_ev_rel[4096];
+    char sb_state_dir[4096];
+    char sb_cache_dir[4096];
+    char sb_mask_file[4096];
+    char sb_anc_ro[48][4096];
+    char sb_keep_src[4][4096];
+    char sb_keep_dst[4][4096];
+    char sb_keep_parent[4][4096];
+    char sb_ev_src[4096];
+    char sb_ev_dst[4096];
+    char sb_ev_parent1[4096];
+    char sb_ev_parent2[4096];
+    char tr_ws_canon[4096];
+    char tr_step_canon[4096];
+    char tr_rtemp_canon[4096];
+    char tr_ev_canon[4096];
+} br_lx_bufs;
+
 /* Query locked mount flags on a path via statvfs() BEFORE fork() so MS_BIND|MS_REMOUNT|MS_RDONLY
  * never fails with EPERM in an unprivileged user namespace (kernel >= 3.18)! */
 static unsigned long br_statvfs_remount_flags(const char *path, bool *out_already_ro) {
@@ -1452,6 +1494,12 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
         envp[i] = entry;
     }
 
+#ifdef __linux__
+    br_lx_bufs *lx = NULL;
+#define BR_LX_FREE() do { free(lx); lx = NULL; } while (0)
+#else
+#define BR_LX_FREE() do { } while (0)
+#endif
     int pipefd[2];
 #ifdef __linux__
     if (pipe2(pipefd, O_CLOEXEC) != 0) {
@@ -1460,7 +1508,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
 #endif
         snprintf(err, err_cap, "pipe() failed");
         for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-        free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+        free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
         return false;
     }
 
@@ -1543,61 +1591,71 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     size_t pre_uid_map_len = (size_t)snprintf(pre_uid_map, sizeof(pre_uid_map), "%u %u 1\n", (unsigned)pre_uid, (unsigned)pre_uid);
     size_t pre_gid_map_len = (size_t)snprintf(pre_gid_map, sizeof(pre_gid_map), "%u %u 1\n", (unsigned)pre_gid, (unsigned)pre_gid);
 
-    char sb_stg[4096] = {0};
-    char sb_ns[4096] = {0};
-    char sb_nt[4096] = {0};
-    char sb_nt2[4096] = {0};
-    char sb_wd_canon[4096] = {0};
-    char sb_wd_expose[4096] = {0};
-    char sb_extra_rw[4096] = {0};
+    lx = (br_lx_bufs *)calloc(1, sizeof(br_lx_bufs));
+    if (!lx) {
+        snprintf(err, err_cap, "out of memory allocating Linux exec buffers");
+        close(pipefd[0]); close(pipefd[1]);
+        for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
+        for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
+        free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+        return false;
+    }
+#define sb_stg               (lx->sb_stg)
+#define sb_ns                (lx->sb_ns)
+#define sb_nt                (lx->sb_nt)
+#define sb_nt2               (lx->sb_nt2)
+#define sb_wd_canon          (lx->sb_wd_canon)
+#define sb_wd_expose         (lx->sb_wd_expose)
+#define sb_extra_rw          (lx->sb_extra_rw)
+#define sb_tmp_root          (lx->sb_tmp_root)
+#define sb_slash_tmp_root    (lx->sb_slash_tmp_root)
+#define sb_dev_shm_root      (lx->sb_dev_shm_root)
+#define sb_var_tmp_root      (lx->sb_var_tmp_root)
+#define sb_var_tmp_wd_rel    (lx->sb_var_tmp_wd_rel)
+#define sb_var_tmp_extra_rel (lx->sb_var_tmp_extra_rel)
+#define sb_var_tmp_ev_rel    (lx->sb_var_tmp_ev_rel)
+#define sb_nt3               (lx->sb_nt3)
+#define sb_step_rel          (lx->sb_step_rel)
+#define sb_wd_tmp_rel        (lx->sb_wd_tmp_rel)
+#define sb_extra_tmp_rel     (lx->sb_extra_tmp_rel)
+#define sb_ev_tmp_rel        (lx->sb_ev_tmp_rel)
+#define sb_slash_tmp_wd_rel    (lx->sb_slash_tmp_wd_rel)
+#define sb_slash_tmp_extra_rel (lx->sb_slash_tmp_extra_rel)
+#define sb_slash_tmp_ev_rel    (lx->sb_slash_tmp_ev_rel)
+#define sb_state_dir         (lx->sb_state_dir)
+#define sb_cache_dir         (lx->sb_cache_dir)
+#define sb_mask_file         (lx->sb_mask_file)
+#define sb_anc_ro            (lx->sb_anc_ro)
+#define sb_keep_src          (lx->sb_keep_src)
+#define sb_keep_dst          (lx->sb_keep_dst)
+#define sb_keep_parent       (lx->sb_keep_parent)
+#define sb_ev_src            (lx->sb_ev_src)
+#define sb_ev_dst            (lx->sb_ev_dst)
+#define sb_ev_parent1        (lx->sb_ev_parent1)
+#define sb_ev_parent2        (lx->sb_ev_parent2)
+#define tr_ws_canon          (lx->tr_ws_canon)
+#define tr_step_canon        (lx->tr_step_canon)
+#define tr_rtemp_canon       (lx->tr_rtemp_canon)
+#define tr_ev_canon          (lx->tr_ev_canon)
+
     bool sb_prebind_step_rw = false;
     bool sb_prebind_wd_rw = false;
     bool sb_prebind_extra_rw = false;
-    char sb_tmp_root[4096] = {0};
-    char sb_slash_tmp_root[4096] = {0};
     bool sb_has_tmp_base = false;
     bool sb_also_mask_slash_tmp = false;
     bool sb_mask_dev_shm = false;
     bool sb_mask_var_tmp = false;
-    char sb_dev_shm_root[4096] = {0};
-    char sb_var_tmp_root[4096] = {0};
-    char sb_var_tmp_wd_rel[4096] = {0};
-    char sb_var_tmp_extra_rel[4096] = {0};
-    char sb_var_tmp_ev_rel[4096] = {0};
-    char sb_nt3[4096] = {0};
-    char sb_step_rel[4096] = {0};
-    char sb_wd_tmp_rel[4096] = {0};
-    char sb_extra_tmp_rel[4096] = {0};
-    char sb_ev_tmp_rel[4096] = {0};
-    char sb_slash_tmp_wd_rel[4096] = {0};
-    char sb_slash_tmp_extra_rel[4096] = {0};
-    char sb_slash_tmp_ev_rel[4096] = {0};
-    char sb_state_dir[4096] = {0};
-    char sb_cache_dir[4096] = {0};
-    char sb_mask_file[4096] = {0};
     unsigned long sb_devnull_flags = 0UL;
-    char sb_anc_ro[48][4096];
     unsigned long sb_anc_ro_flags[48];
     int sb_anc_ro_n = 0;
-    char sb_keep_src[4][4096];
-    char sb_keep_dst[4][4096];
-    char sb_keep_parent[4][4096];
     bool sb_keep_ro[4] = { false, false, false, false };
     unsigned long sb_keep_flags[4] = { 0UL, 0UL, 0UL, 0UL };
     int sb_keep_n = 0;
-    char sb_ev_src[4096] = {0};
-    char sb_ev_dst[4096] = {0};
-    char sb_ev_parent1[4096] = {0};
-    char sb_ev_parent2[4096] = {0};
     unsigned long sb_ev_flags = 0UL;
 
     bool use_sandbox = req->sandbox || req->sandbox_strict;
     bool use_trace = (!use_sandbox && req->trace_dep_file && req->trace_dep_file[0] != '\0');
     pid_t pre_ppid = getpid();
-    char tr_ws_canon[4096] = {0};
-    char tr_step_canon[4096] = {0};
-    char tr_rtemp_canon[4096] = {0};
-    char tr_ev_canon[4096] = {0};
     if (use_trace) {
         const char *ws_src = (req->workspace && req->workspace[0]) ? req->workspace : req->workdir;
         if (ws_src && *ws_src) {
@@ -1628,7 +1686,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 close(pipefd[0]); close(pipefd[1]);
                 for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
                 for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
                 return false;
             }
         } else {
@@ -1637,7 +1695,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 close(pipefd[0]); close(pipefd[1]);
                 for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
                 for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
                 return false;
             }
         }
@@ -1646,7 +1704,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
             close(pipefd[0]); close(pipefd[1]);
             for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
             for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-            free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+            free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
             return false;
         }
         const char *wd_p = sb_wd_canon;
@@ -1686,7 +1744,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 close(pipefd[0]); close(pipefd[1]);
                 for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
                 for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
                 return false;
             }
             {
@@ -1853,7 +1911,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 close(pipefd[0]); close(pipefd[1]);
                 for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
                 for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
                 return false;
             }
             {
@@ -1884,7 +1942,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 close(pipefd[0]); close(pipefd[1]);
                 for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
                 for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
                 return false;
             }
             {
@@ -1945,7 +2003,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 close(pipefd[0]); close(pipefd[1]);
                 for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
                 for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
                 return false;
             }
             /* Canonicalize /tmp itself so symlinked /tmp (e.g. /tmp -> /var/tmp) is never double-mounted! */
@@ -1966,7 +2024,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 close(pipefd[0]); close(pipefd[1]);
                 for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
                 for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+                free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
                 return false;
             }
             sb_has_tmp_base = true;
@@ -2107,7 +2165,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
             close(pipefd[0]); close(pipefd[1]);
             for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
             for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-            free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+            free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
             return false;
         }
     }
@@ -2120,7 +2178,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
         close(pipefd[0]); close(pipefd[1]);
         for (int ci = 0; ci < pre_calloc_n; ci++) free(pre_cargv_allocs[ci]);
         for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
-        free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir);
+        free(envp); br_kv_free(&merged_env); lp_free(&lp); br_rm_rf(step_dir); BR_LX_FREE();
         return false;
     }
     if (pid == 0) {
@@ -2672,6 +2730,47 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     else if (WIFEXITED(status)) res->exit_code = WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) res->exit_code = 128 + WTERMSIG(status);
     else res->exit_code = 1;
+    BR_LX_FREE();
+#undef BR_LX_FREE
+#ifdef __linux__
+#undef sb_stg
+#undef sb_ns
+#undef sb_nt
+#undef sb_nt2
+#undef sb_wd_canon
+#undef sb_wd_expose
+#undef sb_extra_rw
+#undef sb_tmp_root
+#undef sb_slash_tmp_root
+#undef sb_dev_shm_root
+#undef sb_var_tmp_root
+#undef sb_var_tmp_wd_rel
+#undef sb_var_tmp_extra_rel
+#undef sb_var_tmp_ev_rel
+#undef sb_nt3
+#undef sb_step_rel
+#undef sb_wd_tmp_rel
+#undef sb_extra_tmp_rel
+#undef sb_ev_tmp_rel
+#undef sb_slash_tmp_wd_rel
+#undef sb_slash_tmp_extra_rel
+#undef sb_slash_tmp_ev_rel
+#undef sb_state_dir
+#undef sb_cache_dir
+#undef sb_mask_file
+#undef sb_anc_ro
+#undef sb_keep_src
+#undef sb_keep_dst
+#undef sb_keep_parent
+#undef sb_ev_src
+#undef sb_ev_dst
+#undef sb_ev_parent1
+#undef sb_ev_parent2
+#undef tr_ws_canon
+#undef tr_step_canon
+#undef tr_rtemp_canon
+#undef tr_ev_canon
+#endif
 #endif
 
     lp_flush(&lp);
