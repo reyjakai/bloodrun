@@ -5877,21 +5877,17 @@ pub fn action_try_native_with_remote(
                     }
                 }
                 if !best_bin.is_empty() {
-                    // Add ~/go/bin below go/bin so `<go_root>/bin` has highest precedence (matching actions/setup-go).
+                    // Match `actions/setup-go` exact GITHUB_PATH order (`<go_root>/bin`, then `~/go/bin`)
+                    // and `GOTOOLCHAIN=local` so downstream steps hit step-cache across cold JS -> warm native.
+                    out_path.push(best_bin.clone())
                     if !sandbox_strict {
                         let home = ffi_home_dir()
                         if !home.is_empty() {
-                            let gbin = std.path.join(std.path.join(home, "go"), "bin")
-                            if dir_exists(gbin) { out_path.push(gbin) }
+                            out_path.push(std.path.join(std.path.join(home, "go"), "bin"))
                         }
                     }
-                    out_path.push(best_bin.clone())
+                    kv_set(mut out_env, "GOTOOLCHAIN", "local")
                     kv_set(mut out_outputs, "go-version", best_ver)
-                    if sg_cache_on && !sandbox && !sandbox_strict {
-                        let home = ffi_home_dir()
-                        let has_go_cache = !home.is_empty() && (dir_exists(std.path.join(std.path.join(home, "go"), "pkg")) || dir_exists(std.path.join(std.path.join(home, ".cache"), "go-build")))
-                        kv_set(mut out_outputs, "cache-hit", if has_go_cache { "true" } else { "false" })
-                    }
                     log.push_str("[bloodrun/setup-go] resolved cached/host go ${best_ver} at ${best_bin}\n")
                     return ActionResult {
                         handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
@@ -6034,6 +6030,7 @@ pub fn action_try_native_with_remote(
             let ref_tag = std.text.ascii_lower_str(uses_after_at(uses))
             let want_clippy: bool = false
             let want_rustfmt: bool = false
+            let want_rust_src: bool = false
             let eff_tc: str = if !rt_tc_in.is_empty() {
                 rt_tc_in.clone()
             } else if ref_tag == "stable" || ref_tag == "beta" || ref_tag == "nightly" {
@@ -6059,6 +6056,7 @@ pub fn action_try_native_with_remote(
                         if !cp.is_empty() {
                             if cp == "clippy" { want_clippy = true }
                             else if cp == "rustfmt" { want_rustfmt = true }
+                            else if cp == "rust-src" { want_rust_src = true }
                             else { comps_ok = false; break }
                         }
                         ci += 1u64
@@ -6079,7 +6077,8 @@ pub fn action_try_native_with_remote(
                     let cargo_p = std.path.join(tc_bin, "cargo${exe_ext}")
                     let clippy_ok = !want_clippy || file_exists(std.path.join(tc_bin, "cargo-clippy${exe_ext}"))
                     let fmt_ok = !want_rustfmt || file_exists(std.path.join(tc_bin, "rustfmt${exe_ext}"))
-                    if file_exists(rustc_p) && file_exists(cargo_p) && clippy_ok && fmt_ok &&
+                    let src_ok = !want_rust_src || dir_exists(std.path.join(std.path.join(std.path.join(tc_dir, "lib"), "rustlib"), "src"))
+                    if file_exists(rustc_p) && file_exists(cargo_p) && clippy_ok && fmt_ok && src_ok &&
                        ffi_path_owned_no_symlink(tc_dir, true, false) {
                         let cargo_bin = std.path.join(std.path.join(home, ".cargo"), "bin")
                         if dir_exists(cargo_bin) { out_path.push(cargo_bin) }
@@ -9689,9 +9688,7 @@ priv fn npm_host_libc_tag() -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn npm_cond_array_matches(obj_c: std.json.Cursor, field: str, host_val: str) -> bool {
-    let .Ok(opt_f) = (try obj_c.get_field(field)) else { return true }
-    let .Some(fc) = opt_f else { return true }
+priv fn npm_cond_array_cursor_matches(fc: std.json.Cursor, host_val: str) -> bool {
     let .Ok(fk) = (try fc.kind()) else { return true }
     if fk != .Array { return true }
     let ac = fc
@@ -9735,17 +9732,50 @@ pub fn npm_lockfile_host_digest(lock_path: str) -> Option<str> needs { std.sys.F
         if !k.starts_with("node_modules/") { continue }
         let .Ok(vk) = (try f.value.kind()) else { return .None }
         if vk != .Object { continue }
-        let is_link = f.value.bool_or("link", false) catch { _ => false }
-        if is_link { return .None }
-        let is_opt = f.value.bool_or("optional", false) catch { _ => false }
-        if is_opt {
-            if !npm_cond_array_matches(f.value, "os", host_os) { continue }
-            if !npm_cond_array_matches(f.value, "cpu", host_cpu) { continue }
-            if !host_libc.is_empty() && !npm_cond_array_matches(f.value, "libc", host_libc) { continue }
+        // Single-pass scan over package object fields so key order (e.g. `cpu` before `optional` before `os`) never corrupts reads.
+        let is_link: bool = false
+        let is_opt: bool = false
+        let os_ok: bool = true
+        let cpu_ok: bool = true
+        let libc_ok: bool = true
+        let ver: str = ""
+        let integ: str = ""
+        let resolved: str = ""
+        let vcm = f.value
+        while true {
+            let .Ok(opt_pf) = (try vcm.next_field()) else { return .None }
+            let .Some(pf) = opt_pf else { break }
+            let pkn = decode_json_key_raw(pf.key_raw)
+            if pkn == "link" {
+                if (try pf.value.as_bool()) is .Ok(b) && b { is_link = true }
+            } else if pkn == "optional" {
+                if (try pf.value.as_bool()) is .Ok(b) && b { is_opt = true }
+            } else if pkn == "os" {
+                os_ok = npm_cond_array_cursor_matches(pf.value, host_os)
+            } else if pkn == "cpu" {
+                cpu_ok = npm_cond_array_cursor_matches(pf.value, host_cpu)
+            } else if pkn == "libc" {
+                if !host_libc.is_empty() {
+                    libc_ok = npm_cond_array_cursor_matches(pf.value, host_libc)
+                }
+            } else if pkn == "version" {
+                if (try pf.value.as_str()) is .Ok(sv) { ver = str_own(sv) }
+            } else if pkn == "integrity" {
+                if (try pf.value.as_str()) is .Ok(sv) { integ = str_own(sv) }
+            } else if pkn == "resolved" {
+                if (try pf.value.as_str()) is .Ok(sv) { resolved = str_own(sv) }
+            }
         }
-        let ver = f.value.str_or("version", "") catch { _ => "" }
-        let integ = f.value.str_or("integrity", "") catch { _ => "" }
-        let resolved = f.value.str_or("resolved", "") catch { _ => "" }
+        if is_link { return .None }
+        if is_opt {
+            if !os_ok || !cpu_ok || !libc_ok { continue }
+            if !host_libc.is_empty() {
+                // npm lockfile v3 omits `"libc"` from `--package-lock-only` output, so skip foreign Linux libc native bindings.
+                let klo = std.text.ascii_lower_str(k)
+                if host_libc == "glibc" && (klo.ends_with("-musl") || klo.ends_with("-musleabi") || klo.ends_with("-musleabihf")) { continue }
+                if host_libc == "musl" && (klo.ends_with("-gnu") || klo.ends_with("-gnueabi") || klo.ends_with("-gnueabihf")) { continue }
+            }
+        }
         if ver.is_empty() && integ.is_empty() && resolved.is_empty() { return .None }
         rows.push("${k}=${ver}|${integ}|${resolved}")
     }

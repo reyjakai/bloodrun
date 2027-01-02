@@ -1581,7 +1581,10 @@ priv fn maybe_scoped_standalone_tox_dir(
     let pi: u64 = 0u64
     while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
     let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
-    ensure_scoped_tool_cache_subdir(cache_dir, "tox-work", scope32)
+    let out_dir = ensure_scoped_tool_cache_subdir(cache_dir, "tox-work", scope32)
+    // tox 4.71+ refuses TOX_WORK_DIR if any non-sticky ancestor (e.g. a 0775 --cache-dir) is group/world-writable.
+    if out_dir.is_empty() || !ffi_ancestors_not_gw(out_dir) { return "" }
+    out_dir
 }
 
 // Scoped persistent `POETRY_VIRTUALENVS_PATH` for `poetry` jobs, keyed on `poetry.lock` + `pyproject.toml`.

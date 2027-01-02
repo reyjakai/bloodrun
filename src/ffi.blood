@@ -23,6 +23,7 @@ pub shareable extern service BrCore {
     fn chmod(path: [u8], mode: u32) -> i32 = "br_ffi_chmod"
     fn symlink_rel(target: [u8], link_path: [u8]) -> i32 = "br_ffi_symlink_rel"
     fn path_owned_no_symlink(path: [u8], want_dir: i32, chmod_0700: i32) -> i32 = "br_ffi_path_owned_no_symlink"
+    fn ancestors_not_gw(path: [u8]) -> i32 = "br_ffi_ancestors_not_gw"
     fn write_file_private(path: [u8], data: [u8]) -> i32 = "br_ffi_write_file_private"
     fn read_file_safe_regular(path: [u8], max_bytes: u64) -> u64 = "br_ffi_read_file_safe_regular"
     fn sha256_file_raw_bounded(path: [u8], max_bytes: u64, mut out: [u8]) -> i64 = "br_ffi_sha256_file_raw_bounded"
@@ -174,6 +175,11 @@ pub fn ffi_path_owned_strict_no_symlink(path: str, want_dir: bool) -> bool needs
 pub fn ffi_path_owned_no_symlink(path: str, want_dir: bool, chmod_0700: bool) -> bool needs { BrCore } {
     let pb = std.bytes.of_str(path)
     BrCore.path_owned_no_symlink(pb.view_of(), if want_dir { 1 } else { 0 }, if chmod_0700 { 1 } else { 0 }) != 0
+}
+
+pub fn ffi_ancestors_not_gw(path: str) -> bool needs { BrCore } {
+    let pb = std.bytes.of_str(path)
+    BrCore.ancestors_not_gw(pb.view_of()) != 0
 }
 
 pub fn ffi_write_file_private(path: str, data: str) -> bool needs { BrCore } {

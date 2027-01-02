@@ -632,6 +632,38 @@ int32_t br_ffi_path_owned_no_symlink(const uint8_t *path, size_t plen, int32_t w
     return ok ? 1 : 0;
 }
 
+int32_t br_ffi_ancestors_not_gw(const uint8_t *path, size_t plen) {
+    char *p = dup_slice(path, plen);
+    if (!p) return 0;
+#ifdef _WIN32
+    free(p);
+    return 1;
+#else
+    char *rp = realpath(p, NULL);
+    free(p);
+    if (!rp) return 0;
+    bool ok = true;
+    size_t len = strlen(rp);
+    while (len > 0) {
+        struct stat st;
+        if (stat(rp, &st) != 0) { ok = false; break; }
+        /* Sticky directories like /tmp (01777) are safe and accepted by tox 4.71+. */
+        if ((st.st_mode & S_ISVTX) == 0 && (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            ok = false;
+            break;
+        }
+        if (len == 1 && rp[0] == '/') break;
+        while (len > 1 && rp[len - 1] == '/') len--;
+        while (len > 1 && rp[len - 1] != '/') len--;
+        if (len > 1 && rp[len - 1] == '/') len--;
+        rp[len] = '\0';
+        if (len == 0) break;
+    }
+    free(rp);
+    return ok ? 1 : 0;
+#endif
+}
+
 int32_t br_ffi_write_file_private(const uint8_t *path, size_t plen, const uint8_t *data, size_t dlen) {
     char *p = dup_slice(path, plen);
     bool ok = p ? br_write_file_private(p, data, dlen) : false;

@@ -15084,6 +15084,50 @@ jobs:
   assert.equal(cs[1].outcome, 'skipped', 'second biome step must be skipped on fail-fast');
 });
 
+test('202b. Parallel POSIX tree copy preserves multi-dir workspace files and confined symlinks under --isolate-jobs', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  for (let d = 0; d < 8; d++) {
+    const sub = join(work, `pkg-${d}`, 'nested');
+    await mkdir(sub, { recursive: true });
+    for (let f = 0; f < 6; f++) {
+      await writeFile(join(sub, `file-${f}.txt`), `d=${d},f=${f}\n`);
+    }
+  }
+  if (!isWin) {
+    await symlink('../pkg-0/nested/file-0.txt', join(work, 'pkg-1', 'link-ok.txt'));
+  }
+  await writeFile(join(work, '.github', 'workflows', 't202b_copy.yml'), `name: T202BCopy
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    outputs:
+      cnt: \${{ steps.chk.outputs.cnt }}
+      lnk: \${{ steps.chk.outputs.lnk }}
+    steps:
+      - id: chk
+        shell: bash
+        run: |
+          c=$(find pkg-* -type f | wc -l | tr -d ' ')
+          echo "cnt=$c" >> "$GITHUB_OUTPUT"
+          if [ -L pkg-1/link-ok.txt ]; then
+            echo "lnk=$(readlink pkg-1/link-ok.txt)|$(cat pkg-1/link-ok.txt)" >> "$GITHUB_OUTPUT"
+          else
+            echo "lnk=none" >> "$GITHUB_OUTPUT"
+          fi
+`);
+  await initGitRepo(work);
+  const r = await runBr(['run', '.github/workflows/t202b_copy.yml', '-C', work, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const out = JSON.parse(r.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(out.cnt, '48');
+  if (!isWin) {
+    assert.equal(out.lnk, '../pkg-0/nested/file-0.txt|d=0,f=0');
+  }
+});
+
 test('203. Native warm toolcache fast-path for setup-go, setup-java, and setup-bun resolves highest matching cached version without JS spawn', async (t) => {
   const work = await mkWork(t);
   const cdir = await mkWork(t);
@@ -15290,6 +15334,16 @@ jobs:
   const fOut = JSON.parse(rf.stdout).workflows[0].jobs[0].outputs;
   assert.equal(fOut.tdir || '', '', 'non-command tox argument must not inject TOX_WORK_DIR');
   assert.equal(fOut.pdir || '', '', 'non-command poetry argument must not inject POETRY_VIRTUALENVS_PATH');
+
+  // 5) On POSIX, a group-writable (0775) --cache-dir must skip TOX_WORK_DIR so tox 4.71+ never fails with exit 254.
+  if (!isWin) {
+    const gwCache = join(cdir, 'gw-cache');
+    await mkdir(gwCache, { recursive: true });
+    await chmod(gwCache, 0o775);
+    const rgw = await runBr(['run', '.github/workflows/t204.yml', '-C', work, '-j', 'tox_j', '--cache', '--cache-dir', gwCache, '--json']);
+    assert.equal(rgw.code, 0, rgw.stderr + rgw.stdout);
+    assert.equal(JSON.parse(rgw.stdout).workflows[0].jobs[0].outputs.tdir || '', '', 'group-writable cache ancestor must skip TOX_WORK_DIR');
+  }
 });
 
 test('205. Yarn install cache, unlocked npm install probe cache, and POSIX npm workspace ci cache with invalidation', async (t) => {
@@ -15378,6 +15432,8 @@ const lockObj = {
     '': { name: 'u-test', version: '1.0.0' },
     'node_modules/foo': { version: ver, integrity: 'sha512-fake-' + ver, resolved: 'https://registry.npmjs.org/foo/-/foo-' + ver + '.tgz' },
     'node_modules/foreign-opt': { version: '1.0.0', optional: true, os: ['freebsd'], integrity: 'sha512-fb', resolved: 'https://registry.npmjs.org/foreign-opt.tgz' },
+    'node_modules/@unrs/resolver-binding-linux-s390x-gnu': { cpu: ['s390x'], dev: true, integrity: 'sha512-s390x', optional: true, os: ['linux'], resolved: 'https://registry.npmjs.org/s390x.tgz', version: '1.0.0' },
+    'node_modules/@unrs/resolver-binding-linux-x64-musl': { cpu: ['x64'], dev: true, integrity: 'sha512-musl', optional: true, os: ['linux'], resolved: 'https://registry.npmjs.org/musl.tgz', version: '1.0.0' },
   },
 };
 if (args.includes('--package-lock-only')) {
