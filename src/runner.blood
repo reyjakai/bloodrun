@@ -6998,7 +6998,7 @@ priv fn execute_single_job(
                                                     kv_set(mut ectx.job, "status", "failure")
                                                     job_err = if !rj.err.is_empty() { rj.err } else { "step '${cg_names[bj]}' exited with code ${rj.exit_code}" }
                                                 }
-                                            } else if !bj_dep.is_empty() && rj.out_masks.is_empty() && rj.out_env.items.is_empty() && rj.out_path.is_empty() {
+                                            } else if !bj_dep.is_empty() && rj.out_masks.is_empty() && rj.out_env.items.is_empty() && rj.out_path.is_empty() && rj.out_outputs.items.is_empty() {
                                                 let bj_key = compute_traced_step_key(plat, stable_repo_key, job.instance_id, cg_names[bj], cg_cmds[bj], cg_shells[bj], logical_wd, step_env, cg_ep.view_of(), cg_tr_henv, true, true, false)
                                                 let bj_is_term = (si + bj + 1u64 == job.steps.len())
                                                 let bj_term_k = if bj_is_term {

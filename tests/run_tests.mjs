@@ -13212,7 +13212,7 @@ jobs:
   const runCi = (wantLine) => runBr([
     'run', '.github/workflows/t194.yml', '-C', work, '--cache', '--cache-dir', cdir,
     '--var', `WANT_LINE=${wantLine}`, '--json',
-  ]);
+  ], isWin ? {} : { env: { ...process.env, BR_TRACE_DEBUG: '1' } });
 
   // Run 1 (cold): executes build-80 and verify-80 even after prep-taint mutates node_modules.
   const r1 = await runCi('VAL_V1|NONE|a.txt|T1|EXT_V1|79');
@@ -13228,7 +13228,7 @@ jobs:
   assert.equal(r2.code, 0, r2.stderr + r2.stdout);
   const s2 = JSON.parse(r2.stdout).workflows[0].jobs[0].steps;
   if (!isWin) {
-    assert.equal(s2[1].cached, true, `build-80 should hit traced cache on unreferenced edit: ${JSON.stringify(s2)}`);
+    assert.equal(s2[1].cached, true, `build-80 should hit traced cache on unreferenced edit: ${JSON.stringify(s2)} | stderr1=${r1.stderr} | stderr2=${r2.stderr}`);
     assert.equal(s2[2].cached, true, `verify-80 should hit traced cache on unreferenced edit: ${JSON.stringify(s2)}`);
   }
 
@@ -13900,4 +13900,251 @@ jobs:
   const rn2 = await runBr(['run', '.github/workflows/t198_rn2.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
   assert.equal(rn2.code, 0, rn2.stderr + rn2.stdout);
   assert.equal(JSON.parse(rn2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'distinct GITHUB_REF_NAME in wf.env must not collide');
+});
+
+test('199. SC10 security fixes: pnpm +sha512 pinning, pnpm cache hook/flag refusal, host-live ownership/PR guard, br_trace 0757 mode mask, and outputs secret scan', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const fakeBin = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, 'src'), { recursive: true });
+  await writeFile(join(work, 'src', 'app.txt'), 'V1\n');
+  await writeFile(join(work, '.gitignore'), 'node_modules/\n');
+
+  // 1) pnpm +sha512 MUST reject unverified cached pnpm-9.15.0 AND host_path pnpm reporting 9.15.0!
+  const tcDest = join(cdir, 'toolchains', 'pnpm-9.15.0');
+  const tcBin = join(tcDest, 'br-bin');
+  await mkdir(tcBin, { recursive: true });
+  const stubSrc = `
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('9.15.0'); process.exit(0); }
+if (args[0] === 'install' || args[0] === 'i') {
+  fs.mkdirSync(path.join('node_modules', '.pnpm', 'demo@1.0.0', 'node_modules', 'demo'), { recursive: true });
+  fs.writeFileSync(path.join('node_modules', '.pnpm', 'demo@1.0.0', 'node_modules', 'demo', 'val.txt'), 'OK');
+  if (process.platform !== 'win32') {
+    const lk = path.join('node_modules', 'demo');
+    try { fs.unlinkSync(lk); } catch {}
+    fs.symlinkSync('.pnpm/demo@1.0.0/node_modules/demo', lk);
+  }
+  process.exit(0);
+}
+process.exit(0);
+`;
+  await writeFile(join(tcDest, 'stub.mjs'), stubSrc);
+  await writeFile(join(fakeBin, 'stub.mjs'), stubSrc);
+  if (isWin) {
+    await writeFile(join(tcBin, 'pnpm.cmd'), `@echo off\r\nnode "%~dp0..\\stub.mjs" %*\r\n`);
+    await writeFile(join(fakeBin, 'pnpm.cmd'), `@echo off\r\nnode "%~dp0stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(tcBin, 'pnpm'), `#!/bin/sh\nexec node "$(dirname "$0")/../stub.mjs" "$@"\n`, { mode: 0o755 });
+    await writeFile(join(fakeBin, 'pnpm'), `#!/bin/sh\nexec node "$(dirname "$0")/stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(tcDest, '.bloodrun-tc-ready'), '1');
+  const fakeSha = '0'.repeat(128);
+  await writeFile(join(work, 'package.json'), JSON.stringify({
+    name: 't199', version: '1.0.0', packageManager: `pnpm@9.15.0+sha512.${fakeSha}`,
+  }, null, 2));
+  await writeFile(join(work, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      '@scope/pkg': 1.0.0\n");
+  await writeFile(join(work, '.github', 'workflows', 't199_sha.yml'), `name: T199Sha
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - id: ps
+        uses: pnpm/action-setup@v4
+`);
+  await initGitRepo(work);
+  const pathSep = isWin ? ';' : ':';
+  const envWithPnpm = { ...process.env, PATH: `${fakeBin}${pathSep}${process.env.PATH || ''}` };
+  const rSha = await runBr(['run', '.github/workflows/t199_sha.yml', '-C', work, '--no-download', '--cache-dir', cdir, '--json'], { env: envWithPnpm });
+  assert.notEqual(rSha.code, 0, `pnpm +sha512 must not accept host_path or unverified cached pnpm-9.15.0: ${rSha.stdout}`);
+  assert.ok(!`${rSha.stdout}\n${rSha.stderr}`.includes('[bloodrun/pnpm-setup] resolved'), `must not bypass +sha512 pinning: ${rSha.stdout}${rSha.stderr}`);
+
+  // 2) Host-live cache MUST reject refs/pull/ and (on POSIX) world-writable $HOME dir!
+  const home = process.env.HOME || process.env.USERPROFILE;
+  assert.ok(home, 'HOME/USERPROFILE must be set');
+  const bigHome = await mkdtemp(join(home, '.br-t199-big-'));
+  t.after(() => rm(bigHome, { recursive: true, force: true }).catch(() => {}));
+  await Promise.all(Array.from({ length: 530 }, (_, i) => writeFile(join(bigHome, `f${i}.txt`), `v${i}\n`)));
+  if (!isWin) {
+    await chmod(bigHome, 0o777);
+    const wfWw = join(work, '.github', 'workflows', 't199_ww.yml');
+    await writeFile(wfWw, `name: T199Ww
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ${bigHome}
+          key: t199-ww-v1
+`);
+    const rWw = await runBr(['run', '.github/workflows/t199_ww.yml', '-C', work, '--cache-dir', cdir, '--json']);
+    assert.equal(rWw.code, 0, rWw.stderr + rWw.stdout);
+    const acRoot = join(cdir, 'action-cache');
+    const slots = existsSync(acRoot) ? (await readdir(acRoot)).filter((n) => /^[0-9a-f]{64}$/.test(n)) : [];
+    for (const sl of slots) {
+      assert.ok(!existsSync(join(acRoot, sl, '.bloodrun-cache-host-live')), 'world-writable $HOME dir must NOT be recorded as host-live');
+    }
+  }
+
+  // PR ref guard via local server webhook (pull_request -> github.ref = refs/pull/7/merge)
+  const bigHomePr = await mkdtemp(join(home, '.br-t199-pr-'));
+  t.after(() => rm(bigHomePr, { recursive: true, force: true }).catch(() => {}));
+  await Promise.all(Array.from({ length: 530 }, (_, i) => writeFile(join(bigHomePr, `p${i}.txt`), `v${i}\n`)));
+  const gitBase = join(work, 'gitbase199');
+  const prCache = join(work, 'prcache199');
+  const { bareDir, srcDir } = await initDemoBareRepo(gitBase, 'acme', 'hl199', {
+    '.github/workflows/pr.yml': `name: PrHl199
+on: pull_request
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: ${JSON.stringify(bigHomePr)}
+          key: t199-pr-v1
+`,
+  });
+  const prSha = (await execFileAsync('git', ['-C', srcDir, 'rev-parse', 'HEAD'])).stdout.trim();
+  const { port } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/hl199',
+    '--git-base', gitBase, '--ui-token', 'UI_199', '--webhook-secret', 'wh199',
+    '--state-dir', join(work, 'srvstate199'), '--cache-dir', prCache, '--cache',
+  ]);
+  const prBody = JSON.stringify({
+    action: 'opened',
+    pull_request: {
+      number: 7, title: 'PR 7', html_url: 'https://example/7', draft: false, merged: false,
+      user: { login: 'dev' },
+      head: { ref: 'feat', sha: prSha, repo: { full_name: 'acme/hl199' } },
+      base: { ref: 'main', sha: prSha },
+    },
+    repository: { full_name: 'acme/hl199', clone_url: bareDir },
+  });
+  const prSig = 'sha256=' + createHmac('sha256', 'wh199').update(prBody).digest('hex');
+  const prRes = await fetch(`http://127.0.0.1:${port}/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'pull_request', 'X-GitHub-Delivery': 'd199-pr', 'X-Hub-Signature-256': prSig },
+    body: prBody,
+  });
+  const prTxt = await prRes.text();
+  assert.equal(prRes.status, 202, prTxt);
+  const prRid = JSON.parse(prTxt).run_id;
+  assert.ok(prRid, `expected run_id from pull_request webhook: ${prTxt}`);
+  if (prRid) {
+    for (let i = 0; i < 120; i++) {
+      const d = await (await fetch(`http://127.0.0.1:${port}/api/runs/${prRid}`, { headers: { Authorization: 'Bearer UI_199' } })).json();
+      if (d.status && d.status !== 'queued' && d.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const prAcRoot = join(prCache, 'action-cache');
+    const prSlots = existsSync(prAcRoot) ? (await readdir(prAcRoot)).filter((n) => /^[0-9a-f]{64}$/.test(n)) : [];
+    for (const sl of prSlots) {
+      assert.ok(!existsSync(join(prAcRoot, sl, '.bloodrun-cache-host-live')), 'refs/pull/ must NOT record host-live marker');
+    }
+  }
+
+  if (isWin) return;
+
+  // 3) POSIX pnpm install cache: scoped dep in lockfile hits; .pnpmfile.cjs and --no-frozen-lockfile MUST miss!
+  const pwork = await mkWork(t);
+  const pcdir = await mkWork(t);
+  await mkdir(join(pwork, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(pwork, 'src'), { recursive: true });
+  await writeFile(join(pwork, '.gitignore'), 'node_modules/\n');
+  await writeFile(join(pwork, 'src', 'a.js'), 'export const a = 1;\n');
+  await writeFile(join(pwork, 'package.json'), JSON.stringify({ name: 't199-p', version: '1.0.0' }));
+  await writeFile(join(pwork, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      '@scope/pkg': 1.0.0\n");
+  await writeFile(join(pwork, '.github', 'workflows', 't199_p.yml'), `name: T199P
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: pnpm install --frozen-lockfile
+`);
+  await writeFile(join(pwork, '.github', 'workflows', 't199_pnf.yml'), `name: T199Pnf
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: pnpm install --no-frozen-lockfile
+`);
+  await initGitRepo(pwork);
+  const rp1 = await runBr(['run', '.github/workflows/t199_p.yml', '-C', pwork, '--isolate-jobs', '--cache', '--cache-dir', pcdir, '--json'], { env: envWithPnpm });
+  assert.equal(rp1.code, 0, rp1.stderr + rp1.stdout);
+  await writeFile(join(pwork, 'src', 'a.js'), 'export const a = 2;\n');
+  const rp2 = await runBr(['run', '.github/workflows/t199_p.yml', '-C', pwork, '--isolate-jobs', '--cache', '--cache-dir', pcdir, '--json'], { env: envWithPnpm });
+  assert.equal(rp2.code, 0, rp2.stderr + rp2.stdout);
+  assert.equal(JSON.parse(rp2.stdout).workflows[0].jobs[0].steps[1].cached, true, 'single-importer lockfile with @scope/pkg should hit pnpm cache');
+
+  const rpNf = await runBr(['run', '.github/workflows/t199_pnf.yml', '-C', pwork, '--isolate-jobs', '--cache', '--cache-dir', pcdir, '--json'], { env: envWithPnpm });
+  assert.equal(rpNf.code, 0, rpNf.stderr + rpNf.stdout);
+  assert.equal(JSON.parse(rpNf.stdout).workflows[0].jobs[0].steps[1].cached, false, '--no-frozen-lockfile must NOT hit pnpm lockfile cache');
+
+  await writeFile(join(pwork, '.pnpmfile.cjs'), 'module.exports = {};\n');
+  await execFileAsync('git', ['add', '.pnpmfile.cjs'], { cwd: pwork });
+  await execFileAsync('git', ['commit', '-m', 'add pnpmfile'], { cwd: pwork });
+  const rpHook = await runBr(['run', '.github/workflows/t199_p.yml', '-C', pwork, '--isolate-jobs', '--cache', '--cache-dir', pcdir, '--json'], { env: envWithPnpm });
+  assert.equal(rpHook.code, 0, rpHook.stderr + rpHook.stdout);
+  assert.equal(JSON.parse(rpHook.stdout).workflows[0].jobs[0].steps[1].cached, false, '.pnpmfile.cjs must disable pnpm lockfile cache');
+
+  // 4) Linux br_trace: 0600 -> 0644 mode change MUST invalidate cache (0757U mask)!
+  const twork = await mkWork(t);
+  const tcdir = await mkWork(t);
+  await mkdir(join(twork, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(twork, 'secret_mode.txt'), 'MODE_OK\n', { mode: 0o600 });
+  await writeFile(join(twork, 'check_mode.mjs'), `
+import fs from 'node:fs';
+const st = fs.statSync('secret_mode.txt');
+if ((st.mode & 0o777) !== 0o600) process.exit(5);
+fs.readFileSync('secret_mode.txt', 'utf8');
+console.log('MODE_600');
+`);
+  await writeFile(join(twork, '.github', 'workflows', 't199_mode.yml'), `name: T199Mode
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node check_mode.mjs
+`);
+  await initGitRepo(twork);
+  const rm1 = await runBr(['run', '.github/workflows/t199_mode.yml', '-C', twork, '--cache', '--cache-dir', tcdir, '--json']);
+  assert.equal(rm1.code, 0, rm1.stderr + rm1.stdout);
+  await chmod(join(twork, 'secret_mode.txt'), 0o644);
+  const rm2 = await runBr(['run', '.github/workflows/t199_mode.yml', '-C', twork, '--cache', '--cache-dir', tcdir, '--json']);
+  assert.notEqual(rm2.code, 0, '0600 -> 0644 permission change must invalidate br_trace cache');
+  assert.equal(JSON.parse(rm2.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // 5) Linux br_trace: secret written into $GITHUB_OUTPUT (including JSON-escaped quotes) MUST refuse manifest save!
+  const secVal = 'SC10_OUT_"SECRET"_199';
+  await writeFile(join(twork, '.github', 'workflows', 't199_secout.yml'), `name: T199SecOut
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - id: s
+        shell: bash
+        run: printf 'val=%s\\n' \${{ toJSON(secrets.MY_SEC) }} >> "$GITHUB_OUTPUT"
+`);
+  const rs1 = await runBr(['run', '.github/workflows/t199_secout.yml', '-C', twork, '--cache', '--cache-dir', tcdir, '-s', `MY_SEC=${secVal}`, '--json']);
+  assert.equal(rs1.code, 0, rs1.stderr + rs1.stdout);
+  const rs2 = await runBr(['run', '.github/workflows/t199_secout.yml', '-C', twork, '--cache', '--cache-dir', tcdir, '-s', `MY_SEC=${secVal}`, '--json']);
+  assert.equal(rs2.code, 0, rs2.stderr + rs2.stdout);
+  assert.equal(JSON.parse(rs2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'secret in step outputs must refuse trace cache manifest save');
 });

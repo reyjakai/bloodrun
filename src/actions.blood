@@ -2141,13 +2141,28 @@ priv fn verify_file_sha512_with_node(file_path: str, want_hash: str, host_path: 
     false
 }
 
-priv fn pnpm_tc_paths(cache_dir: str, exact_ver: str) -> (str, str, str, str) {
-    let dest = std.path.join(std.path.join(cache_dir, "toolchains"), "pnpm-${exact_ver}")
+priv fn pnpm_tc_paths(cache_dir: str, exact_ver: str, want_pm_sha512: str) -> (str, str, str, str, str) {
+    let sha_lo = std.text.ascii_lower_str(want_pm_sha512)
+    let dir_tag = if !sha_lo.is_empty() && sha_lo.len() >= 16u64 {
+        "pnpm-${exact_ver}-s512-${sha_lo[0u64..16u64]}"
+    } else {
+        "pnpm-${exact_ver}"
+    }
+    let dest = std.path.join(std.path.join(cache_dir, "toolchains"), dir_tag)
     let bin_dir = std.path.join(dest, "br-bin")
     let exe_name = if is_windows_target() { "pnpm.cmd" } else { "pnpm" }
     let pnpm_exe = std.path.join(bin_dir, exe_name)
     let ready = std.path.join(dest, ".bloodrun-tc-ready")
-    (dest, bin_dir, pnpm_exe, ready)
+    let sha_mark = std.path.join(dest, ".bloodrun-tc-sha512")
+    (dest, bin_dir, pnpm_exe, ready, sha_mark)
+}
+
+priv fn is_pnpm_tc_ready(dest: str, ready: str, exe_path: str, sha_mark: str, want_pm_sha512: str) -> bool needs { std.sys.Fs, BrCore } {
+    if !is_trusted_tc_ready(dest, ready, exe_path) { return false }
+    if want_pm_sha512.is_empty() { return true }
+    if !ffi_path_owned_no_symlink(sha_mark, false, false) { return false }
+    let got = (std.sys.Fs.read_text(sha_mark) catch { _ => "" }).trim()
+    std.text.eq_ignore_ascii_case(got, want_pm_sha512)
 }
 
 // Hermetic SHA-512-verified pnpm auto-provisioning (cross-OS npm tarball).
@@ -2164,18 +2179,21 @@ priv fn provision_pnpm_toolchain(
     if exact_opt.is_none() && req_maj < 0 { return .None }
 
     if exact_opt is .Some(ex0) {
-        let (d0, b0, e0, r0) = pnpm_tc_paths(cache_dir, ex0)
-        if is_trusted_tc_ready(d0, r0, e0) { return .Some((b0, ex0.clone())) }
+        let (d0, b0, e0, r0, s0) = pnpm_tc_paths(cache_dir, ex0, want_pm_sha512)
+        if is_pnpm_tc_ready(d0, r0, e0, s0, want_pm_sha512) { return .Some((b0, ex0.clone())) }
     }
 
-    let lk_tag = if exact_opt is .Some(ex1) { ex1 } else { "maj-${req_maj}" }
+    let lk_tag = if exact_opt is .Some(ex1) {
+        let sha1_lo = std.text.ascii_lower_str(want_pm_sha512)
+        if !sha1_lo.is_empty() && sha1_lo.len() >= 16u64 { "${ex1}-s512-${sha1_lo[0u64..16u64]}" } else { ex1 }
+    } else { "maj-${req_maj}" }
     let lk_key = "pnpm-tc:${lk_tag}"
     let claim: i64 = 1
     while claim == 1 {
         claim = std.sync.Shared.with_mutex(locks) { mut st =>
             if exact_opt is .Some(ex_c) {
-                let (dc, _, ec, rc) = pnpm_tc_paths(cache_dir, ex_c)
-                if is_trusted_tc_ready(dc, rc, ec) { 0 }
+                let (dc, _, ec, rc, sc) = pnpm_tc_paths(cache_dir, ex_c, want_pm_sha512)
+                if is_pnpm_tc_ready(dc, rc, ec, sc, want_pm_sha512) { 0 }
                 else if st.cache_inflight.contains(lk_key) { 1 }
                 else { st.cache_inflight.push(lk_key.clone()); 2 }
             } else if st.cache_inflight.contains(lk_key) {
@@ -2189,8 +2207,8 @@ priv fn provision_pnpm_toolchain(
     }
     if claim == 0 {
         if exact_opt is .Some(ex_r) {
-            let (dr, br, er, rr) = pnpm_tc_paths(cache_dir, ex_r)
-            if is_trusted_tc_ready(dr, rr, er) { return .Some((br, ex_r.clone())) }
+            let (dr, br, er, rr, sr) = pnpm_tc_paths(cache_dir, ex_r, want_pm_sha512)
+            if is_pnpm_tc_ready(dr, rr, er, sr, want_pm_sha512) { return .Some((br, ex_r.clone())) }
         }
         return .None
     }
@@ -2247,8 +2265,8 @@ priv fn provision_pnpm_toolchain(
 
     if !resolved_ver.is_empty() && !want_integ.is_empty() && !tar_url.is_empty() {
         let tc_root = std.path.join(cache_dir, "toolchains")
-        let (dest, bin_dir, pnpm_exe, ready) = pnpm_tc_paths(cache_dir, resolved_ver)
-        if is_trusted_tc_ready(dest, ready, pnpm_exe) {
+        let (dest, bin_dir, pnpm_exe, ready, sha_mark) = pnpm_tc_paths(cache_dir, resolved_ver, want_pm_sha512)
+        if is_pnpm_tc_ready(dest, ready, pnpm_exe, sha_mark, want_pm_sha512) {
             result_opt = .Some((bin_dir, resolved_ver))
         } else if ensure_trusted_tc_root(tc_root) {
             let rnd = ffi_random_hex(4)
@@ -2320,9 +2338,11 @@ priv fn provision_pnpm_toolchain(
                                     let _ = ffi_write_file_private(pnpx_cmd, "@echo off\r\n@SETLOCAL\r\n@SET NoDefaultCurrentDirectoryInExePath=1\r\nnode \"%~dp0..\\bin\\${pnpx_rel}\" %*\r\n")
                                     if !is_windows_target() { let _ = ffi_chmod(pnpx_sh, 0o755u32) }
                                 }
-                                let one: Vec<u8> = [49u8]
-                                let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
-                                if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, pnpm_exe) {
+                                let ready_ok = ffi_write_file_private(std.path.join(stage, ".bloodrun-tc-ready"), "1")
+                                let sha_ok = if !want_pm_sha512.is_empty() {
+                                    ffi_write_file_private(std.path.join(stage, ".bloodrun-tc-sha512"), std.text.ascii_lower_str(want_pm_sha512))
+                                } else { true }
+                                if ready_ok && sha_ok && ((try std.sys.Fs.rename(stage, dest)).is_ok() || is_pnpm_tc_ready(dest, ready, pnpm_exe, sha_mark, want_pm_sha512)) {
                                     let _ = ffi_rm_rf(stage)
                                     result_opt = .Some((bin_dir, resolved_ver))
                                 } else {
@@ -3379,6 +3399,16 @@ pub fn ensure_job_python_fallback_dir(
     let _ = ffi_chmod(fb_dir, 0o700u32)
     if !ffi_path_owned_no_symlink(fb_dir, true, true) { return .None }
     let py_link = std.path.join(fb_dir, "python")
+    // Purge any unexpected entries dropped into $RUNNER_TEMP/py-fallback so they cannot shadow PATH binaries.
+    let fb_entries = std.sys.Fs.list(fb_dir) catch { _ => [] }
+    let fbi: u64 = 0u64
+    while fbi < fb_entries.len() {
+        let fnm = fb_entries[fbi].name
+        if fnm != "." && fnm != ".." && fnm != "python" {
+            let _ = ffi_rm_rf(std.path.join(fb_dir, fnm))
+        }
+        fbi += 1u64
+    }
     let need_write = !(file_exists(py_link) && !want_real.is_empty() && ffi_realpath(py_link) == want_real)
     if need_write {
         let tmp_link = std.path.join(fb_dir, ".python.${ffi_random_hex(6)}.tmp")
@@ -3434,8 +3464,7 @@ priv fn is_persistent_host_home_dir(
     sandbox_strict: bool,
 ) -> bool needs { std.sys.Fs, BrCore } {
     if sandbox || sandbox_strict || target.is_empty() { return false }
-    let is_real_dir = if (try std.sys.Fs.lstat(target)) is .Ok(st) { st.kind == .Dir } else { false }
-    if !is_real_dir { return false }
+    if !ffi_path_owned_no_symlink(target, true, false) { return false }
     let home = ffi_home_dir()
     if home.is_empty() { return false }
     let h_norm = norm_cmp_path(home)
@@ -3507,8 +3536,7 @@ priv fn cache_slot_host_live_valid(
                 if sandbox || sandbox_strict { return false }
                 let rec = (std.sys.Fs.read_text(hlf) catch { _ => "" }).trim()
                 if rec.is_empty() || rec != norm_cmp_path(targets[ti]) { return false }
-                let is_real_dir = if (try std.sys.Fs.lstat(targets[ti])) is .Ok(st) { st.kind == .Dir } else { false }
-                if !is_real_dir || !dir_has_any_entry(targets[ti]) { return false }
+                if !ffi_path_owned_no_symlink(targets[ti], true, false) || !dir_has_any_entry(targets[ti]) { return false }
             }
             ti += 1u64
         }
@@ -3519,8 +3547,7 @@ priv fn cache_slot_host_live_valid(
         if sandbox || sandbox_strict || targets.is_empty() { return false }
         let rec = (std.sys.Fs.read_text(hlf) catch { _ => "" }).trim()
         if rec.is_empty() || rec != norm_cmp_path(targets[0u64]) { return false }
-        let is_real_dir = if (try std.sys.Fs.lstat(targets[0u64])) is .Ok(st) { st.kind == .Dir } else { false }
-        if !is_real_dir || !dir_has_any_entry(targets[0u64]) { return false }
+        if !ffi_path_owned_no_symlink(targets[0u64], true, false) || !dir_has_any_entry(targets[0u64]) { return false }
     }
     true
 }
@@ -3550,8 +3577,11 @@ priv fn atomic_save_cache_slot_multi(
             let _ = make_ro_hl
             ok = ffi_copy_tree_fast(target, stage, false, false)
             if ok {
-                let _ = ffi_rm_rf(std.path.join(stage, ".bloodrun-cache-host-live"))
-                let _ = ffi_write_file_private(std.path.join(stage, ".bloodrun-cache-dir"), "1")
+                let hl_m = std.path.join(stage, ".bloodrun-cache-host-live")
+                let _ = ffi_rm_rf(hl_m)
+                if file_exists(hl_m) || !ffi_write_file_private(std.path.join(stage, ".bloodrun-cache-dir"), "1") {
+                    ok = false
+                }
             }
         } else if file_exists(target) {
             if (try std.sys.Fs.make_dir_all(stage)) is .Ok(_) {
@@ -3575,8 +3605,11 @@ priv fn atomic_save_cache_slot_multi(
                     saved_any = true
                 } else if dir_exists(t) {
                     if !ffi_copy_tree_fast(t, sub, false, false) { ok = false; break }
-                    let _ = ffi_rm_rf(std.path.join(sub, ".bloodrun-cache-host-live"))
-                    let _ = ffi_write_file_private(std.path.join(sub, ".bloodrun-cache-dir"), "1")
+                    let hl_m2 = std.path.join(sub, ".bloodrun-cache-host-live")
+                    let _ = ffi_rm_rf(hl_m2)
+                    if file_exists(hl_m2) || !ffi_write_file_private(std.path.join(sub, ".bloodrun-cache-dir"), "1") {
+                        ok = false; break
+                    }
                     saved_any = true
                 } else if file_exists(t) {
                     if (try std.sys.Fs.make_dir_all(sub)).is_err() { ok = false; break }
@@ -3631,8 +3664,7 @@ priv fn restore_cache_slot_multi(
                 if file_exists(hlf) && !file_exists(std.path.join(sub, ".bloodrun-cache-dir")) && !file_exists(std.path.join(sub, ".bloodrun-cache-file")) {
                     if sandbox || sandbox_strict { return false }
                     let rec = (std.sys.Fs.read_text(hlf) catch { _ => "" }).trim()
-                    let is_real_dir = if (try std.sys.Fs.lstat(t)) is .Ok(st) { st.kind == .Dir } else { false }
-                    if rec.is_empty() || rec != norm_cmp_path(t) || !is_real_dir || !dir_has_any_entry(t) { return false }
+                    if rec.is_empty() || rec != norm_cmp_path(t) || !ffi_path_owned_no_symlink(t, true, false) || !dir_has_any_entry(t) { return false }
                     ti += 1u64
                     continue
                 }
@@ -3658,8 +3690,7 @@ priv fn restore_cache_slot_multi(
     if file_exists(hlf) && !file_exists(std.path.join(slot_dir, ".bloodrun-cache-dir")) && !file_exists(std.path.join(slot_dir, ".bloodrun-cache-file")) {
         if sandbox || sandbox_strict { return false }
         let rec = (std.sys.Fs.read_text(hlf) catch { _ => "" }).trim()
-        let is_real_dir = if (try std.sys.Fs.lstat(target)) is .Ok(st) { st.kind == .Dir } else { false }
-        if rec.is_empty() || rec != norm_cmp_path(target) || !is_real_dir || !dir_has_any_entry(target) { return false }
+        if rec.is_empty() || rec != norm_cmp_path(target) || !ffi_path_owned_no_symlink(target, true, false) || !dir_has_any_entry(target) { return false }
         return true
     }
     let single_file = std.path.join(slot_dir, "__file__")
@@ -4366,9 +4397,10 @@ pub fn action_try_native_with_remote(
                 // wastes disk and causes >300s Post-cache timeouts. Record a host-live marker instead when >512
                 // files/dirs or >16 MiB, while continuing to byte-snapshot workspace/temp and small $HOME dirs.
                 let hl_flags: Vec<bool> = []
+                let is_pr_ref = ref_scope.starts_with("refs/pull/")
                 let hli: u64 = 0u64
                 while hli < targets.len() {
-                    let is_hl = is_persistent_host_home_dir(
+                    let is_hl = !is_pr_ref && is_persistent_host_home_dir(
                         targets[hli], repo_root, workspace, cache_dir, runner_temp, sandbox, sandbox_strict
                     ) && dir_exceeds_copy_budget(targets[hli], 512u64, 16777216u64)
                     hl_flags.push(is_hl)
@@ -4923,29 +4955,31 @@ pub fn action_try_native_with_remote(
                 }
                 let matched_dir: str = ""
                 let matched_ver: str = ""
-                let sep = if is_windows_target() { ";" } else { ":" }
-                let parts = host_path.split(sep)
-                let hi: u64 = 0u64
-                while hi < parts.len() {
-                    let d = parts[hi]
-                    if !d.is_empty() {
-                        let full = std.path.join(d, exe_name)
-                        if file_exists(full) {
-                            let actual = probe_pnpm_version(full, host_path)
-                            if !actual.is_empty() && version_matches_spec(actual, ver) {
-                                matched_dir = d.clone()
-                                matched_ver = actual
-                                break
+                if pm_sha512.is_empty() {
+                    let sep = if is_windows_target() { ";" } else { ":" }
+                    let parts = host_path.split(sep)
+                    let hi: u64 = 0u64
+                    while hi < parts.len() {
+                        let d = parts[hi]
+                        if !d.is_empty() {
+                            let full = std.path.join(d, exe_name)
+                            if file_exists(full) {
+                                let actual = probe_pnpm_version(full, host_path)
+                                if !actual.is_empty() && version_matches_spec(actual, ver) {
+                                    matched_dir = d.clone()
+                                    matched_ver = actual
+                                    break
+                                }
                             }
                         }
+                        hi += 1u64
                     }
-                    hi += 1u64
                 }
                 // In sandbox_strict, <cache_dir> is masked mode=000 so NEVER return or provision cached toolchains!
                 if matched_dir.is_empty() && !sandbox_strict && !cache_dir.is_empty() {
                     if parse_pnpm_exact_version(ver) is .Some(ex) {
-                        let (tc_dest, tc_bin, tc_exe, tc_ready) = pnpm_tc_paths(cache_dir, ex)
-                        if is_trusted_tc_ready(tc_dest, tc_ready, tc_exe) {
+                        let (tc_dest, tc_bin, tc_exe, tc_ready, tc_sha) = pnpm_tc_paths(cache_dir, ex, pm_sha512)
+                        if is_pnpm_tc_ready(tc_dest, tc_ready, tc_exe, tc_sha, pm_sha512) {
                             matched_dir = tc_bin
                             matched_ver = ex.clone()
                         }
@@ -7790,7 +7824,7 @@ pub fn npm_post_key_matches(cmd: str, workdir_opt: Option<str>, env: KvMap, extr
 }
 
 priv fn is_safe_pnpm_install_flag(tlow: str) -> bool {
-    tlow == "--frozen-lockfile" || tlow == "--no-frozen-lockfile" ||
+    tlow == "--frozen-lockfile" ||
     tlow == "--prefer-offline" || tlow == "--offline" ||
     tlow == "--silent" || tlow == "--ignore-scripts" ||
     tlow == "--prod" || tlow == "--dev" || tlow == "--no-optional" ||
@@ -7822,6 +7856,8 @@ priv fn pnpm_lock_has_multi_importers_or_links(lock_txt: str) -> bool {
         return true
     }
     let in_importers: bool = false
+    let imp_has_indent: bool = false
+    let imp_item_indent: u64 = 0u64
     let lines = lock_txt.lines()
     let li: u64 = 0u64
     while li < lines.len() {
@@ -7830,11 +7866,24 @@ priv fn pnpm_lock_has_multi_importers_or_links(lock_txt: str) -> bool {
         if tr.is_empty() || tr.starts_with("#") { li += 1u64; continue }
         let starts_ws = ln.byte(0u64) == 32u8 || ln.byte(0u64) == 9u8
         if !starts_ws {
-            if tr.starts_with("patchedDependencies:") { return true }
+            if tr.starts_with("patchedDependencies:") || tr.starts_with("'patchedDependencies':") || tr.starts_with("\"patchedDependencies\":") { return true }
+            if tr.starts_with("importers:") && tr != "importers:" { return true }
             in_importers = (tr == "importers:")
+            imp_has_indent = false
+            imp_item_indent = 0u64
         } else if in_importers {
-            // Top-level importer entries under `importers:` are indented by 2 spaces (`  .:` or `  packages/a:`).
-            if ln.len() >= 3u64 && ln.byte(0u64) == 32u8 && ln.byte(1u64) == 32u8 && ln.byte(2u64) != 32u8 && ln.byte(2u64) != 9u8 {
+            if ln.byte(0u64) == 9u8 { return true }
+            let cur_ind: u64 = 0u64
+            while cur_ind < ln.len() && ln.byte(cur_ind) == 32u8 {
+                cur_ind += 1u64
+            }
+            if !imp_has_indent {
+                imp_has_indent = true
+                imp_item_indent = cur_ind
+            } else if cur_ind < imp_item_indent {
+                return true
+            }
+            if cur_ind == imp_item_indent {
                 if tr != ".:" && tr != "'.':" && tr != "\".\":" {
                     return true
                 }
@@ -7853,7 +7902,9 @@ priv fn pnpm_workspace_yaml_has_packages(ws_txt: str) -> bool {
     let li: u64 = 0u64
     while li < lines.len() {
         let tr = lines[li].trim()
-        if tr.starts_with("packages:") || tr.starts_with("linkWorkspacePackages:") || tr.starts_with("patchedDependencies:") {
+        if tr.starts_with("packages:") || tr.starts_with("'packages':") || tr.starts_with("\"packages\":") ||
+           tr.starts_with("linkWorkspacePackages:") || tr.starts_with("'linkWorkspacePackages':") || tr.starts_with("\"linkWorkspacePackages\":") ||
+           tr.starts_with("patchedDependencies:") || tr.starts_with("'patchedDependencies':") || tr.starts_with("\"patchedDependencies\":") {
             return true
         }
         li += 1u64
@@ -7861,50 +7912,61 @@ priv fn pnpm_workspace_yaml_has_packages(ws_txt: str) -> bool {
     false
 }
 
-priv fn pnpm_node_modules_symlinks_confined(dir: str) -> bool needs { std.sys.Fs } {
-    let nm = std.path.join(dir, "node_modules")
-    let nm_st_r = try std.sys.Fs.lstat(nm)
-    let .Ok(nm_st) = nm_st_r else { return false }
-    if nm_st.kind != .Dir { return false }
-    let pnpm_dir = std.path.join(nm, ".pnpm")
-    let pst_r = try std.sys.Fs.lstat(pnpm_dir)
-    let .Ok(pst) = pst_r else { return false }
-    if pst.kind != .Dir { return false }
-    let entries = std.sys.Fs.list(nm) catch { _ => return false }
-    if entries.len() > 4096u64 { return false }
+priv fn pnpm_sym_stays_inside_nm(nm_root_norm: str, cur_dir: str, link_target: str) -> bool {
+    if link_target.is_empty() || link_target.starts_with("/") || link_target.contains("\\") { return false }
+    let full = normalize_slashes("${cur_dir}/${link_target}")
+    let segs = full.split("/")
+    let stack: Vec<str> = []
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s == "." { i += 1u64; continue }
+        if s == ".." {
+            if stack.is_empty() { return false }
+            let _ = try stack.pop()
+        } else {
+            stack.push(str_own(s))
+        }
+        i += 1u64
+    }
+    let res = "/${std.text.join(stack, "/")}"
+    res == nm_root_norm || res.starts_with("${nm_root_norm}/")
+}
+
+priv fn pnpm_walk_nm_confined(nm_root_norm: str, dir: str, depth: i64, mut seen: Vec<u64>) -> bool needs { std.sys.Fs } {
+    if depth > 12 || seen[0u64] > 131072u64 { return false }
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
     let i: u64 = 0u64
     while i < entries.len() {
-        let name = entries[i].name
-        if name == "." || name == ".." || name == ".bin" || name == ".pnpm" { i += 1u64; continue }
-        let full = std.path.join(nm, name)
+        let nm = entries[i].name
+        if nm == "." || nm == ".." { i += 1u64; continue }
+        seen[0u64] = seen[0u64] + 1u64
+        if seen[0u64] > 131072u64 { return false }
+        let full = std.path.join(dir, nm)
         let st_r = try std.sys.Fs.lstat(full)
         let .Ok(st) = st_r else { return false }
         if st.kind == .Symlink {
             let lt_r = try std.sys.Fs.read_link(full)
             let .Ok(lt) = lt_r else { return false }
-            if !lt.starts_with(".pnpm/") || lt.contains("..") { return false }
-        } else if st.kind == .Dir && name.starts_with("@") {
-            let subs = std.sys.Fs.list(full) catch { _ => return false }
-            if subs.len() > 512u64 { return false }
-            let si: u64 = 0u64
-            while si < subs.len() {
-                let snm = subs[si].name
-                if snm != "." && snm != ".." {
-                    let sfull = std.path.join(full, snm)
-                    let sst_r = try std.sys.Fs.lstat(sfull)
-                    let .Ok(sst) = sst_r else { return false }
-                    if sst.kind == .Symlink {
-                        let slt_r = try std.sys.Fs.read_link(sfull)
-                        let .Ok(slt) = slt_r else { return false }
-                        if !slt.starts_with("../.pnpm/") || str_own(slt[3u64..slt.len()]).contains("..") { return false }
-                    }
-                }
-                si += 1u64
-            }
+            if !pnpm_sym_stays_inside_nm(nm_root_norm, dir, lt) { return false }
+        } else if st.kind == .Dir {
+            if !pnpm_walk_nm_confined(nm_root_norm, full, depth + 1, mut seen) { return false }
         }
         i += 1u64
     }
     true
+}
+
+priv fn pnpm_node_modules_symlinks_confined(dir: str) -> bool needs { std.sys.Fs, BrCore } {
+    let nm = std.path.join(dir, "node_modules")
+    let nm_st_r = try std.sys.Fs.lstat(nm)
+    let .Ok(nm_st) = nm_st_r else { return false }
+    if nm_st.kind != .Dir { return false }
+    let nm_real = ffi_realpath(nm)
+    if nm_real.is_empty() { return false }
+    let nm_norm = normalize_slashes(nm_real)
+    let seen: Vec<u64> = [0u64]
+    pnpm_walk_nm_confined(nm_norm, nm_real, 0, mut seen)
 }
 
 priv fn is_safe_npm_install_flag(tlow: str) -> bool {
@@ -7995,8 +8057,31 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
         if is_windows_target() { return .None }
         if (kv_get_ci(env, "PNPM_HOME") ?? "").trim().len() > 0u64 ||
            (kv_get_ci(env, "NPM_CONFIG_MODULES_DIR") ?? "").trim().len() > 0u64 ||
+           (kv_get_ci(env, "PNPM_CONFIG_MODULES_DIR") ?? "").trim().len() > 0u64 ||
+           (kv_get_ci(env, "PNPM_CONFIG_USERCONFIG") ?? "").trim().len() > 0u64 ||
+           (kv_get_ci(env, "PNPM_CONFIG_GLOBALCONFIG") ?? "").trim().len() > 0u64 ||
            (kv_get_ci(env, "PNPM_VIRTUAL_STORE_DIR") ?? "").trim().len() > 0u64 {
             return .None
+        }
+        // Reject pnpmfile hooks and patches/ (both in pkg_dir and root workdir).
+        if file_exists(std.path.join(tgt.pkg_dir, ".pnpmfile.cjs")) ||
+           file_exists(std.path.join(tgt.pkg_dir, ".pnpmfile.mjs")) ||
+           file_exists(std.path.join(tgt.pkg_dir, "pnpmfile.cjs")) ||
+           dir_exists(std.path.join(tgt.pkg_dir, "patches")) ||
+           (tgt.pkg_dir != workdir && (
+               file_exists(std.path.join(workdir, ".pnpmfile.cjs")) ||
+               file_exists(std.path.join(workdir, ".pnpmfile.mjs")) ||
+               file_exists(std.path.join(workdir, "pnpmfile.cjs")) ||
+               dir_exists(std.path.join(workdir, "patches"))
+           )) {
+            return .None
+        }
+        if tgt.pkg_dir != workdir {
+            if file_exists(std.path.join(workdir, "pnpm-workspace.yaml")) ||
+               file_exists(std.path.join(workdir, ".npmrc")) ||
+               file_exists(std.path.join(workdir, ".pnpmrc")) {
+                return .None
+            }
         }
         let plock_opt = ffi_resolve_confined(tgt.pkg_dir, "pnpm-lock.yaml")
         let plock_p = plock_opt ?? ""
@@ -8027,7 +8112,7 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
         if pkg_opt is .Some(pkg_path) {
             if file_exists(pkg_path) {
                 let .Some(ptxt) = read_safe_regular_text_capped(pkg_path, 4194304u64) else { return .None }
-                if ptxt.contains("\"workspaces\"") { return .None }
+                if ptxt.contains("\"workspaces\"") || ptxt.contains("\\u") { return .None }
                 if !cmd_ignores_scripts_strict(cmd) {
                     if ptxt.contains("\"postinstall\"") || ptxt.contains("\"preinstall\"") ||
                        ptxt.contains("\"install\"") || ptxt.contains("\"prepare\"") ||
@@ -8045,8 +8130,8 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
         if ffi_resolve_confined(tgt.pkg_dir, ".npmrc") is .Some(npmrc_path) {
             if file_exists(npmrc_path) {
                 let .Some(nt) = read_safe_regular_text_capped(npmrc_path, 262144u64) else { return .None }
-                let nt_lo = std.text.ascii_lower_str(nt)
-                if nt_lo.contains("modules-dir") || nt_lo.contains("virtual-store-dir") || nt_lo.contains("node-linker=pnp") {
+                let nt_lo = std.text.ascii_lower_str(nt).replace("_", "-").replace(" ", "")
+                if nt_lo.contains("modules-dir") || nt_lo.contains("virtual-store-dir") || nt_lo.contains("node-linker=pnp") || nt.contains("$${") {
                     return .None
                 }
                 let nb = std.bytes.of_str(nt)
@@ -8112,11 +8197,12 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
                 let k = keys[ki]
                 let ku = std.text.ascii_upper_str(k)
                 if ku == "NODE_OPTIONS" || ku == "LD_PRELOAD" || ku == "DYLD_INSERT_LIBRARIES" ||
-                   ku == "HOME" || ku == "USERPROFILE" || ku == "HTTP_PROXY" || ku == "HTTPS_PROXY" ||
+                   ku == "HOME" || ku == "USERPROFILE" || ku == "XDG_CONFIG_HOME" || ku == "XDG_DATA_HOME" || ku == "APPDATA" ||
+                   ku == "HTTP_PROXY" || ku == "HTTPS_PROXY" ||
                    ku == "ALL_PROXY" || ku == "NODE_EXTRA_CA_CERTS" || ku == "SSL_CERT_FILE" || ku == "SSL_CERT_DIR" {
                     return .None
                 }
-                if ku == "NODE_ENV" || ku == "CI" || ku == "GITHUB_REPOSITORY" || ku == "GITHUB_REF" ||
+                if ku == "NODE_ENV" || ku == "CI" || ku == "PATH" || ku == "GITHUB_REPOSITORY" || ku == "GITHUB_REF" ||
                    starts_with_ascii_ci(k, "NPM_CONFIG_") || starts_with_ascii_ci(k, "PNPM_") {
                     let eb = std.bytes.of_str("E:")
                     h.update(eb.view_of())

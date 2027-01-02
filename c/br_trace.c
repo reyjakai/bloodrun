@@ -2814,6 +2814,24 @@ static bool tr_blob_has_secret(const uint8_t *raw, size_t len, const br_strlist 
     return false;
 }
 
+static bool tr_jval_has_secret(const br_jval *v, const br_strlist *masks) {
+    if (!v || !masks || masks->len == 0) return false;
+    if (v->type == BR_J_STR) {
+        return v->sval && tr_blob_has_secret((const uint8_t *)v->sval, v->slen, masks);
+    }
+    if (v->type == BR_J_ARR) {
+        for (size_t i = 0; i < v->len; i++) {
+            if (tr_jval_has_secret(v->items[i], masks)) return true;
+        }
+    } else if (v->type == BR_J_OBJ) {
+        for (size_t i = 0; i < v->len; i++) {
+            if (v->keys && v->keys[i] && tr_blob_has_secret((const uint8_t *)v->keys[i], strlen(v->keys[i]), masks)) return true;
+            if (tr_jval_has_secret(v->items[i], masks)) return true;
+        }
+    }
+    return false;
+}
+
 static bool tr_store_blob_locked(const char *cache_dir, const uint8_t *raw, size_t len, char out_sha[65]) {
     br_sha256_hex(raw, len, out_sha);
     char blobs_dir[4096], dst[4096], tmp[4096], rnd[16];
@@ -3001,8 +3019,19 @@ static bool tr_debug_enabled(void) {
 }
 
 static void tr_debug_miss(const char *key, const char *why, const char *detail) {
-    (void)detail;
     if (!tr_debug_enabled()) return;
+    if (why && strcmp(why, "SAVE_UNTRACED") == 0 && detail && detail[0]) {
+        bool safe = true;
+        size_t i = 0;
+        for (; detail[i] && i < 40; i++) {
+            char ch = detail[i];
+            if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')) { safe = false; break; }
+        }
+        if (safe && detail[i] == '\0') {
+            fprintf(stderr, "[bloodrun:trace-miss] %.12s %s:%s\n", key ? key : "", why, detail);
+            return;
+        }
+    }
     fprintf(stderr, "[bloodrun:trace-miss] %.12s %s\n", key ? key : "", why ? why : "");
 }
 
@@ -3085,7 +3114,7 @@ static bool tr_verify_manifest_deps(const char *key, const br_jval *deps, const 
             struct stat st;
             if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) { tr_debug_miss(key, "F_STAT", p); return false; }
             uint32_t want_m = (uint32_t)br_json_num(d, "m", 0) & 0777U;
-            if (((uint32_t)st.st_mode & 0711U) != (want_m & 0711U)) { tr_debug_miss(key, "F_MODE", p); return false; }
+            if (((uint32_t)st.st_mode & 0757U) != (want_m & 0757U)) { tr_debug_miss(key, "F_MODE", p); return false; }
             const char *want_h = br_json_str(d, "h", "");
             char cur_h[65];
             if (!br_sha256_file(full, cur_h) || strcmp(cur_h, want_h) != 0) {
@@ -3107,8 +3136,7 @@ static bool tr_verify_manifest_deps(const char *key, const br_jval *deps, const 
             const char *want_k = br_json_str(d, "k", "");
             char cur_k = S_ISDIR(st.st_mode) ? 'D' : (S_ISREG(st.st_mode) ? 'F' : 'O');
             uint32_t want_m = (uint32_t)br_json_num(d, "m", 0) & 0777U;
-            uint32_t mode_mask = (cur_k == 'D') ? 0700U : 0711U;
-            if (cur_k != want_k[0] || ((uint32_t)st.st_mode & mode_mask) != (want_m & mode_mask)) {
+            if (cur_k != want_k[0] || ((uint32_t)st.st_mode & 0757U) != (want_m & 0757U)) {
                 tr_debug_miss(key, "K_MISMATCH", p);
                 return false;
             }
@@ -3753,15 +3781,30 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
     br_sb_append_json_str(&man, event_sha, strlen(event_sha));
     br_sb_append_fmt(&man, ",\"arts_contain_ws\":%s,\"stored_ws\":", bag.contains_ws ? "true" : "false");
     br_sb_append_json_str(&man, wsc, strlen(wsc));
-    br_sb_append_str(&man, ",\"env_delta\":");
+    br_strbuf delta_chk; br_sb_init(&delta_chk);
     const br_jval *ev = br_json_get(req, "env_delta");
-    if (ev && ev->type == BR_J_OBJ) br_json_serialize(ev, &man); else br_sb_append_str(&man, "{}");
-    br_sb_append_str(&man, ",\"path_delta\":");
+    if (ev && ev->type == BR_J_OBJ) br_json_serialize(ev, &delta_chk); else br_sb_append_str(&delta_chk, "{}");
+    size_t pd_off = delta_chk.len;
     const br_jval *pd = br_json_get(req, "path_delta");
-    if (pd && pd->type == BR_J_ARR) br_json_serialize(pd, &man); else br_sb_append_str(&man, "[]");
-    br_sb_append_str(&man, ",\"outputs\":");
+    if (pd && pd->type == BR_J_ARR) br_json_serialize(pd, &delta_chk); else br_sb_append_str(&delta_chk, "[]");
+    size_t ov_off = delta_chk.len;
     const br_jval *ov = br_json_get(req, "outputs");
-    if (ov && ov->type == BR_J_OBJ) br_json_serialize(ov, &man); else br_sb_append_str(&man, "{}");
+    if (ov && ov->type == BR_J_OBJ) br_json_serialize(ov, &delta_chk); else br_sb_append_str(&delta_chk, "{}");
+    if (tr_jval_has_secret(ev, &masks) || tr_jval_has_secret(pd, &masks) || tr_jval_has_secret(ov, &masks) ||
+        tr_blob_has_secret((const uint8_t *)delta_chk.data, delta_chk.len, &masks)) {
+        tr_debug_miss(key, "SAVE_SECRET_DELTA", "");
+        br_sb_free(&delta_chk); br_sb_free(&man); close(lfd); tr_art_bag_free(&bag);
+        br_sb_free(&deps_json); br_sl_free(&w_paths); br_sl_free(&t_paths); br_sl_free(&p_paths); br_sl_free(&masks);
+        br_json_free(req);
+        return br_strdup("{\"saved\":false}");
+    }
+    br_sb_append_str(&man, ",\"env_delta\":");
+    br_sb_append(&man, delta_chk.data, pd_off);
+    br_sb_append_str(&man, ",\"path_delta\":");
+    br_sb_append(&man, delta_chk.data + pd_off, ov_off - pd_off);
+    br_sb_append_str(&man, ",\"outputs\":");
+    br_sb_append(&man, delta_chk.data + ov_off, delta_chk.len - ov_off);
+    br_sb_free(&delta_chk);
     br_sb_append_str(&man, ",\"summary\":");
     const br_jval *sv = br_json_get(req, "summary");
     if (sv && sv->type == BR_J_STR) br_sb_append_json_str(&man, sv->sval, sv->slen); else br_sb_append_str(&man, "\"\"");
