@@ -616,9 +616,29 @@ priv fn ensure_trusted_tc_root(tc_root: str) -> bool needs { std.sys.Fs, BrCore 
 }
 
 priv fn is_trusted_tc_ready(dest: str, ready: str, exe_path: str) -> bool needs { std.sys.Fs, BrCore } {
-    ffi_path_owned_strict_no_symlink(dest, true) &&
-    ffi_path_owned_no_symlink(ready, false, false) &&
-    ffi_path_owned_strict_no_symlink(exe_path, false)
+    if !ffi_path_owned_strict_no_symlink(dest, true) || !ffi_path_owned_no_symlink(ready, false, false) {
+        return false
+    }
+    if ffi_path_owned_strict_no_symlink(exe_path, false) {
+        return true
+    }
+    // Allow internal confined relative symlinks inside `dest` (e.g. python-build-standalone `bin/python3 -> python3.11`),
+    // while strictly rejecting symlinks escaping `dest` or pointing to non-owned/writable targets!
+    let .Ok(st) = (try std.sys.Fs.lstat(exe_path)) else { return false }
+    if st.kind != .Symlink { return false }
+    let .Ok(ltgt) = (try std.sys.Fs.read_link(exe_path)) else { return false }
+    if ltgt.is_empty() || path_is_abs(ltgt) || ltgt.contains("..") { return false }
+    let e_norm = normalize_slashes(exe_path)
+    let parent_dir = if (try e_norm.rfind("/")) is .Ok(sl) { str_own(e_norm[0u64..sl]) } else { return false }
+    let d_norm = normalize_slashes(dest)
+    let dpfx = "${d_norm}/"
+    if !parent_dir.starts_with(dpfx) && parent_dir != d_norm { return false }
+    let target_full = std.path.join(parent_dir, ltgt)
+    let t_norm = normalize_slashes(target_full)
+    if !t_norm.starts_with(dpfx) { return false }
+    let rel_t = str_own(t_norm[dpfx.len()..t_norm.len()])
+    if ffi_resolve_confined(dest, rel_t).is_none() { return false }
+    ffi_path_owned_strict_no_symlink(target_full, false)
 }
 
 priv fn node_tc_paths(cache_dir: str, tag_dir: str) -> (str, str, str, str) {
@@ -4183,7 +4203,99 @@ pub fn action_try_native_with_remote(
                 let fh_ok: bool = false
                 let fh_last_err: str = ""
                 let fh_last_log: str = ""
-                if is_valid_git_sha40(head_sha) && is_shallow && (fetch_depth == 0 || fetch_depth > 1) {
+                // Persistent local bare git mirror cache for `fetch-depth: 0` (always incrementally updates from origin so commits/tags are never stale!)
+                if fetch_depth == 0 && is_shallow && !cache_dir.is_empty() && !origin_url.is_empty() {
+                    let gh_root = std.path.join(cache_dir, "git-history")
+                    let _ = try std.sys.Fs.make_dir_all(gh_root)
+                    if ffi_path_owned_no_symlink(gh_root, true, true) {
+                        let mkey = str_own(sha256_hex_str("git-hist-v1\n${origin_url}\n${tok}")[0u64..32u64])
+                        let lk_key = "githist:${mkey}"
+                        let claimed: bool = false
+                        while !claimed {
+                            claimed = std.sync.Shared.with_mutex(locks) { mut st =>
+                                if st.cache_inflight.contains(lk_key) { false }
+                                else { st.cache_inflight.push(lk_key.clone()); true }
+                            }
+                            if !claimed { let _ = BrCore.sleep_ms(25) }
+                        }
+                        let mirror_dir = std.path.join(gh_root, "${mkey}.git")
+                        if !dir_exists(mirror_dir) {
+                            let tmp_m = std.path.join(gh_root, ".tmp-${ffi_random_hex(4)}.git")
+                            let _ = ffi_rm_rf(tmp_m)
+                            let ib = std.bytes.Bytes.new()
+                            ib.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"-c\",")
+                            ib.push_str(std.json.encode<str>(no_hooks_cfg))
+                            ib.push_str(",\"-c\",\"core.fsmonitor=false\",\"-c\",\"credential.helper=\",\"init\",\"--bare\",\"--quiet\",")
+                            ib.push_str(std.json.encode<str>(tmp_m))
+                            ib.push_str("]")
+                            let ri = ffi_exec_run_ex(ib.to_str() ?? "[]", "argv-direct", gh_root, fh_env, [], fh_masks.view_of(), 30000, sandbox, sandbox_strict, false, "", cancel_file)
+                            if ri.ran && ri.exit_code == 0 {
+                                if (try std.sys.Fs.rename(tmp_m, mirror_dir)).is_err() {
+                                    let _ = ffi_rm_rf(tmp_m)
+                                }
+                            } else {
+                                let _ = ffi_rm_rf(tmp_m)
+                            }
+                        }
+                        if ffi_path_owned_no_symlink(mirror_dir, true, false) {
+                            let m_ok: bool = false
+                            if is_valid_git_sha40(head_sha) {
+                                let mb1 = std.bytes.Bytes.new()
+                                mb1.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"-c\",")
+                                mb1.push_str(std.json.encode<str>(no_hooks_cfg))
+                                mb1.push_str(",\"-c\",\"core.fsmonitor=false\",\"-c\",\"credential.helper=\",\"fetch\",\"${tags_flag}\",\"--\",")
+                                mb1.push_str(std.json.encode<str>(origin_url))
+                                mb1.push_str(",\"${head_sha}\"]")
+                                let rm1 = ffi_exec_run_ex(mb1.to_str() ?? "[]", "argv-direct", mirror_dir, fh_env, [], fh_masks.view_of(), fh_tmo, sandbox, sandbox_strict, false, "", cancel_file)
+                                if rm1.ran && rm1.exit_code == 0 { m_ok = true }
+                            }
+                            if !m_ok {
+                                let mb2 = std.bytes.Bytes.new()
+                                mb2.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"-c\",")
+                                mb2.push_str(std.json.encode<str>(no_hooks_cfg))
+                                mb2.push_str(",\"-c\",\"core.fsmonitor=false\",\"-c\",\"credential.helper=\",\"fetch\",\"${tags_flag}\",\"--\",")
+                                mb2.push_str(std.json.encode<str>(origin_url))
+                                mb2.push_str("]")
+                                let rm2 = ffi_exec_run_ex(mb2.to_str() ?? "[]", "argv-direct", mirror_dir, fh_env, [], fh_masks.view_of(), fh_tmo, sandbox, sandbox_strict, false, "", cancel_file)
+                                if rm2.ran && rm2.exit_code == 0 { m_ok = true }
+                            }
+                            if m_ok {
+                                let loc_env = kv_new()
+                                kv_set(mut loc_env, "GIT_TERMINAL_PROMPT", "0")
+                                if is_valid_git_sha40(head_sha) {
+                                    let lb1 = std.bytes.Bytes.new()
+                                    lb1.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"-c\",")
+                                    lb1.push_str(std.json.encode<str>(no_hooks_cfg))
+                                    lb1.push_str(",\"-c\",\"core.fsmonitor=false\",\"-c\",\"credential.helper=\",\"fetch\",\"--unshallow\",\"${tags_flag}\",\"--\",")
+                                    lb1.push_str(std.json.encode<str>(mirror_dir))
+                                    lb1.push_str(",\"${head_sha}\"]")
+                                    let rl1 = ffi_exec_run_ex(lb1.to_str() ?? "[]", "argv-direct", dst, loc_env, [], [], fh_tmo, sandbox, sandbox_strict, false, "", cancel_file)
+                                    if rl1.ran && rl1.exit_code == 0 && !file_exists(shallow_file) { fh_ok = true }
+                                }
+                                if !fh_ok && file_exists(shallow_file) {
+                                    let lb2 = std.bytes.Bytes.new()
+                                    lb2.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"-c\",")
+                                    lb2.push_str(std.json.encode<str>(no_hooks_cfg))
+                                    lb2.push_str(",\"-c\",\"core.fsmonitor=false\",\"-c\",\"credential.helper=\",\"fetch\",\"--unshallow\",\"${tags_flag}\",\"--\",")
+                                    lb2.push_str(std.json.encode<str>(mirror_dir))
+                                    lb2.push_str("]")
+                                    let rl2 = ffi_exec_run_ex(lb2.to_str() ?? "[]", "argv-direct", dst, loc_env, [], [], fh_tmo, sandbox, sandbox_strict, false, "", cancel_file)
+                                    if rl2.ran && rl2.exit_code == 0 && !file_exists(shallow_file) { fh_ok = true }
+                                }
+                            }
+                        }
+                        std.sync.Shared.with_mutex(locks) { mut st =>
+                            let next_inf: Vec<str> = []
+                            let fi_k: u64 = 0u64
+                            while fi_k < st.cache_inflight.len() {
+                                if st.cache_inflight[fi_k] != lk_key { next_inf.push(st.cache_inflight[fi_k].clone()) }
+                                fi_k += 1u64
+                            }
+                            st.cache_inflight = next_inf
+                        }
+                    }
+                }
+                if !fh_ok && is_valid_git_sha40(head_sha) && is_shallow && (fetch_depth == 0 || fetch_depth > 1) {
                     let argv1 = std.bytes.Bytes.new()
                     argv1.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"-c\",")
                     argv1.push_str(std.json.encode<str>(no_hooks_cfg))
@@ -8042,6 +8154,46 @@ pub struct NpmCiKey {
     pub key: str
 }
 
+pub fn corepack_shims_dir_sig(ep_item: str) -> Option<str> needs { std.sys.Fs, BrCore } {
+    let ep_norm = normalize_slashes(ep_item)
+    if !ep_norm.contains("/br-step-rt-") { return .None }
+    let base = if (try ep_norm.rfind("/")) is .Ok(sl) { str_own(ep_norm[sl + 1u64..ep_norm.len()]) } else { ep_norm }
+    if !base.starts_with("cp-shims-") && base != "corepack-shims" { return .None }
+    let entries = std.sys.Fs.list(ep_item) catch { _ => return .None }
+    let names: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let nm = entries[ei].name
+        if nm != "." && nm != ".." { names.push(nm.clone()) }
+        ei += 1u64
+    }
+    if names.is_empty() { return .None }
+    names.sort()
+    let ch = std.crypto.Sha256.new()
+    let hdr = std.bytes.of_str("cp-shims-v1\n")
+    ch.update(hdr.view_of())
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let nm = names[ni]
+        let sp = std.path.join(ep_item, nm)
+        let st_r = try std.sys.Fs.lstat(sp)
+        let .Ok(sst) = st_r else { return .None }
+        sha_update_cstr(mut ch, nm)
+        if sst.kind == .Symlink {
+            let .Ok(ltgt) = (try std.sys.Fs.read_link(sp)) else { return .None }
+            sha_update_cstr(mut ch, "L:${ltgt}")
+        } else if sst.kind == .File {
+            let .Some(stxt) = read_safe_regular_text_capped(sp, 65536u64) else { return .None }
+            let sb = std.bytes.of_str(stxt)
+            sha_update_cstr(mut ch, "F:${std.enc.hex_32(std.crypto.sha256(sb.view_of()))}")
+        } else {
+            return .None
+        }
+        ni += 1u64
+    }
+    .Some("__COREPACK_SHIMS__:${std.enc.hex_32(ch.finish())}")
+}
+
 priv fn pkg_json_has_active_lifecycle_scripts(ptxt: str, env: KvMap) -> bool {
     let raw = std.bytes.of_str(ptxt)
     let c = std.json.Cursor.new(raw.view_of())
@@ -8202,32 +8354,10 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
         let pi: u64 = 0u64
         while pi < extra_path.len() {
             let ep_item = extra_path[pi]
-            let ep_norm = normalize_slashes(ep_item)
-            if ep_norm.contains("/br-step-rt-") && ep_norm.ends_with("/corepack-shims") {
-                // Hash the generated pnpm shim (regular file OR symlink target + content) instead of the random br-step-rt-* temp path.
-                let shim_p = std.path.join(ep_item, "pnpm")
-                let shim_sig: str = ""
-                if (try std.sys.Fs.lstat(shim_p)) is .Ok(sst) {
-                    if sst.kind == .Symlink {
-                        if (try std.sys.Fs.read_link(shim_p)) is .Ok(ltgt) {
-                            shim_sig = "L:${ltgt}"
-                        }
-                    } else if sst.kind == .File {
-                        if read_safe_regular_text_capped(shim_p, 65536u64) is .Some(stxt) {
-                            let sb = std.bytes.of_str(stxt)
-                            shim_sig = "F:${std.enc.hex_32(std.crypto.sha256(sb.view_of()))}"
-                        }
-                    }
-                }
-                if !shim_sig.is_empty() {
-                    let pb = std.bytes.of_str("P:COREPACK_SHIM:")
-                    h.update(pb.view_of())
-                    sha_update_cstr(mut h, shim_sig)
-                } else {
-                    let pb = std.bytes.of_str("P:")
-                    h.update(pb.view_of())
-                    sha_update_cstr(mut h, ep_item)
-                }
+            if corepack_shims_dir_sig(ep_item) is .Some(csig) {
+                let pb = std.bytes.of_str("P:")
+                h.update(pb.view_of())
+                sha_update_cstr(mut h, csig)
             } else {
                 let pb = std.bytes.of_str("P:")
                 h.update(pb.view_of())
@@ -8341,9 +8471,14 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
 
     let pi: u64 = 0u64
     while pi < extra_path.len() {
+        let ep_item = extra_path[pi]
         let pb = std.bytes.of_str("P:")
         h.update(pb.view_of())
-        sha_update_cstr(mut h, extra_path[pi])
+        if corepack_shims_dir_sig(ep_item) is .Some(csig) {
+            sha_update_cstr(mut h, csig)
+        } else {
+            sha_update_cstr(mut h, ep_item)
+        }
         pi += 1u64
     }
 

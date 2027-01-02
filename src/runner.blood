@@ -762,6 +762,17 @@ priv fn js_cmd_no_metachars(s: str) -> bool {
     true
 }
 
+priv fn is_pnpm_builtin_subcmd(tok: str) -> bool {
+    let t = std.text.ascii_lower_str(tok)
+    t == "install" || t == "i" || t == "add" || t == "remove" || t == "rm" ||
+    t == "update" || t == "up" || t == "run" || t == "exec" || t == "dlx" ||
+    t == "store" || t == "env" || t == "config" || t == "publish" || t == "pack" ||
+    t == "init" || t == "create" || t == "link" || t == "unlink" || t == "list" ||
+    t == "ls" || t == "why" || t == "outdated" || t == "audit" || t == "prune" ||
+    t == "rebuild" || t == "setup" || t == "server" || t == "start" || t == "stop" ||
+    t == "restart" || t == "test" || t == "help" || t == "patch" || t == "deploy"
+}
+
 // Returns 0 = ineligible, 1 = pure static check (prettier/tsc/eslint), 2 = pure vitest run.
 priv fn classify_parallel_js_check_cmd(cmd: str, workdir: str) -> i64 needs { std.sys.Fs, BrCore } {
     let s = cmd.trim()
@@ -771,6 +782,11 @@ priv fn classify_parallel_js_check_cmd(cmd: str, workdir: str) -> i64 needs { st
     if s.starts_with("npm run ") { sn = str_own(s[8u64..s.len()].trim()) }
     else if s.starts_with("pnpm run ") { sn = str_own(s[9u64..s.len()].trim()) }
     else if s.starts_with("yarn run ") { sn = str_own(s[9u64..s.len()].trim()) }
+    else if s.starts_with("nub run ") { sn = str_own(s[8u64..s.len()].trim()) }
+    else if s.starts_with("pnpm ") {
+        let cand = str_own(s[5u64..s.len()].trim())
+        if !cand.is_empty() && !is_pnpm_builtin_subcmd(cand) && is_cg_safe_ident(cand, false, true) { sn = cand }
+    }
     else if s == "npm test" || s == "pnpm test" || s == "yarn test" { sn = "test" }
     if !sn.is_empty() {
         if !is_cg_safe_ident(sn, false, true) { return 0 }
@@ -791,8 +807,28 @@ priv fn classify_parallel_js_check_cmd(cmd: str, workdir: str) -> i64 needs { st
     if toks.is_empty() { return 0 }
     let idx: u64 = 0u64
     if toks[0u64] == "npx" { idx = 1u64 }
+    else if toks.len() >= 2u64 && (toks[0u64] == "pnpm" || toks[0u64] == "nub") && toks[1u64] == "exec" {
+        idx = 2u64
+        if idx < toks.len() && toks[idx] == "--node" { idx += 1u64 }
+    }
     if idx >= toks.len() { return 0 }
     let tool = toks[idx]
+    if tool == "biome" {
+        if idx + 1u64 >= toks.len() { return 0 }
+        let sub = toks[idx + 1u64]
+        if sub != "check" && sub != "lint" { return 0 }
+        let ti = idx + 2u64
+        while ti < toks.len() {
+            let t = toks[ti]
+            if t == "--write" || t == "--unsafe" || t == "--apply" || t == "--apply-unsafe" ||
+               t == "--fix" || t == "--stdin-file-path" || t == "--config-path" || t == "--log-file" ||
+               t.starts_with("--stdin-file-path=") || t.starts_with("--config-path=") || t.starts_with("--log-file=") {
+                return 0
+            }
+            ti += 1u64
+        }
+        return 1
+    }
     if tool == "vitest" {
         if idx + 1u64 < toks.len() && toks[idx + 1u64] == "run" && idx + 2u64 == toks.len() { return 2 }
         return 0
@@ -967,8 +1003,28 @@ priv fn classify_pure_js_chain_leaf(leaf: str, workdir: str) -> i64 needs { std.
     if toks.is_empty() { return 0 }
     let idx: u64 = 0u64
     if toks[0u64] == "npx" { idx = 1u64 }
+    else if toks.len() >= 2u64 && (toks[0u64] == "pnpm" || toks[0u64] == "nub") && toks[1u64] == "exec" {
+        idx = 2u64
+        if idx < toks.len() && toks[idx] == "--node" { idx += 1u64 }
+    }
     if idx >= toks.len() { return 0 }
     let tool = toks[idx]
+    if tool == "biome" {
+        if idx + 1u64 >= toks.len() { return 0 }
+        let sub = toks[idx + 1u64]
+        if sub != "check" && sub != "lint" { return 0 }
+        let ti = idx + 2u64
+        while ti < toks.len() {
+            let t = toks[ti]
+            if t == "--write" || t == "--unsafe" || t == "--apply" || t == "--apply-unsafe" ||
+               t == "--fix" || t == "--stdin-file-path" || t == "--config-path" || t == "--log-file" ||
+               t.starts_with("--stdin-file-path=") || t.starts_with("--config-path=") || t.starts_with("--log-file=") {
+                return 0
+            }
+            ti += 1u64
+        }
+        return 1
+    }
     if tool == "tsd" {
         return if idx + 1u64 == toks.len() { 1 } else { 0 }
     }
@@ -1055,6 +1111,11 @@ priv fn expand_pure_js_check_chain(
         if s.starts_with("npm run ") { sn = str_own(s[8u64..s.len()].trim()) }
         else if s.starts_with("pnpm run ") { sn = str_own(s[9u64..s.len()].trim()) }
         else if s.starts_with("yarn run ") { sn = str_own(s[9u64..s.len()].trim()) }
+        else if s.starts_with("nub run ") { sn = str_own(s[8u64..s.len()].trim()) }
+        else if s.starts_with("pnpm ") {
+            let cand = str_own(s[5u64..s.len()].trim())
+            if !cand.is_empty() && !is_pnpm_builtin_subcmd(cand) && is_cg_safe_ident(cand, false, true) { sn = cand }
+        }
         else if s == "npm test" || s == "pnpm test" || s == "yarn test" { sn = "test" }
         if !sn.is_empty() {
             if !is_cg_safe_ident(sn, false, true) { return false }
@@ -2173,6 +2234,20 @@ priv fn cmd_is_trace_eligible(cmd: str) -> bool {
     saw_build_tool
 }
 
+priv fn normalize_extra_path_for_cache(extra_path: [str]) -> Vec<str> needs { std.sys.Fs, BrCore } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < extra_path.len() {
+        if corepack_shims_dir_sig(extra_path[i]) is .Some(csig) {
+            out.push(csig)
+        } else {
+            out.push(extra_path[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn compute_traced_step_key(
     plat: str,
     stable_repo_key: str,
@@ -2187,19 +2262,20 @@ priv fn compute_traced_step_key(
     excl_sha: bool,
     excl_detached_ref_name: bool,
     is_terminal_mode: bool,
-) -> str {
+) -> str needs { std.sys.Fs, BrCore } {
     let mode_tag = if is_terminal_mode { "T" } else { "N" }
     let domain = sha256_hex_str("traced-v1\nREPO:${stable_repo_key}\nHENV:${host_env_sig}\nMODE:${mode_tag}")
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let det_ref_name = kv_get(step_env, "GITHUB_REF_NAME") ?? ""
     if excl_detached_ref_name && !cmd_str.contains("GITHUB_REF") &&
        (kv_get(step_env, "GITHUB_REF") ?? "") == "HEAD" &&
-       (kv_get(step_env, "GITHUB_REF_NAME") ?? "") == (kv_get(step_env, "GITHUB_SHA") ?? "") &&
-       !(kv_get(step_env, "GITHUB_SHA") ?? "").is_empty() {
-        // On detached HEAD, GITHUB_REF_NAME holds the commit SHA; exclude from base key (still verified via needs_sha when read!).
+       is_valid_git_sha40(det_ref_name) {
+        // On detached HEAD, GITHUB_REF_NAME holds the 40-char git commit SHA; exclude from base key (still verified via needs_sha when read!).
         let norm_env = kv_clone(step_env)
         kv_set(mut norm_env, "GITHUB_REF_NAME", "HEAD")
-        return cache_compute_key(plat, job_id, sname, cmd_str, shell, logical_wd, norm_env, extra_path, excl_sha, domain)
+        return cache_compute_key(plat, job_id, sname, cmd_str, shell, logical_wd, norm_env, norm_ep.view_of(), excl_sha, domain)
     }
-    cache_compute_key(plat, job_id, sname, cmd_str, shell, logical_wd, step_env, extra_path, excl_sha, domain)
+    cache_compute_key(plat, job_id, sname, cmd_str, shell, logical_wd, step_env, norm_ep.view_of(), excl_sha, domain)
 }
 
 priv fn deltas_contain_ws(ws: str, env_d: KvMap, path_d: [str], outs: KvMap) -> bool {
@@ -7690,8 +7766,80 @@ priv fn execute_single_job(
                                             }
                                         }
                                     }
+                                    let uv_env_applied: bool = false
+                                    let cmd_tr_lo = std.text.ascii_lower_str(cmd_str.trim())
+                                    let is_uv_locked_cmd = (cmd_tr_lo.starts_with("uv run ") || cmd_tr_lo.starts_with("uv sync ")) &&
+                                                           cmd_tr_lo.contains("--locked") && !cmd_tr_lo.contains("\n") &&
+                                                           file_exists(std.path.join(workdir, "uv.lock"))
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied &&
+                                       eff_use_cache && event_name == "push" && !cg_is_pr &&
+                                       !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() && !repo_root.is_empty() &&
+                                       !wd_is_external && is_uv_locked_cmd &&
+                                       kv_get_ci(step_env, "UV_PROJECT_ENVIRONMENT").is_none() &&
+                                       kv_get_ci(step_env, "TOX_WORK_DIR").is_none() &&
+                                       kv_get_ci(step_env, "VIRTUAL_ENV").is_none() {
+                                        let job_refs_uvenv: bool = false
+                                        let uvi: u64 = 0u64
+                                        while uvi < job.steps.len() {
+                                            let ulo = std.text.ascii_lower_str(job.steps[uvi].run)
+                                            if ulo.contains(".venv") || ulo.contains(".tox") ||
+                                               ulo.contains("uv_project_environment") || ulo.contains("tox_work_dir") ||
+                                               ulo.contains("virtual_env") {
+                                                job_refs_uvenv = true
+                                                break
+                                            }
+                                            let uwp = std.text.ascii_lower_str(kv_get_ci(job.steps[uvi].with, "path") ?? "")
+                                            if uwp.contains(".venv") || uwp.contains(".tox") {
+                                                job_refs_uvenv = true
+                                                break
+                                            }
+                                            uvi += 1u64
+                                        }
+                                        if !job_refs_uvenv {
+                                            let raw_u_repo = std.text.ascii_lower_str((kv_get(ectx.github, "repository") ?? "").trim())
+                                            let uh = std.crypto.Sha256.new()
+                                            sha_update_len(mut uh, "uv-env-v1")
+                                            sha_update_len(mut uh, opts.cache_scope)
+                                            sha_update_len(mut uh, repo_root)
+                                            sha_update_len(mut uh, raw_u_repo)
+                                            sha_update_len(mut uh, wf.path)
+                                            sha_update_len(mut uh, cg_ref)
+                                            sha_update_len(mut uh, job.instance_id)
+                                            sha_update_len(mut uh, logical_wd)
+                                            let u_norm_ep = normalize_extra_path_for_cache(extra_path.view_of())
+                                            let uei: u64 = 0u64
+                                            while uei < u_norm_ep.len() { sha_update_len(mut uh, u_norm_ep[uei]); uei += 1u64 }
+                                            let uv_scope32 = str_own(std.enc.hex_32(uh.finish())[0u64..32u64])
+                                            let tc_parent_u = std.path.join(cache_dir, "tool-caches")
+                                            let _ = try std.sys.Fs.make_dir_all(tc_parent_u)
+                                            if ffi_path_owned_no_symlink(tc_parent_u, true, true) {
+                                                let uv_root = std.path.join(tc_parent_u, "uv-venv")
+                                                let _ = try std.sys.Fs.make_dir_all(uv_root)
+                                                if ffi_path_owned_no_symlink(uv_root, true, true) {
+                                                    let uv_venv_dir = std.path.join(uv_root, uv_scope32)
+                                                    let _ = try std.sys.Fs.make_dir_all(uv_venv_dir)
+                                                    if ffi_path_owned_no_symlink(uv_venv_dir, true, true) {
+                                                        kv_copy(mut exec_env, step_env)
+                                                        kv_set(mut exec_env, "UV_PROJECT_ENVIRONMENT", uv_venv_dir)
+                                                        if cmd_tr_lo.contains(" tox ") || cmd_tr_lo.ends_with(" tox") {
+                                                            let tox_root = std.path.join(tc_parent_u, "tox-work")
+                                                            let _ = try std.sys.Fs.make_dir_all(tox_root)
+                                                            if ffi_path_owned_no_symlink(tox_root, true, true) {
+                                                                let tox_dir = std.path.join(tox_root, uv_scope32)
+                                                                let _ = try std.sys.Fs.make_dir_all(tox_dir)
+                                                                if ffi_path_owned_no_symlink(tox_dir, true, true) {
+                                                                    kv_set(mut exec_env, "TOX_WORK_DIR", tox_dir)
+                                                                }
+                                                            }
+                                                        }
+                                                        uv_env_applied = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     let trace_dep_file: str = ""
-                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied
+                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied
                                     if run_with_trace {
                                         let tr_tmp_dir = std.path.join(cache_dir, ".trace-tmp")
                                         let _ = try std.sys.Fs.make_dir_all(tr_tmp_dir)
@@ -7701,7 +7849,7 @@ priv fn execute_single_job(
                                     }
                                     let py_fb_applied: bool = false
                                     if job_rt_created {
-                                        let py_fb_env = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied { exec_env } else { step_env }
+                                        let py_fb_env = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied { exec_env } else { step_env }
                                         if ensure_job_python_fallback_dir(job_rt_dir, py_fb_env, exec_ep.view_of(), host_path, opts.sandbox, opts.sandbox_strict) is .Some(py_fb) {
                                             let fb_ep: Vec<str> = [py_fb]
                                             let fbi: u64 = 0u64
@@ -7710,7 +7858,7 @@ priv fn execute_single_job(
                                             py_fb_applied = true
                                         }
                                     }
-                                    let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied {
+                                    let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied {
                                         ffi_exec_run_ws_ev(exec_cmd, shell, workdir, workspace, eff_event_path, exec_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     } else if !trace_dep_file.is_empty() {
                                         let tr_ep = if py_fb_applied { exec_ep.view_of() } else { extra_path.view_of() }
@@ -7721,8 +7869,8 @@ priv fn execute_single_job(
                                         ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
-                                    // External working-directory, CARGO_TARGET_DIR, GOMODCACHE, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if wd_is_external || cargo_env_applied || npmg_applied || gomod_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
+                                    // External working-directory, CARGO_TARGET_DIR, GOMODCACHE, UV_PROJECT_ENVIRONMENT/TOX_WORK_DIR, or ephemeral per-job npm-global prefix must never be step-cached.
+                                    if wd_is_external || cargo_env_applied || npmg_applied || gomod_applied || uv_env_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)

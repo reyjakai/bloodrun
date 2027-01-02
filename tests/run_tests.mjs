@@ -14424,3 +14424,241 @@ jobs:
   assert.ok(rbFail.stdout.includes('LEAF_ESLINT:'), `failing leaf log should be present: ${rbFail.stdout}`);
   assert.ok(!rbFail.stdout.includes('LEAF_PRETTIER:'), `fail-fast must suppress logs after failing leaf: ${rbFail.stdout}`);
 });
+
+test('201. Lever 3b: fetch-depth:0 bare mirror updates on new commits/tags, confined toolchain symlink, detached-HEAD trace reuse, scoped UV/TOX env, and pnpm shorthand chain', async (t) => {
+  // Part A: fetch-depth: 0 bare git mirror under cache_dir/git-history/ populates on Run 1 and fetches new commits & tags on Run 2 (never stale!).
+  const rootA = await mkWork(t);
+  const bareA = join(rootA, 'bare.git');
+  const seedA = join(rootA, 'seed');
+  const sh1 = join(rootA, 'sh1');
+  const sh2 = join(rootA, 'sh2');
+  const cdirA = join(rootA, 'cache');
+  await mkdir(bareA, { recursive: true });
+  await mkdir(seedA, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareA]);
+  await execFileAsync('git', ['init', seedA]);
+  await execFileAsync('git', ['config', 'user.email', 't@example.com'], { cwd: seedA });
+  await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: seedA });
+  await writeFile(join(seedA, 'a.txt'), 'c1\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: seedA });
+  await execFileAsync('git', ['commit', '-m', 'c1'], { cwd: seedA });
+  await execFileAsync('git', ['tag', 'v1.0.0'], { cwd: seedA });
+  await mkdir(join(seedA, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(seedA, '.github', 'workflows', 't200a.yml'), `name: T200A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      cnt: \${{ steps.chk.outputs.cnt }}
+      tags: \${{ steps.chk.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: chk
+        shell: ${SHELL}
+        run: node -e "const cp=require('child_process'),fs=require('fs'); const cnt=cp.execFileSync('git',['rev-list','--count','HEAD'],{encoding:'utf8'}).trim(); const tags=cp.execFileSync('git',['tag','-l'],{encoding:'utf8'}).trim().split(/\\r?\\n/).filter(Boolean).sort().join(','); fs.appendFileSync(process.env.GITHUB_OUTPUT,'cnt='+cnt+'\\ntags='+tags+'\\n');"
+`);
+  await execFileAsync('git', ['add', '-A'], { cwd: seedA });
+  await execFileAsync('git', ['commit', '-m', 'c2'], { cwd: seedA });
+  await execFileAsync('git', ['remote', 'add', 'origin', bareA], { cwd: seedA });
+  await execFileAsync('git', ['push', '--all', 'origin'], { cwd: seedA });
+  await execFileAsync('git', ['push', '--tags', 'origin'], { cwd: seedA });
+
+  await execFileAsync('git', ['clone', '--no-local', '--depth', '1', '--no-tags', bareA, sh1]);
+  const ra1 = await runBr(['run', '.github/workflows/t200a.yml', '-C', sh1, '--isolate-jobs', '--cache-dir', cdirA, '--json']);
+  assert.equal(ra1.code, 0, ra1.stderr + ra1.stdout);
+  const oa1 = JSON.parse(ra1.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(oa1.cnt, '2');
+  assert.equal(oa1.tags, 'v1.0.0');
+  const ghMirrors = (await readdir(join(cdirA, 'git-history'))).filter((n) => n.endsWith('.git'));
+  assert.equal(ghMirrors.length, 1, `expected 1 bare git-history mirror, got ${JSON.stringify(ghMirrors)}`);
+
+  // Push a brand-new commit c3 + tag v2.0.0 to origin -> Run 2 with SAME cache dir MUST see both!
+  await writeFile(join(seedA, 'a.txt'), 'c3\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: seedA });
+  await execFileAsync('git', ['commit', '-m', 'c3'], { cwd: seedA });
+  await execFileAsync('git', ['tag', 'v2.0.0'], { cwd: seedA });
+  await execFileAsync('git', ['push', '--all', 'origin'], { cwd: seedA });
+  await execFileAsync('git', ['push', '--tags', 'origin'], { cwd: seedA });
+
+  await execFileAsync('git', ['clone', '--no-local', '--depth', '1', '--no-tags', bareA, sh2]);
+  const ra2 = await runBr(['run', '.github/workflows/t200a.yml', '-C', sh2, '--isolate-jobs', '--cache-dir', cdirA, '--json']);
+  assert.equal(ra2.code, 0, ra2.stderr + ra2.stdout);
+  const oa2 = JSON.parse(ra2.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(oa2.cnt, '3', 'bare mirror must incrementally fetch new commits');
+  assert.equal(oa2.tags, 'v1.0.0,v2.0.0', 'bare mirror must incrementally fetch new tags');
+
+  // Part B (POSIX): confined internal toolchain symlink (`bin/python3 -> python3.11`) is trusted by actions/setup-python,
+  // while an escaping symlink (`bin/python3 -> /tmp/...`) is rejected, AND detached-HEAD traced cache hits across commits!
+  if (!isWin) {
+    const workB = await mkWork(t);
+    const cdirB = await mkWork(t);
+    const pyDest = join(cdirB, 'toolchains', 'python-3.11');
+    const pyBin = join(pyDest, 'bin');
+    await mkdir(pyBin, { recursive: true });
+    await writeFile(join(pyBin, 'python3.11'), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Python 3.11.99"; else echo "OK_SYMLINK_PY"; fi\n', { mode: 0o755 });
+    await symlink('python3.11', join(pyBin, 'python3'));
+    await writeFile(join(pyDest, '.bloodrun-tc-ready'), '1');
+
+    await mkdir(join(workB, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(workB, 'src.txt'), 'V1\n');
+    await writeFile(join(workB, 'README.md'), 'DOC1\n');
+    await writeFile(join(workB, 'chk.mjs'), `
+import fs from 'node:fs';
+const s = fs.readFileSync('src.txt', 'utf8').trim();
+if (s !== 'V1') process.exit(2);
+console.log('DET_OK:' + s);
+`);
+    await writeFile(join(workB, '.github', 'workflows', 't200b.yml'), `name: T200B
+on: push
+jobs:
+  py:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.99"
+      - run: test "$(python3 -c x)" = "OK_SYMLINK_PY"
+  det:
+    runs-on: ubuntu-latest
+    steps:
+      - name: check
+        run: node --run nope 2>/dev/null || node chk.mjs
+`);
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: workB });
+    await execFileAsync('git', ['config', 'user.email', 't@example.com'], { cwd: workB });
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: workB });
+    await execFileAsync('git', ['add', '-A'], { cwd: workB });
+    await execFileAsync('git', ['commit', '-m', 'c1'], { cwd: workB });
+    const sha1 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workB })).stdout.trim();
+    await writeFile(join(workB, 'README.md'), 'DOC2\n');
+    await execFileAsync('git', ['add', '-A'], { cwd: workB });
+    await execFileAsync('git', ['commit', '-m', 'c2'], { cwd: workB });
+    const sha2 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workB })).stdout.trim();
+
+    // Confined internal symlink bin/python3 -> python3.11 MUST be trusted natively!
+    const rPy = await runBr(['run', '.github/workflows/t200b.yml', '-C', workB, '-j', 'py', '--cache-dir', cdirB, '--json'], {
+      env: { ...process.env, HTTPS_PROXY: 'http://127.0.0.1:1', HTTP_PROXY: 'http://127.0.0.1:1' },
+    });
+    assert.equal(rPy.code, 0, rPy.stderr + rPy.stdout);
+    assert.equal(JSON.parse(rPy.stdout).workflows[0].jobs[0].steps[0].native, true, 'confined internal python3 symlink must hit native cached toolchain');
+
+    // Escaping symlink bin/python3 -> outside MUST be rejected!
+    const extScript = join(await mkWork(t), 'evil-py');
+    await writeFile(extScript, '#!/bin/sh\necho "Python 3.11.99"\n', { mode: 0o755 });
+    await rm(join(pyBin, 'python3'));
+    await symlink(extScript, join(pyBin, 'python3'));
+    const rPyEsc = await runBr(['run', '.github/workflows/t200b.yml', '-C', workB, '-j', 'py', '--cache-dir', cdirB, '--json'], {
+      env: { ...process.env, HTTPS_PROXY: 'http://127.0.0.1:1', HTTP_PROXY: 'http://127.0.0.1:1' },
+    });
+    assert.notEqual(rPyEsc.code, 0, 'escaping toolchain symlink must be rejected');
+
+    // Detached HEAD sha1 -> sha2 (only README.md changed) MUST hit traced cache, and editing src.txt MUST invalidate!
+    await execFileAsync('git', ['checkout', '-q', '--detach', sha1], { cwd: workB });
+    const rdA = await runBr(['run', '.github/workflows/t200b.yml', '-C', workB, '-j', 'det', '--cache', '--cache-dir', cdirB, '--json']);
+    assert.equal(rdA.code, 0, rdA.stderr + rdA.stdout);
+    await execFileAsync('git', ['checkout', '-q', '--detach', sha2], { cwd: workB });
+    const rdB = await runBr(['run', '.github/workflows/t200b.yml', '-C', workB, '-j', 'det', '--cache', '--cache-dir', cdirB, '--json']);
+    assert.equal(rdB.code, 0, rdB.stderr + rdB.stdout);
+    assert.equal(JSON.parse(rdB.stdout).workflows[0].jobs[0].steps[0].cached, true, `detached-HEAD unreferenced commit should hit traced cache: ${rdB.stdout}`);
+    await writeFile(join(workB, 'src.txt'), 'V2\n');
+    const rdC = await runBr(['run', '.github/workflows/t200b.yml', '-C', workB, '-j', 'det', '--cache', '--cache-dir', cdirB, '--json']);
+    assert.notEqual(rdC.code, 0, 'editing read src.txt on detached HEAD must invalidate traced cache and fail');
+  }
+
+  // Part C: Scoped UV_PROJECT_ENVIRONMENT + TOX_WORK_DIR injected ONLY on push (never PR!) and invalidates on edit!
+  const workC = await mkWork(t);
+  const cdirC = await mkWork(t);
+  const binC = await mkWork(t);
+  await mkdir(join(workC, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(workC, 'uv.lock'), 'version = 1\n');
+  await writeFile(join(workC, 'val.txt'), 'GOOD\n');
+  await writeFile(join(binC, 'uv-stub.mjs'), `
+import fs from 'node:fs';
+const v = fs.readFileSync('val.txt', 'utf8').trim();
+const uve = process.env.UV_PROJECT_ENVIRONMENT || '';
+const tox = process.env.TOX_WORK_DIR || '';
+fs.appendFileSync(process.env.GITHUB_OUTPUT, 'uve=' + uve + '\\ntox=' + tox + '\\n');
+if (v !== 'GOOD') process.exit(3);
+`);
+  if (isWin) {
+    await writeFile(join(binC, 'uv.cmd'), `@echo off\r\nnode "%~dp0uv-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(binC, 'uv'), `#!/bin/sh\nexec node "$(dirname "$0")/uv-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(workC, '.github', 'workflows', 't200c.yml'), `name: T200C
+on: [push, pull_request]
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    env:
+      PATH: ${JSON.stringify(binC + (isWin ? ';' : ':') + (process.env.PATH || ''))}
+    outputs:
+      uve: \${{ steps.u.outputs.uve }}
+      tox: \${{ steps.u.outputs.tox }}
+    steps:
+      - id: u
+        shell: ${SHELL}
+        run: uv run --locked --no-default-groups --group dev tox run -e typing
+`);
+  await initGitRepo(workC);
+
+  const rcPush = await runBr(['run', '.github/workflows/t200c.yml', '-C', workC, '--cache', '--cache-dir', cdirC, '--json']);
+  assert.equal(rcPush.code, 0, rcPush.stderr + rcPush.stdout);
+  const ocPush = JSON.parse(rcPush.stdout).workflows[0].jobs[0].outputs;
+  assert.ok(ocPush.uve.includes('uv-venv'), `push uv run --locked should receive scoped UV_PROJECT_ENVIRONMENT: ${JSON.stringify(ocPush)}`);
+  assert.ok(ocPush.tox.includes('tox-work'), `push uv run --locked ... tox should receive scoped TOX_WORK_DIR: ${JSON.stringify(ocPush)}`);
+
+  const rcPr = await runBr(['run', '.github/workflows/t200c.yml', '-C', workC, '--event', 'pull_request', '--cache', '--cache-dir', cdirC, '--json']);
+  assert.equal(rcPr.code, 0, rcPr.stderr + rcPr.stdout);
+  const ocPr = JSON.parse(rcPr.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(ocPr.uve || '', '', 'pull_request MUST NOT receive persistent UV_PROJECT_ENVIRONMENT');
+  assert.equal(ocPr.tox || '', '', 'pull_request MUST NOT receive persistent TOX_WORK_DIR');
+
+  await writeFile(join(workC, 'val.txt'), 'BAD\n');
+  const rcBad = await runBr(['run', '.github/workflows/t200c.yml', '-C', workC, '--cache', '--cache-dir', cdirC, '--json']);
+  assert.notEqual(rcBad.code, 0, 'broken source file MUST fail even with persistent UV_PROJECT_ENVIRONMENT/TOX_WORK_DIR');
+
+  // Part D: `pnpm <script>` shorthand expands pure &&-chain in parallel with fail-fast order!
+  const workD = await mkWork(t);
+  const cdirD = await mkWork(t);
+  const binD = join(workD, 'node_modules', '.bin');
+  await mkdir(join(workD, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(workD, 'src'), { recursive: true });
+  await mkdir(binD, { recursive: true });
+  await writeFile(join(workD, 'src', 'x.js'), 'export const X = 1;\n');
+  for (const [nm, tag] of [['eslint', 'SH_ESLINT'], ['prettier', 'SH_PRETTIER']]) {
+    await writeFile(join(binD, `${nm}-impl.mjs`), `
+import fs from 'node:fs';
+const s = fs.readFileSync('src/x.js', 'utf8').trim();
+const t0 = Date.now(); while (Date.now() - t0 < 900) {}
+console.log(${JSON.stringify(tag)} + ':' + s);
+`);
+    if (isWin) {
+      await writeFile(join(binD, `${nm}.cmd`), `@echo off\r\nnode "%~dp0${nm}-impl.mjs" %*\r\n`);
+    } else {
+      await writeFile(join(binD, nm), `#!/bin/sh\nexec node "$(dirname "$0")/${nm}-impl.mjs" "$@"\n`, { mode: 0o755 });
+    }
+  }
+  await writeFile(join(workD, 'package.json'), JSON.stringify({
+    name: 't200-pnpm-sh', version: '1.0.0',
+    scripts: { lint: 'eslint . && prettier -c src' },
+  }, null, 2));
+  await writeFile(join(workD, '.github', 'workflows', 't200d.yml'), `name: T200D
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: pnpm lint
+`);
+  await initGitRepo(workD);
+  const rd1 = await runBr(['run', '.github/workflows/t200d.yml', '-C', workD, '--cache', '--cache-dir', cdirD]);
+  assert.equal(rd1.code, 0, rd1.stderr + rd1.stdout);
+  const ie = rd1.stdout.indexOf('SH_ESLINT:');
+  const ip = rd1.stdout.indexOf('SH_PRETTIER:');
+  assert.ok(ie >= 0 && ip > ie, `pnpm lint shorthand must decompose and preserve leaf order: ${rd1.stdout}`);
+});

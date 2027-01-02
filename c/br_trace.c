@@ -696,16 +696,19 @@ static bool tr_is_proc_safe_stat(const char *p) {
         strcmp(p, "/proc/uptime") == 0 || strcmp(p, "/proc/version") == 0 ||
         strcmp(p, "/proc/version_signature") == 0 ||
         strcmp(p, "/proc/filesystems") == 0 || strcmp(p, "/proc/partitions") == 0 ||
+        strcmp(p, "/proc/sys/vm/overcommit_memory") == 0 ||
         tr_path_prefix_eq(p, "/proc/sys/kernel", 16)) {
         return true;
     }
     if (strcmp(p, "/proc/self/stat") == 0 || strcmp(p, "/proc/self/status") == 0 ||
         strcmp(p, "/proc/self/statm") == 0 || strcmp(p, "/proc/self/maps") == 0 ||
-        strcmp(p, "/proc/self/cgroup") == 0 || strcmp(p, "/proc/self/auxv") == 0 ||
+        strcmp(p, "/proc/self/cgroup") == 0 || strcmp(p, "/proc/self/mountinfo") == 0 ||
+        strcmp(p, "/proc/self/auxv") == 0 ||
         strcmp(p, "/proc/self/limits") == 0 || strcmp(p, "/proc/self/oom_score_adj") == 0 ||
         strcmp(p, "/proc/self/schedstat") == 0 || strcmp(p, "/proc/self/comm") == 0 ||
         strcmp(p, "/proc/thread-self/stat") == 0 || strcmp(p, "/proc/thread-self/status") == 0 ||
-        strcmp(p, "/proc/thread-self/statm") == 0 || strcmp(p, "/proc/thread-self/maps") == 0) {
+        strcmp(p, "/proc/thread-self/statm") == 0 || strcmp(p, "/proc/thread-self/maps") == 0 ||
+        strcmp(p, "/proc/thread-self/mountinfo") == 0) {
         return true;
     }
     return false;
