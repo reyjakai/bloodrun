@@ -6980,6 +6980,7 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
     if opts.state_dir.is_empty() { opts.state_dir = default_state_dir() }
     if opts.exec_workers == 0u64 { opts.exec_workers = 4u64 }
     if opts.exec_workers > 32u64 { opts.exec_workers = 32u64 }
+    let _ = ffi_reap_dead_managed()
 
     // GitHub App configuration (CLI flags > env vars > auto-loaded <state_dir>/app/ from --setup-app)
     if opts.app_id.is_empty() { opts.app_id = std.sys.Env.var("BLOODRUN_APP_ID") ?? "" }

@@ -514,6 +514,7 @@ priv fn execute_acquired_job(
     let _ = ffi_chmod(art_dir, 0o700u32)
     let _ = try std.sys.Fs.make_dir_all(job_rt_dir)
     let _ = ffi_chmod(job_rt_dir, 0o700u32)
+    let _ = ffi_write_managed_dir_meta(job_rt_dir)
 
     if !is_valid_json_object(manifest_json) {
         let _ = ffi_rm_rf(job_ws)
@@ -1770,6 +1771,8 @@ pub fn cmd_agent(opts: AgentCliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.
             return 126u8
         }
         let _ = ffi_set_non_dumpable()
+        let _ = ffi_install_signal_handlers()
+        let _ = ffi_reap_dead_managed()
         let abs_cfg = ffi_realpath(cfg_path)
         if !abs_cfg.is_empty() { let _ = ffi_set_sandbox_mask_file(abs_cfg) }
         let r = load_agent_cfg(cfg_path)

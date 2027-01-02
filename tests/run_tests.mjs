@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
-import { createHash, createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { createHash, createHmac, createVerify, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, rm, writeFile, mkdir, readFile, readdir, rename, stat, symlink, utimes } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -2266,10 +2266,10 @@ jobs:
   const r1 = await runBr(['run', wf, '-C', dir, '--cache', '--cache-dir', cdir, '--json'], { env });
   assert.equal(r1.code, 0, r1.stderr + r1.stdout);
   const log1 = (await readFile(dlog, 'utf8')).trim().split('\n');
-  assert.ok(log1.some((l) => /network create br-net-[0-9a-f]+/.test(l)), `expected docker network create in ${JSON.stringify(log1)}`);
-  assert.ok(log1.some((l) => /run -d --name br-svc-[0-9a-f]+-redis --network br-net-[0-9a-f]+ --network-alias redis -p 6379:6379 --env-file .* redis:7-alpine/.test(l)),
-    `expected docker run with --network and --env-file in ${JSON.stringify(log1)}`);
-  assert.ok(log1.some((l) => /rm -f br-svc-[0-9a-f]+-redis/.test(l)), `expected docker rm -f in ${JSON.stringify(log1)}`);
+  assert.ok(log1.some((l) => /network create --label bloodrun\.managed=1 --label bloodrun\.owner=\d+-\d+ --label bloodrun\.run-tag=\S+ br-net-[0-9a-f]+/.test(l)), `expected labeled docker network create in ${JSON.stringify(log1)}`);
+  assert.ok(log1.some((l) => /run -d --name br-svc-[0-9a-f]+-redis --label bloodrun\.managed=1 --label bloodrun\.owner=\d+-\d+ --label bloodrun\.run-tag=\S+ --network br-net-[0-9a-f]+ --network-alias redis -p 6379:6379 --env-file .* redis:7-alpine/.test(l)),
+    `expected labeled docker run with --network and --env-file in ${JSON.stringify(log1)}`);
+  assert.ok(log1.some((l) => /rm -f -v br-svc-[0-9a-f]+-redis/.test(l)), `expected docker rm -f -v in ${JSON.stringify(log1)}`);
   assert.ok(log1.some((l) => /network rm br-net-[0-9a-f]+/.test(l)), `expected docker network rm in ${JSON.stringify(log1)}`);
 
   // Run 2 (warm, 0 edits): skips spinning up redis service container completely!
@@ -15907,4 +15907,307 @@ jobs:
   const blkSlots = [...rCBlk.stdout.matchAll(/PAR_SLOT:(\S+)\|ARGS:/g)].map((m) => m[1]);
   assert.equal(blkSlots.length, 2);
   assert.equal(blkSlots[0], blkSlots[1], `root .rs file must disable parallel cargo batch: ${JSON.stringify(blkSlots)}`);
+});
+
+test('210. Managed resource labels, action TMPDIR pinning, dead-owner reaping, and mid-service SIGTERM cleanup', { timeout: 120000 }, async (t) => {
+  const tagBase = `t209-${process.pid}-${randomBytes(4).toString('hex')}`;
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+
+  // (a) Cross-OS: every action step (composite AND node) gets TMPDIR/TEMP/TMP pointed at br-step-rt-*
+  //     and br-step-rt-* carries .bloodrun-meta with bloodrun.managed=1, bloodrun.owner, bloodrun.run-tag.
+  const compDir = join(work, '.github', 'actions', 'comp-tmp');
+  const nodeDir = join(work, '.github', 'actions', 'node-tmp');
+  await mkdir(compDir, { recursive: true });
+  await mkdir(nodeDir, { recursive: true });
+  const recPath = join(work, 'rec209.json');
+
+  await writeFile(join(compDir, 'dump.js'), `
+const fs = require('node:fs');
+const p = require('node:path');
+const rt = process.env.RUNNER_TEMP;
+fs.writeFileSync(${JSON.stringify(recPath)}, JSON.stringify({
+  rt,
+  tmpdir: process.env.TMPDIR,
+  tmp: process.env.TMP,
+  temp: process.env.TEMP,
+  meta: fs.readFileSync(p.join(rt, '.bloodrun-meta'), 'utf8'),
+}));
+`);
+  await writeFile(join(compDir, 'action.yml'), `name: CompTmp
+runs:
+  using: composite
+  steps:
+    - shell: ${SHELL}
+      run: node ${JSON.stringify(join(compDir, 'dump.js'))}
+`);
+  const nodeRecPath = join(work, 'node-rec209.json');
+  await writeFile(join(nodeDir, 'action.yml'), `name: NodeTmp\nruns:\n  using: node20\n  main: index.js\n`);
+  await writeFile(join(nodeDir, 'index.js'), `
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(nodeRecPath)}, JSON.stringify({
+  rt: process.env.RUNNER_TEMP,
+  tmpdir: process.env.TMPDIR,
+  tmp: process.env.TMP,
+  temp: process.env.TEMP,
+}));
+`);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't209-tmp.yml'), `name: T209Tmp
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ./.github/actions/comp-tmp
+      - uses: ./.github/actions/node-tmp
+`);
+  await initGitRepo(work);
+
+  // Create dead-owner labeled br-step-rt-* dir + unlabeled dir (+ live-owner dir on Linux) to verify startup reaping
+  const deadRt = join(tmpdir(), `br-step-rt-dead209-${randomBytes(4).toString('hex')}`);
+  const unlabRt = join(tmpdir(), `br-step-rt-unlab209-${randomBytes(4).toString('hex')}`);
+  let liveRt = '';
+  await mkdir(deadRt, { recursive: true });
+  await writeFile(join(deadRt, '.bloodrun-meta'), `bloodrun.managed=1\nbloodrun.owner=999999999-1\nbloodrun.run-tag=${tagBase}-dead\n`);
+  await writeFile(join(deadRt, 'stale.txt'), 'reap-me');
+  await mkdir(unlabRt, { recursive: true });
+  await writeFile(join(unlabRt, 'keep.txt'), 'keep-me');
+  t.after(() => rm(deadRt, { recursive: true, force: true }).catch(() => {}));
+  t.after(() => rm(unlabRt, { recursive: true, force: true }).catch(() => {}));
+  if (process.platform === 'linux') {
+    const st = await readFile('/proc/self/stat', 'utf8');
+    const afterParen = st.slice(st.lastIndexOf(')') + 1).trim().split(/\s+/);
+    const selfOwner = `${process.pid}-${afterParen[19]}`;
+    liveRt = join(tmpdir(), `br-step-rt-live209-${randomBytes(4).toString('hex')}`);
+    await mkdir(liveRt, { recursive: true });
+    await writeFile(join(liveRt, '.bloodrun-meta'), `bloodrun.managed=1\nbloodrun.owner=${selfOwner}\nbloodrun.run-tag=${tagBase}-live\n`);
+    t.after(() => rm(liveRt, { recursive: true, force: true }).catch(() => {}));
+  }
+
+  const tagA = `${tagBase}-a`;
+  const rA = await runBr(['run', '.github/workflows/t209-tmp.yml', '-C', work, '--no-cache', '--cache-dir', cdir, '--json'], {
+    env: { ...process.env, BLOODRUN_RUN_TAG: tagA },
+  });
+  assert.equal(rA.code, 0, rA.stderr + rA.stdout);
+
+  const compRec = JSON.parse(await readFile(recPath, 'utf8'));
+  const nodeRec = JSON.parse(await readFile(nodeRecPath, 'utf8'));
+  for (const rec of [compRec, nodeRec]) {
+    assert.match(rec.rt, /br-step-rt-/, `expected br-step-rt-* RUNNER_TEMP, got ${rec.rt}`);
+    assert.equal(rec.tmpdir, rec.rt, 'TMPDIR must equal per-job RUNNER_TEMP for action steps');
+    assert.equal(rec.tmp, rec.rt, 'TMP must equal per-job RUNNER_TEMP for action steps');
+    assert.equal(rec.temp, rec.rt, 'TEMP must equal per-job RUNNER_TEMP for action steps');
+  }
+  assert.match(compRec.meta, /^bloodrun\.managed=1$/m, `missing bloodrun.managed=1 in ${compRec.meta}`);
+  assert.match(compRec.meta, /^bloodrun\.owner=\d+-\d+$/m, `missing bloodrun.owner in ${compRec.meta}`);
+  assert.match(compRec.meta, new RegExp(`^bloodrun\\.run-tag=${tagA}$`, 'm'), `missing bloodrun.run-tag in ${compRec.meta}`);
+  assert.equal(existsSync(compRec.rt), false, `job br-step-rt-* dir must be cleaned on exit: ${compRec.rt}`);
+  assert.equal(existsSync(deadRt), false, `dead-owner br-step-rt-* dir must be reaped at startup: ${deadRt}`);
+  assert.equal(existsSync(unlabRt), true, 'unlabeled br-step-rt-* dir must not be reaped');
+  if (liveRt) assert.equal(existsSync(liveRt), true, 'live-owner br-step-rt-* dir must not be reaped');
+
+  if (isWin) return;
+
+  const waitForFile = async (p, timeoutMs) => {
+    const dl = Date.now() + timeoutMs;
+    while (Date.now() < dl) {
+      if (existsSync(p)) {
+        const s = (await readFile(p, 'utf8').catch(() => '')).trim();
+        if (s) return s;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`Timed out waiting for marker file ${p}`);
+  };
+
+  // (b) POSIX always: SIGTERM mid-service triggers stop_job_services (docker rm -f -v + network rm) and deletes br-step-rt-*
+  {
+    const dirB = await mkWork(t);
+    const fakeBin = join(dirB, 'fakebin');
+    const dlog = join(dirB, 'docker.log');
+    const readyFile = join(dirB, 'ready.txt');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(join(fakeBin, 'docker'), `#!/bin/sh\necho "$*" >> ${JSON.stringify(dlog)}\nexit 0\n`, { mode: 0o755 });
+    const wfB = join(dirB, 'svc-kill.yml');
+    await writeFile(wfB, `name: SvcKillFake
+on: push
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      cache:
+        image: redis:7-alpine
+    steps:
+      - shell: bash
+        run: |
+          printf '%s\\n' "$RUNNER_TEMP" > ${JSON.stringify(readyFile)}
+          sleep 60
+`);
+    const tagB = `${tagBase}-fake`;
+    const ch = spawn(BIN, ['run', wfB, '-C', dirB, '--no-cache', '--json'], {
+      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH || ''}`, BLOODRUN_RUN_TAG: tagB },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    t.after(() => { try { ch.kill('SIGKILL'); } catch {} });
+    const exitP = new Promise((resolve) => ch.on('close', (code, sig) => resolve({ code, sig })));
+    const rtB = await waitForFile(readyFile, 15000);
+    assert.equal(existsSync(rtB), true, 'expected live br-step-rt-* dir before SIGTERM');
+    ch.kill('SIGTERM');
+    const resB = await Promise.race([
+      exitP,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('bloodrun did not exit within 15s after SIGTERM')), 15000)),
+    ]);
+    assert.equal(resB.code, 143, `expected exit 143 on SIGTERM, got ${JSON.stringify(resB)}`);
+    assert.equal(existsSync(rtB), false, `br-step-rt-* must be removed on SIGTERM: ${rtB}`);
+    const logB = (await readFile(dlog, 'utf8')).trim().split('\n');
+    assert.ok(logB.some((l) => l.includes(`--label bloodrun.run-tag=${tagB}`) && l.startsWith('network create ')), `expected labeled network create in ${JSON.stringify(logB)}`);
+    assert.ok(logB.some((l) => l.includes(`--label bloodrun.run-tag=${tagB}`) && l.startsWith('run -d --name br-svc-')), `expected labeled service run in ${JSON.stringify(logB)}`);
+    assert.ok(logB.some((l) => /^rm -f -v br-svc-[0-9a-f]+-cache$/.test(l)), `expected docker rm -f -v on SIGTERM in ${JSON.stringify(logB)}`);
+    assert.ok(logB.some((l) => /^network rm br-net-[0-9a-f]+$/.test(l)), `expected docker network rm on SIGTERM in ${JSON.stringify(logB)}`);
+  }
+
+  // (c) Real Docker end-to-end (runs on Orthanc & GitHub ubuntu-latest CI where Docker daemon is available)
+  const dInfo = spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], { encoding: 'utf8', timeout: 8000 });
+  if (dInfo.status !== 0) return;
+
+  let testImg = 'redis:7-alpine';
+  if (spawnSync('docker', ['image', 'inspect', testImg], { stdio: 'ignore', timeout: 5000 }).status !== 0) {
+    const pullR = spawnSync('docker', ['pull', testImg], { stdio: 'ignore', timeout: 60000 });
+    if (pullR.status !== 0) {
+      if (spawnSync('docker', ['image', 'inspect', 'alpine:latest'], { stdio: 'ignore', timeout: 5000 }).status === 0) {
+        testImg = 'alpine:latest';
+      } else {
+        return;
+      }
+    }
+  }
+
+  const cleanupDockerTag = (tag) => {
+    const ps = spawnSync('docker', ['ps', '-aq', '--filter', `label=bloodrun.run-tag=${tag}`], { encoding: 'utf8', timeout: 10000 });
+    const cids = (ps.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (cids.length) spawnSync('docker', ['rm', '-f', '-v', ...cids], { stdio: 'ignore', timeout: 20000 });
+    const ns = spawnSync('docker', ['network', 'ls', '-q', '--filter', `label=bloodrun.run-tag=${tag}`], { encoding: 'utf8', timeout: 10000 });
+    const nids = (ns.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (nids.length) spawnSync('docker', ['network', 'rm', ...nids], { stdio: 'ignore', timeout: 20000 });
+  };
+
+  // (c1) Kill bloodrun with SIGTERM mid-service against real Docker and assert NOTHING is left behind
+  const realTag = `${tagBase}-real`;
+  t.after(() => cleanupDockerTag(realTag));
+  {
+    const dirC = await mkWork(t);
+    const readyC = join(dirC, 'ready.txt');
+    const wfC = join(dirC, 'real-svc.yml');
+    await writeFile(wfC, `name: RealSvcKill
+on: push
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: ${testImg}
+    steps:
+      - shell: bash
+        run: |
+          printf '%s\\n' "$RUNNER_TEMP" > ${JSON.stringify(readyC)}
+          sleep 60
+`);
+    const ch = spawn(BIN, ['run', wfC, '-C', dirC, '--no-cache', '--json'], {
+      env: { ...process.env, BLOODRUN_RUN_TAG: realTag },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    t.after(() => { try { ch.kill('SIGKILL'); } catch {} });
+    const exitP = new Promise((resolve) => ch.on('close', (code, sig) => resolve({ code, sig })));
+    const rtC = await waitForFile(readyC, 30000);
+
+    // Inspect live Docker container, network, and anonymous volumes BEFORE SIGTERM
+    const psBefore = spawnSync('docker', ['ps', '-q', '--filter', 'label=bloodrun.managed=1', '--filter', `label=bloodrun.run-tag=${realTag}`], { encoding: 'utf8', timeout: 10000 });
+    const cidsBefore = (psBefore.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(cidsBefore.length, 1, `expected 1 running labeled service container, got ${JSON.stringify(cidsBefore)}`);
+    const netBefore = spawnSync('docker', ['network', 'ls', '-q', '--filter', 'label=bloodrun.managed=1', '--filter', `label=bloodrun.run-tag=${realTag}`], { encoding: 'utf8', timeout: 10000 });
+    const nidsBefore = (netBefore.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(nidsBefore.length, 1, `expected 1 labeled service network, got ${JSON.stringify(nidsBefore)}`);
+    const volsOut = spawnSync('docker', ['inspect', '--format', '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\\n"}}{{end}}{{end}}', cidsBefore[0]], { encoding: 'utf8', timeout: 10000 });
+    const volsBefore = (volsOut.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+
+    ch.kill('SIGTERM');
+    const resC = await Promise.race([
+      exitP,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('bloodrun did not exit within 15s after SIGTERM (real docker)')), 15000)),
+    ]);
+    assert.equal(resC.code, 143, `expected exit 143 after SIGTERM, got ${JSON.stringify(resC)}`);
+
+    const psAfter = spawnSync('docker', ['ps', '-aq', '--filter', `label=bloodrun.run-tag=${realTag}`], { encoding: 'utf8', timeout: 10000 });
+    assert.equal((psAfter.stdout || '').trim(), '', `leaked service container after SIGTERM: ${psAfter.stdout}`);
+    const netAfter = spawnSync('docker', ['network', 'ls', '-q', '--filter', `label=bloodrun.run-tag=${realTag}`], { encoding: 'utf8', timeout: 10000 });
+    assert.equal((netAfter.stdout || '').trim(), '', `leaked service network after SIGTERM: ${netAfter.stdout}`);
+    for (const v of volsBefore) {
+      const vi = spawnSync('docker', ['volume', 'inspect', v], { stdio: 'ignore', timeout: 5000 });
+      assert.notEqual(vi.status, 0, `leaked anonymous Docker volume after SIGTERM: ${v}`);
+    }
+    assert.equal(existsSync(rtC), false, `leaked br-step-rt-* after SIGTERM: ${rtC}`);
+  }
+
+  // (c2) Startup reaping of dead-owner Docker container (with anonymous volume) and network
+  const reapTag = `${tagBase}-reap`;
+  t.after(() => cleanupDockerTag(reapTag));
+  {
+    const netName = `br-net-dead-${randomBytes(4).toString('hex')}`;
+    const ctrName = `br-svc-dead-${randomBytes(4).toString('hex')}`;
+    const nr = spawnSync('docker', ['network', 'create', '--label', 'bloodrun.managed=1', '--label', 'bloodrun.owner=999999999-1', '--label', `bloodrun.run-tag=${reapTag}`, netName], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(nr.status, 0, nr.stderr);
+    const cr = spawnSync('docker', ['run', '-d', '--name', ctrName, '--network', netName, '--label', 'bloodrun.managed=1', '--label', 'bloodrun.owner=999999999-1', '--label', `bloodrun.run-tag=${reapTag}`, testImg], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(cr.status, 0, cr.stderr);
+    const cid = cr.stdout.trim();
+    const volsR = spawnSync('docker', ['inspect', '--format', '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\\n"}}{{end}}{{end}}', cid], { encoding: 'utf8', timeout: 10000 });
+    const deadVols = (volsR.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+
+    const dirD = await mkWork(t);
+    const wfD = join(dirD, 'noop.yml');
+    await writeFile(wfD, `name: ReapTrigger\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - shell: bash\n        run: echo ok\n`);
+    const rD = await runBr(['run', wfD, '-C', dirD, '--no-cache', '--json']);
+    assert.equal(rD.code, 0, rD.stderr + rD.stdout);
+
+    const psAfter = spawnSync('docker', ['ps', '-aq', '--filter', `label=bloodrun.run-tag=${reapTag}`], { encoding: 'utf8', timeout: 10000 });
+    assert.equal((psAfter.stdout || '').trim(), '', `dead-owner container not reaped at startup: ${psAfter.stdout}`);
+    const netAfter = spawnSync('docker', ['network', 'ls', '-q', '--filter', `label=bloodrun.run-tag=${reapTag}`], { encoding: 'utf8', timeout: 10000 });
+    assert.equal((netAfter.stdout || '').trim(), '', `dead-owner network not reaped at startup: ${netAfter.stdout}`);
+    for (const v of deadVols) {
+      const vi = spawnSync('docker', ['volume', 'inspect', v], { stdio: 'ignore', timeout: 5000 });
+      assert.notEqual(vi.status, 0, `dead-owner anonymous volume not reaped at startup: ${v}`);
+    }
+  }
+
+  // (c3) conformance/real/cap.mjs runCapped timeout sends SIGTERM, cleans labeled Docker & temp resources on exit
+  const capTag = `${tagBase}-cap`;
+  t.after(() => cleanupDockerTag(capTag));
+  {
+    const { detectCap, runCapped } = await import('../conformance/real/cap.mjs');
+    const dirE = await mkWork(t);
+    const wfE = join(dirE, 'cap-svc.yml');
+    await writeFile(wfE, `name: CapSvcTimeout
+on: push
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: ${testImg}
+    steps:
+      - shell: bash
+        run: sleep 60
+`);
+    const cap = detectCap(false);
+    const capRes = await runCapped(BIN, ['run', wfE, '-C', dirE, '--no-cache', '--json'], {
+      cwd: dirE,
+      timeout: 4000,
+      env: { ...process.env, BLOODRUN_RUN_TAG: capTag },
+    }, cap, false);
+    assert.equal(capRes.timedOut, true, `expected cap.mjs timeout, got ${JSON.stringify(capRes)}`);
+    const psAfter = spawnSync('docker', ['ps', '-aq', '--filter', `label=bloodrun.run-tag=${capTag}`], { encoding: 'utf8', timeout: 10000 });
+    assert.equal((psAfter.stdout || '').trim(), '', `cap.mjs left container behind: ${psAfter.stdout}`);
+    const netAfter = spawnSync('docker', ['network', 'ls', '-q', '--filter', `label=bloodrun.run-tag=${capTag}`], { encoding: 'utf8', timeout: 10000 });
+    assert.equal((netAfter.stdout || '').trim(), '', `cap.mjs left network behind: ${netAfter.stdout}`);
+  }
 });

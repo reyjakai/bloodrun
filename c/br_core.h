@@ -157,6 +157,7 @@ typedef struct {
     bool sandbox;
     bool sandbox_strict;
     bool stream_live;
+    bool ignore_sig_stop;
     const char *log_prefix;
     const char *cancel_file;
     const char *extra_rw_dir;
@@ -185,6 +186,15 @@ void br_exec_set_sandbox_mask_file(const char *path);
 void br_exec_set_sandbox_cache_dir(const char *dir);
 void br_exec_set_non_dumpable(void);
 void br_mask_string(const char *in, size_t in_len, const br_strlist *masks, br_strbuf *out);
+
+/* ---- Process Owner, Run Tag, Signal Handling & Dead-Owner Reaping (br_ffi.c) ---- */
+void br_install_signal_handlers(void);
+bool br_signal_stopped(void);
+int  br_signal_num(void);
+const char *br_process_owner_id(void);
+const char *br_process_run_tag(void);
+bool br_owner_is_alive(const char *owner);
+int  br_reap_dead_managed_resources(void);
 
 /* ---- Tier 4/5: Incremental TypeScript & Per-File/Sub-File Node Test Accelerator (br_test_accel.c) ---- */
 typedef struct {
@@ -296,6 +306,12 @@ uint64_t br_ffi_trace_host_env_sig(const uint8_t *env_json, size_t env_len);
 uint64_t br_ffi_trace_lookup(const uint8_t *req_json, size_t req_len);
 int32_t  br_ffi_trace_restore(const uint8_t *cache_dir, size_t clen, const uint8_t *key, size_t klen, const uint8_t *ws, size_t wlen);
 uint64_t br_ffi_trace_save(const uint8_t *req_json, size_t req_len);
+int32_t  br_ffi_install_signal_handlers(void);
+int32_t  br_ffi_signal_stopped(void);
+int32_t  br_ffi_signal_num(void);
+uint64_t br_ffi_process_owner_id(void);
+uint64_t br_ffi_run_tag(void);
+int32_t  br_ffi_reap_dead_managed(void);
 
 #ifdef __cplusplus
 }

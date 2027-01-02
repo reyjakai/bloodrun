@@ -4199,6 +4199,7 @@ pub fn action_try_native_with_remote(
                 r#"git init --quiet && (git remote remove origin 2>/dev/null || true) && git remote add -- origin "$BR_CO_URL" && git -c core.symlinks=false fetch __BR_FETCH_FLAGS__ -- origin "$BR_CO_REF" && git -c core.symlinks=false checkout --detach --quiet FETCH_HEAD && { h=$(git rev-parse HEAD 2>/dev/null) && [ -n "$h" ] && [ -n "$GITHUB_OUTPUT" ] && printf 'commit=%s\n' "$h" >> "$GITHUB_OUTPUT" || true; }"#.replace("__BR_FETCH_FLAGS__", fetch_flags)
             }
             let co_tmo: i64 = if timeout_ms > 0 { timeout_ms } else { 120000 }
+            pin_env_to_runner_temp(mut co_env, runner_temp, sandbox_strict)
             let co_res = ffi_exec_run_ws(co_cmd, sh_co, dst, workspace, co_env, [], co_masks.view_of(), co_tmo, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
             if !co_res.ran || co_res.exit_code != 0 {
                 let co_err = if co_res.timed_out {
@@ -4319,6 +4320,7 @@ pub fn action_try_native_with_remote(
                 let fh_env = kv_new()
                 kv_set(mut fh_env, "GIT_TERMINAL_PROMPT", "0")
                 kv_set(mut fh_env, "GCM_INTERACTIVE", "never")
+                pin_env_to_runner_temp(mut fh_env, runner_temp, sandbox_strict)
                 let fh_masks: Vec<str> = []
                 let tok = (kv_get_ci(with_map, "token") ?? (kv_get(gh_ctx, "token") ?? "")).trim()
                 let srv_base = if !req_srv_n.is_empty() { req_srv_n.clone() } else { cur_srv_n.clone() }
@@ -4406,6 +4408,7 @@ pub fn action_try_native_with_remote(
                             if m_ok {
                                 let loc_env = kv_new()
                                 kv_set(mut loc_env, "GIT_TERMINAL_PROMPT", "0")
+                                pin_env_to_runner_temp(mut loc_env, runner_temp, sandbox_strict)
                                 if is_valid_git_sha40(head_sha) {
                                     let lb1 = std.bytes.Bytes.new()
                                     lb1.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"-c\",")
@@ -4501,6 +4504,7 @@ pub fn action_try_native_with_remote(
             let sm_env = kv_new()
             kv_set(mut sm_env, "GIT_TERMINAL_PROMPT", "0")
             kv_set(mut sm_env, "GCM_INTERACTIVE", "never")
+            pin_env_to_runner_temp(mut sm_env, runner_temp, sandbox_strict)
             let sm_masks: Vec<str> = []
             let tok = (kv_get_ci(with_map, "token") ?? (kv_get(gh_ctx, "token") ?? "")).trim()
             let srv_base = if !req_srv_n.is_empty() { req_srv_n.clone() } else { cur_srv_n.clone() }
@@ -6845,6 +6849,32 @@ priv fn resolve_node_entrypoint(action_dir: str, action_root: str, script_rel: s
     ffi_resolve_confined(action_root, rel_from_root)
 }
 
+priv fn pin_env_to_runner_temp(mut env: KvMap, runner_temp: str, sandbox_strict: bool) needs { std.sys.Fs, BrCore } {
+    if sandbox_strict { return }
+    let rt = runner_temp.trim()
+    let rt_cmp = norm_cmp_path(rt)
+    let base_cmp = norm_cmp_path(ffi_temp_dir())
+    if !rt_cmp.is_empty() && !base_cmp.is_empty() &&
+       rt_cmp.starts_with("${base_cmp}/br-step-rt-") &&
+       !has_dotdot_segment(rt) &&
+       ffi_path_owned_no_symlink(rt, true, true) {
+        if is_windows_target() {
+            kv_set_ci(mut env, "TMPDIR", rt)
+            kv_set_ci(mut env, "TMP", rt)
+            kv_set_ci(mut env, "TEMP", rt)
+        } else {
+            kv_set(mut env, "TMPDIR", rt)
+            kv_set(mut env, "TMP", rt)
+            kv_set(mut env, "TEMP", rt)
+        }
+    }
+}
+
+priv fn pin_action_job_tmpdir(mut env: KvMap, sandbox_strict: bool) needs { std.sys.Fs, BrCore } {
+    let rt_env = (kv_get_ci(env, "RUNNER_TEMP") ?? "").trim()
+    pin_env_to_runner_temp(mut env, rt_env, sandbox_strict)
+}
+
 priv fn run_node_action(
     uses: str,
     action_dir: str,
@@ -6879,19 +6909,7 @@ priv fn run_node_action(
     }
     let env = kv_clone(base_env)
     kv_set(mut env, "GITHUB_ACTION_PATH", action_dir)
-    if !sandbox_strict {
-        let rt_env = (kv_get_ci(env, "RUNNER_TEMP") ?? "").trim()
-        let rt_cmp = norm_cmp_path(rt_env)
-        let base_cmp = norm_cmp_path(ffi_temp_dir())
-        if !rt_cmp.is_empty() && !base_cmp.is_empty() &&
-           rt_cmp.starts_with("${base_cmp}/br-step-rt-") &&
-           !has_dotdot_segment(rt_env) &&
-           ffi_path_owned_no_symlink(rt_env, true, true) {
-            kv_set(mut env, "TMPDIR", rt_env)
-            kv_set(mut env, "TMP", rt_env)
-            kv_set(mut env, "TEMP", rt_env)
-        }
-    }
+    pin_action_job_tmpdir(mut env, sandbox_strict)
     let i: u64 = 0u64
     while i < merged_inputs.items.len() {
         let .Some(ikey) = format_input_env_key(merged_inputs.items[i].key) else {
@@ -7039,6 +7057,7 @@ priv fn run_docker_action(
             out_masks: [], out_summary: "", out_log: "",
         }
     }
+    let _ = ffi_write_managed_dir_meta(fc_parent)
     let fc_dir = std.path.join(fc_parent, "fc")
     let _ = try std.sys.Fs.make_dir_all(fc_dir)
     let _ = ffi_chmod(fc_dir, 0o755u32)
@@ -7058,11 +7077,15 @@ priv fn run_docker_action(
     let _ = ffi_chmod(f_state, 0o666u32)
     let _ = ffi_chmod(f_sum, 0o666u32)
 
-    let sh = if is_windows_target() { "cmd" } else { "sh" }
+    let own_id = ffi_process_owner_id()
+    let run_tag = ffi_run_tag()
     // Build direct argv vector (executed via `argv-direct` without POSIX `/bin/sh` so multiline hyphenated
     // `INPUT_*` and env names like `INPUT_SSH-KEY` are never stripped by POSIX shell identifier filtering!).
     let dargv: Vec<str> = [
         "docker", "run", "--rm", "--name", cname.clone(),
+        "--label", "bloodrun.managed=1",
+        "--label", "bloodrun.owner=${own_id}",
+        "--label", "bloodrun.run-tag=${run_tag}",
         "-w", "/github/workspace",
         "-v", "${workspace}:/github/workspace",
         "-v", "${fc_dir}:/github/file_commands",
@@ -7089,7 +7112,8 @@ priv fn run_docker_action(
            k != "PATH" && k != "HOME" && k != "GITHUB_WORKSPACE" &&
            k != "GITHUB_ENV" && k != "GITHUB_PATH" && k != "GITHUB_OUTPUT" &&
            k != "GITHUB_STATE" && k != "GITHUB_STEP_SUMMARY" &&
-           k != "RUNNER_TEMP" && k != "RUNNER_TOOL_CACHE" {
+           k != "RUNNER_TEMP" && k != "RUNNER_TOOL_CACHE" &&
+           k != "TMPDIR" && k != "TMP" && k != "TEMP" {
             if !v.contains("\n") && !v.contains("\r") {
                 env_lines.push("${k}=${v}")
             } else if is_safe_docker_host_pass_env(k) {
@@ -7167,8 +7191,9 @@ priv fn run_docker_action(
     // Pass ONLY vetted multiline `docker_host_env` vars (key-only `-e KEY`) and EMPTY extra_path via `argv-direct`
     // so workflow env vars can NEVER hijack the host shell/docker CLI and POSIX `/bin/sh` never strips hyphenated keys!
     let er = ffi_exec_run_ex(dargv_jb.to_str() ?? "[]", "argv-direct", workspace, docker_host_env, [], masks, timeout_ms, false, false, stream_live, log_prefix, cancel_file)
-    if er.timed_out || any_cancel_path_hit(cancel_file) {
-        let _ = ffi_exec_run_ex("docker rm -f ${cname}", sh, workspace, kv_new(), [], [], 5000, false, false, false, "", "")
+    if er.timed_out || any_cancel_path_hit(cancel_file) || !er.ran || er.exit_code != 0 {
+        let rm_argv = "[\"docker\",\"rm\",\"-f\",\"-v\",${std.json.encode<str>(cname)}]"
+        let _ = ffi_exec_run_cleanup(rm_argv, "argv-direct", workspace, kv_new(), [], [], 30000, false, false)
     }
     let d_env = er.out_env
     let d_out = er.out_outputs
@@ -7656,6 +7681,7 @@ pub fn action_run_external_with_remote(
         kv_copy(mut act_ctx.inputs, merged_inputs)
         kv_copy(mut act_ctx.env, step_env)
         kv_set(mut act_ctx.env, "GITHUB_ACTION_PATH", action_dir)
+        pin_action_job_tmpdir(mut act_ctx.env, sandbox_strict)
 
         let cur_path: Vec<str> = []
         let pi: u64 = 0u64
@@ -7888,6 +7914,9 @@ pub fn action_run_external_with_remote(
                         continue
                     }
                     pin_sandbox_event_path(mut senv, parent_ctx.github, sandbox, sandbox_strict)
+                    if kv_get_ci(sub_own_env, "TMPDIR").is_none() && kv_get_ci(sub_own_env, "TMP").is_none() && kv_get_ci(sub_own_env, "TEMP").is_none() {
+                        pin_action_job_tmpdir(mut senv, sandbox_strict)
+                    }
                     step_ctx_sub.env = kv_clone(senv)
 
                     let comp_wd_external: bool = false
@@ -10238,7 +10267,8 @@ pub fn npm_unlock_save(
 // Deferred Node Action Post-Hooks + Persistent Cross-Run Artifact Store
 // ============================================================================
 
-pub fn any_cancel_path_hit(cf: str) -> bool needs { std.sys.Fs } {
+pub fn any_cancel_path_hit(cf: str) -> bool needs { std.sys.Fs, BrCore } {
+    if ffi_signal_stopped() { return true }
     if cf.is_empty() { return false }
     let parts = cf.split("\n")
     let i: u64 = 0u64

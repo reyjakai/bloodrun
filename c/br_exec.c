@@ -988,6 +988,13 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     }
 #endif
 
+    if (!req->ignore_sig_stop && br_signal_stopped()) {
+        int sn = br_signal_num();
+        res->exit_code = (sn > 0 && sn < 126) ? (128 + sn) : 143;
+        res->elapsed_ms = br_now_ms() - t0;
+        return true;
+    }
+
     /* Create private per-step temp dir (0700 on POSIX) for runner command files + script.
      * Canonicalize tmp_root on POSIX so a symlinked TMPDIR (e.g. /tmp/mytmp -> /var/tmp/real) never
      * breaks under --sandbox-strict when /tmp is replaced by a fresh tmpfs! */
@@ -1420,6 +1427,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     double deadline = (req->timeout_ms > 0) ? (t0 + (double)req->timeout_ms) : 0.0;
     double next_cancel_chk = t0 + 50.0;
     bool cancelled = false;
+    bool sig_cancelled = false;
     char buf[8192];
     for (;;) {
         DWORD avail = 0;
@@ -1432,14 +1440,18 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 read_any = true;
             }
         }
-        /* Always check cancellation & timeout even under continuous stdout/stderr */
+        /* Always check signal stop, cancellation & timeout even under continuous stdout/stderr */
         double now_w = br_now_ms();
-        if (req->cancel_file && *req->cancel_file && now_w >= next_cancel_chk) {
-            next_cancel_chk = now_w + 50.0;
-            if (br_cancel_file_hit(req->cancel_file)) {
+        bool sig_hit = (!req->ignore_sig_stop && br_signal_stopped());
+        if (sig_hit || (req->cancel_file && *req->cancel_file && now_w >= next_cancel_chk)) {
+            if (!sig_hit) next_cancel_chk = now_w + 50.0;
+            if (sig_hit || br_cancel_file_hit(req->cancel_file)) {
                 cancelled = true;
-                if (job) TerminateJobObject(job, 130);
-                else TerminateProcess(pi.hProcess, 130);
+                sig_cancelled = sig_hit;
+                int sn = sig_hit ? br_signal_num() : 0;
+                DWORD ec = (sig_hit && sn > 0 && sn < 126) ? (DWORD)(128 + sn) : (sig_hit ? 143u : 130u);
+                if (job) TerminateJobObject(job, ec);
+                else TerminateProcess(pi.hProcess, ec);
                 WaitForSingleObject(pi.hProcess, 2000);
                 break;
             }
@@ -1466,7 +1478,12 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
 
     DWORD exit_code = 0;
     GetExitCodeProcess(pi.hProcess, &exit_code);
-    res->exit_code = cancelled ? 130 : (res->timed_out ? 124 : (int)exit_code);
+    if (sig_cancelled) {
+        int sn = br_signal_num();
+        res->exit_code = (sn > 0 && sn < 126) ? (128 + sn) : 143;
+    } else {
+        res->exit_code = cancelled ? 130 : (res->timed_out ? 124 : (int)exit_code);
+    }
     CloseHandle(pi.hProcess);
     CloseHandle(rd_pipe);
     if (job) CloseHandle(job); /* guarantees full process-tree cleanup! */
@@ -2219,6 +2236,8 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     if (pid == 0) {
         setpgid(0, 0);
         signal(SIGPIPE, SIG_DFL); /* restore default SIGPIPE (parent may ignore it for OpenSSL) */
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
         close(pipefd[0]);
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
@@ -2701,6 +2720,7 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     double deadline = (req->timeout_ms > 0) ? (t0 + (double)req->timeout_ms) : 0.0;
     double next_cancel_chk = t0 + 50.0;
     bool cancelled = false;
+    bool sig_cancelled = false;
     bool pipe_open = true;
     int status = 0;
     bool reaped = false;
@@ -2735,14 +2755,33 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
                 }
             } else {
                 double now_p = br_now_ms();
-                if (req->cancel_file && *req->cancel_file && now_p >= next_cancel_chk) {
-                    next_cancel_chk = now_p + 50.0;
-                    if (br_cancel_file_hit(req->cancel_file)) {
+                bool sig_hit = (!req->ignore_sig_stop && br_signal_stopped());
+                if (sig_hit || (req->cancel_file && *req->cancel_file && now_p >= next_cancel_chk)) {
+                    if (!sig_hit) next_cancel_chk = now_p + 50.0;
+                    if (sig_hit || br_cancel_file_hit(req->cancel_file)) {
                         cancelled = true;
-                        kill(-pid, SIGKILL);
-                        kill(pid, SIGKILL);
-                        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-                        reaped = true;
+                        sig_cancelled = sig_hit;
+                        if (sig_hit) {
+                            kill(-pid, SIGTERM);
+                            kill(pid, SIGTERM);
+                            double kill_dl = br_now_ms() + 500.0;
+                            while (br_now_ms() < kill_dl) {
+                                pid_t wr = waitpid(pid, &status, WNOHANG);
+                                if (wr == pid || (wr < 0 && errno != EINTR)) {
+                                    reaped = true;
+                                    break;
+                                }
+                                (void)poll(NULL, 0, 10);
+                            }
+                        }
+                        if (!reaped) {
+                            kill(-pid, SIGKILL);
+                            kill(pid, SIGKILL);
+                            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                            reaped = true;
+                        } else {
+                            kill(-pid, SIGKILL);
+                        }
                         pipe_open = false;
                     }
                 } else if (deadline > 0.0 && now_p >= deadline) {
@@ -2760,7 +2799,10 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     for (size_t i = 0; i < merged_env.len; i++) free(envp[i]);
     free(envp);
 
-    if (cancelled) res->exit_code = 130;
+    if (sig_cancelled) {
+        int sn = br_signal_num();
+        res->exit_code = (sn > 0 && sn < 126) ? (128 + sn) : 143;
+    } else if (cancelled) res->exit_code = 130;
     else if (res->timed_out) res->exit_code = 124;
     else if (WIFEXITED(status)) res->exit_code = WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) res->exit_code = 128 + WTERMSIG(status);

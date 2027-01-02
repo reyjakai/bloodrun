@@ -3,6 +3,7 @@
 #endif
 #include "br_core.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +19,10 @@
 #include <pwd.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,6 +30,9 @@
 #include <sched.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#endif
+#ifdef __APPLE__
+#include <libproc.h>
 #endif
 #endif
 
@@ -195,6 +202,7 @@ uint64_t br_ffi_exec_run(const uint8_t *req_json, size_t req_len) {
     req.sandbox        = br_json_bool(j, "sandbox", false);
     req.sandbox_strict = br_json_bool(j, "sandbox_strict", false);
     req.stream_live    = br_json_bool(j, "stream_live", false);
+    req.ignore_sig_stop = br_json_bool(j, "ignore_signal", false);
     req.log_prefix     = br_json_str(j, "log_prefix", "");
     req.cancel_file    = (cf && *cf) ? cf : NULL;
     req.extra_rw_dir   = (erw && *erw) ? erw : NULL;
@@ -1249,4 +1257,651 @@ uint64_t br_ffi_trace_save(const uint8_t *req_json, size_t req_len) {
     uint64_t h = make_ffi_str(s ? s : "{\"saved\":false}");
     free(s);
     return h;
+}
+
+/* ============================================================================
+ * Signal Handling, Process Owner Identity, Run Tag & Dead-Owner Reaping
+ * ============================================================================ */
+
+#ifdef _WIN32
+static volatile LONG g_br_sig_num = 0;
+
+static BOOL WINAPI br_win_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        InterlockedCompareExchange(&g_br_sig_num, (ctrl_type == CTRL_C_EVENT) ? 2L : 15L, 0L);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void br_install_signal_handlers(void) {
+    static LONG installed = 0;
+    if (InterlockedCompareExchange(&installed, 1, 0) == 0) {
+        (void)SetConsoleCtrlHandler(br_win_ctrl_handler, TRUE);
+    }
+}
+
+bool br_signal_stopped(void) {
+    return InterlockedCompareExchange(&g_br_sig_num, 0, 0) != 0;
+}
+
+int br_signal_num(void) {
+    return (int)InterlockedCompareExchange(&g_br_sig_num, 0, 0);
+}
+#else
+static volatile sig_atomic_t g_br_sig_num = 0;
+
+static void br_handle_stop_sig(int sig) {
+    if (g_br_sig_num == 0) g_br_sig_num = sig;
+}
+
+void br_install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = br_handle_stop_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
+}
+
+bool br_signal_stopped(void) {
+    return g_br_sig_num != 0;
+}
+
+int br_signal_num(void) {
+    return (int)g_br_sig_num;
+}
+#endif
+
+static char g_br_owner_id[64] = {0};
+static uint64_t g_br_self_start = 0;
+static char g_br_run_tag[128] = {0};
+
+#ifdef __linux__
+/* Returns 1 on valid stat parse, 0 if PID does not exist (ENOENT/ESRCH), -1 on permission/parse error. */
+static int br_read_proc_stat_linux(long pid, char *out_state, uint64_t *out_start) {
+    char pbuf[64];
+    if (pid <= 0) snprintf(pbuf, sizeof(pbuf), "/proc/self/stat");
+    else snprintf(pbuf, sizeof(pbuf), "/proc/%ld/stat", pid);
+    int fd = open(pbuf, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT || errno == ESRCH) return 0;
+        return -1;
+    }
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    int rerr = errno;
+    close(fd);
+    if (n <= 0) {
+        if (rerr == ESRCH || rerr == ENOENT) return 0;
+        return -1;
+    }
+    buf[n] = '\0';
+    const char *rp = strrchr(buf, ')');
+    if (!rp) return -1;
+    const char *p = rp + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return -1;
+    if (out_state) *out_state = *p;
+    /* Field 3 is state (token 0 after ')'); field 22 is starttime (token 19 after ')'). */
+    for (int idx = 0; idx < 19; idx++) {
+        while (*p && *p != ' ' && *p != '\t') p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) return -1;
+    }
+    if (!isdigit((unsigned char)*p)) return -1;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long st = strtoull(p, &end, 10);
+    if (errno != 0 || end == p || (*end != ' ' && *end != '\t' && *end != '\n' && *end != '\r' && *end != '\0')) {
+        return -1;
+    }
+    if (out_start) *out_start = (uint64_t)st;
+    return 1;
+}
+#endif
+
+static bool br_is_valid_run_tag(const char *s) {
+    if (!s || !*s) return false;
+    size_t len = strlen(s);
+    if (len == 0 || len > 96) return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!(isalnum(c0) || c0 == '_')) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.')) return false;
+    }
+    return true;
+}
+
+static void br_init_identity_impl(void) {
+#ifdef _WIN32
+    DWORD pid = GetCurrentProcessId();
+    FILETIME ct, et, kt, ut;
+    uint64_t start = 0;
+    if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
+        start = ((uint64_t)ct.dwHighDateTime << 32) | (uint64_t)ct.dwLowDateTime;
+    }
+    g_br_self_start = start;
+    snprintf(g_br_owner_id, sizeof(g_br_owner_id), "%lu-%llu", (unsigned long)pid, (unsigned long long)start);
+#elif defined(__linux__)
+    long pid = (long)getpid();
+    uint64_t start = 0;
+    if (br_read_proc_stat_linux(0, NULL, &start) != 1) start = 0;
+    g_br_self_start = start;
+    snprintf(g_br_owner_id, sizeof(g_br_owner_id), "%ld-%llu", pid, (unsigned long long)start);
+#elif defined(__APPLE__)
+    pid_t pid = getpid();
+    uint64_t start = 0;
+    struct proc_bsdinfo bi;
+    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &bi, (int)sizeof(bi)) > 0) {
+        start = (uint64_t)bi.pbi_start_tvsec * 1000000ULL + (uint64_t)bi.pbi_start_tvusec;
+    }
+    g_br_self_start = start;
+    snprintf(g_br_owner_id, sizeof(g_br_owner_id), "%ld-%llu", (long)pid, (unsigned long long)start);
+#else
+    long pid = (long)getpid();
+    g_br_self_start = 0;
+    snprintf(g_br_owner_id, sizeof(g_br_owner_id), "%ld-0", pid);
+#endif
+
+    const char *env_tag = getenv("BLOODRUN_RUN_TAG");
+    if (env_tag && br_is_valid_run_tag(env_tag)) {
+        snprintf(g_br_run_tag, sizeof(g_br_run_tag), "%s", env_tag);
+    } else {
+        char rnd[17] = {0};
+        br_random_hex(rnd, 8);
+#ifdef _WIN32
+        unsigned long pid_u = (unsigned long)GetCurrentProcessId();
+#else
+        unsigned long pid_u = (unsigned long)getpid();
+#endif
+        snprintf(g_br_run_tag, sizeof(g_br_run_tag), "br-%lu-%s", pid_u, rnd);
+    }
+}
+
+#ifdef _WIN32
+static INIT_ONCE g_br_id_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK br_init_id_win(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    br_init_identity_impl();
+    return TRUE;
+}
+static void br_ensure_identity(void) {
+    InitOnceExecuteOnce(&g_br_id_once, br_init_id_win, NULL, NULL);
+}
+#else
+static pthread_once_t g_br_id_once = PTHREAD_ONCE_INIT;
+static void br_ensure_identity(void) {
+    pthread_once(&g_br_id_once, br_init_identity_impl);
+}
+#endif
+
+const char *br_process_owner_id(void) {
+    br_ensure_identity();
+    return g_br_owner_id;
+}
+
+const char *br_process_run_tag(void) {
+    br_ensure_identity();
+    return g_br_run_tag;
+}
+
+static bool br_parse_owner_id(const char *owner, uint64_t *out_pid, uint64_t *out_start) {
+    if (!owner || !isdigit((unsigned char)owner[0])) return false;
+    char *dash = NULL;
+    errno = 0;
+    unsigned long long pid = strtoull(owner, &dash, 10);
+    if (errno != 0 || pid == 0 || !dash || *dash != '-') return false;
+    const char *sp = dash + 1;
+    if (!isdigit((unsigned char)*sp)) return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long st = strtoull(sp, &end, 10);
+    if (errno != 0 || !end || *end != '\0') return false;
+    *out_pid = (uint64_t)pid;
+    *out_start = (uint64_t)st;
+    return true;
+}
+
+/* Fail-safe liveness check: returns false ONLY when confirmed dead (PID missing, zombie, or starttime mismatch). */
+bool br_owner_is_alive(const char *owner) {
+    br_ensure_identity();
+    uint64_t pid = 0, start = 0;
+    if (!br_parse_owner_id(owner, &pid, &start)) return true;
+#ifdef _WIN32
+    if ((DWORD)pid == GetCurrentProcessId() && start == g_br_self_start) return true;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) {
+        return (GetLastError() == ERROR_INVALID_PARAMETER) ? false : true;
+    }
+    DWORD ec = 0;
+    if (GetExitCodeProcess(h, &ec) && ec != STILL_ACTIVE) {
+        CloseHandle(h);
+        return false;
+    }
+    FILETIME ct, et, kt, ut;
+    bool got_t = GetProcessTimes(h, &ct, &et, &kt, &ut) != 0;
+    CloseHandle(h);
+    if (!got_t) return true;
+    uint64_t actual = ((uint64_t)ct.dwHighDateTime << 32) | (uint64_t)ct.dwLowDateTime;
+    return actual == start;
+#elif defined(__linux__)
+    if ((pid_t)pid == getpid() && start == g_br_self_start) return true;
+    char state = 0;
+    uint64_t actual = 0;
+    int r = br_read_proc_stat_linux((long)pid, &state, &actual);
+    if (r == 0) return false;
+    if (r < 0) return true;
+    if (state == 'Z' || state == 'X') return false;
+    return actual == start;
+#elif defined(__APPLE__)
+    if ((pid_t)pid == getpid() && start == g_br_self_start) return true;
+    struct proc_bsdinfo bi;
+    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &bi, (int)sizeof(bi)) <= 0) {
+        return (errno == ESRCH) ? false : true;
+    }
+    if (bi.pbi_status == SZOMB) return false;
+    uint64_t actual = (uint64_t)bi.pbi_start_tvsec * 1000000ULL + (uint64_t)bi.pbi_start_tvusec;
+    return actual == start;
+#else
+    if ((pid_t)pid == getpid()) return true;
+    if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) return false;
+    return true;
+#endif
+}
+
+static bool br_parse_meta_dead_owner(const char *dir_path) {
+    char meta_path[4096];
+    br_path_join(meta_path, sizeof(meta_path), dir_path, ".bloodrun-meta");
+    size_t mlen = 0;
+    char *txt = br_read_file_safe_regular(meta_path, 4096, &mlen);
+    if (!txt || mlen == 0) { free(txt); return false; }
+    bool managed = false;
+    char owner[128] = {0};
+    char *p = txt;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        size_t ll = strlen(p);
+        while (ll > 0 && (p[ll - 1] == '\r' || p[ll - 1] == ' ' || p[ll - 1] == '\t')) p[--ll] = '\0';
+        if (strcmp(p, "bloodrun.managed=1") == 0) {
+            managed = true;
+        } else if (strncmp(p, "bloodrun.owner=", 15) == 0) {
+            snprintf(owner, sizeof(owner), "%s", p + 15);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(txt);
+    if (!managed || !owner[0]) return false;
+    return !br_owner_is_alive(owner);
+}
+
+static int br_reap_dead_temp_dirs(void) {
+    char tmp_root[4096];
+    br_temp_dir(tmp_root, sizeof(tmp_root));
+    if (!tmp_root[0]) return 0;
+    int reaped = 0;
+#ifdef _WIN32
+    char pat[4096];
+    snprintf(pat, sizeof(pat), "%s\\br-*", tmp_root);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        const char *nm = fd.cFileName;
+        if (strncmp(nm, "br-step-rt-", 11) != 0 && strncmp(nm, "br-dfc-", 7) != 0) continue;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        char full[4096];
+        br_path_join(full, sizeof(full), tmp_root, nm);
+        if (br_parse_meta_dead_owner(full)) {
+            if (br_rm_rf(full)) reaped++;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    uid_t my_uid = getuid();
+    DIR *d = opendir(tmp_root);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *nm = de->d_name;
+        if (strncmp(nm, "br-step-rt-", 11) != 0 && strncmp(nm, "br-dfc-", 7) != 0) continue;
+        char full[4096];
+        br_path_join(full, sizeof(full), tmp_root, nm);
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != my_uid) continue;
+        if (br_parse_meta_dead_owner(full)) {
+            if (br_rm_rf(full)) reaped++;
+        }
+    }
+    closedir(d);
+#endif
+    return reaped;
+}
+
+static bool br_is_safe_docker_id(const char *s) {
+    if (!s) return false;
+    size_t n = strlen(s);
+    if (n < 12 || n > 128) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isxdigit(c)) return false;
+    }
+    return true;
+}
+
+static bool br_parse_http_cl(const char *hdrs, size_t hdr_len, int *out_status, long long *out_cl) {
+    *out_status = 0;
+    *out_cl = -1;
+    const char *sp = (const char *)memchr(hdrs, ' ', hdr_len);
+    if (sp && (size_t)(sp - hdrs) + 4 <= hdr_len) {
+        *out_status = atoi(sp + 1);
+    }
+    const char *p = hdrs;
+    const char *end = hdrs + hdr_len;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (ll >= 15 && br_strncasecmp(p, "content-length:", 15) == 0) {
+            const char *v = p + 15;
+            while (v < p + ll && (*v == ' ' || *v == '\t')) v++;
+            if (v < p + ll && isdigit((unsigned char)*v)) {
+                *out_cl = strtoll(v, NULL, 10);
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return *out_status > 0;
+}
+
+#ifndef _WIN32
+static bool br_find_docker_unix_sock(char *out, size_t cap) {
+    const char *dh = getenv("DOCKER_HOST");
+    if (dh && *dh) {
+        if (strncmp(dh, "unix://", 7) == 0 && dh[7] != '\0') {
+            snprintf(out, cap, "%s", dh + 7);
+            return access(out, R_OK | W_OK) == 0;
+        }
+        return false;
+    }
+    if (access("/var/run/docker.sock", R_OK | W_OK) == 0) {
+        snprintf(out, cap, "/var/run/docker.sock");
+        return true;
+    }
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg) {
+        snprintf(out, cap, "%s/docker.sock", xdg);
+        if (access(out, R_OK | W_OK) == 0) return true;
+    }
+    return false;
+}
+
+static bool br_docker_local_http(const char *sock_path, const char *method, const char *uri,
+                                 int *out_status, br_strbuf *out_body) {
+    if (out_status) *out_status = 0;
+    if (out_body) br_sb_clear(out_body);
+    if (!sock_path || !*sock_path) return false;
+
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    if (strlen(sock_path) >= sizeof(sun.sun_path)) return false;
+    sun.sun_family = AF_UNIX;
+    snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", sock_path);
+
+#ifdef SOCK_CLOEXEC
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    if (fd < 0) return false;
+
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    { int one = 1; (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
+#endif
+
+    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0) {
+        close(fd);
+        return false;
+    }
+
+    char req[1024];
+    int rlen = snprintf(req, sizeof(req), "%s %s HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n", method, uri);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) { close(fd); return false; }
+    size_t sent = 0;
+    while (sent < (size_t)rlen) {
+#ifdef MSG_NOSIGNAL
+        ssize_t w = send(fd, req + sent, (size_t)rlen - sent, MSG_NOSIGNAL);
+#else
+        ssize_t w = send(fd, req + sent, (size_t)rlen - sent, 0);
+#endif
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        sent += (size_t)w;
+    }
+
+    br_strbuf raw; br_sb_init(&raw);
+    char buf[8192];
+    size_t hdr_end_pos = 0;
+    bool got_hdrs = false;
+    int status = 0;
+    long long cl = -1;
+    const size_t max_resp = 4 * 1024 * 1024;
+    while (raw.len < max_resp) {
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        if (!br_sb_append(&raw, buf, (size_t)n)) break;
+        if (!got_hdrs && raw.data) {
+            const char *sep = strstr(raw.data, "\r\n\r\n");
+            if (sep) {
+                got_hdrs = true;
+                hdr_end_pos = (size_t)(sep - raw.data) + 4;
+                (void)br_parse_http_cl(raw.data, (size_t)(sep - raw.data), &status, &cl);
+                if (status == 204 || status == 304 || cl == 0) break;
+            }
+        }
+        if (got_hdrs && cl >= 0 && raw.len >= hdr_end_pos + (size_t)cl) break;
+    }
+    close(fd);
+
+    if (!got_hdrs || status <= 0) {
+        br_sb_free(&raw);
+        return false;
+    }
+    if (out_status) *out_status = status;
+    if (out_body && raw.len > hdr_end_pos) {
+        size_t blen = raw.len - hdr_end_pos;
+        if (cl >= 0 && blen > (size_t)cl) blen = (size_t)cl;
+        (void)br_sb_append(out_body, raw.data + hdr_end_pos, blen);
+    }
+    br_sb_free(&raw);
+    return true;
+}
+#else
+static bool br_find_docker_unix_sock(char *out, size_t cap) {
+    const char *dh = getenv("DOCKER_HOST");
+    if (dh && *dh) {
+        if (strncmp(dh, "npipe://", 8) == 0 && dh[8] != '\0') {
+            const char *p = dh + 8;
+            while (*p == '/') p++;
+            snprintf(out, cap, "\\\\.\\%s", p);
+            for (char *q = out; *q; q++) if (*q == '/') *q = '\\';
+            return WaitNamedPipeA(out, 0) != 0;
+        }
+        return false;
+    }
+    snprintf(out, cap, "\\\\.\\pipe\\docker_engine");
+    return WaitNamedPipeA(out, 0) != 0;
+}
+
+static bool br_docker_local_http(const char *pipe_path, const char *method, const char *uri,
+                                 int *out_status, br_strbuf *out_body) {
+    if (out_status) *out_status = 0;
+    if (out_body) br_sb_clear(out_body);
+    if (!pipe_path || !*pipe_path) return false;
+    HANDLE h = CreateFileA(pipe_path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    char req[1024];
+    int rlen = snprintf(req, sizeof(req), "%s %s HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n", method, uri);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) { CloseHandle(h); return false; }
+    DWORD written = 0;
+    if (!WriteFile(h, req, (DWORD)rlen, &written, NULL) || (int)written != rlen) {
+        CloseHandle(h);
+        return false;
+    }
+
+    br_strbuf raw; br_sb_init(&raw);
+    char buf[8192];
+    size_t hdr_end_pos = 0;
+    bool got_hdrs = false;
+    int status = 0;
+    long long cl = -1;
+    const size_t max_resp = 4 * 1024 * 1024;
+    while (raw.len < max_resp) {
+        DWORD got = 0;
+        if (!ReadFile(h, buf, sizeof(buf), &got, NULL) || got == 0) break;
+        if (!br_sb_append(&raw, buf, (size_t)got)) break;
+        if (!got_hdrs && raw.data) {
+            const char *sep = strstr(raw.data, "\r\n\r\n");
+            if (sep) {
+                got_hdrs = true;
+                hdr_end_pos = (size_t)(sep - raw.data) + 4;
+                (void)br_parse_http_cl(raw.data, (size_t)(sep - raw.data), &status, &cl);
+                if (status == 204 || status == 304 || cl == 0) break;
+            }
+        }
+        if (got_hdrs && cl >= 0 && raw.len >= hdr_end_pos + (size_t)cl) break;
+    }
+    CloseHandle(h);
+
+    if (!got_hdrs || status <= 0) {
+        br_sb_free(&raw);
+        return false;
+    }
+    if (out_status) *out_status = status;
+    if (out_body && raw.len > hdr_end_pos) {
+        size_t blen = raw.len - hdr_end_pos;
+        if (cl >= 0 && blen > (size_t)cl) blen = (size_t)cl;
+        (void)br_sb_append(out_body, raw.data + hdr_end_pos, blen);
+    }
+    br_sb_free(&raw);
+    return true;
+}
+#endif
+
+static int br_reap_dead_docker_resources(void) {
+    char sock_path[512] = {0};
+    if (!br_find_docker_unix_sock(sock_path, sizeof(sock_path))) return 0;
+
+    int reaped = 0;
+    int status = 0;
+    br_strbuf body; br_sb_init(&body);
+
+    /* 1) Reap dead-owner managed containers first (force=1&v=1 removes anonymous volumes too!) */
+    if (br_docker_local_http(
+            sock_path, "GET",
+            "/containers/json?all=1&filters=%7B%22label%22%3A%5B%22bloodrun.managed%3D1%22%5D%7D",
+            &status, &body) && status == 200 && body.data && body.len > 0) {
+        br_jval *arr = br_json_parse(body.data, body.len);
+        if (arr && arr->type == BR_J_ARR) {
+            for (size_t i = 0; i < arr->len; i++) {
+                const br_jval *it = arr->items[i];
+                if (!it || it->type != BR_J_OBJ) continue;
+                const char *id = br_json_str(it, "Id", "");
+                const br_jval *lbl = br_json_get(it, "Labels");
+                const char *mng = br_json_str(lbl, "bloodrun.managed", "");
+                const char *own = br_json_str(lbl, "bloodrun.owner", "");
+                if (br_is_safe_docker_id(id) && strcmp(mng, "1") == 0 && own[0] && !br_owner_is_alive(own)) {
+                    char del_uri[256];
+                    snprintf(del_uri, sizeof(del_uri), "/containers/%s?force=1&v=1", id);
+                    int dst = 0;
+                    if (br_docker_local_http(sock_path, "DELETE", del_uri, &dst, NULL) && (dst == 204 || dst == 200)) {
+                        reaped++;
+                    }
+                }
+            }
+        }
+        br_json_free(arr);
+    }
+
+    /* 2) Reap dead-owner managed networks AFTER containers are detached/removed */
+    if (br_docker_local_http(
+            sock_path, "GET",
+            "/networks?filters=%7B%22label%22%3A%5B%22bloodrun.managed%3D1%22%5D%7D",
+            &status, &body) && status == 200 && body.data && body.len > 0) {
+        br_jval *arr = br_json_parse(body.data, body.len);
+        if (arr && arr->type == BR_J_ARR) {
+            for (size_t i = 0; i < arr->len; i++) {
+                const br_jval *it = arr->items[i];
+                if (!it || it->type != BR_J_OBJ) continue;
+                const char *id = br_json_str(it, "Id", "");
+                const br_jval *lbl = br_json_get(it, "Labels");
+                const char *mng = br_json_str(lbl, "bloodrun.managed", "");
+                const char *own = br_json_str(lbl, "bloodrun.owner", "");
+                if (br_is_safe_docker_id(id) && strcmp(mng, "1") == 0 && own[0] && !br_owner_is_alive(own)) {
+                    char del_uri[256];
+                    snprintf(del_uri, sizeof(del_uri), "/networks/%s", id);
+                    int dst = 0;
+                    if (br_docker_local_http(sock_path, "DELETE", del_uri, &dst, NULL) && (dst == 204 || dst == 200)) {
+                        reaped++;
+                    }
+                }
+            }
+        }
+        br_json_free(arr);
+    }
+
+    br_sb_free(&body);
+    return reaped;
+}
+
+int br_reap_dead_managed_resources(void) {
+    int n = 0;
+    n += br_reap_dead_temp_dirs();
+    n += br_reap_dead_docker_resources();
+    return n;
+}
+
+int32_t br_ffi_install_signal_handlers(void) {
+    br_install_signal_handlers();
+    return 1;
+}
+
+int32_t br_ffi_signal_stopped(void) {
+    return br_signal_stopped() ? 1 : 0;
+}
+
+int32_t br_ffi_signal_num(void) {
+    return (int32_t)br_signal_num();
+}
+
+uint64_t br_ffi_process_owner_id(void) {
+    return make_ffi_str(br_process_owner_id());
+}
+
+uint64_t br_ffi_run_tag(void) {
+    return make_ffi_str(br_process_run_tag());
+}
+
+int32_t br_ffi_reap_dead_managed(void) {
+    return (int32_t)br_reap_dead_managed_resources();
 }

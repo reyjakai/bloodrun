@@ -3587,6 +3587,7 @@ priv fn stop_job_services(containers: [str], net_name: str) needs { std.sys.Proc
         cmd.timeout_ns = 30000000000u64
         cmd.args.push("rm")
         cmd.args.push("-f")
+        cmd.args.push("-v")
         cmd.args.push(containers[i].clone())
         let _ = try std.sys.Process.run_status(cmd)
         i += 1u64
@@ -3836,12 +3837,23 @@ priv fn start_job_services(
     mut started: Vec<str>,
     mut out_net: str,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if any_cancel_path_hit(cancel_file) {
+        return .Err("__BLOODRUN_CANCELLED__")
+    }
     let rnd = ffi_random_hex(4)
+    let own_id = ffi_process_owner_id()
+    let run_tag = ffi_run_tag()
     let net_name = "br-net-${rnd}"
     let ncmd = std.sys.command("docker")
     ncmd.timeout_ns = 30000000000u64
     ncmd.args.push("network")
     ncmd.args.push("create")
+    ncmd.args.push("--label")
+    ncmd.args.push("bloodrun.managed=1")
+    ncmd.args.push("--label")
+    ncmd.args.push("bloodrun.owner=${own_id}")
+    ncmd.args.push("--label")
+    ncmd.args.push("bloodrun.run-tag=${run_tag}")
     ncmd.args.push(net_name.clone())
     if (try std.sys.Process.run_status(ncmd)) is .Ok(no) {
         if no.status == (std.sys.Exit.Code { code: 0u8 }) {
@@ -3868,6 +3880,12 @@ priv fn start_job_services(
         cmd.args.push("-d")
         cmd.args.push("--name")
         cmd.args.push(cname.clone())
+        cmd.args.push("--label")
+        cmd.args.push("bloodrun.managed=1")
+        cmd.args.push("--label")
+        cmd.args.push("bloodrun.owner=${own_id}")
+        cmd.args.push("--label")
+        cmd.args.push("bloodrun.run-tag=${run_tag}")
         if !out_net.is_empty() {
             cmd.args.push("--network")
             cmd.args.push(out_net.clone())
@@ -4316,7 +4334,7 @@ priv fn stop_job_compose(started: [StartedCompose], masks: [str], sandbox: bool,
             }
             ei += 1u64
         }
-        let _ = ffi_exec_run_ex(sb.to_str() ?? "docker compose down --remove-orphans -v", sh, sc.wd, safe_env, [], masks, 30000, sandbox, sandbox_strict, false, "", "")
+        let _ = ffi_exec_run_cleanup(sb.to_str() ?? "docker compose down --remove-orphans -v", sh, sc.wd, safe_env, [], masks, 30000, sandbox, sandbox_strict)
     }
 }
 
@@ -5579,7 +5597,7 @@ priv fn execute_single_job(
         jt0 + (clamped_m * 60000).to_f64()
     } else { 0.0 }
 
-    if (!opts.cancel_file.is_empty() && file_exists(opts.cancel_file)) || (!ff_cancel_file.is_empty() && file_exists(ff_cancel_file)) {
+    if ffi_signal_stopped() || (!opts.cancel_file.is_empty() && file_exists(opts.cancel_file)) || (!ff_cancel_file.is_empty() && file_exists(ff_cancel_file)) {
         let _ = BrCore.release_ws_slot(ws_lock_fd)
         return JobRunResult { state: .Cancelled, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "run cancelled", summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
     }
@@ -5689,6 +5707,7 @@ priv fn execute_single_job(
     if !opts.dry_run {
         if (try std.sys.Fs.make_dir_all(job_rt_dir)).is_ok() {
             let _ = ffi_chmod(job_rt_dir, 0o700u32)
+            let _ = ffi_write_managed_dir_meta(job_rt_dir)
             job_rt_created = true
         }
     }
@@ -5717,6 +5736,7 @@ priv fn execute_single_job(
                 if !mat_init {
                     if job_rt_created { let _ = ffi_rm_rf(job_rt_dir) }
                     if !isolated_ws.is_empty() {
+                        if isolated_materialized { let _ = ffi_rm_rf(isolated_ws) }
                         let _ = BrCore.release_ws_slot(ws_lock_fd)
                     }
                     return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: "failed to materialize isolated workspace before starting services", summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
@@ -5737,6 +5757,7 @@ priv fn execute_single_job(
                 } else {
                     if job_rt_created { let _ = ffi_rm_rf(job_rt_dir) }
                     if !isolated_ws.is_empty() {
+                        if isolated_materialized { let _ = ffi_rm_rf(isolated_ws) }
                         let _ = BrCore.release_ws_slot(ws_lock_fd)
                     }
                     return JobRunResult { state: .Failure, ms: now_ms_f64() - jt0, outputs: kv_new(), steps: [], error: mask_text_with(se, masks.view_of()), summary: "", display_name: mask_text_with(eff_job_name, masks.view_of()) }
@@ -5879,6 +5900,15 @@ priv fn execute_single_job(
 
     let si: u64 = 0u64
     while si < job.steps.len() {
+        if ffi_signal_stopped() {
+            job_cancelled = true
+            job_ok = false
+            ectx.job_cancelled = true
+            ectx.job_failed = false
+            kv_set(mut ectx.job, "status", "cancelled")
+            if job_err.is_empty() { job_err = "run cancelled" }
+            break
+        }
         let cancel_hit_now = (!opts.cancel_file.is_empty() && file_exists(opts.cancel_file)) || (!ff_cancel_file.is_empty() && file_exists(ff_cancel_file))
         if !job_cancelled && cancel_hit_now {
             job_cancelled = true
@@ -9290,7 +9320,7 @@ priv fn execute_single_job(
     }
 
     // Execute deferred Node.js action `post:` hooks and `actions/cache` post-saves in unified LIFO order (GitHub Actions lifecycle parity)
-    if !job_post_nodes.is_empty() {
+    if !job_post_nodes.is_empty() && !ffi_signal_stopped() {
         let post_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
         let post_cancel = if job_cancelled { "" } else { combine_cancel_files(opts.cancel_file, ff_cancel_file) }
         let pni = job_post_nodes.len()
@@ -10055,7 +10085,8 @@ pub fn run_workflow_loaded(
                     let w_locks = locks.share()
                     while true {
                         let picked = std.sync.Shared.with_mutex(w_sched) { mut st =>
-                            if st.remaining == 0u64 || st.abort_all {
+                            if st.remaining == 0u64 || st.abort_all || ffi_signal_stopped() {
+                                if ffi_signal_stopped() { st.abort_all = true }
                                 (true, Option<(u64, KvMap, KvMap, bool, bool, bool)>.None)
                             } else {
                                 (false, pick_ready_job(wf, selected.view_of(), priorities.view_of(), wf_sched_ctx, mut st))
@@ -10477,6 +10508,10 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         }
         return 126u8
     }
+    let _ = ffi_install_signal_handlers()
+    if !opts_eff.dry_run {
+        let _ = ffi_reap_dead_managed()
+    }
     let host_path = std.sys.Env.var("PATH") ?? ""
     let host_node_env = std.sys.Env.var("NODE_ENV") ?? ""
     if opts_eff.cache_dir.is_empty() { opts_eff.cache_dir = default_cache_dir() }
@@ -10497,6 +10532,7 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     let wi: u64 = 0u64
     let first_wf: bool = true
     while wi < wfs.len() {
+        if ffi_signal_stopped() { break }
         let wp = wfs[wi]
         let wf = workflow_load(wp) catch {
             WorkflowError { message } => {
@@ -10615,6 +10651,10 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         wi += 1u64
     }
 
+    if ffi_signal_stopped() {
+        let snum = ffi_signal_num()
+        overall_exit = if snum > 0 && snum < 126 { (128 + snum).to_u8() } else { 143u8 }
+    }
     if opts_in.json_out {
         let ok_s = if overall_exit == 0u8 { "true" } else { "false" }
         json_rep.push_str("],\"total_ms\":${fmt_f64_2(now_ms_f64() - wall0)},\"ok\":${ok_s}}\n")

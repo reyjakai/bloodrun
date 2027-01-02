@@ -52,6 +52,12 @@ pub shareable extern service BrCore {
     fn trace_lookup(req_json: [u8]) -> u64 = "br_ffi_trace_lookup"
     fn trace_restore(cache_dir: [u8], key: [u8], ws: [u8]) -> i32 = "br_ffi_trace_restore"
     fn trace_save(req_json: [u8]) -> u64 = "br_ffi_trace_save"
+    fn install_signal_handlers() -> i32 = "br_ffi_install_signal_handlers"
+    fn signal_stopped() -> i32 = "br_ffi_signal_stopped"
+    fn signal_num() -> i32 = "br_ffi_signal_num"
+    fn process_owner_id() -> u64 = "br_ffi_process_owner_id"
+    fn run_tag() -> u64 = "br_ffi_run_tag"
+    fn reap_dead_managed() -> i32 = "br_ffi_reap_dead_managed"
 }
 
 pub fn ffi_take_str(h: u64) -> str needs { BrCore } {
@@ -372,6 +378,37 @@ pub fn ffi_host_arch() -> str needs { BrCore } {
     if a == "arm64" { "arm64" } else { "x64" }
 }
 
+pub fn ffi_install_signal_handlers() -> bool needs { BrCore } {
+    BrCore.install_signal_handlers() != 0
+}
+
+pub fn ffi_signal_stopped() -> bool needs { BrCore } {
+    BrCore.signal_stopped() != 0
+}
+
+pub fn ffi_signal_num() -> i32 needs { BrCore } {
+    BrCore.signal_num()
+}
+
+pub fn ffi_process_owner_id() -> str needs { BrCore } {
+    ffi_take_str(BrCore.process_owner_id())
+}
+
+pub fn ffi_run_tag() -> str needs { BrCore } {
+    ffi_take_str(BrCore.run_tag())
+}
+
+pub fn ffi_reap_dead_managed() -> i32 needs { BrCore } {
+    BrCore.reap_dead_managed()
+}
+
+pub fn ffi_write_managed_dir_meta(dir: str) -> bool needs { BrCore } {
+    let owner = ffi_process_owner_id()
+    let tag = ffi_run_tag()
+    let body = "bloodrun.managed=1\nbloodrun.owner=${owner}\nbloodrun.run-tag=${tag}\n"
+    ffi_write_file_private(std.path.join(dir, ".bloodrun-meta"), body)
+}
+
 pub fn ffi_exec_run(
     command: str,
     shell: str,
@@ -498,6 +535,42 @@ pub fn ffi_exec_run_ws_rw_ev_tr(
     log_prefix: str,
     cancel_file: str,
 ) -> ExecOutput needs { BrCore } {
+    ffi_exec_run_impl(command, shell, workdir, workspace, extra_rw_dir, event_path, trace_dep_file, env, extra_path, masks, timeout_ms, sandbox, sandbox_strict, stream_live, false, log_prefix, cancel_file)
+}
+
+pub fn ffi_exec_run_cleanup(
+    command: str,
+    shell: str,
+    workdir: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    sandbox_strict: bool,
+) -> ExecOutput needs { BrCore } {
+    ffi_exec_run_impl(command, shell, workdir, "", "", "", "", env, extra_path, masks, timeout_ms, sandbox, sandbox_strict, false, true, "", "")
+}
+
+priv fn ffi_exec_run_impl(
+    command: str,
+    shell: str,
+    workdir: str,
+    workspace: str,
+    extra_rw_dir: str,
+    event_path: str,
+    trace_dep_file: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    sandbox_strict: bool,
+    stream_live: bool,
+    ignore_signal: bool,
+    log_prefix: str,
+    cancel_file: str,
+) -> ExecOutput needs { BrCore } {
     let sb = std.bytes.Bytes.new()
     sb.push_str("{\"command\":")
     sb.push_str(std.json.encode<str>(command))
@@ -530,7 +603,8 @@ pub fn ffi_exec_run_ws_rw_ev_tr(
     let sb_b = if sandbox { "true" } else { "false" }
     let sbs_b = if sandbox_strict { "true" } else { "false" }
     let sl_b = if stream_live { "true" } else { "false" }
-    sb.push_str(",\"timeout_ms\":${timeout_ms},\"sandbox\":${sb_b},\"sandbox_strict\":${sbs_b},\"stream_live\":${sl_b},\"log_prefix\":")
+    let ig_b = if ignore_signal { "true" } else { "false" }
+    sb.push_str(",\"timeout_ms\":${timeout_ms},\"sandbox\":${sb_b},\"sandbox_strict\":${sbs_b},\"stream_live\":${sl_b},\"ignore_signal\":${ig_b},\"log_prefix\":")
     sb.push_str(std.json.encode<str>(log_prefix))
     if !cancel_file.is_empty() {
         sb.push_str(",\"cancel_file\":")

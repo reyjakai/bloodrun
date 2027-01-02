@@ -2162,6 +2162,11 @@ static void shard_task_free_outs(shard_task *tk) {
 static void run_shard_task(const br_accel_req *req, const char *flags, const char *tracer_url,
                            const char *tmp_base, bool is_parallel, const char *locked_nm_roots, double deadline_ms, shard_task *tk) {
     /* Abort immediately without spawning doomed processes if already cancelled or past deadline */
+    if (br_signal_stopped()) {
+        tk->ok = false;
+        snprintf(tk->err, sizeof(tk->err), "run cancelled");
+        return;
+    }
     if (req->cancel_file && *req->cancel_file) {
         bool hit_c = false;
         const char *cp = req->cancel_file;
