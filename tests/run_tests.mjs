@@ -15180,3 +15180,114 @@ ${isWin ? '' : `      - id: sb
   assert.ok(!existsSync(join(cdir, 'actions')), 'warm native hits must not clone/spawn external JS actions');
   assert.ok(!j.steps.some((s) => String(s.name || '').startsWith('Post ')), 'warm native hits must not queue Post JS hooks');
 });
+
+test('204. Scoped persistent standalone TOX_WORK_DIR, POETRY_VIRTUALENVS_PATH, and UV_LINK_MODE rotate on manifest edits and skip PRs', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const shims = await mkWork(t);
+  if (isWin) {
+    await writeFile(join(shims, 'tox.cmd'), '@echo off\r\necho tdir=%TOX_WORK_DIR%>>"%GITHUB_OUTPUT%"\r\n');
+    await writeFile(join(shims, 'poetry.cmd'), '@echo off\r\necho pdir=%POETRY_VIRTUALENVS_PATH%>>"%GITHUB_OUTPUT%"\r\n');
+    await writeFile(join(shims, 'uv.cmd'), '@echo off\r\necho lm=%UV_LINK_MODE%>>"%GITHUB_OUTPUT%"\r\n');
+  }
+  await writeFile(join(shims, 'tox'), '#!/bin/sh\necho "tdir=$TOX_WORK_DIR" >> "$GITHUB_OUTPUT"\n', { mode: 0o755 });
+  await writeFile(join(shims, 'poetry'), '#!/bin/sh\necho "pdir=$POETRY_VIRTUALENVS_PATH" >> "$GITHUB_OUTPUT"\n', { mode: 0o755 });
+  await writeFile(join(shims, 'uv'), '#!/bin/sh\necho "lm=$UV_LINK_MODE" >> "$GITHUB_OUTPUT"\n', { mode: 0o755 });
+  await writeFile(join(work, 'pyproject.toml'), '[project]\nname = "t204"\nversion = "0.1.0"\n');
+  await writeFile(join(work, 'tox.ini'), '[tox]\nenvlist = py312\n');
+  await writeFile(join(work, 'poetry.lock'), '# poetry-v1\n');
+  await writeFile(join(work, 'uv.lock'), 'version = 1\n');
+  await writeFile(join(work, 'app.py'), 'x = 1\n');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  const shimsEsc = shims.replace(/\\/g, '/');
+  await writeFile(join(work, '.github', 'workflows', 't204.yml'), `name: PyToolCaches204
+on: [push, pull_request]
+jobs:
+  tox_j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      tdir: \${{ steps.run_tox.outputs.tdir }}
+    steps:
+      - shell: bash
+        run: echo "${shimsEsc}" >> "$GITHUB_PATH"
+      - id: run_tox
+        shell: bash
+        run: tox run
+  poetry_j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      pdir: \${{ steps.run_p.outputs.pdir }}
+    steps:
+      - shell: bash
+        run: echo "${shimsEsc}" >> "$GITHUB_PATH"
+      - id: run_p
+        shell: bash
+        run: poetry install
+  fake_j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      tdir: \${{ steps.run_f.outputs.tdir }}
+      pdir: \${{ steps.run_f.outputs.pdir }}
+    steps:
+      - id: run_f
+        shell: bash
+        run: |
+          echo "tox poetry" > /dev/null
+          echo "tdir=$TOX_WORK_DIR" >> "$GITHUB_OUTPUT"
+          echo "pdir=$POETRY_VIRTUALENVS_PATH" >> "$GITHUB_OUTPUT"
+  uv_j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      lm: \${{ steps.run_u.outputs.lm }}
+    steps:
+      - shell: bash
+        run: echo "${shimsEsc}" >> "$GITHUB_PATH"
+      - id: run_u
+        shell: bash
+        run: uv run --locked pytest
+`);
+  await initGitRepo(work);
+
+  // 1) Standalone tox gets scoped TOX_WORK_DIR, reuses on source edit, rotates on tox.ini edit, skips PR!
+  const rt1 = await runBr(['run', '.github/workflows/t204.yml', '-C', work, '-j', 'tox_j', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rt1.code, 0, rt1.stderr + rt1.stdout);
+  const t1 = JSON.parse(rt1.stdout).workflows[0].jobs[0].outputs.tdir;
+  assert.ok(t1 && t1.includes('tox-work'), `expected scoped TOX_WORK_DIR, got ${t1}`);
+
+  await writeFile(join(work, 'app.py'), 'x = 2\n');
+  const rt2 = await runBr(['run', '.github/workflows/t204.yml', '-C', work, '-j', 'tox_j', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rt2.code, 0, rt2.stderr + rt2.stdout);
+  assert.equal(JSON.parse(rt2.stdout).workflows[0].jobs[0].outputs.tdir, t1, 'source edit must reuse TOX_WORK_DIR');
+
+  await writeFile(join(work, 'tox.ini'), '[tox]\nenvlist = py313\n');
+  const rt3 = await runBr(['run', '.github/workflows/t204.yml', '-C', work, '-j', 'tox_j', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rt3.code, 0, rt3.stderr + rt3.stdout);
+  assert.notEqual(JSON.parse(rt3.stdout).workflows[0].jobs[0].outputs.tdir, t1, 'tox.ini edit must rotate TOX_WORK_DIR');
+
+  const rtPr = await runBr(['run', '.github/workflows/t204.yml', '-C', work, '-j', 'tox_j', '--event', 'pull_request', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rtPr.code, 0, rtPr.stderr + rtPr.stdout);
+  assert.equal(JSON.parse(rtPr.stdout).workflows[0].jobs[0].outputs.tdir || '', '', 'PR must not inject TOX_WORK_DIR');
+
+  // 2) Poetry gets scoped POETRY_VIRTUALENVS_PATH and rotates on poetry.lock edit!
+  const rp1 = await runBr(['run', '.github/workflows/t204.yml', '-C', work, '-j', 'poetry_j', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rp1.code, 0, rp1.stderr + rp1.stdout);
+  const p1 = JSON.parse(rp1.stdout).workflows[0].jobs[0].outputs.pdir;
+  assert.ok(p1 && p1.includes('poetry-venv'), `expected scoped POETRY_VIRTUALENVS_PATH, got ${p1}`);
+
+  await writeFile(join(work, 'poetry.lock'), '# poetry-v2\n');
+  const rp2 = await runBr(['run', '.github/workflows/t204.yml', '-C', work, '-j', 'poetry_j', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rp2.code, 0, rp2.stderr + rp2.stdout);
+  assert.notEqual(JSON.parse(rp2.stdout).workflows[0].jobs[0].outputs.pdir, p1, 'poetry.lock edit must rotate POETRY_VIRTUALENVS_PATH');
+
+  // 3) UV_LINK_MODE=hardlink is set on scoped uv run --locked!
+  const ru = await runBr(['run', '.github/workflows/t204.yml', '-C', work, '-j', 'uv_j', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(ru.code, 0, ru.stderr + ru.stdout);
+  assert.equal(JSON.parse(ru.stdout).workflows[0].jobs[0].outputs.lm, 'hardlink');
+
+  // 4) Arguments mentioning tox/poetry outside command position must NOT inject env vars!
+  const rf = await runBr(['run', '.github/workflows/t204.yml', '-C', work, '-j', 'fake_j', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rf.code, 0, rf.stderr + rf.stdout);
+  const fOut = JSON.parse(rf.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(fOut.tdir || '', '', 'non-command tox argument must not inject TOX_WORK_DIR');
+  assert.equal(fOut.pdir || '', '', 'non-command poetry argument must not inject POETRY_VIRTUALENVS_PATH');
+});

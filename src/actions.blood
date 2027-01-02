@@ -4970,6 +4970,7 @@ pub fn action_try_native_with_remote(
                 if upd_env {
                     out_path.push(eff_dir.clone())
                     kv_set(mut out_env, "pythonLocation", eff_dir)
+                    if !sandbox_strict { kv_set(mut out_env, "PIP_DISABLE_PIP_VERSION_CHECK", "1") }
                 }
                 kv_set(mut out_outputs, "python-version", mver)
                 if !py_exe.is_empty() { kv_set(mut out_outputs, "python-path", py_exe) }
@@ -5141,6 +5142,7 @@ pub fn action_try_native_with_remote(
         if upd_env {
             out_path.push(effective_dir.clone())
             kv_set(mut out_env, "pythonLocation", effective_dir)
+            if !sandbox_strict { kv_set(mut out_env, "PIP_DISABLE_PIP_VERSION_CHECK", "1") }
         }
         kv_set(mut out_outputs, "python-version", matched_ver)
         if !matched_exe.is_empty() { kv_set(mut out_outputs, "python-path", matched_exe) }
@@ -5763,6 +5765,8 @@ pub fn action_try_native_with_remote(
                         let hroot = dotnet_resolve_host_root(hdir, dn_name)
                         out_path.push(hdir.clone())
                         kv_set(mut out_env, "DOTNET_ROOT", hroot)
+                        kv_set(mut out_env, "DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+                        kv_set(mut out_env, "DOTNET_NOLOGO", "1")
                         kv_set(mut out_outputs, "dotnet-version", hmatch)
                         log.push_str("[bloodrun/setup-dotnet] resolved host dotnet ${hmatch} at ${hdir}\n")
                         return ActionResult {
@@ -5776,6 +5780,8 @@ pub fn action_try_native_with_remote(
                     if provision_dotnet_sdks(specs.view_of(), cache_dir, host_path, no_download, locks) is .Some((pdir, pver)) {
                         out_path.push(pdir.clone())
                         kv_set(mut out_env, "DOTNET_ROOT", pdir)
+                        kv_set(mut out_env, "DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+                        kv_set(mut out_env, "DOTNET_NOLOGO", "1")
                         kv_set(mut out_outputs, "dotnet-version", pver)
                         log.push_str("[bloodrun/setup-dotnet] resolved cached dotnet ${pver} at ${pdir}\n")
                         return ActionResult {

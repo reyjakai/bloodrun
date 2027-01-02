@@ -1373,6 +1373,268 @@ priv fn maybe_scoped_cargo_target_dir(
     cg_dir
 }
 
+priv fn is_env_assign_tok(tok: str) -> bool {
+    let n = tok.len()
+    let eq: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let b = tok.byte(i)
+        if b == 61u8 { eq = i; break }
+        let ok = (b >= 97u8 && b <= 122u8) || b == 95u8 || (i > 0u64 && b >= 48u8 && b <= 57u8)
+        if !ok { return false }
+        i += 1u64
+    }
+    eq > 0u64 && eq < n
+}
+
+priv fn cmd_tok_basename(tok: str) -> str {
+    let n = tok.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = tok.byte(i)
+        if b == 47u8 || b == 92u8 { start = i + 1u64 }
+        i += 1u64
+    }
+    let end = if n >= start + 4u64 && (tok.ends_with(".exe") || tok.ends_with(".cmd") || tok.ends_with(".bat")) {
+        n - 4u64
+    } else {
+        n
+    }
+    str_own(tok[start..end])
+}
+
+priv fn str_invokes_cmd(s: str, cmd_lo: str) -> bool {
+    let lo = std.text.ascii_lower_str(s)
+    let n = lo.len()
+    let i: u64 = 0u64
+    let at_cmd: bool = true
+    let py_mod_stage: i64 = 0
+    while i < n {
+        let b = lo.byte(i)
+        if b == 32u8 || b == 9u8 { i += 1u64; continue }
+        if b == 10u8 || b == 13u8 || b == 59u8 || b == 38u8 || b == 124u8 || b == 40u8 || b == 41u8 {
+            at_cmd = true
+            py_mod_stage = 0
+            i += 1u64
+            continue
+        }
+        if b == 35u8 {
+            while i < n && lo.byte(i) != 10u8 { i += 1u64 }
+            at_cmd = true
+            py_mod_stage = 0
+            continue
+        }
+        let tok_buf = std.bytes.Bytes.new()
+        let in_sq: bool = false
+        let in_dq: bool = false
+        while i < n {
+            let c = lo.byte(i)
+            if in_sq {
+                i += 1u64
+                if c == 39u8 { in_sq = false } else { tok_buf.push_byte(c) }
+            } else if in_dq {
+                i += 1u64
+                if c == 92u8 && i < n { tok_buf.push_byte(lo.byte(i)); i += 1u64 }
+                else if c == 34u8 { in_dq = false }
+                else { tok_buf.push_byte(c) }
+            } else {
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 59u8 || c == 38u8 || c == 124u8 || c == 40u8 || c == 41u8 {
+                    break
+                }
+                i += 1u64
+                if c == 39u8 { in_sq = true }
+                else if c == 34u8 { in_dq = true }
+                else if c == 92u8 && i < n {
+                    let nc = lo.byte(i)
+                    if nc == 32u8 || nc == 9u8 || nc == 39u8 || nc == 34u8 || nc == 92u8 || nc == 59u8 || nc == 38u8 || nc == 124u8 {
+                        tok_buf.push_byte(nc)
+                        i += 1u64
+                    } else {
+                        tok_buf.push_byte(c)
+                    }
+                } else {
+                    tok_buf.push_byte(c)
+                }
+            }
+        }
+        let tok = tok_buf.to_str() ?? ""
+        if tok.is_empty() { continue }
+        if at_cmd {
+            if is_env_assign_tok(tok) || tok == "then" || tok == "else" || tok == "do" || tok == "!" {
+                continue
+            }
+            let base = cmd_tok_basename(tok)
+            if base == cmd_lo { return true }
+            if base == "python" || base == "python3" || base == "py" || base.starts_with("python3.") {
+                py_mod_stage = 1
+            } else {
+                py_mod_stage = 0
+            }
+            at_cmd = false
+        } else if py_mod_stage == 1 {
+            if tok == "-m" {
+                py_mod_stage = 2
+            } else if tok.len() > 2u64 && tok.starts_with("-m") && tok[2u64..tok.len()] == cmd_lo {
+                return true
+            } else {
+                py_mod_stage = 0
+            }
+        } else if py_mod_stage == 2 {
+            if tok == cmd_lo { return true }
+            py_mod_stage = 0
+        }
+    }
+    false
+}
+
+priv fn hash_confined_regular_opt(base_dir: str, rel: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs, BrCore } {
+    let raw = std.path.join(base_dir, rel)
+    if (try std.sys.Fs.lstat(raw)) is .Ok(st0) {
+        if st0.kind != .File || st0.len > max_bytes { return .None }
+    } else {
+        return .Some("")
+    }
+    let .Some(conf) = ffi_resolve_confined(base_dir, rel) else { return .None }
+    let .Ok(st) = (try std.sys.Fs.lstat(conf)) else { return .None }
+    if st.kind != .File || st.len > max_bytes { return .None }
+    let dig = Vec.filled(32u64, 0u8)
+    let n = ffi_sha256_file_raw_bounded(conf, max_bytes, mut dig.items.slice_mut(0u64, 32u64))
+    if n < 0 { return .None }
+    let hex = std.bytes.Bytes.with_capacity(64u64)
+    let lut = "0123456789abcdef"
+    let bi: u64 = 0u64
+    while bi < 32u64 {
+        let b = dig[bi]
+        hex.push_byte(lut.byte(((b >> 4u8) & 15u8).to_u64()))
+        hex.push_byte(lut.byte((b & 15u8).to_u64()))
+        bi += 1u64
+    }
+    .Some(hex.to_str() ?? "")
+}
+
+priv fn ensure_scoped_tool_cache_subdir(cache_dir: str, category: str, scope32: str) -> str needs { std.sys.Fs, BrCore } {
+    let tc_parent = std.path.join(cache_dir, "tool-caches")
+    let _ = try std.sys.Fs.make_dir_all(tc_parent)
+    if !ffi_path_owned_no_symlink(tc_parent, true, true) { return "" }
+    let cat_root = std.path.join(tc_parent, category)
+    let _ = try std.sys.Fs.make_dir_all(cat_root)
+    if !ffi_path_owned_no_symlink(cat_root, true, true) { return "" }
+    let out_dir = std.path.join(cat_root, scope32)
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    if !ffi_path_owned_no_symlink(out_dir, true, true) { return "" }
+    out_dir
+}
+
+// Scoped persistent `TOX_WORK_DIR` for standalone `tox` steps (e.g., `tox run --installpkg ...`),
+// keyed on tox config/manifests + toolchain PATH so any dep/config change cleanly rotates.
+priv fn maybe_scoped_standalone_tox_dir(
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    cache_scope: str,
+    cmd_str: str,
+    step_env: KvMap,
+    extra_path: [str],
+    workdir: str,
+    job: Job,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+) -> str needs { std.sys.Fs, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return "" }
+    if !str_invokes_cmd(cmd_str, "tox") { return "" }
+    if kv_get_ci(step_env, "TOX_WORK_DIR").is_some() || kv_get_ci(step_env, "TOXWORKDIR").is_some() { return "" }
+    let .Some(h_tini) = hash_confined_regular_opt(workdir, "tox.ini", 4194304u64) else { return "" }
+    let .Some(h_pyp) = hash_confined_regular_opt(workdir, "pyproject.toml", 4194304u64) else { return "" }
+    let .Some(h_scfg) = hash_confined_regular_opt(workdir, "setup.cfg", 4194304u64) else { return "" }
+    let .Some(h_spy) = hash_confined_regular_opt(workdir, "setup.py", 4194304u64) else { return "" }
+    if h_tini.is_empty() && h_pyp.is_empty() && h_scfg.is_empty() { return "" }
+    let jti: u64 = 0u64
+    while jti < job.steps.len() {
+        let lo = std.text.ascii_lower_str(job.steps[jti].run)
+        if lo.contains(".tox") || lo.contains("tox_work_dir") || lo.contains("--workdir") { return "" }
+        let gwi: u64 = 0u64
+        while gwi < job.steps[jti].with.items.len() {
+            if std.text.ascii_lower_str(job.steps[jti].with.items[gwi].val).contains(".tox") { return "" }
+            gwi += 1u64
+        }
+        jti += 1u64
+    }
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "tox-work-standalone-v1")
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, h_tini)
+    sha_update_len(mut h, h_pyp)
+    sha_update_len(mut h, h_scfg)
+    sha_update_len(mut h, h_spy)
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let pi: u64 = 0u64
+    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    ensure_scoped_tool_cache_subdir(cache_dir, "tox-work", scope32)
+}
+
+// Scoped persistent `POETRY_VIRTUALENVS_PATH` for `poetry` jobs, keyed on `poetry.lock` + `pyproject.toml`.
+priv fn maybe_scoped_poetry_venv_dir(
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    cache_scope: str,
+    cmd_str: str,
+    step_env: KvMap,
+    extra_path: [str],
+    workdir: str,
+    job: Job,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+) -> str needs { std.sys.Fs, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return "" }
+    if !str_invokes_cmd(cmd_str, "poetry") { return "" }
+    if kv_get_ci(step_env, "POETRY_VIRTUALENVS_PATH").is_some() || kv_get_ci(step_env, "POETRY_VIRTUALENVS_IN_PROJECT").is_some() ||
+       kv_get_ci(step_env, "POETRY_VIRTUALENVS_CREATE").is_some() || kv_get_ci(step_env, "VIRTUAL_ENV").is_some() { return "" }
+    let .Some(h_plock) = hash_confined_regular_opt(workdir, "poetry.lock", 67108864u64) else { return "" }
+    let .Some(h_pyp) = hash_confined_regular_opt(workdir, "pyproject.toml", 4194304u64) else { return "" }
+    let .Some(h_pcfg) = hash_confined_regular_opt(workdir, "poetry.toml", 262144u64) else { return "" }
+    if h_plock.is_empty() && h_pyp.is_empty() { return "" }
+    let jti: u64 = 0u64
+    while jti < job.steps.len() {
+        let lo = std.text.ascii_lower_str(job.steps[jti].run)
+        if lo.contains(".venv") || lo.contains("poetry_virtualenvs") || lo.contains("virtualenvs.in-project") { return "" }
+        jti += 1u64
+    }
+    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "poetry-venv-v1")
+    sha_update_len(mut h, cache_scope)
+    sha_update_len(mut h, repo_root)
+    sha_update_len(mut h, raw_repo)
+    sha_update_len(mut h, wf_path)
+    sha_update_len(mut h, cg_ref)
+    sha_update_len(mut h, job.instance_id)
+    sha_update_len(mut h, h_plock)
+    sha_update_len(mut h, h_pyp)
+    sha_update_len(mut h, h_pcfg)
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let pi: u64 = 0u64
+    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
+    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    ensure_scoped_tool_cache_subdir(cache_dir, "poetry-venv", scope32)
+}
+
 priv fn str_invokes_cargo(s: str) -> bool {
     let lo = std.text.ascii_lower_str(s)
     let n = lo.len()
@@ -8058,6 +8320,9 @@ priv fn execute_single_job(
                                                     if ffi_path_owned_no_symlink(uv_venv_dir, true, true) {
                                                         kv_copy(mut exec_env, step_env)
                                                         kv_set(mut exec_env, "UV_PROJECT_ENVIRONMENT", uv_venv_dir)
+                                                        if kv_get_ci(step_env, "UV_LINK_MODE").is_none() {
+                                                            kv_set(mut exec_env, "UV_LINK_MODE", "hardlink")
+                                                        }
                                                         if uv_is_tox {
                                                             let tox_root = std.path.join(tc_parent_u, "tox-work")
                                                             let _ = try std.sys.Fs.make_dir_all(tox_root)
@@ -8075,8 +8340,20 @@ priv fn execute_single_job(
                                             }
                                         }
                                     }
+                                    let py_tool_applied: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied &&
+                                       eff_use_cache && !wd_is_external {
+                                        let stox_dir = maybe_scoped_standalone_tox_dir(event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, cmd_str, step_env, extra_path.view_of(), workdir, job, repo_root, ectx.github, wf.path)
+                                        let pvenv_dir = maybe_scoped_poetry_venv_dir(event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, cmd_str, step_env, extra_path.view_of(), workdir, job, repo_root, ectx.github, wf.path)
+                                        if !stox_dir.is_empty() || !pvenv_dir.is_empty() {
+                                            kv_copy(mut exec_env, step_env)
+                                            if !stox_dir.is_empty() { kv_set(mut exec_env, "TOX_WORK_DIR", stox_dir) }
+                                            if !pvenv_dir.is_empty() { kv_set(mut exec_env, "POETRY_VIRTUALENVS_PATH", pvenv_dir) }
+                                            py_tool_applied = true
+                                        }
+                                    }
                                     let trace_dep_file: str = ""
-                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied
+                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied
                                     if run_with_trace {
                                         let tr_tmp_dir = std.path.join(cache_dir, ".trace-tmp")
                                         let _ = try std.sys.Fs.make_dir_all(tr_tmp_dir)
@@ -8086,7 +8363,7 @@ priv fn execute_single_job(
                                     }
                                     let py_fb_applied: bool = false
                                     if job_rt_created {
-                                        let py_fb_env = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied { exec_env } else { step_env }
+                                        let py_fb_env = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied || py_tool_applied { exec_env } else { step_env }
                                         if ensure_job_python_fallback_dir(job_rt_dir, py_fb_env, exec_ep.view_of(), host_path, opts.sandbox, opts.sandbox_strict) is .Some(py_fb) {
                                             let fb_ep: Vec<str> = [py_fb]
                                             let fbi: u64 = 0u64
@@ -8095,7 +8372,7 @@ priv fn execute_single_job(
                                             py_fb_applied = true
                                         }
                                     }
-                                    let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied {
+                                    let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied || py_tool_applied {
                                         ffi_exec_run_ws_ev(exec_cmd, shell, workdir, workspace, eff_event_path, exec_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     } else if !trace_dep_file.is_empty() {
                                         let tr_ep = if py_fb_applied { exec_ep.view_of() } else { extra_path.view_of() }
@@ -8106,8 +8383,8 @@ priv fn execute_single_job(
                                         ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
-                                    // External working-directory, CARGO_TARGET_DIR, GOMODCACHE, UV_PROJECT_ENVIRONMENT/TOX_WORK_DIR, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if wd_is_external || cargo_env_applied || npmg_applied || gomod_applied || uv_env_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
+                                    // External working-directory, CARGO_TARGET_DIR, GOMODCACHE, UV_PROJECT_ENVIRONMENT/TOX_WORK_DIR/POETRY_VIRTUALENVS_PATH, or ephemeral per-job npm-global prefix must never be step-cached.
+                                    if wd_is_external || cargo_env_applied || npmg_applied || gomod_applied || uv_env_applied || py_tool_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
