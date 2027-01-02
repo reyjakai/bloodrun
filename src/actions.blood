@@ -3830,6 +3830,150 @@ pub fn action_try_native(
     )
 }
 
+priv fn semver_triplet_gt(a: str, b: str) -> bool {
+    if b.is_empty() { return !a.is_empty() }
+    let (amaj, amin, apat, _) = parse_semver_triplet(a)
+    let (bmaj, bmin, bpat, _) = parse_semver_triplet(b)
+    if amaj != bmaj { return amaj > bmaj }
+    if amin != bmin { return amin > bmin }
+    apat > bpat
+}
+
+priv fn host_tc_arch_tag() -> str needs { BrCore } {
+    if ffi_host_arch() == "arm64" { "arm64" } else { "x64" }
+}
+
+priv fn arch_spec_matches_host(spec: str, host_arch: str) -> bool {
+    let s = std.text.ascii_lower_str(spec.trim())
+    if s.is_empty() { return true }
+    if host_arch == "arm64" {
+        s == "arm64" || s == "aarch64"
+    } else {
+        s == "x64" || s == "amd64" || s == "x86_64"
+    }
+}
+
+priv fn read_go_version_file(workspace: str, rel_file: str) -> str needs { std.sys.Fs, BrCore } {
+    let .Some(txt) = read_confined_regular_text(workspace, rel_file, 262144u64) else { return "" }
+    let lo_name = std.text.ascii_lower_str(rel_file.trim())
+    if lo_name.ends_with("go.mod") || lo_name.ends_with("go.work") {
+        let go_ver: str = ""
+        let tc_ver: str = ""
+        let lines = txt.lines()
+        let li: u64 = 0u64
+        while li < lines.len() {
+            let line = lines[li].trim()
+            if line.is_empty() || line.starts_with("//") { li += 1u64; continue }
+            let no_cmt = if (try line.find("//")) is .Ok(ci) { line[0u64..ci].trim() } else { line }
+            if no_cmt.starts_with("toolchain ") || no_cmt.starts_with("toolchain\t") {
+                let rest = no_cmt[9u64..no_cmt.len()].trim()
+                if rest.starts_with("go") && rest.len() > 2u64 && is_ascii_digit(rest.byte(2u64)) {
+                    tc_ver = str_own(rest[2u64..rest.len()])
+                }
+            } else if no_cmt.starts_with("go ") || no_cmt.starts_with("go\t") {
+                let rest = no_cmt[2u64..no_cmt.len()].trim()
+                if !rest.is_empty() && is_ascii_digit(rest.byte(0u64)) {
+                    go_ver = str_own(rest)
+                }
+            }
+            li += 1u64
+        }
+        return if !tc_ver.is_empty() { tc_ver } else { go_ver }
+    }
+    let lines = txt.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let t = lines[li].trim()
+        if t.is_empty() || t.starts_with("#") { li += 1u64; continue }
+        if t.starts_with("go") && t.len() > 2u64 && is_ascii_digit(t.byte(2u64)) {
+            return str_own(t[2u64..t.len()])
+        }
+        if (t.starts_with("v") || t.starts_with("V")) && t.len() > 1u64 && is_ascii_digit(t.byte(1u64)) {
+            return str_own(t[1u64..t.len()])
+        }
+        return str_own(t)
+    }
+    ""
+}
+
+priv fn probe_go_exe_version(go_exe: str, host_path: str) -> str needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let line = probe_cmd_line_minimal(go_exe, "version", host_path, false)
+    let toks = line.split(" ")
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tk = toks[i].trim()
+        if tk.starts_with("go") && tk.len() > 2u64 && is_ascii_digit(tk.byte(2u64)) {
+            return str_own(tk[2u64..tk.len()])
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn read_java_version_file(workspace: str, rel_file: str) -> str needs { std.sys.Fs, BrCore } {
+    let .Some(txt) = read_confined_regular_text(workspace, rel_file, 262144u64) else { return "" }
+    let lo_name = std.text.ascii_lower_str(rel_file.trim())
+    let lines = txt.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let t = lines[li].trim()
+        if t.is_empty() || t.starts_with("#") { li += 1u64; continue }
+        if lo_name.ends_with(".sdkmanrc") {
+            if t.starts_with("java=") && t.len() > 5u64 {
+                let raw = t[5u64..t.len()].trim()
+                let ver_part = if (try raw.find("-")) is .Ok(di) { raw[0u64..di].trim() } else { raw }
+                return str_own(ver_part)
+            }
+            li += 1u64
+            continue
+        }
+        return str_own(t)
+    }
+    ""
+}
+
+priv fn java_dist_toolcache_name(dist_raw: str, pkg_raw: str) -> str {
+    let d = std.text.ascii_lower_str(dist_raw.trim())
+    let pkg = std.text.ascii_lower_str(if pkg_raw.trim().is_empty() { "jdk" } else { pkg_raw.trim() })
+    if pkg != "jdk" && pkg != "jre" && pkg != "jdk+fx" && pkg != "jre+fx" && pkg != "jdk+jmods" {
+        return ""
+    }
+    let folder = if d == "temurin" { "Java_Temurin-Hotspot" }
+        else if d == "zulu" { "Java_Zulu" }
+        else if d == "adopt" || d == "adopt-hotspot" { "Java_Adopt-Hotspot" }
+        else if d == "adopt-openj9" { "Java_Adopt-OpenJ9" }
+        else if d == "liberica" { "Java_Liberica" }
+        else if d == "microsoft" { "Java_Microsoft" }
+        else if d == "corretto" { "Java_Corretto" }
+        else if d == "semeru" { "Java_Semeru" }
+        else if d == "oracle" { "Java_Oracle" }
+        else if d == "sapmachine" { "Java_SapMachine" }
+        else if d == "dragonwell" { "Java_Dragonwell" }
+        else if d == "jetbrains" { "Java_JetBrains" }
+        else { "" }
+    if folder.is_empty() { return "" }
+    "${folder}_${pkg}"
+}
+
+priv fn host_rustup_triple() -> str needs { BrCore } {
+    let arch = host_tc_arch_tag()
+    let t = std.os.target()
+    if t is .Windows {
+        if arch == "arm64" { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
+    } else if t is .MacOs {
+        if arch == "arm64" { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" }
+    } else {
+        if arch == "arm64" { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" }
+    }
+}
+
+priv fn uses_after_at(uses: str) -> str {
+    if (try uses.find("@")) is .Ok(ai) {
+        if ai + 1u64 < uses.len() { return str_own(uses[(ai + 1u64)..uses.len()].trim()) }
+    }
+    ""
+}
+
 pub fn action_try_native_with_remote(
     uses: str,
     with_map: KvMap,
@@ -5639,6 +5783,416 @@ pub fn action_try_native_with_remote(
                             out_env: out_env, out_path: out_path, out_outputs: out_outputs,
                             out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Warm toolcache / host fast-path for `actions/setup-go`: avoids Node.js + Post hook spawn on warm hits
+    // while falling through cleanly to the real action on cold misses, `check-latest: true`, or empty version specs.
+    if uses_matches(uses, "actions/setup-go") {
+        let sg_ok: bool = true
+        let sg_arch = host_tc_arch_tag()
+        let sg_check_latest: bool = false
+        let sg_cache_on: bool = true
+        let sgi: u64 = 0u64
+        while sgi < with_map.items.len() {
+            let sgk = std.text.ascii_lower_str(with_map.items[sgi].key.trim())
+            let sgv = std.text.ascii_lower_str(with_map.items[sgi].val.trim())
+            if sgk == "check-latest" {
+                if sgv == "true" { sg_check_latest = true }
+            } else if sgk == "architecture" {
+                if !arch_spec_matches_host(sgv, sg_arch) { sg_ok = false; break }
+            } else if sgk == "cache" {
+                if sgv == "false" { sg_cache_on = false }
+            } else if sgk != "go-version" && sgk != "go-version-file" && sgk != "cache-dependency-path" && sgk != "token" && sgk != "stable" {
+                sg_ok = false
+                break
+            }
+            sgi += 1u64
+        }
+        let go_ver_in = (kv_get_ci(with_map, "go-version") ?? "").trim()
+        let go_vf_in = (kv_get_ci(with_map, "go-version-file") ?? "").trim()
+        if sg_ok && !sg_check_latest && (!go_ver_in.is_empty() || !go_vf_in.is_empty()) {
+            let req_go = if !go_ver_in.is_empty() { str_own(go_ver_in) } else { read_go_version_file(workspace, go_vf_in) }
+            let req_lo = std.text.ascii_lower_str(req_go.trim())
+            let spec_ok = !req_lo.is_empty() && req_lo != "stable" && req_lo != "oldstable" &&
+                !req_lo.contains("rc") && !req_lo.contains("beta") && !req_lo.contains("alpha") && !req_lo.contains("gotip")
+            if spec_ok {
+                let go_exe_name = if is_windows_target() { "go.exe" } else { "go" }
+                let best_ver: str = ""
+                let best_bin: str = ""
+                // 1) Scan `$RUNNER_TOOL_CACHE/go/<ver>/<arch>/bin/go` (populated by cold actions/setup-go)
+                if !sandbox_strict && !cache_dir.is_empty() {
+                    let go_tc_root = std.path.join(cache_dir, "go")
+                    if dir_exists(go_tc_root) {
+                        let ents = std.sys.Fs.list(go_tc_root) catch { _ => [] }
+                        let ei: u64 = 0u64
+                        while ei < ents.len() {
+                            let vnm = ents[ei].name
+                            if vnm != "." && vnm != ".." && version_matches_spec(vnm, req_go) {
+                                let vdir = std.path.join(go_tc_root, vnm)
+                                let adir = std.path.join(vdir, sg_arch)
+                                let comp = std.path.join(vdir, "${sg_arch}.complete")
+                                let bdir = std.path.join(adir, "bin")
+                                let gexe = std.path.join(bdir, go_exe_name)
+                                if file_exists(comp) && file_exists(gexe) &&
+                                   ffi_path_owned_no_symlink(adir, true, false) &&
+                                   ffi_path_owned_no_symlink(comp, false, false) &&
+                                   semver_triplet_gt(vnm, best_ver) {
+                                    best_ver = vnm.clone()
+                                    best_bin = bdir
+                                }
+                            }
+                            ei += 1u64
+                        }
+                    }
+                }
+                // 2) Fallback: check host PATH `go`
+                if best_bin.is_empty() {
+                    let sep = if is_windows_target() { ";" } else { ":" }
+                    let parts = host_path.split(sep)
+                    let pi: u64 = 0u64
+                    while pi < parts.len() {
+                        let d = parts[pi]
+                        if !d.is_empty() {
+                            let cand = std.path.join(d, go_exe_name)
+                            if file_exists(cand) {
+                                let gv = probe_go_exe_version(cand, host_path)
+                                if !gv.is_empty() && version_matches_spec(gv, req_go) {
+                                    best_ver = gv
+                                    best_bin = d.clone()
+                                    break
+                                }
+                            }
+                        }
+                        pi += 1u64
+                    }
+                }
+                if !best_bin.is_empty() {
+                    // Add ~/go/bin below go/bin so `<go_root>/bin` has highest precedence (matching actions/setup-go).
+                    if !sandbox_strict {
+                        let home = ffi_home_dir()
+                        if !home.is_empty() {
+                            let gbin = std.path.join(std.path.join(home, "go"), "bin")
+                            if dir_exists(gbin) { out_path.push(gbin) }
+                        }
+                    }
+                    out_path.push(best_bin.clone())
+                    kv_set(mut out_outputs, "go-version", best_ver)
+                    if sg_cache_on && !sandbox && !sandbox_strict {
+                        let home = ffi_home_dir()
+                        let has_go_cache = !home.is_empty() && (dir_exists(std.path.join(std.path.join(home, "go"), "pkg")) || dir_exists(std.path.join(std.path.join(home, ".cache"), "go-build")))
+                        kv_set(mut out_outputs, "cache-hit", if has_go_cache { "true" } else { "false" })
+                    }
+                    log.push_str("[bloodrun/setup-go] resolved cached/host go ${best_ver} at ${best_bin}\n")
+                    return ActionResult {
+                        handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                        out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                    }
+                }
+            }
+        }
+    }
+
+    // Warm toolcache fast-path for `actions/setup-java`: reuses `$RUNNER_TOOL_CACHE/Java_<Dist>_<Pkg>/<ver>/<arch>`
+    // populated on cold runs without spawning Node.js or Post hooks, and attaches cached Maven when `mvn` is missing.
+    if uses_matches(uses, "actions/setup-java") && !sandbox_strict && !cache_dir.is_empty() {
+        let sj_ok: bool = true
+        let sj_arch = host_tc_arch_tag()
+        let sj_check_latest: bool = false
+        let sji: u64 = 0u64
+        while sji < with_map.items.len() {
+            let sjk = std.text.ascii_lower_str(with_map.items[sji].key.trim())
+            let sjv = with_map.items[sji].val.trim()
+            let sjv_lo = std.text.ascii_lower_str(sjv)
+            if sjk == "check-latest" {
+                if sjv_lo == "true" { sj_check_latest = true }
+            } else if sjk == "architecture" {
+                if !arch_spec_matches_host(sjv_lo, sj_arch) { sj_ok = false; break }
+            } else if sjk == "distribution" || sjk == "java-version" || sjk == "java-version-file" || sjk == "java-package" || sjk == "cache" || sjk == "cache-dependency-path" || sjk == "token" || sjk == "job-status" {
+                // supported
+            } else if !sjv.is_empty() && sjv_lo != "false" {
+                sj_ok = false
+                break
+            }
+            sji += 1u64
+        }
+        let dist_raw = (kv_get_ci(with_map, "distribution") ?? "").trim()
+        let pkg_raw = (kv_get_ci(with_map, "java-package") ?? "").trim()
+        let tc_name = java_dist_toolcache_name(dist_raw, pkg_raw)
+        let jver_in = (kv_get_ci(with_map, "java-version") ?? "").trim()
+        let jvf_in = (kv_get_ci(with_map, "java-version-file") ?? "").trim()
+        if sj_ok && !sj_check_latest && !tc_name.is_empty() && (!jver_in.is_empty() || !jvf_in.is_empty()) {
+            let req_jv = if !jver_in.is_empty() { str_own(jver_in) } else { read_java_version_file(workspace, jvf_in) }
+            let req_jlo = std.text.ascii_lower_str(req_jv.trim())
+            if !req_jlo.is_empty() && !req_jlo.ends_with("-ea") {
+                let jtc_root = std.path.join(cache_dir, tc_name)
+                if dir_exists(jtc_root) {
+                    let java_exe_name = if is_windows_target() { "java.exe" } else { "java" }
+                    let best_jver: str = ""
+                    let best_jhome: str = ""
+                    let ents = std.sys.Fs.list(jtc_root) catch { _ => [] }
+                    let ei: u64 = 0u64
+                    while ei < ents.len() {
+                        let vnm = ents[ei].name
+                        if vnm != "." && vnm != ".." && version_matches_spec(vnm, req_jv) {
+                            let vdir = std.path.join(jtc_root, vnm)
+                            let jhome = std.path.join(vdir, sj_arch)
+                            let comp = std.path.join(vdir, "${sj_arch}.complete")
+                            let jexe = std.path.join(std.path.join(jhome, "bin"), java_exe_name)
+                            if file_exists(comp) && file_exists(jexe) &&
+                               ffi_path_owned_no_symlink(jhome, true, false) &&
+                               ffi_path_owned_no_symlink(comp, false, false) &&
+                               semver_triplet_gt(vnm, best_jver) {
+                                best_jver = vnm.clone()
+                                best_jhome = jhome
+                            }
+                        }
+                        ei += 1u64
+                    }
+                    if !best_jhome.is_empty() {
+                        let (jmaj, _, _, _) = parse_semver_triplet(best_jver)
+                        let arch_up = if sj_arch == "arm64" { "ARM64" } else { "X64" }
+                        kv_set(mut out_env, "JAVA_HOME", best_jhome)
+                        if jmaj > 0 {
+                            kv_set(mut out_env, "JAVA_HOME_${jmaj}_${arch_up}", best_jhome)
+                        }
+                        out_path.push(std.path.join(best_jhome, "bin"))
+                        let has_mvn = if is_windows_target() {
+                            has_exe_on_paths("mvn.cmd", out_path.view_of(), host_path) || has_exe_on_paths("mvn.exe", out_path.view_of(), host_path)
+                        } else {
+                            has_exe_on_paths("mvn", out_path.view_of(), host_path)
+                        }
+                        if !has_mvn && !no_download {
+                            if provision_maven_toolchain(cache_dir, locks) is .Some(mvn_bin_dir) {
+                                out_path.push(mvn_bin_dir.clone())
+                                log.push_str("[bloodrun/setup-java] resolved Apache Maven 3.9.16 at ${mvn_bin_dir}\n")
+                            }
+                        }
+                        kv_set(mut out_outputs, "distribution", dist_raw)
+                        kv_set(mut out_outputs, "version", best_jver)
+                        kv_set(mut out_outputs, "path", best_jhome)
+                        let jcache = std.text.ascii_lower_str((kv_get_ci(with_map, "cache") ?? "").trim())
+                        if !jcache.is_empty() && jcache != "false" {
+                            let home = ffi_home_dir()
+                            let jhit = if jcache == "maven" {
+                                !home.is_empty() && dir_exists(std.path.join(std.path.join(home, ".m2"), "repository"))
+                            } else if jcache == "gradle" {
+                                !home.is_empty() && dir_exists(std.path.join(std.path.join(home, ".gradle"), "caches"))
+                            } else { false }
+                            kv_set(mut out_outputs, "cache-hit", if jhit { "true" } else { "false" })
+                        }
+                        log.push_str("[bloodrun/setup-java] resolved cached ${dist_raw} ${best_jver} at ${best_jhome}\n")
+                        return ActionResult {
+                            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Warm installed-toolchain fast-path for `dtolnay/rust-toolchain`: avoids spawning bash + rustup
+    // when the exact requested rustup toolchain and clippy/rustfmt components are already installed on host.
+    if uses_matches(uses, "dtolnay/rust-toolchain") && !sandbox && !sandbox_strict {
+        let rt_ok: bool = true
+        let rt_tc_in: str = ""
+        let rt_comps_in: str = ""
+        let rti: u64 = 0u64
+        while rti < with_map.items.len() {
+            let rtk = std.text.ascii_lower_str(with_map.items[rti].key.trim())
+            let rtv = with_map.items[rti].val.trim()
+            if rtk == "toolchain" {
+                rt_tc_in = str_own(rtv)
+            } else if rtk == "components" {
+                rt_comps_in = str_own(rtv)
+            } else if rtk == "targets" {
+                if !rtv.is_empty() { rt_ok = false; break }
+            } else if rtk == "profile" {
+                let pv = std.text.ascii_lower_str(rtv)
+                if !pv.is_empty() && pv != "minimal" && pv != "default" { rt_ok = false; break }
+            } else if rtk == "default" {
+                // Setting RUSTUP_TOOLCHAIN scopes the selected toolchain cleanly to the job
+            } else if !rtv.is_empty() {
+                rt_ok = false
+                break
+            }
+            rti += 1u64
+        }
+        if rt_ok {
+            let ref_tag = std.text.ascii_lower_str(uses_after_at(uses))
+            let want_clippy: bool = false
+            let want_rustfmt: bool = false
+            let eff_tc: str = if !rt_tc_in.is_empty() {
+                rt_tc_in.clone()
+            } else if ref_tag == "stable" || ref_tag == "beta" || ref_tag == "nightly" {
+                ref_tag.clone()
+            } else if ref_tag == "clippy" {
+                want_clippy = true
+                "nightly"
+            } else if ref_tag == "rustfmt" {
+                want_rustfmt = true
+                "nightly"
+            } else if !ref_tag.is_empty() && is_ascii_digit(ref_tag.byte(0u64)) {
+                ref_tag.clone()
+            } else {
+                ""
+            }
+            if !eff_tc.is_empty() {
+                let comps_ok: bool = true
+                if !rt_comps_in.is_empty() {
+                    let cparts = rt_comps_in.replace(",", " ").replace("\n", " ").split(" ")
+                    let ci: u64 = 0u64
+                    while ci < cparts.len() {
+                        let cp = std.text.ascii_lower_str(cparts[ci].trim())
+                        if !cp.is_empty() {
+                            if cp == "clippy" { want_clippy = true }
+                            else if cp == "rustfmt" { want_rustfmt = true }
+                            else { comps_ok = false; break }
+                        }
+                        ci += 1u64
+                    }
+                }
+                let home = ffi_home_dir()
+                if comps_ok && !home.is_empty() {
+                    let triple = host_rustup_triple()
+                    let full_tc = if eff_tc.contains("-") && eff_tc.contains(triple) {
+                        eff_tc.clone()
+                    } else {
+                        "${eff_tc}-${triple}"
+                    }
+                    let tc_dir = std.path.join(std.path.join(std.path.join(home, ".rustup"), "toolchains"), full_tc)
+                    let tc_bin = std.path.join(tc_dir, "bin")
+                    let exe_ext = if is_windows_target() { ".exe" } else { "" }
+                    let rustc_p = std.path.join(tc_bin, "rustc${exe_ext}")
+                    let cargo_p = std.path.join(tc_bin, "cargo${exe_ext}")
+                    let clippy_ok = !want_clippy || file_exists(std.path.join(tc_bin, "cargo-clippy${exe_ext}"))
+                    let fmt_ok = !want_rustfmt || file_exists(std.path.join(tc_bin, "rustfmt${exe_ext}"))
+                    if file_exists(rustc_p) && file_exists(cargo_p) && clippy_ok && fmt_ok &&
+                       ffi_path_owned_no_symlink(tc_dir, true, false) {
+                        let cargo_bin = std.path.join(std.path.join(home, ".cargo"), "bin")
+                        if dir_exists(cargo_bin) { out_path.push(cargo_bin) }
+                        kv_set(mut out_env, "RUSTUP_TOOLCHAIN", full_tc)
+                        kv_set(mut out_outputs, "name", full_tc)
+                        kv_set(mut out_outputs, "cachekey", str_own(sha256_hex_str("rust-tc:${full_tc}")[0u64..16u64]))
+                        log.push_str("[bloodrun/rust-toolchain] resolved installed rustup toolchain ${full_tc}\n")
+                        return ActionResult {
+                            handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                            out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Warm toolcache / host fast-path for `oven-sh/setup-bun`: avoids spawning Node.js + GitHub API fetch on warm hits
+    // when an installed `bun` satisfies a concrete semver / range spec (e.g., "1.x", "1.5.0").
+    if uses_matches(uses, "oven-sh/setup-bun") && !sandbox_strict {
+        let sb_ok: bool = true
+        let sbi: u64 = 0u64
+        while sbi < with_map.items.len() {
+            let sbk = std.text.ascii_lower_str(with_map.items[sbi].key.trim())
+            let sbv = with_map.items[sbi].val.trim()
+            if sbk == "bun-version" || sbk == "bun-version-file" || sbk == "no-cache" || sbk == "token" {
+                // supported
+            } else if (sbk == "bun-download-url" || sbk == "registry-url") && sbv.is_empty() {
+                // empty default
+            } else {
+                sb_ok = false
+                break
+            }
+            sbi += 1u64
+        }
+        if sb_ok {
+            let bver_in = (kv_get_ci(with_map, "bun-version") ?? "").trim()
+            let bvf_in = (kv_get_ci(with_map, "bun-version-file") ?? "").trim()
+            let eff_bver: str = if !bver_in.is_empty() {
+                str_own(bver_in)
+            } else if !bvf_in.is_empty() {
+                let raw_bv = read_text_version_file(workspace, bvf_in)
+                raw_bv.trim().clone()
+            } else {
+                ""
+            }
+            if eff_bver.starts_with("v") || eff_bver.starts_with("V") {
+                eff_bver = str_own(eff_bver[1u64..eff_bver.len()])
+            }
+            // Only fast-path concrete semver / range specs starting with a digit (never "latest" or "canary").
+            if !eff_bver.is_empty() && is_ascii_digit(eff_bver.byte(0u64)) {
+                let bun_name = if is_windows_target() { "bun.exe" } else { "bun" }
+                let best_bver: str = ""
+                let best_bdir: str = ""
+                let cand_dirs: Vec<str> = []
+                if !cache_dir.is_empty() {
+                    let tc_bun = std.path.join(cache_dir, "bun")
+                    let barch = host_tc_arch_tag()
+                    if dir_exists(tc_bun) && ffi_path_owned_strict_no_symlink(tc_bun, true) {
+                        if (try std.sys.Fs.list(tc_bun)) is .Ok(bvers) {
+                            let bvi: u64 = 0u64
+                            while bvi < bvers.len() {
+                                let vnm = bvers[bvi].name
+                                if vnm != "." && vnm != ".." {
+                                    let vdir = std.path.join(tc_bun, vnm)
+                                    let adir = std.path.join(vdir, barch)
+                                    let comp = std.path.join(vdir, "${barch}.complete")
+                                    if file_exists(comp) && ffi_path_owned_strict_no_symlink(adir, true) {
+                                        let abin = std.path.join(adir, "bin")
+                                        if file_exists(std.path.join(abin, bun_name)) {
+                                            cand_dirs.push(abin)
+                                        } else if file_exists(std.path.join(adir, bun_name)) {
+                                            cand_dirs.push(adir)
+                                        }
+                                    }
+                                }
+                                bvi += 1u64
+                            }
+                        }
+                    }
+                }
+                let bhome = ffi_home_dir()
+                if !bhome.is_empty() {
+                    let hbun_bin = std.path.join(std.path.join(bhome, ".bun"), "bin")
+                    if file_exists(std.path.join(hbun_bin, bun_name)) && ffi_path_owned_no_symlink(hbun_bin, true, false) {
+                        cand_dirs.push(hbun_bin)
+                    }
+                }
+                if find_exe_on_path(bun_name, host_path) is .Some(hbd) {
+                    cand_dirs.push(hbd)
+                }
+                let cbi: u64 = 0u64
+                while cbi < cand_dirs.len() {
+                    let cd = cand_dirs[cbi]
+                    let bexe = std.path.join(cd, bun_name)
+                    let probed = probe_cmd_line_minimal(bexe, "--version", host_path, false).trim()
+                    if !probed.is_empty() && is_ascii_digit(probed.byte(0u64)) && version_matches_spec(probed, eff_bver) {
+                        if best_bver.is_empty() || semver_triplet_gt(probed, best_bver) {
+                            best_bver = str_own(probed)
+                            best_bdir = cd.clone()
+                        }
+                    }
+                    cbi += 1u64
+                }
+                if !best_bver.is_empty() && !best_bdir.is_empty() {
+                    let bun_inst = if (try std.path.parent(best_bdir)) is .Ok(bp) {
+                        let bnorm = normalize_slashes(best_bdir)
+                        if bnorm.ends_with("/bin") && !bp.is_empty() { bp } else { best_bdir.clone() }
+                    } else { best_bdir.clone() }
+                    out_path.push(best_bdir.clone())
+                    kv_set(mut out_env, "BUN_INSTALL", bun_inst)
+                    kv_set(mut out_outputs, "bun-version", best_bver)
+                    kv_set(mut out_outputs, "cache-hit", "true")
+                    log.push_str("[bloodrun/setup-bun] resolved cached/host bun ${best_bver} at ${best_bdir}\n")
+                    return ActionResult {
+                        handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                        out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
                     }
                 }
             }

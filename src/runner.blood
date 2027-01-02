@@ -3776,10 +3776,19 @@ priv fn peek_downstream_all_cached(
                 (co_path.is_empty() || co_path == ".") &&
                 co_repo.is_empty() && co_ref.is_empty() && !co_sub_en &&
                 sim_ws_sig.is_empty()
-            let is_ro_setup = uses_matches(dst.uses, "actions/setup-node") || uses_matches(dst.uses, "actions/setup-python") || uses_matches(dst.uses, "pnpm/action-setup")
+            let is_ro_setup = uses_matches(dst.uses, "actions/setup-node") ||
+                uses_matches(dst.uses, "actions/setup-python") ||
+                uses_matches(dst.uses, "pnpm/action-setup") ||
+                uses_matches(dst.uses, "actions/setup-go") ||
+                uses_matches(dst.uses, "actions/setup-java") ||
+                uses_matches(dst.uses, "dtolnay/rust-toolchain") ||
+                uses_matches(dst.uses, "oven-sh/setup-bun")
             if is_ro_setup && !sim_ws_sig.is_empty() &&
                (!(kv_get_ci(with_res, "node-version-file") ?? "").trim().is_empty() ||
                 !(kv_get_ci(with_res, "python-version-file") ?? "").trim().is_empty() ||
+                !(kv_get_ci(with_res, "go-version-file") ?? "").trim().is_empty() ||
+                !(kv_get_ci(with_res, "java-version-file") ?? "").trim().is_empty() ||
+                !(kv_get_ci(with_res, "bun-version-file") ?? "").trim().is_empty() ||
                 (uses_matches(dst.uses, "pnpm/action-setup") && (kv_get_ci(with_res, "version") ?? "").trim().is_empty())) {
                 return false
             }
@@ -3794,7 +3803,7 @@ priv fn peek_downstream_all_cached(
                 let nw_i: u64 = 0u64
                 while nw_i < norm_with.items.len() {
                     let nk = norm_with.items[nw_i].key
-                    if std.text.eq_ignore_ascii_case(nk, "node-version-file") || std.text.eq_ignore_ascii_case(nk, "python-version-file") || std.text.eq_ignore_ascii_case(nk, "package_json_file") {
+                    if std.text.eq_ignore_ascii_case(nk, "node-version-file") || std.text.eq_ignore_ascii_case(nk, "python-version-file") || std.text.eq_ignore_ascii_case(nk, "go-version-file") || std.text.eq_ignore_ascii_case(nk, "java-version-file") || std.text.eq_ignore_ascii_case(nk, "bun-version-file") || std.text.eq_ignore_ascii_case(nk, "package_json_file") {
                         if extract_rel_within_dir(workspace, norm_with.items[nw_i].val) is .Some(rel_vf) {
                             norm_with.items[nw_i].val = rel_vf
                         }
@@ -5451,6 +5460,8 @@ priv fn execute_single_job(
             let setup_reads_ws_file =
                 (uses_matches(st.uses, "actions/setup-node") && !(kv_get_ci(with_res, "node-version-file") ?? "").trim().is_empty()) ||
                 (uses_matches(st.uses, "actions/setup-python") && !(kv_get_ci(with_res, "python-version-file") ?? "").trim().is_empty()) ||
+                (uses_matches(st.uses, "actions/setup-go") && !(kv_get_ci(with_res, "go-version-file") ?? "").trim().is_empty()) ||
+                (uses_matches(st.uses, "actions/setup-java") && !(kv_get_ci(with_res, "java-version-file") ?? "").trim().is_empty()) ||
                 (uses_matches(st.uses, "pnpm/action-setup") && (kv_get_ci(with_res, "version") ?? "").trim().is_empty())
             let is_plain_checkout = uses_matches(st.uses, "actions/checkout") && (co_path.is_empty() || co_path == ".") && !co_sub_en && !co_hist_mut && !checkout_after_mut
             let mutating_mat_ok: bool = true
@@ -5469,7 +5480,7 @@ priv fn execute_single_job(
                 let swi: u64 = 0u64
                 while swi < with_res.items.len() {
                     let swk = with_res.items[swi].key
-                    if std.text.eq_ignore_ascii_case(swk, "node-version-file") || std.text.eq_ignore_ascii_case(swk, "python-version-file") || std.text.eq_ignore_ascii_case(swk, "package_json_file") {
+                    if std.text.eq_ignore_ascii_case(swk, "node-version-file") || std.text.eq_ignore_ascii_case(swk, "python-version-file") || std.text.eq_ignore_ascii_case(swk, "go-version-file") || std.text.eq_ignore_ascii_case(swk, "java-version-file") || std.text.eq_ignore_ascii_case(swk, "package_json_file") {
                         if extract_rel_within_dir(workspace, with_res.items[swi].val) is .Some(rel_vf) {
                             with_res.items[swi].val = rel_vf
                         }

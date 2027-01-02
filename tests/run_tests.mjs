@@ -15083,3 +15083,100 @@ jobs:
   assert.equal(cs[0].outcome, 'failure');
   assert.equal(cs[1].outcome, 'skipped', 'second biome step must be skipped on fail-fast');
 });
+
+test('203. Native warm toolcache fast-path for setup-go, setup-java, and setup-bun resolves highest matching cached version without JS spawn', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const archUp = arch === 'arm64' ? 'ARM64' : 'X64';
+
+  // Seed two cached Go toolcache versions (1.24.1 and 1.24.9) + .complete markers; highest match (1.24.9) must win!
+  for (const ver of ['1.24.1', '1.24.9']) {
+    const goBin = join(cdir, 'go', ver, arch, 'bin');
+    await mkdir(goBin, { recursive: true });
+    await writeFile(join(cdir, 'go', ver, `${arch}.complete`), '');
+    if (isWin) {
+      await writeFile(join(goBin, 'go.exe'), 'fake-exe');
+      await writeFile(join(goBin, 'go.cmd'), `@echo off\r\necho go version go${ver} windows/amd64\r\n`);
+    } else {
+      await writeFile(join(goBin, 'go'), `#!/bin/sh\necho "go version go${ver} linux/amd64"\n`, { mode: 0o755 });
+    }
+  }
+
+  // Seed cached Temurin JDK 21 in $RUNNER_TOOL_CACHE/Java_Temurin-Hotspot_jdk/21.0.13-100000002.0.LTS/<arch>
+  const jVer = '21.0.13-100000002.0.LTS';
+  const jHome = join(cdir, 'Java_Temurin-Hotspot_jdk', jVer, arch);
+  const jBin = join(jHome, 'bin');
+  await mkdir(jBin, { recursive: true });
+  await writeFile(join(cdir, 'Java_Temurin-Hotspot_jdk', jVer, `${arch}.complete`), '');
+  if (isWin) {
+    await writeFile(join(jBin, 'java.exe'), 'fake-exe');
+    await writeFile(join(jBin, 'java.cmd'), '@echo off\r\necho openjdk 21.0.13-cached\r\n');
+  } else {
+    await writeFile(join(jBin, 'java'), '#!/bin/sh\necho "openjdk 21.0.13-cached"\n', { mode: 0o755 });
+  }
+
+  // Seed cached Bun 1.5.0 on POSIX for oven-sh/setup-bun warm fast-path
+  if (!isWin) {
+    const bunDir = join(cdir, 'bun', '1.5.0', arch);
+    await mkdir(bunDir, { recursive: true });
+    await writeFile(join(cdir, 'bun', '1.5.0', `${arch}.complete`), '');
+    await writeFile(join(bunDir, 'bun'), '#!/bin/sh\necho 1.5.0\n', { mode: 0o755 });
+  }
+
+  await writeFile(join(work, 'go.mod'), 'module example.com/t203\n\ngo 1.24\ntoolchain go1.24.9\n');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't203.yml'), `name: WarmToolcache203
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      gover: \${{ steps.sg.outputs.go-version }}
+      gover_mod: \${{ steps.sgm.outputs.go-version }}
+      jver: \${{ steps.sj.outputs.version }}
+      jdist: \${{ steps.sj.outputs.distribution }}
+      bver: \${{ steps.sb.outputs.bun-version }}
+      jhome_ok: \${{ steps.chk.outputs.jhome_ok }}
+      jhome21_ok: \${{ steps.chk.outputs.jhome21_ok }}
+    steps:
+      - id: sg
+        uses: actions/setup-go@v6
+        with:
+          go-version: '^1.24'
+      - id: sgm
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - id: sj
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+${isWin ? '' : `      - id: sb
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.x'
+`}      - id: chk
+        shell: ${SHELL}
+        run: ${isWin
+          ? `$jh = $env:JAVA_HOME; $jh21 = $env:JAVA_HOME_21_${archUp}; Add-Content -Path $env:GITHUB_OUTPUT -Value ("jhome_ok=" + ([bool]($jh -and $jh.Contains("21.0.13")))); Add-Content -Path $env:GITHUB_OUTPUT -Value ("jhome21_ok=" + ($jh -eq $jh21))`
+          : `test "$(go version)" = "go version go1.24.9 linux/amd64"; test "$(java -version)" = "openjdk 21.0.13-cached"; test "$(bun --version)" = "1.5.0"; echo "jhome_ok=$(printf '%s' "$JAVA_HOME" | grep -q '21.0.13' && echo true || echo false)" >> "$GITHUB_OUTPUT"; echo "jhome21_ok=$(test "$JAVA_HOME" = "$JAVA_HOME_21_${archUp}" && echo true || echo false)" >> "$GITHUB_OUTPUT"`}
+`);
+  await initGitRepo(work);
+
+  const r = await runBr(['run', '.github/workflows/t203.yml', '-C', work, '--cache-dir', cdir, '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.outputs.gover, '1.24.9', 'setup-go must pick highest matching cached semver');
+  assert.equal(j.outputs.gover_mod, '1.24.9', 'setup-go go-version-file must parse go.mod toolchain directive');
+  assert.equal(j.outputs.jver, jVer, 'setup-java must resolve cached Temurin 21 version');
+  assert.equal(j.outputs.jdist, 'temurin');
+  if (!isWin) {
+    assert.equal(j.outputs.bver, '1.5.0', 'setup-bun must resolve cached Bun 1.5.0');
+  }
+  assert.equal(j.outputs.jhome_ok.toLowerCase(), 'true', 'JAVA_HOME must point at cached JDK');
+  assert.equal(j.outputs.jhome21_ok.toLowerCase(), 'true', `JAVA_HOME_21_${archUp} must match JAVA_HOME`);
+  assert.ok(!existsSync(join(cdir, 'actions')), 'warm native hits must not clone/spawn external JS actions');
+  assert.ok(!j.steps.some((s) => String(s.name || '').startsWith('Post ')), 'warm native hits must not queue Post JS hooks');
+});
