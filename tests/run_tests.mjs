@@ -15652,3 +15652,57 @@ jobs:
   assert.equal(rPr.code, 0, rPr.stderr + rPr.stdout);
   assert.equal(JSON.parse(rPr.stdout).workflows[0].jobs[0].outputs.had_prev, 'none', 'pull_request must not attach persistent local ./target');
 });
+
+test('208. Native cached fast-path for nubjs/setup-nub resolves cached nub CLI and fronts managed Node without external action spawn', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const nubDest = join(cdir, 'tool-caches', 'nub', `0.11.6-${arch}`);
+  const nubBin = isWin ? nubDest : join(nubDest, 'bin');
+  const fakeNodeBin = join(cdir, 'fake-nub', 'node', 'v24.1.0', 'bin');
+  await mkdir(nubBin, { recursive: true });
+  await mkdir(fakeNodeBin, { recursive: true });
+  const fakeNodeExe = join(fakeNodeBin, isWin ? 'node.exe' : 'node');
+  await writeFile(fakeNodeExe, isWin ? 'fake-node' : '#!/bin/sh\necho v24.1.0\n', { mode: 0o755 });
+  if (isWin) {
+    await writeFile(join(nubBin, 'nub.cmd'), `@echo off\r\nif "%1"=="--version" (echo v0.11.6& exit /b 0)\r\nif "%1"=="node" if "%2"=="which" (echo ${fakeNodeExe}& echo resolved from .nvmrc 1>&2& exit /b 0)\r\nexit /b 0\r\n`);
+  } else {
+    await writeFile(join(nubBin, 'nub'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "v0.11.6"; exit 0; fi\nif [ "$1" = "node" ] && [ "$2" = "which" ]; then echo "${fakeNodeExe}"; echo "resolved from .nvmrc" >&2; exit 0; fi\nexit 0\n`, { mode: 0o755 });
+  }
+  await writeFile(join(nubDest, '.bloodrun-nub-ready'), '1');
+
+  await writeFile(join(work, '.nvmrc'), '24\n');
+  await writeFile(join(work, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, '.github', 'workflows', 't208.yml'), `name: SetupNub208
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      nubv: \${{ steps.sn.outputs.nub-version }}
+      nodev: \${{ steps.sn.outputs.node-version }}
+      cen: \${{ steps.sn.outputs.caching-enabled }}
+      path_ok: \${{ steps.chk.outputs.path_ok }}
+    steps:
+      - id: sn
+        uses: nubjs/setup-nub@v0
+        with:
+          nub-version: "0.11.6"
+      - id: chk
+        shell: ${SHELL}
+        run: ${isWin
+          ? `$p = $env:PATH; Add-Content -Path $env:GITHUB_OUTPUT -Value ("path_ok=" + ([bool]($p.Contains("0.11.6") -and $p.Contains("v24.1.0"))))`
+          : `case "$PATH" in *v24.1.0*0.11.6*) echo "path_ok=true" >> "$GITHUB_OUTPUT" ;; *) echo "path_ok=false:$PATH" >> "$GITHUB_OUTPUT" ;; esac`}
+`);
+  await initGitRepo(work);
+
+  const r = await runBr(['run', '.github/workflows/t208.yml', '-C', work, '--cache', '--cache-dir', cdir, '--isolate-jobs', '--json']);
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const j = JSON.parse(r.stdout).workflows[0].jobs[0];
+  assert.equal(j.outputs.nubv, 'v0.11.6');
+  assert.equal(j.outputs.nodev, 'v24.1.0');
+  assert.equal(j.outputs.cen, 'true');
+  assert.equal(j.outputs.path_ok.toLowerCase(), 'true', `expected managed Node ahead of nub on PATH, got ${j.outputs.path_ok}`);
+  assert.ok(!existsSync(join(cdir, 'actions')), 'native setup-nub must not clone external composite action');
+});

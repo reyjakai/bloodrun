@@ -6204,7 +6204,248 @@ pub fn action_try_native_with_remote(
         }
     }
 
+    // Native cached fast-path for `nubjs/setup-nub`: caches exact-pinned `@nubjs/nub@X.Y.Z` CLI prefix under
+    // `<cache_dir>/tool-caches/nub/<ver>-<arch>`, runs live `nub node which` (and `nub node install` on cold pin)
+    // so Node pin changes always apply while eliminating the ~3.8s global npm reinstall on warm/real-push runs.
+    if uses_matches(uses, "nubjs/setup-nub") && !(sandbox || sandbox_strict) && !cache_dir.is_empty() {
+        let nb_ok: bool = true
+        let nb_ver_in: str = ""
+        let nb_cache_in: str = ""
+        let nb_pmc_in: str = "true"
+        let nbi: u64 = 0u64
+        while nbi < with_map.items.len() {
+            let nbk = std.text.ascii_lower_str(with_map.items[nbi].key.trim())
+            let nbv = with_map.items[nbi].val.trim()
+            if nbk == "nub-version" {
+                nb_ver_in = str_own(nbv)
+            } else if nbk == "cache" {
+                nb_cache_in = str_own(nbv)
+            } else if nbk == "package-manager-cache" {
+                nb_pmc_in = str_own(nbv)
+            } else if nbk == "working-directory" {
+                if !nbv.is_empty() && nbv != "." && nbv != "./" { nb_ok = false; break }
+            } else if nbk == "registry-url" || nbk == "scope" || nbk == "node-version" || nbk == "node-version-file" || nbk == "version" {
+                if !nbv.is_empty() { nb_ok = false; break }
+            } else if nbk != "cache-dependency-path" && nbk != "cache-key-prefix" && nbk != "always-auth" &&
+                      nbk != "token" && nbk != "check-latest" && nbk != "architecture" && nbk != "mirror" && nbk != "mirror-token" {
+                nb_ok = false
+                break
+            }
+            nbi += 1u64
+        }
+        let nb_ver = if nb_ver_in.starts_with("v") && nb_ver_in.len() > 1u64 { str_own(nb_ver_in[1u64..nb_ver_in.len()]) } else { nb_ver_in.clone() }
+        if nb_ok && is_exact_semver_xyz(nb_ver) {
+            if provision_nub_cli(nb_ver, cache_dir, host_path, no_download, locks) is .Some((nb_bin_dir, nb_exe)) {
+                out_path.push(nb_bin_dir.clone())
+                let sep = if is_windows_target() { ";" } else { ":" }
+                let nb_search = "${nb_bin_dir}${sep}${host_path}"
+                let wa: Vec<str> = ["node", "which"]
+                let (w_ok0, w_out0, w_err0) = run_nub_cmd(nb_exe, wa.view_of(), workspace, nb_search, 15000000000u64)
+                let w_out = w_out0
+                let w_err = w_err0
+                let w_ok = w_ok0
+                let fell_back_host = !w_ok || w_out.trim().is_empty() || std.text.ascii_lower_str(w_err).contains("from node on path")
+                if fell_back_host && !no_download &&
+                   (file_exists(std.path.join(workspace, ".node-version")) || file_exists(std.path.join(workspace, ".nvmrc")) || file_exists(std.path.join(workspace, "package.json"))) {
+                    let ia: Vec<str> = ["node", "install"]
+                    let _ = run_nub_cmd(nb_exe, ia.view_of(), workspace, nb_search, 120000000000u64)
+                    let (w_ok2, w_out2, w_err2) = run_nub_cmd(nb_exe, wa.view_of(), workspace, nb_search, 15000000000u64)
+                    w_ok = w_ok2
+                    w_out = w_out2
+                    w_err = w_err2
+                }
+                let node_ver_out: str = ""
+                let w_lines = w_out.replace("\r", "").lines()
+                let resolved_raw: str = ""
+                let wli: u64 = 0u64
+                while wli < w_lines.len() {
+                    let t = w_lines[wli].trim()
+                    if !t.is_empty() { resolved_raw = str_own(t); break }
+                    wli += 1u64
+                }
+                let is_managed = w_ok && !resolved_raw.is_empty() && !std.text.ascii_lower_str(w_err).contains("from node on path")
+                if is_managed {
+                    let res_norm = resolved_raw.replace("\\", "/")
+                    let last_sl: i64 = -1
+                    let rci: u64 = 0u64
+                    while rci < res_norm.len() {
+                        if res_norm.byte(rci) == 47u8 { last_sl = rci.to_i64() }
+                        rci += 1u64
+                    }
+                    if last_sl > 0 {
+                        let which_dir = str_own(res_norm[0u64..last_sl.to_u64()])
+                        if dir_exists(which_dir) {
+                            out_path.push(which_dir)
+                        }
+                    }
+                    node_ver_out = extract_nub_node_ver(res_norm)
+                }
+                let cache_lo = std.text.ascii_lower_str(nb_cache_in)
+                let pmc_lo = std.text.ascii_lower_str(nb_pmc_in)
+                let caching_en: bool = if !cache_lo.is_empty() {
+                    !(cache_lo == "false" || cache_lo == "0" || cache_lo == "no" || cache_lo == "off")
+                } else if pmc_lo == "false" || pmc_lo == "0" || pmc_lo == "no" || pmc_lo == "off" {
+                    false
+                } else {
+                    let has_lf = file_exists(std.path.join(workspace, "pnpm-lock.yaml")) ||
+                                 file_exists(std.path.join(workspace, "package-lock.json")) ||
+                                 file_exists(std.path.join(workspace, "bun.lock")) ||
+                                 file_exists(std.path.join(workspace, "bun.lockb")) ||
+                                 file_exists(std.path.join(workspace, "yarn.lock"))
+                    if has_lf { true }
+                    else if read_confined_regular_text(workspace, "package.json", 4194304u64) is .Some(pt) {
+                        pt.contains("\"packageManager\"") || pt.contains("\"devEngines\"")
+                    } else { false }
+                }
+                kv_set(mut out_outputs, "nub-version", "v${nb_ver}")
+                kv_set(mut out_outputs, "node-version", node_ver_out)
+                kv_set(mut out_outputs, "caching-enabled", if caching_en { "true" } else { "false" })
+                log.push_str("[bloodrun/setup-nub] resolved cached nub v${nb_ver} at ${nb_bin_dir}\n")
+                return ActionResult {
+                    handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+                    out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                    out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                }
+            }
+        }
+    }
+
     action_result_unhandled("")
+}
+
+priv fn is_exact_semver_xyz(s: str) -> bool {
+    if s.len() < 5u64 || s.len() > 32u64 { return false }
+    let parts = s.split(".")
+    if parts.len() != 3u64 { return false }
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        let p = parts[pi]
+        if p.is_empty() || p.len() > 10u64 { return false }
+        let ci: u64 = 0u64
+        while ci < p.len() {
+            if !is_ascii_digit(p.byte(ci)) { return false }
+            ci += 1u64
+        }
+        pi += 1u64
+    }
+    true
+}
+
+priv fn extract_nub_node_ver(res_norm: str) -> str {
+    let .Ok(idx) = (try res_norm.find("/node/")) else { return "" }
+    let st = idx + 6u64
+    let en = st
+    while en < res_norm.len() && res_norm.byte(en) != 47u8 { en += 1u64 }
+    if en > st { str_own(res_norm[st..en]) } else { "" }
+}
+
+priv fn run_nub_cmd(exe_path: str, args: [str], cwd: str, search_path: str, timeout_ns: u64) -> (bool, str, str) needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let cmd = if is_windows_target() {
+        let c = std.sys.command("cmd.exe")
+        c.args.push("/c")
+        c.args.push(exe_path.clone())
+        c
+    } else {
+        std.sys.command(exe_path)
+    }
+    let ai: u64 = 0u64
+    while ai < args.len() { cmd.args.push(args[ai].clone()); ai += 1u64 }
+    if !cwd.is_empty() && dir_exists(cwd) { cmd.cwd = cwd.clone() }
+    cmd.env = .Some(minimal_probe_env(exe_path, search_path))
+    cmd.timeout_ns = timeout_ns
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return (false, "", "") }
+    (out.status == (std.sys.Exit.Code { code: 0u8 }), out.stdout, out.stderr)
+}
+
+priv fn provision_nub_cli(
+    ver: str,
+    cache_dir: str,
+    host_path: str,
+    no_download: bool,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if cache_dir.is_empty() || !is_exact_semver_xyz(ver) { return .None }
+    let tc_parent = std.path.join(cache_dir, "tool-caches")
+    let _ = try std.sys.Fs.make_dir_all(tc_parent)
+    if !ffi_path_owned_no_symlink(tc_parent, true, true) { return .None }
+    let nub_root = std.path.join(tc_parent, "nub")
+    let _ = try std.sys.Fs.make_dir_all(nub_root)
+    if !ffi_path_owned_no_symlink(nub_root, true, true) { return .None }
+    let arch = host_tc_arch_tag()
+    let dest = std.path.join(nub_root, "${ver}-${arch}")
+    let bin_dir = if is_windows_target() { dest.clone() } else { std.path.join(dest, "bin") }
+    let nub_name = if is_windows_target() { "nub.cmd" } else { "nub" }
+    let nub_exe = std.path.join(bin_dir, nub_name)
+    let ready_m = std.path.join(dest, ".bloodrun-nub-ready")
+    if is_trusted_tc_ready(dest, ready_m, nub_exe) {
+        return .Some((bin_dir, nub_exe))
+    }
+    if no_download { return .None }
+
+    let lk_key = "nub-tc:${ver}-${arch}"
+    let claim: i64 = 1
+    while claim == 1 {
+        claim = std.sync.Shared.with_mutex(locks) { mut st =>
+            if st.cache_inflight.contains(lk_key) { 1 }
+            else { st.cache_inflight.push(lk_key.clone()); 2 }
+        }
+        if claim == 1 { let _ = BrCore.sleep_ms(50) }
+    }
+    if is_trusted_tc_ready(dest, ready_m, nub_exe) {
+        std.sync.Shared.with_mutex(locks) { mut st => st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key) }
+        return .Some((bin_dir, nub_exe))
+    }
+
+    let ok_inst: bool = false
+    let npm_name = if is_windows_target() { "npm.cmd" } else { "npm" }
+    if find_exe_on_path(npm_name, host_path) is .Some(npm_dir) {
+        let npm_exe = std.path.join(npm_dir, npm_name)
+        let stage = std.path.join(nub_root, ".stage-${ver}-${ffi_random_hex(6)}")
+        let _ = ffi_rm_rf(stage)
+        let _ = try std.sys.Fs.make_dir_all(stage)
+        if ffi_path_owned_no_symlink(stage, true, true) {
+            let cmd = if is_windows_target() {
+                let c = std.sys.command("cmd.exe")
+                c.args.push("/c")
+                c.args.push(npm_exe.clone())
+                c
+            } else {
+                std.sys.command(npm_exe)
+            }
+            cmd.args.push("install")
+            cmd.args.push("-g")
+            cmd.args.push("--no-audit")
+            cmd.args.push("--no-fund")
+            cmd.args.push("--prefix")
+            cmd.args.push(stage.clone())
+            cmd.args.push("@nubjs/nub@${ver}")
+            let ev = minimal_probe_env(npm_exe, host_path)
+            ev.push("NPM_CONFIG_PREFIX=${stage}")
+            cmd.env = .Some(ev)
+            cmd.timeout_ns = 120000000000u64
+            if (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status == (std.sys.Exit.Code { code: 0u8 }) {
+                let stage_bin = if is_windows_target() { stage.clone() } else { std.path.join(stage, "bin") }
+                let stage_nub = std.path.join(stage_bin, nub_name)
+                if file_exists(stage_nub) {
+                    let va: Vec<str> = ["--version"]
+                    let sep = if is_windows_target() { ";" } else { ":" }
+                    let (vok, vout, _) = run_nub_cmd(stage_nub, va.view_of(), stage, "${stage_bin}${sep}${host_path}", 10000000000u64)
+                    if vok && vout.trim().starts_with("v${ver}") {
+                        let _ = ffi_rm_rf(dest)
+                        if (try std.sys.Fs.rename(stage, dest)).is_ok() && file_exists(nub_exe) {
+                            let _ = ffi_write_file_private(ready_m, "1")
+                            ok_inst = is_trusted_tc_ready(dest, ready_m, nub_exe)
+                        }
+                    }
+                }
+            }
+        }
+        if !ok_inst { let _ = ffi_rm_rf(stage) }
+    }
+    std.sync.Shared.with_mutex(locks) { mut st =>
+        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+    }
+    if ok_inst { .Some((bin_dir, nub_exe)) } else { .None }
 }
 
 // ============================================================================
