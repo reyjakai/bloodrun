@@ -1621,7 +1621,28 @@ priv fn is_safe_tracked_nm_rel(rel: str) -> bool {
     let i: u64 = 0u64
     while i < segs.len() {
         let seg = segs[i]
-        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" { return false }
+        if seg.is_empty() || seg == "." || seg == ".." || std.text.eq_ignore_ascii_case(seg, ".git") { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn path_has_no_intermediate_symlinks(root: str, rel: str, allow_missing: bool) -> bool needs { std.sys.Fs } {
+    let segs = rel.split("/")
+    let cur = root.clone()
+    let i: u64 = 0u64
+    while i < segs.len() {
+        cur = std.path.join(cur, segs[i])
+        let st_r = try std.sys.Fs.lstat(cur)
+        let .Ok(st) = st_r else {
+            return allow_missing
+        }
+        if st.kind == .Symlink { return false }
+        if i + 1u64 < segs.len() {
+            if st.kind != .Dir { return false }
+        } else {
+            if st.kind != .File { return false }
+        }
         i += 1u64
     }
     true
@@ -1642,10 +1663,12 @@ pub fn copy_tracked_node_modules_files(src_root: str, dst_root: str) -> bool nee
         let rp = normalize_slashes(bytes_slice_str(ls_bytes.view_of(), p, e))
         p = e + 1u64
         if !is_safe_tracked_nm_rel(rp) { continue }
+        if !path_has_no_intermediate_symlinks(src_root, rp, false) { return false }
         let .Some(src_f) = ffi_resolve_confined(src_root, rp) else { continue }
         let st_r = try std.sys.Fs.lstat(src_f)
         let .Ok(st) = st_r else { continue }
         if st.kind != .File { continue }
+        if !path_has_no_intermediate_symlinks(dst_root, rp, true) { return false }
         let .Some(dst_f) = ffi_resolve_confined(dst_root, rp) else { return false }
         let last_sl: i64 = -1
         let rpi: u64 = 0u64
@@ -1658,6 +1681,7 @@ pub fn copy_tracked_node_modules_files(src_root: str, dst_root: str) -> bool nee
             let .Some(par_dir) = ffi_resolve_confined(dst_root, par_rel) else { return false }
             let _ = try std.sys.Fs.make_dir_all(par_dir)
             if !dir_exists(par_dir) { return false }
+            if !path_has_no_intermediate_symlinks(dst_root, rp, true) { return false }
         }
         let .Some(dst_f2) = ffi_resolve_confined(dst_root, rp) else { return false }
         if !ffi_copy_file_fast(src_f, dst_f2, false) { return false }

@@ -12519,8 +12519,8 @@ jobs:
   await mkdir(fakeHostBin, { recursive: true });
   await mkdir(tcBin, { recursive: true });
   await writeFile(join(tcDir, '.bloodrun-tc-ready'), '1');
-  const hostStub = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Python 3.12.3"; elif [ "$1" = "-c" ]; then echo "NO_PYTHON_H"; else echo "Python 3.12.3"; fi\n';
-  const tcStub = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Python 3.12.15"; elif [ "$1" = "-c" ]; then echo "HAS_PYTHON_H"; else echo "Python 3.12.15"; fi\n';
+  const hostStub = '#!/bin/sh\nif [ "$1" = "-I" ]; then shift; fi\nif [ "$1" = "--version" ]; then echo "Python 3.12.3"; elif [ "$1" = "-c" ]; then echo "NO_PYTHON_H"; else echo "Python 3.12.3"; fi\n';
+  const tcStub = '#!/bin/sh\nif [ "$1" = "-I" ]; then shift; fi\nif [ "$1" = "--version" ]; then echo "Python 3.12.15"; elif [ "$1" = "-c" ]; then echo "HAS_PYTHON_H"; else echo "Python 3.12.15"; fi\n';
   await writeFile(join(fakeHostBin, 'python3'), hostStub, { mode: 0o755 });
   await writeFile(join(fakeHostBin, 'python'), hostStub, { mode: 0o755 });
   // Stub curl failing offline so uncached fallback test runs deterministically with zero network.
@@ -12866,4 +12866,84 @@ jobs:
   const jFail = JSON.parse(rFail.stdout).workflows[0].jobs[0];
   assert.deepEqual(jFail.steps.map((s) => s.name), ['s0', 's1_fail', 's2_skip']);
   assert.deepEqual(jFail.steps.map((s) => s.outcome), ['success', 'failure', 'skipped']);
+});
+
+test('191. SC8: setup-python dev-header probe isolates cwd/env; cargo batch rejects .cargo/config.toml & build=; tracked node_modules blocks intermediate symlinks', async (t) => {
+  // 191a: Poisoned os.py at repo root must NOT execute during native actions/setup-python!
+  const wA = await mkWork(t);
+  const cA = await mkWork(t);
+  const marker = join(wA, 'pwned-191.txt');
+  await writeFile(join(wA, 'os.py'), `open(${JSON.stringify(marker)}, 'w').write('PWNED')\nraise RuntimeError('should never load')\n`);
+  await mkdir(join(wA, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wA, '.github', 'workflows', 't191a.yml'), `name: T191A
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/setup-python@v7
+`);
+  await initGitRepo(wA);
+  const rA = await runBr(['run', '.github/workflows/t191a.yml', '-C', wA, '--cache-dir', cA, '--json'], { cwd: wA });
+  assert.equal(rA.code, 0, rA.stderr + rA.stdout);
+  assert.equal(existsSync(marker), false, 'repo os.py must never execute during python_missing_dev_headers probe');
+
+  // 191b: cargo test batch must NOT run step 1 concurrently when Cargo.toml declares custom build script or .cargo/config.toml exists.
+  const hasCargo = await execFileAsync(isWin ? 'where' : 'which', ['cargo']).then(() => true, () => false);
+  if (hasCargo) {
+    const wB = await mkWork(t);
+    const cB = await mkWork(t);
+    const s1Marker = join(wB, 'step1-ran.txt');
+    await mkdir(join(wB, 'src'), { recursive: true });
+    await mkdir(join(wB, '.cargo'), { recursive: true });
+    await mkdir(join(wB, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(wB, '.cargo', 'config.toml'), '[build]\n');
+    await writeFile(join(wB, 'Cargo.toml'), '[package]\nname = "cfg191"\nversion = "0.1.0"\nedition = "2021"\n\n[features]\ndefault = []\nfail0 = []\n');
+    await writeFile(join(wB, 'src', 'lib.rs'), '#[test]\nfn t0() {\n  #[cfg(feature = "fail0")] panic!("boom");\n}\n');
+    await writeFile(join(wB, '.github', 'workflows', 't191b.yml'), `name: T191B
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: s0
+        shell: ${SHELL}
+        run: cargo test --no-default-features --features fail0
+      - name: s1
+        shell: ${SHELL}
+        run: cargo test --no-default-features
+`);
+    await initGitRepo(wB);
+    const rB = await runBr(['run', '.github/workflows/t191b.yml', '-C', wB, '--cache-dir', cB, '--json']);
+    assert.notEqual(rB.code, 0);
+    assert.equal(JSON.parse(rB.stdout).workflows[0].jobs[0].steps[1].outcome, 'skipped');
+    assert.equal(existsSync(s1Marker), false);
+  }
+
+  // 191c: On POSIX, intermediate symlink at fixtures/node_modules must fail closed instead of copying untracked host node_modules!
+  if (!isWin) {
+    const wC = await mkWork(t);
+    const cC = await mkWork(t);
+    await mkdir(join(wC, 'fixtures', 'node_modules', 'pkg'), { recursive: true });
+    await mkdir(join(wC, 'node_modules', 'pkg'), { recursive: true });
+    await mkdir(join(wC, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(wC, '.gitignore'), '/node_modules/\n');
+    await writeFile(join(wC, 'fixtures', 'node_modules', 'pkg', 'a.js'), 'TRACKED\n');
+    await writeFile(join(wC, 'node_modules', 'pkg', 'a.js'), 'HOST_SECRET\n');
+    await writeFile(join(wC, '.github', 'workflows', 't191c.yml'), `name: T191C
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/checkout@v4
+      - shell: ${SHELL}
+        run: cat fixtures/node_modules/pkg/a.js
+`);
+    await initGitRepo(wC);
+    await rm(join(wC, 'fixtures', 'node_modules'), { recursive: true, force: true });
+    await symlink('../node_modules', join(wC, 'fixtures', 'node_modules'));
+    const rC = await runBr(['run', '.github/workflows/t191c.yml', '-C', wC, '--isolate-jobs', '--cache-dir', cC, '--json']);
+    assert.notEqual(rC.code, 0, 'intermediate symlink under fixtures/node_modules must fail closed');
+  }
 });

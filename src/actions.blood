@@ -506,9 +506,17 @@ priv fn probe_python_version(exe_path: str) -> str needs { std.sys.Process } {
 
 // GitHub Actions setup-python always ships CPython development headers (Python.h),
 // whereas minimal Linux hosts often have `python3` without `python3-dev`.
+// Runs in isolated mode (-I) from a safe non-repo cwd with a minimal env so untrusted
+// repo modules (e.g. os.py/sysconfig.py) and caller secrets can never be hijacked/leaked.
 // Returns true ONLY when the interpreter explicitly reports NO_PYTHON_H (never triggers on fake stubs).
-priv fn python_missing_dev_headers(exe_path: str) -> bool needs { std.sys.Process } {
+priv fn python_missing_dev_headers(exe_path: str, host_path: str) -> bool needs { std.sys.Fs, std.sys.Process, BrCore } {
     let cmd = std.sys.command(exe_path)
+    let safe_cwd = ffi_temp_dir()
+    if !safe_cwd.is_empty() && dir_exists(safe_cwd) {
+        cmd.cwd = safe_cwd
+    }
+    cmd.env = .Some(minimal_probe_env(exe_path, host_path))
+    cmd.args.push("-I")
     cmd.args.push("-c")
     cmd.args.push("import os, sysconfig; p = sysconfig.get_path('include') or ''; print('NO_PYTHON_H' if (not p or not os.path.isfile(os.path.join(p, 'Python.h'))) else 'HAS_PYTHON_H')")
     cmd.timeout_ns = 5000000000u64
@@ -1070,7 +1078,7 @@ priv fn has_exe_on_paths(exe_name: str, extra_path: [str], host_path: str) -> bo
 }
 
 priv fn is_safe_nbgv_ver(v: str) -> bool {
-    if v.is_empty() || v.len() > 64u64 || v.contains("..") { return false }
+    if v.is_empty() || v.starts_with("-") || v.len() > 64u64 || v.contains("..") { return false }
     let i: u64 = 0u64
     while i < v.len() {
         let c = v.byte(i)
@@ -1082,11 +1090,11 @@ priv fn is_safe_nbgv_ver(v: str) -> bool {
 
 // Provision the `nbgv` .NET CLI tool into cache_dir/toolchains/nbgv-cli when `dotnet/nbgv` runs on .NET 10+
 // (where dotnet/nbgv uses `dotnet tool exec` instead of global install) and host lacks pre-installed `nbgv`.
+// Only invokes dotnet from trusted host_path or bloodrun's verified toolchains/dotnet (never step GITHUB_PATH/DOTNET_ROOT).
 priv fn provision_nbgv_tool(
     cache_dir: str,
     tool_ver: str,
-    extra_path: [str],
-    cur_env: KvMap,
+    host_path: str,
     cancel_file: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
 ) -> Option<str> needs { std.sys.Fs, BrCore } {
@@ -1123,28 +1131,46 @@ priv fn provision_nbgv_tool(
         let _ = ffi_rm_rf(stage)
         let _ = try std.sys.Fs.make_dir_all(stage)
         if ffi_path_owned_no_symlink(stage, true, true) {
-            let argv = std.bytes.Bytes.new()
-            argv.push_str("[\"dotnet\",\"tool\",\"install\",\"--tool-path\",")
-            argv.push_str(std.json.encode<str>(stage))
-            if has_ver {
-                argv.push_str(",\"--version\",")
-                argv.push_str(std.json.encode<str>(tv))
-            }
-            argv.push_str(",\"nbgv\"]")
+            let trusted_dn_ep: Vec<str> = []
             let t_env = kv_new()
-            if kv_get_ci(cur_env, "DOTNET_ROOT") is .Some(dr) {
-                if !dr.is_empty() { kv_set(mut t_env, "DOTNET_ROOT", dr) }
+            let tc_dn_dir = std.path.join(tc_root, "dotnet")
+            let tc_dn_exe = std.path.join(tc_dn_dir, if is_windows_target() { "dotnet.exe" } else { "dotnet" })
+            if ffi_path_owned_no_symlink(tc_dn_dir, true, false) && file_exists(tc_dn_exe) {
+                trusted_dn_ep.push(tc_dn_dir.clone())
+                kv_set(mut t_env, "DOTNET_ROOT", tc_dn_dir)
             }
-            kv_set(mut t_env, "DOTNET_NOLOGO", "1")
-            kv_set(mut t_env, "DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-            let ir = ffi_exec_run_ex(argv.to_str() ?? "[]", "argv-direct", stage, t_env, extra_path, [], 90000, false, false, false, "", cancel_file)
-            let stage_exe = std.path.join(stage, exe_name)
-            if ir.ran && ir.exit_code == 0 && file_exists(stage_exe) {
-                let one: Vec<u8> = [49u8]
-                let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
-                if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, exe_path) {
-                    let _ = ffi_rm_rf(stage)
-                    result_opt = .Some(dest)
+            let dn_name = if is_windows_target() { "dotnet.exe" } else { "dotnet" }
+            let use_dn = if !trusted_dn_ep.is_empty() {
+                tc_dn_exe.clone()
+            } else if find_exe_on_path(dn_name, host_path) is .Some(hdn) {
+                std.path.join(hdn, dn_name)
+            } else {
+                ""
+            }
+            if !use_dn.is_empty() {
+                let argv = std.bytes.Bytes.new()
+                argv.push_str("[")
+                argv.push_str(std.json.encode<str>(use_dn))
+                argv.push_str(",\"tool\",\"install\",\"--tool-path\",")
+                argv.push_str(std.json.encode<str>(stage))
+                if has_ver {
+                    argv.push_str(",\"--version\",")
+                    argv.push_str(std.json.encode<str>(tv))
+                }
+                argv.push_str(",\"nbgv\"]")
+                kv_set(mut t_env, "DOTNET_NOLOGO", "1")
+                kv_set(mut t_env, "DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+                let ir = ffi_exec_run_ex(argv.to_str() ?? "[]", "argv-direct", stage, t_env, trusted_dn_ep.view_of(), [], 90000, false, false, false, "", cancel_file)
+                let stage_exe = std.path.join(stage, exe_name)
+                if ir.ran && ir.exit_code == 0 && file_exists(stage_exe) {
+                    let one: Vec<u8> = [49u8]
+                    let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
+                    if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, exe_path) {
+                        let _ = ffi_rm_rf(stage)
+                        result_opt = .Some(dest)
+                    } else {
+                        let _ = ffi_rm_rf(stage)
+                    }
                 } else {
                     let _ = ffi_rm_rf(stage)
                 }
@@ -3362,9 +3388,12 @@ pub fn action_try_native_with_remote(
         let is_shallow = file_exists(shallow_file)
         let need_fetch_hist = (fetch_depth == 0 && is_shallow) || (fetch_depth > 1 && is_shallow) || (explicit_fetch_tags && dir_exists(git_dir))
         if need_fetch_hist && !sandbox && !sandbox_strict && !no_download {
+            let no_hooks_cfg = if is_windows_target() { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }
             let rurl_cmd = std.sys.command("git")
             rurl_cmd.cwd = dst.clone()
             rurl_cmd.timeout_ns = 10000000000u64
+            rurl_cmd.args.push("-c")
+            rurl_cmd.args.push("core.fsmonitor=false")
             rurl_cmd.args.push("remote")
             rurl_cmd.args.push("get-url")
             rurl_cmd.args.push("origin")
@@ -3374,6 +3403,7 @@ pub fn action_try_native_with_remote(
             if !origin_url.is_empty() {
                 let fh_env = kv_new()
                 kv_set(mut fh_env, "GIT_TERMINAL_PROMPT", "0")
+                kv_set(mut fh_env, "GCM_INTERACTIVE", "never")
                 let fh_masks: Vec<str> = []
                 let tok = (kv_get_ci(with_map, "token") ?? (kv_get(gh_ctx, "token") ?? "")).trim()
                 let srv_base = if !req_srv_n.is_empty() { req_srv_n.clone() } else { cur_srv_n.clone() }
@@ -3391,6 +3421,8 @@ pub fn action_try_native_with_remote(
                 let head_sha_cmd = std.sys.command("git")
                 head_sha_cmd.cwd = dst.clone()
                 head_sha_cmd.timeout_ns = 10000000000u64
+                head_sha_cmd.args.push("-c")
+                head_sha_cmd.args.push("core.fsmonitor=false")
                 head_sha_cmd.args.push("rev-parse")
                 head_sha_cmd.args.push("HEAD")
                 let head_sha: str = if (try std.sys.Process.run_status(head_sha_cmd)) is .Ok(ho) {
@@ -3402,7 +3434,9 @@ pub fn action_try_native_with_remote(
                 let fh_last_log: str = ""
                 if is_valid_git_sha40(head_sha) && is_shallow && (fetch_depth == 0 || fetch_depth > 1) {
                     let argv1 = std.bytes.Bytes.new()
-                    argv1.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"fetch\"")
+                    argv1.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"-c\",")
+                    argv1.push_str(std.json.encode<str>(no_hooks_cfg))
+                    argv1.push_str(",\"-c\",\"core.fsmonitor=false\",\"-c\",\"credential.helper=\",\"fetch\"")
                     if fetch_depth == 0 {
                         argv1.push_str(",\"--unshallow\"")
                     } else {
@@ -3420,7 +3454,9 @@ pub fn action_try_native_with_remote(
                 if !fh_ok {
                     let still_shallow = file_exists(shallow_file)
                     let argv2 = std.bytes.Bytes.new()
-                    argv2.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"fetch\"")
+                    argv2.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"-c\",")
+                    argv2.push_str(std.json.encode<str>(no_hooks_cfg))
+                    argv2.push_str(",\"-c\",\"core.fsmonitor=false\",\"-c\",\"credential.helper=\",\"fetch\"")
                     if fetch_depth == 0 && still_shallow {
                         argv2.push_str(",\"--unshallow\"")
                     } else if fetch_depth > 1 && still_shallow {
@@ -3449,12 +3485,15 @@ pub fn action_try_native_with_remote(
         }
         let submod = std.text.ascii_lower_str((kv_get_ci(with_map, "submodules") ?? "").trim())
         if submod == "true" || submod == "recursive" {
+            let no_hooks_sm = if is_windows_target() { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" }
             let sm_str = if submod == "recursive" {
-                "git -c core.symlinks=false submodule update --init --recursive"
+                "git -c core.symlinks=false -c ${no_hooks_sm} -c core.fsmonitor=false -c credential.helper= submodule update --init --recursive"
             } else {
-                "git -c core.symlinks=false submodule update --init"
+                "git -c core.symlinks=false -c ${no_hooks_sm} -c core.fsmonitor=false -c credential.helper= submodule update --init"
             }
             let sm_env = kv_new()
+            kv_set(mut sm_env, "GIT_TERMINAL_PROMPT", "0")
+            kv_set(mut sm_env, "GCM_INTERACTIVE", "never")
             let sm_masks: Vec<str> = []
             let tok = (kv_get_ci(with_map, "token") ?? (kv_get(gh_ctx, "token") ?? "")).trim()
             let srv_base = if !req_srv_n.is_empty() { req_srv_n.clone() } else { cur_srv_n.clone() }
@@ -3972,7 +4011,7 @@ pub fn action_try_native_with_remote(
             }
             ci += 1u64
         }
-        let host_missing_headers = !matched_exe.is_empty() && !sandbox_strict && !cache_dir.is_empty() && python_missing_dev_headers(matched_exe)
+        let host_missing_headers = !matched_exe.is_empty() && !sandbox && !sandbox_strict && !cache_dir.is_empty() && python_missing_dev_headers(matched_exe, host_path)
         if (matched_dir.is_empty() || host_missing_headers) && !sandbox_strict && !cache_dir.is_empty() {
             let py_min_opt: Option<i64> = if !matched_ver.is_empty() {
                 match parse_python_provision_minor(matched_ver) {
@@ -3993,7 +4032,7 @@ pub fn action_try_native_with_remote(
                 }
                 if cand_tc is .Some((prov_dir, prov_exe)) {
                     let actual = probe_python_version(prov_exe)
-                    if !actual.is_empty() && (ver.is_empty() || version_matches_spec(actual, ver)) && !python_missing_dev_headers(prov_exe) {
+                    if !actual.is_empty() && (ver.is_empty() || version_matches_spec(actual, ver)) && (sandbox || !python_missing_dev_headers(prov_exe, host_path)) {
                         matched_dir = prov_dir
                         matched_exe = prov_exe
                         matched_cname = if is_windows_target() { "python.exe" } else { "python3" }
@@ -6564,7 +6603,7 @@ pub fn action_run_external_with_remote(
                         let nbgv_exe = if is_windows_target() { "nbgv.exe" } else { "nbgv" }
                         if !has_exe_on_paths(nbgv_exe, cur_path.view_of(), host_path) {
                             let tv = (kv_get_ci(merged_inputs, "toolVersion") ?? "").trim()
-                            if provision_nbgv_tool(cache_dir, str_own(tv), cur_path.view_of(), cur_env, cancel_file, locks) is .Some(nbgv_dir) {
+                            if provision_nbgv_tool(cache_dir, str_own(tv), host_path, cancel_file, locks) is .Some(nbgv_dir) {
                                 cur_path.push(nbgv_dir.clone())
                                 total_path.push(nbgv_dir.clone())
                                 total_log.push_str("[bloodrun/dotnet-nbgv] provisioned nbgv CLI at ${nbgv_dir}\n")

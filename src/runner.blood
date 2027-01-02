@@ -562,7 +562,7 @@ priv fn dir_has_pure_cargo_tests_rec(dir: str, depth: i64, mut count: u64) -> bo
     let i: u64 = 0u64
     while i < entries.len() {
         let nm = entries[i].name
-        if nm == "." || nm == ".." || nm == ".git" || nm == "target" || nm == "fuzz" || nm == "benchmarks" || nm == "scripts" {
+        if nm == "." || nm == ".." || nm == ".git" || nm == "target" {
             i += 1u64; continue
         }
         if nm == "build.rs" { return false }
@@ -579,11 +579,16 @@ priv fn dir_has_pure_cargo_tests_rec(dir: str, depth: i64, mut count: u64) -> bo
                 let .Some(txt) = txt_opt else { return false }
                 let lo = std.text.ascii_lower_str(txt)
                 if lo.contains("tcplistener") || lo.contains("udpsocket") || lo.contains("unixlistener") ||
-                   lo.contains("file::create") || lo.contains("fs::write") ||
+                   lo.contains("file::create") || lo.contains("fs::write") || lo.contains("std::fs") ||
+                   lo.contains("std::process") || lo.contains("std::net") || lo.contains("std::env") ||
                    lo.contains("remove_file") || lo.contains("remove_dir") || lo.contains("create_dir") ||
-                   lo.contains("set_current_dir") || lo.contains("command::new") || lo.contains("std::process::command") ||
-                   lo.contains("openoptions") || lo.contains("env::set_var") || lo.contains("env::remove_var") ||
-                   lo.contains("fs::copy") || lo.contains("fs::rename") {
+                   lo.contains("set_current_dir") || lo.contains("command::new") ||
+                   lo.contains("openoptions") || lo.contains("::options") ||
+                   lo.contains("symlink") || lo.contains("hard_link") || lo.contains("set_permissions") ||
+                   lo.contains("include!") || lo.contains("#[path") ||
+                   lo.contains("env::set_var") || lo.contains("env::remove_var") ||
+                   lo.contains("fs::copy") || lo.contains("fs::rename") ||
+                   lo.contains("github_env") || lo.contains("github_output") || lo.contains("github_path") || lo.contains("github_step_summary") {
                     return false
                 }
             }
@@ -591,6 +596,17 @@ priv fn dir_has_pure_cargo_tests_rec(dir: str, depth: i64, mut count: u64) -> bo
             return false
         }
         i += 1u64
+    }
+    true
+}
+
+priv fn cargo_toml_is_pure_single_crate(path: str) -> bool needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(txt) = txt_opt else { return false }
+    let lo = std.text.ascii_lower_str(txt)
+    if lo.contains("[workspace]") || lo.contains("proc-macro") || lo.contains("build =") || lo.contains("build=") ||
+       lo.contains("path =") || lo.contains("path=") || lo.contains("git =") || lo.contains("git=") {
+        return false
     }
     true
 }
@@ -694,8 +710,15 @@ priv fn run_parallel_cargo_batch(
 }
 
 priv fn is_pure_cargo_test_batch_ws(workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
-    if !file_exists(std.path.join(workdir, "Cargo.toml")) { return false }
+    let ct = std.path.join(workdir, "Cargo.toml")
+    if !file_exists(ct) { return false }
+    if workdir != workspace && file_exists(std.path.join(workspace, "Cargo.toml")) { return false }
     if file_exists(std.path.join(workdir, "build.rs")) || file_exists(std.path.join(workspace, "build.rs")) { return false }
+    if file_exists(std.path.join(workdir, ".cargo/config")) || file_exists(std.path.join(workdir, ".cargo/config.toml")) ||
+       file_exists(std.path.join(workspace, ".cargo/config")) || file_exists(std.path.join(workspace, ".cargo/config.toml")) {
+        return false
+    }
+    if !cargo_toml_is_pure_single_crate(ct) { return false }
     let cnt: u64 = 0u64
     dir_has_pure_cargo_tests_rec(workdir, 0, mut cnt)
 }
