@@ -1745,6 +1745,60 @@ priv fn is_allowed_service_opt_flag(f: str) -> bool {
     f == "--cpus" || f == "--memory" || f == "--shm-size"
 }
 
+// Parse Docker Go-style duration strings (e.g. "10s", "500ms", "1m30s", "2h", "0s") into milliseconds.
+// Returns -1 if empty or malformed.
+priv fn parse_docker_duration_ms(raw: str) -> i64 {
+    let s = raw.trim()
+    if s.is_empty() { return -1 }
+    let i: u64 = 0u64
+    let total_ms: i64 = 0
+    let any_part: bool = false
+    while i < s.len() {
+        let num_start = i
+        while i < s.len() && is_ascii_digit(s.byte(i)) { i += 1u64 }
+        let whole_end = i
+        let frac_ms_num: i64 = 0
+        let frac_scale: i64 = 1
+        if i < s.len() && s.byte(i) == 46u8 {
+            i += 1u64
+            let fdigits: i64 = 0
+            while i < s.len() && is_ascii_digit(s.byte(i)) {
+                if fdigits < 3 {
+                    frac_ms_num = frac_ms_num * 10 + (s.byte(i) - 48u8).to_i64()
+                    frac_scale *= 10
+                    fdigits += 1
+                }
+                i += 1u64
+            }
+        }
+        if whole_end == num_start && frac_scale == 1 { return -1 }
+        let whole_v: i64 = if whole_end > num_start {
+            let whole_opt: Option<i64> = try std.num.parse_i64(s[num_start..whole_end])
+            match whole_opt {
+                .Some(v) => v
+                .None => return -1
+            }
+        } else { 0 }
+        let unit_start = i
+        while i < s.len() && !is_ascii_digit(s.byte(i)) && s.byte(i) != 46u8 { i += 1u64 }
+        let u = s[unit_start..i]
+        let mult_ms: i64 = if u == "ms" { 1 }
+            else if u == "s" { 1000 }
+            else if u == "m" { 60000 }
+            else if u == "h" { 3600000 }
+            else if u == "us" || u == "µs" || u == "μs" || u == "ns" { 0 }
+            else { return -1 }
+        if whole_v < 0 || whole_v > 86400000 { return -1 }
+        let part_ms: i64 = if mult_ms > 0 {
+            whole_v * mult_ms + (frac_ms_num * mult_ms) / frac_scale
+        } else { 0 }
+        if total_ms > 86400000 - part_ms { return 86400000 }
+        total_ms += part_ms
+        any_part = true
+    }
+    if any_part { total_ms } else { -1 }
+}
+
 priv fn is_pure_setup_local_composite(uses: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
     if uses.len() < 2u64 { return false }
     let b0 = uses.byte(0u64)
@@ -1945,6 +1999,10 @@ priv fn start_job_services(
             vi += 1u64
         }
         let has_hc: bool = false
+        let hc_start_ms: i64 = 0
+        let hc_interval_ms: i64 = 30000
+        let hc_timeout_ms: i64 = 30000
+        let hc_retries: i64 = 3
         let opt_r = try expr_interpolate(sv.options, ectx)
         let .Ok(opt_s) = opt_r else {
             let em = if opt_r is .Err(ExprError { message }) { message } else { "invalid expression" }
@@ -1961,22 +2019,43 @@ priv fn start_job_services(
                 if !tk.starts_with("--") {
                     return .Err("service '${sv.name}': disallowed docker option '${tk}'")
                 }
+                let fl_name: str = ""
+                let fl_val: str = ""
                 if (try tk.find("=")) is .Ok(eq) {
                     let fl = str_own(tk[0u64..eq])
                     if !is_allowed_service_opt_flag(fl) {
                         return .Err("service '${sv.name}': disallowed docker option '${fl}'")
                     }
-                    if fl == "--health-cmd" { has_hc = true }
+                    fl_name = fl
+                    fl_val = str_own(tk[eq + 1u64..tk.len()])
                     cmd.args.push(tk.clone())
                     ti += 1u64
                 } else {
                     if !is_allowed_service_opt_flag(tk) || ti + 1u64 >= toks.len() {
                         return .Err("service '${sv.name}': disallowed docker option '${tk}'")
                     }
-                    if tk == "--health-cmd" { has_hc = true }
+                    fl_name = tk.clone()
+                    fl_val = toks[ti + 1u64].clone()
                     cmd.args.push(tk.clone())
                     cmd.args.push(toks[ti + 1u64].clone())
                     ti += 2u64
+                }
+                if fl_name == "--health-cmd" {
+                    has_hc = true
+                } else if fl_name == "--health-start-period" {
+                    let d = parse_docker_duration_ms(fl_val)
+                    if d >= 0 { hc_start_ms = d }
+                } else if fl_name == "--health-interval" {
+                    let d = parse_docker_duration_ms(fl_val)
+                    if d > 0 { hc_interval_ms = d }
+                } else if fl_name == "--health-timeout" {
+                    let d = parse_docker_duration_ms(fl_val)
+                    if d > 0 { hc_timeout_ms = d }
+                } else if fl_name == "--health-retries" {
+                    let rv_opt: Option<i64> = try std.num.parse_i64(fl_val.trim())
+                    if rv_opt is .Some(rv) {
+                        if rv > 0 && rv <= 100 { hc_retries = rv }
+                    }
                 }
             }
         }
@@ -2089,9 +2168,12 @@ priv fn start_job_services(
             }
         }
         if check_hc {
+            let eff_retries = if hc_retries < 1 { 1 } else if hc_retries > 20 { 20 } else { hc_retries }
+            let raw_wait_ms = hc_start_ms + (hc_interval_ms + hc_timeout_ms) * eff_retries + 15000
+            let hc_wait_ms: i64 = if raw_wait_ms < 60000 { 60000 } else if raw_wait_ms > 300000 { 300000 } else { raw_wait_ms }
+            let hc_deadline = now_ms_f64() + hc_wait_ms.to_f64()
             let became_healthy: bool = false
-            let wait_i: u64 = 0u64
-            while wait_i < 60u64 {
+            while true {
                 if any_cancel_path_hit(cancel_file) {
                     return .Err("__BLOODRUN_CANCELLED__")
                 }
@@ -2108,8 +2190,14 @@ priv fn start_job_services(
                     if st == "healthy" { became_healthy = true; break }
                     if st == "unhealthy" { return .Err("service '${sv.name}' became unhealthy") }
                 }
+                if any_cancel_path_hit(cancel_file) {
+                    return .Err("__BLOODRUN_CANCELLED__")
+                }
+                if job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms {
+                    return .Err("__BLOODRUN_CANCELLED__")
+                }
+                if now_ms_f64() >= hc_deadline { break }
                 let _ = BrCore.sleep_ms(500)
-                wait_i += 1u64
             }
             if !became_healthy {
                 return .Err("service '${sv.name}' healthcheck timed out")
@@ -4214,6 +4302,9 @@ priv fn execute_single_job(
             let co_path = kv_get_ci(with_res, "path") ?? ""
             let co_sub = (kv_get_ci(with_res, "submodules") ?? "").trim()
             let co_sub_en = std.text.eq_ignore_ascii_case(co_sub, "true") || std.text.eq_ignore_ascii_case(co_sub, "recursive")
+            let co_fd = (kv_get_ci(with_res, "fetch-depth") ?? "").trim()
+            let co_ft = (kv_get_ci(with_res, "fetch-tags") ?? "").trim()
+            let co_hist_mut = (!co_fd.is_empty() && co_fd != "1") || std.text.eq_ignore_ascii_case(co_ft, "true")
             let has_deferred_ws_files = !deferred_arts.is_empty() || !deferred_npm.is_empty() || !deferred_npm_cmd.is_empty() || !deferred_locals.is_empty()
             let checkout_after_mut = uses_matches(st.uses, "actions/checkout") && (workspace_mutated || has_deferred_ws_files || !ws_state_sig.is_empty())
             let mutating_native =
@@ -4221,17 +4312,17 @@ priv fn execute_single_job(
                 starts_with_ascii_ci(st.uses, "actions/download-artifact") ||
                 starts_with_ascii_ci(st.uses, "actions/upload-artifact") ||
                 uses_matches(st.uses, "golangci/golangci-lint-action") ||
-                (starts_with_ascii_ci(st.uses, "actions/checkout") && ((!co_path.is_empty() && co_path != ".") || co_sub_en || checkout_after_mut))
+                (starts_with_ascii_ci(st.uses, "actions/checkout") && ((!co_path.is_empty() && co_path != ".") || co_sub_en || co_hist_mut || checkout_after_mut))
             if starts_with_ascii_ci(st.uses, "actions/download-artifact") ||
                (starts_with_ascii_ci(st.uses, "actions/cache") && !uses_matches(st.uses, "actions/cache/save")) ||
-               (starts_with_ascii_ci(st.uses, "actions/checkout") && ((!co_path.is_empty() && co_path != ".") || co_sub_en || checkout_after_mut)) {
+               (starts_with_ascii_ci(st.uses, "actions/checkout") && ((!co_path.is_empty() && co_path != ".") || co_sub_en || co_hist_mut || checkout_after_mut)) {
                 tainted_ws = true
                 workspace_mutated = true
             }
             let setup_reads_ws_file =
                 (uses_matches(st.uses, "actions/setup-node") && !(kv_get_ci(with_res, "node-version-file") ?? "").trim().is_empty()) ||
                 (uses_matches(st.uses, "actions/setup-python") && !(kv_get_ci(with_res, "python-version-file") ?? "").trim().is_empty())
-            let is_plain_checkout = uses_matches(st.uses, "actions/checkout") && (co_path.is_empty() || co_path == ".") && !co_sub_en && !checkout_after_mut
+            let is_plain_checkout = uses_matches(st.uses, "actions/checkout") && (co_path.is_empty() || co_path == ".") && !co_sub_en && !co_hist_mut && !checkout_after_mut
             let mutating_mat_ok: bool = true
             if !isolated_ws.is_empty() && !isolated_materialized && ((!eff_use_cache && !is_plain_checkout) || mutating_native || (setup_reads_ws_file && has_deferred_ws_files)) {
                 mutating_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, mut workspace_mutated, repo_root, cache_dir, artifact_dir, eff_persist_arts, job_tmo_min, opts.default_timeout_min, job_deadline_ms, job_cancelled || job_timed_out, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_npm_cmd, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, mut job_post_caches, locks)

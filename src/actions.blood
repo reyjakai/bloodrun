@@ -1069,6 +1069,99 @@ priv fn has_exe_on_paths(exe_name: str, extra_path: [str], host_path: str) -> bo
     false
 }
 
+priv fn is_safe_nbgv_ver(v: str) -> bool {
+    if v.is_empty() || v.len() > 64u64 || v.contains("..") { return false }
+    let i: u64 = 0u64
+    while i < v.len() {
+        let c = v.byte(i)
+        if !(is_ascii_digit(c) || is_ascii_alpha(c) || c == 46u8 || c == 45u8 || c == 43u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Provision the `nbgv` .NET CLI tool into cache_dir/toolchains/nbgv-cli when `dotnet/nbgv` runs on .NET 10+
+// (where dotnet/nbgv uses `dotnet tool exec` instead of global install) and host lacks pre-installed `nbgv`.
+priv fn provision_nbgv_tool(
+    cache_dir: str,
+    tool_ver: str,
+    extra_path: [str],
+    cur_env: KvMap,
+    cancel_file: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<str> needs { std.sys.Fs, BrCore } {
+    if cache_dir.is_empty() { return .None }
+    let tv = tool_ver.trim()
+    let has_ver = !tv.is_empty() && is_safe_nbgv_ver(tv)
+    if !tv.is_empty() && !has_ver { return .None }
+    let tag = if has_ver { "nbgv-cli-${tv}" } else { "nbgv-cli".clone() }
+    let tc_root = std.path.join(cache_dir, "toolchains")
+    let dest = std.path.join(tc_root, tag)
+    let exe_name = if is_windows_target() { "nbgv.exe" } else { "nbgv" }
+    let exe_path = std.path.join(dest, exe_name)
+    let ready = std.path.join(dest, ".bloodrun-tc-ready")
+    if is_trusted_tc_ready(dest, ready, exe_path) { return .Some(dest) }
+
+    let lk_key = "nbgv-tc:${tag}"
+    let claim: i64 = 1
+    while claim == 1 {
+        claim = std.sync.Shared.with_mutex(locks) { mut st =>
+            if is_trusted_tc_ready(dest, ready, exe_path) { 0 }
+            else if st.cache_inflight.contains(lk_key) { 1 }
+            else { st.cache_inflight.push(lk_key.clone()); 2 }
+        }
+        if claim == 1 { let _ = BrCore.sleep_ms(30) }
+    }
+    if claim == 0 {
+        return if is_trusted_tc_ready(dest, ready, exe_path) { .Some(dest) } else { .None }
+    }
+
+    let result_opt: Option<str> = .None
+    if ensure_trusted_tc_root(tc_root) {
+        let rnd = ffi_random_hex(4)
+        let stage = std.path.join(tc_root, ".nbgv-stage-${rnd}")
+        let _ = ffi_rm_rf(stage)
+        let _ = try std.sys.Fs.make_dir_all(stage)
+        if ffi_path_owned_no_symlink(stage, true, true) {
+            let argv = std.bytes.Bytes.new()
+            argv.push_str("[\"dotnet\",\"tool\",\"install\",\"--tool-path\",")
+            argv.push_str(std.json.encode<str>(stage))
+            if has_ver {
+                argv.push_str(",\"--version\",")
+                argv.push_str(std.json.encode<str>(tv))
+            }
+            argv.push_str(",\"nbgv\"]")
+            let t_env = kv_new()
+            if kv_get_ci(cur_env, "DOTNET_ROOT") is .Some(dr) {
+                if !dr.is_empty() { kv_set(mut t_env, "DOTNET_ROOT", dr) }
+            }
+            kv_set(mut t_env, "DOTNET_NOLOGO", "1")
+            kv_set(mut t_env, "DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+            let ir = ffi_exec_run_ex(argv.to_str() ?? "[]", "argv-direct", stage, t_env, extra_path, [], 90000, false, false, false, "", cancel_file)
+            let stage_exe = std.path.join(stage, exe_name)
+            if ir.ran && ir.exit_code == 0 && file_exists(stage_exe) {
+                let one: Vec<u8> = [49u8]
+                let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
+                if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, exe_path) {
+                    let _ = ffi_rm_rf(stage)
+                    result_opt = .Some(dest)
+                } else {
+                    let _ = ffi_rm_rf(stage)
+                }
+            } else {
+                let _ = ffi_rm_rf(stage)
+            }
+        } else {
+            let _ = ffi_rm_rf(stage)
+        }
+    }
+
+    std.sync.Shared.with_mutex(locks) { mut st =>
+        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+    }
+    result_opt
+}
+
 // Hermetic SHA-256-verified Apache Maven 3.9.16 auto-provisioning (Linux + Windows).
 // SHA-256 verified against official archive.apache.org .sha512.
 priv fn provision_maven_toolchain(
@@ -2096,6 +2189,82 @@ priv fn verify_file_sha512(file_path: str, max_bytes: u64, want_sha512: str) -> 
     got.len() == 128u64 && std.text.eq_ignore_ascii_case(got, want_sha512)
 }
 
+// Resolve true DOTNET_ROOT from a host `dotnet` executable (e.g. `/usr/bin/dotnet` -> `/usr/lib/dotnet`).
+priv fn dotnet_resolve_host_root(hdir: str, dn_name: str) -> str needs { std.sys.Fs, BrCore } {
+    let real_exe = ffi_realpath(std.path.join(hdir, dn_name))
+    let norm = normalize_slashes(real_exe)
+    let ri = norm.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        if norm.byte(ri) == 47u8 {
+            let par = if ri == 0u64 { "/".clone() } else { str_own(real_exe[0u64..ri]) }
+            if dir_exists(std.path.join(par, "shared")) { return par }
+            break
+        }
+    }
+    hdir.clone()
+}
+
+priv fn symlink_missing_entries_posix(src_dir: str, dst_dir: str) needs { std.sys.Fs, std.sys.Process } {
+    if is_windows_target() || !dir_exists(src_dir) { return }
+    let entries = std.sys.Fs.list(src_dir) catch { _ => [] }
+    if entries.is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all(dst_dir)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if !nm.is_empty() && nm != "." && nm != ".." && !nm.contains("/") && !nm.contains("\\") {
+            let dst_p = std.path.join(dst_dir, nm)
+            let already = (try std.sys.Fs.lstat(dst_p)).is_ok()
+            if !already {
+                let src_p = std.path.join(src_dir, nm)
+                let ln = std.sys.command("ln")
+                ln.args.push("-s")
+                ln.args.push(src_p)
+                ln.args.push(dst_p)
+                let _ = try std.sys.Process.run_status(ln)
+            }
+        }
+        i += 1u64
+    }
+}
+
+// Preserve host-installed .NET SDKs/runtimes/packs inside `<cache_dir>/toolchains/dotnet` on POSIX
+// when bloodrun provisions an additional SDK (e.g. SDK 11 alongside host 8.0/10.0) and sets DOTNET_ROOT,
+// matching GitHub Actions `actions/setup-dotnet` side-by-side behavior.
+priv fn merge_host_dotnet_into_tc(dest: str, host_path: str) needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if is_windows_target() || !ffi_path_owned_no_symlink(dest, true, true) { return }
+    let .Some(hdir) = find_exe_on_path("dotnet", host_path) else { return }
+    let hroot = dotnet_resolve_host_root(hdir, "dotnet")
+    if hroot.is_empty() || hroot == dest || !dir_exists(std.path.join(hroot, "shared")) { return }
+    symlink_missing_entries_posix(std.path.join(hroot, "sdk"), std.path.join(dest, "sdk"))
+    symlink_missing_entries_posix(std.path.join(hroot, "sdk-manifests"), std.path.join(dest, "sdk-manifests"))
+    symlink_missing_entries_posix(std.path.join(hroot, "templates"), std.path.join(dest, "templates"))
+    symlink_missing_entries_posix(std.path.join(hroot, "library-packs"), std.path.join(dest, "library-packs"))
+    symlink_missing_entries_posix(std.path.join(std.path.join(hroot, "host"), "fxr"), std.path.join(std.path.join(dest, "host"), "fxr"))
+    let two_lvl: Vec<str> = ["shared", "packs"]
+    let ti: u64 = 0u64
+    while ti < two_lvl.len() {
+        let sub = two_lvl[ti]
+        let s_sub = std.path.join(hroot, sub)
+        if dir_exists(s_sub) {
+            let fws = std.sys.Fs.list(s_sub) catch { _ => [] }
+            let fi: u64 = 0u64
+            while fi < fws.len() {
+                let fwn = fws[fi].name
+                if !fwn.is_empty() && fwn != "." && fwn != ".." && !fwn.contains("/") && !fwn.contains("\\") {
+                    let s_fw = std.path.join(s_sub, fwn)
+                    if dir_exists(s_fw) {
+                        symlink_missing_entries_posix(s_fw, std.path.join(std.path.join(dest, sub), fwn))
+                    }
+                }
+                fi += 1u64
+            }
+        }
+        ti += 1u64
+    }
+}
+
 // Hermetic SHA-512-verified .NET SDK provisioning (8.0.428 / 9.0.321 / 10.0.405 / 11.0.101)
 // into shared <cache_dir>/toolchains/dotnet with per-channel ready markers.
 priv fn provision_dotnet_sdks(
@@ -2139,6 +2308,7 @@ priv fn provision_dotnet_sdks(
         ri += 1u64
     }
     if all_ready {
+        merge_host_dotnet_into_tc(dest, host_path)
         let installed = probe_dotnet_sdks(dn_exe, host_path)
         let last_v = dotnet_sdks_satisfy(installed.view_of(), specs)
         if !last_v.is_empty() { return .Some((dest, last_v)) }
@@ -2223,6 +2393,9 @@ priv fn provision_dotnet_sdks(
         let _ = ffi_rm_rf(tmp_arc)
         if !ch_ok { ok_all = false }
         ci += 1u64
+    }
+    if ok_all {
+        merge_host_dotnet_into_tc(dest, host_path)
     }
     std.sync.Shared.with_mutex(locks) { mut st =>
         st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
@@ -2949,6 +3122,35 @@ pub fn action_try_native_with_remote(
                 out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
             }
         }
+        let raw_fd = (kv_get_ci(with_map, "fetch-depth") ?? "").trim()
+        let fetch_depth: i64 = 1
+        if !raw_fd.is_empty() {
+            let fd_opt: Option<i64> = try std.num.parse_i64(raw_fd)
+            match fd_opt {
+                .Some(v) => {
+                    if v < 0 {
+                        return ActionResult {
+                            handled: true, ok: false, ms: now_ms_f64() - t0,
+                            err: "actions/checkout: invalid fetch-depth '${raw_fd}'",
+                            out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                            out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                        }
+                    }
+                    fetch_depth = v
+                }
+                .None => {
+                    return ActionResult {
+                        handled: true, ok: false, ms: now_ms_f64() - t0,
+                        err: "actions/checkout: invalid fetch-depth '${raw_fd}'",
+                        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                        out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+                    }
+                }
+            }
+        }
+        let raw_ft = std.text.ascii_lower_str((kv_get_ci(with_map, "fetch-tags") ?? "").trim())
+        let explicit_fetch_tags = raw_ft == "true"
+        let want_tags = explicit_fetch_tags || fetch_depth == 0
         let sub = kv_get_ci(with_map, "path") ?? ""
         let .Some(dst) = resolve_workdir_confined(workspace, sub) else {
             return ActionResult {
@@ -3045,10 +3247,15 @@ pub fn action_try_native_with_remote(
                 co_masks.push(auth_b64)
             }
             let sh_co = if is_windows_target() { "powershell" } else { "sh" }
-            let co_cmd = if is_windows_target() {
-                r"$ErrorActionPreference = 'Continue'; if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Write-Error 'actions/checkout: git not found on PATH'; exit 127 }; $global:LASTEXITCODE = 1; git init --quiet; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }; $global:LASTEXITCODE = 1; $remotes = @(git remote); if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }; if ($remotes -ccontains 'origin') { $global:LASTEXITCODE = 1; git remote remove origin; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) } }; $global:LASTEXITCODE = 1; git remote add -- origin $env:BR_CO_URL; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }; $global:LASTEXITCODE = 1; git -c core.symlinks=false fetch --quiet --no-tags --depth 1 -- origin $env:BR_CO_REF; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }; $global:LASTEXITCODE = 1; git -c core.symlinks=false checkout --detach --quiet FETCH_HEAD; $rc = $LASTEXITCODE; if (-not $? -or $null -eq $rc) { $rc = 1 }; if ($rc -eq 0) { $h = (git rev-parse HEAD 2>$null); if ($h -and $env:GITHUB_OUTPUT) { $ErrorActionPreference = 'Stop'; Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('commit=' + ($h -join '').Trim()) } }; exit $rc"
+            let fetch_flags = if fetch_depth == 0 {
+                "--tags".clone()
             } else {
-                r#"git init --quiet && (git remote remove origin 2>/dev/null || true) && git remote add -- origin "$BR_CO_URL" && git -c core.symlinks=false fetch --no-tags --depth 1 -- origin "$BR_CO_REF" && git -c core.symlinks=false checkout --detach --quiet FETCH_HEAD && { h=$(git rev-parse HEAD 2>/dev/null) && [ -n "$h" ] && [ -n "$GITHUB_OUTPUT" ] && printf 'commit=%s\n' "$h" >> "$GITHUB_OUTPUT" || true; }"#
+                "${if want_tags { "--tags" } else { "--no-tags" }} --depth ${fetch_depth}"
+            }
+            let co_cmd = if is_windows_target() {
+                r"$ErrorActionPreference = 'Continue'; if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Write-Error 'actions/checkout: git not found on PATH'; exit 127 }; $global:LASTEXITCODE = 1; git init --quiet; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }; $global:LASTEXITCODE = 1; $remotes = @(git remote); if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }; if ($remotes -ccontains 'origin') { $global:LASTEXITCODE = 1; git remote remove origin; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) } }; $global:LASTEXITCODE = 1; git remote add -- origin $env:BR_CO_URL; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }; $global:LASTEXITCODE = 1; git -c core.symlinks=false fetch --quiet __BR_FETCH_FLAGS__ -- origin $env:BR_CO_REF; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }; $global:LASTEXITCODE = 1; git -c core.symlinks=false checkout --detach --quiet FETCH_HEAD; $rc = $LASTEXITCODE; if (-not $? -or $null -eq $rc) { $rc = 1 }; if ($rc -eq 0) { $h = (git rev-parse HEAD 2>$null); if ($h -and $env:GITHUB_OUTPUT) { $ErrorActionPreference = 'Stop'; Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('commit=' + ($h -join '').Trim()) } }; exit $rc".replace("__BR_FETCH_FLAGS__", fetch_flags)
+            } else {
+                r#"git init --quiet && (git remote remove origin 2>/dev/null || true) && git remote add -- origin "$BR_CO_URL" && git -c core.symlinks=false fetch __BR_FETCH_FLAGS__ -- origin "$BR_CO_REF" && git -c core.symlinks=false checkout --detach --quiet FETCH_HEAD && { h=$(git rev-parse HEAD 2>/dev/null) && [ -n "$h" ] && [ -n "$GITHUB_OUTPUT" ] && printf 'commit=%s\n' "$h" >> "$GITHUB_OUTPUT" || true; }"#.replace("__BR_FETCH_FLAGS__", fetch_flags)
             }
             let co_tmo: i64 = if timeout_ms > 0 { timeout_ms } else { 120000 }
             let co_res = ffi_exec_run_ws(co_cmd, sh_co, dst, workspace, co_env, [], co_masks.view_of(), co_tmo, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
@@ -3150,6 +3357,96 @@ pub fn action_try_native_with_remote(
         }
         let sha_now = kv_get(gh_ctx, "sha") ?? ""
         if !sha_now.is_empty() { kv_set(mut out_outputs, "commit", sha_now) }
+        let git_dir = std.path.join(dst, ".git")
+        let shallow_file = std.path.join(git_dir, "shallow")
+        let is_shallow = file_exists(shallow_file)
+        let need_fetch_hist = (fetch_depth == 0 && is_shallow) || (fetch_depth > 1 && is_shallow) || (explicit_fetch_tags && dir_exists(git_dir))
+        if need_fetch_hist && !sandbox && !sandbox_strict && !no_download {
+            let rurl_cmd = std.sys.command("git")
+            rurl_cmd.cwd = dst.clone()
+            rurl_cmd.timeout_ns = 10000000000u64
+            rurl_cmd.args.push("remote")
+            rurl_cmd.args.push("get-url")
+            rurl_cmd.args.push("origin")
+            let origin_url: str = if (try std.sys.Process.run_status(rurl_cmd)) is .Ok(ro) {
+                if ro.status == (std.sys.Exit.Code { code: 0u8 }) { str_own(ro.stdout.trim()) } else { "" }
+            } else { "" }
+            if !origin_url.is_empty() {
+                let fh_env = kv_new()
+                kv_set(mut fh_env, "GIT_TERMINAL_PROMPT", "0")
+                let fh_masks: Vec<str> = []
+                let tok = (kv_get_ci(with_map, "token") ?? (kv_get(gh_ctx, "token") ?? "")).trim()
+                let srv_base = if !req_srv_n.is_empty() { req_srv_n.clone() } else { cur_srv_n.clone() }
+                if !tok.is_empty() && starts_with_ascii_ci(srv_base, "https://") && srv_base.len() > 8u64 &&
+                   starts_with_ascii_ci(origin_url, "${srv_base}/") {
+                    let auth_b = std.bytes.of_str("x-access-token:${tok}")
+                    let auth_b64 = std.enc.base64_str(auth_b.view_of(), std.enc.Base64.Standard)
+                    kv_set(mut fh_env, "GIT_CONFIG_COUNT", "1")
+                    kv_set(mut fh_env, "GIT_CONFIG_KEY_0", "http.${srv_base}/.extraheader")
+                    kv_set(mut fh_env, "GIT_CONFIG_VALUE_0", "AUTHORIZATION: basic ${auth_b64}")
+                    fh_masks.push(str_own(tok))
+                    fh_masks.push(auth_b64)
+                }
+                let fh_tmo: i64 = if timeout_ms > 0 { timeout_ms } else { 120000 }
+                let head_sha_cmd = std.sys.command("git")
+                head_sha_cmd.cwd = dst.clone()
+                head_sha_cmd.timeout_ns = 10000000000u64
+                head_sha_cmd.args.push("rev-parse")
+                head_sha_cmd.args.push("HEAD")
+                let head_sha: str = if (try std.sys.Process.run_status(head_sha_cmd)) is .Ok(ho) {
+                    if ho.status == (std.sys.Exit.Code { code: 0u8 }) { str_own(ho.stdout.trim()) } else { "" }
+                } else { "" }
+                let tags_flag = if want_tags { "--tags" } else { "--no-tags" }
+                let fh_ok: bool = false
+                let fh_last_err: str = ""
+                let fh_last_log: str = ""
+                if is_valid_git_sha40(head_sha) && is_shallow && (fetch_depth == 0 || fetch_depth > 1) {
+                    let argv1 = std.bytes.Bytes.new()
+                    argv1.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"fetch\"")
+                    if fetch_depth == 0 {
+                        argv1.push_str(",\"--unshallow\"")
+                    } else {
+                        argv1.push_str(",\"--depth\",\"${fetch_depth}\"")
+                    }
+                    argv1.push_str(",\"${tags_flag}\",\"--\",\"origin\",\"${head_sha}\"]")
+                    let r1 = ffi_exec_run_ex(argv1.to_str() ?? "[]", "argv-direct", dst, fh_env, [], fh_masks.view_of(), fh_tmo, sandbox, sandbox_strict, false, "", cancel_file)
+                    if r1.ran && r1.exit_code == 0 {
+                        fh_ok = true
+                    } else {
+                        fh_last_err = if r1.timed_out { "actions/checkout: git fetch timed out" } else if !r1.err.is_empty() { r1.err } else { "actions/checkout: git fetch exited with code ${r1.exit_code}" }
+                        fh_last_log = r1.out_log
+                    }
+                }
+                if !fh_ok {
+                    let still_shallow = file_exists(shallow_file)
+                    let argv2 = std.bytes.Bytes.new()
+                    argv2.push_str("[\"git\",\"-c\",\"core.symlinks=false\",\"fetch\"")
+                    if fetch_depth == 0 && still_shallow {
+                        argv2.push_str(",\"--unshallow\"")
+                    } else if fetch_depth > 1 && still_shallow {
+                        argv2.push_str(",\"--depth\",\"${fetch_depth}\"")
+                    }
+                    argv2.push_str(",\"${tags_flag}\",\"--\",\"origin\"]")
+                    let r2 = ffi_exec_run_ex(argv2.to_str() ?? "[]", "argv-direct", dst, fh_env, [], fh_masks.view_of(), fh_tmo, sandbox, sandbox_strict, false, "", cancel_file)
+                    if r2.ran && r2.exit_code == 0 {
+                        fh_ok = true
+                    } else {
+                        fh_last_err = if r2.timed_out { "actions/checkout: git fetch timed out" } else if !r2.err.is_empty() { r2.err } else { "actions/checkout: git fetch exited with code ${r2.exit_code}" }
+                        fh_last_log = r2.out_log
+                    }
+                }
+                if fh_ok {
+                    log.push_str("[bloodrun/checkout] fetched git history (fetch-depth=${fetch_depth}, tags=${want_tags})\n")
+                } else {
+                    log.push_str(fh_last_log)
+                    return ActionResult {
+                        handled: true, ok: false, ms: now_ms_f64() - t0, err: fh_last_err,
+                        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+                        out_state: kv_new(), out_masks: [], out_summary: "", out_log: log.to_str() ?? "",
+                    }
+                }
+            }
+        }
         let submod = std.text.ascii_lower_str((kv_get_ci(with_map, "submodules") ?? "").trim())
         if submod == "true" || submod == "recursive" {
             let sm_str = if submod == "recursive" {
@@ -4290,8 +4587,9 @@ pub fn action_try_native_with_remote(
                     let hsdks = probe_dotnet_sdks(std.path.join(hdir, dn_name), host_path)
                     let hmatch = dotnet_sdks_satisfy(hsdks.view_of(), specs.view_of())
                     if !hmatch.is_empty() {
+                        let hroot = dotnet_resolve_host_root(hdir, dn_name)
                         out_path.push(hdir.clone())
-                        kv_set(mut out_env, "DOTNET_ROOT", hdir)
+                        kv_set(mut out_env, "DOTNET_ROOT", hroot)
                         kv_set(mut out_outputs, "dotnet-version", hmatch)
                         log.push_str("[bloodrun/setup-dotnet] resolved host dotnet ${hmatch} at ${hdir}\n")
                         return ActionResult {
@@ -6257,6 +6555,17 @@ pub fn action_run_external_with_remote(
                                 cur_path.push(mvn_bin_dir.clone())
                                 total_path.push(mvn_bin_dir.clone())
                                 total_log.push_str("[bloodrun/setup-java] provisioned Apache Maven 3.9.16 at ${mvn_bin_dir}\n")
+                            }
+                        }
+                    }
+                    if ok && uses_matches(uses, "dotnet/nbgv") && !sandbox && !sandbox_strict && !cache_dir.is_empty() {
+                        let nbgv_exe = if is_windows_target() { "nbgv.exe" } else { "nbgv" }
+                        if !has_exe_on_paths(nbgv_exe, cur_path.view_of(), host_path) {
+                            let tv = (kv_get_ci(merged_inputs, "toolVersion") ?? "").trim()
+                            if provision_nbgv_tool(cache_dir, str_own(tv), cur_path.view_of(), cur_env, cancel_file, locks) is .Some(nbgv_dir) {
+                                cur_path.push(nbgv_dir.clone())
+                                total_path.push(nbgv_dir.clone())
+                                total_log.push_str("[bloodrun/dotnet-nbgv] provisioned nbgv CLI at ${nbgv_dir}\n")
                             }
                         }
                     }

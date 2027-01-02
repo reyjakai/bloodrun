@@ -12638,3 +12638,161 @@ jobs:
   const r4 = await runBr(['run', '.github/workflows/t188.yml', '-C', work, '-j', 'other_action', '--cache-dir', cdir, '--json']);
   assert.notEqual(r4.code, 0, 'other/github-script must not receive github-script fallback');
 });
+
+test('189. actions/checkout honors fetch-depth (unshallow + tags for 0, deepen for N>1, reject invalid)', async (t) => {
+  const root = await mkWork(t);
+  const bare = join(root, 'bare.git');
+  const seed = join(root, 'seed');
+  const shallow = join(root, 'shallow');
+  const cdir = join(root, 'cache');
+  await mkdir(bare, { recursive: true });
+  await mkdir(seed, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bare]);
+  await execFileAsync('git', ['init', seed]);
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: seed });
+  await execFileAsync('git', ['config', 'user.name', 'Bloodrun Test'], { cwd: seed });
+  await writeFile(join(seed, 'f.txt'), 'c1\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: seed });
+  await execFileAsync('git', ['commit', '-m', 'c1'], { cwd: seed });
+  await execFileAsync('git', ['tag', 'v1.2.3'], { cwd: seed });
+  await writeFile(join(seed, 'f.txt'), 'c2\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: seed });
+  await execFileAsync('git', ['commit', '-m', 'c2'], { cwd: seed });
+  await mkdir(join(seed, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(seed, '.github', 'workflows', 't189.yml'), `name: T189
+on: push
+jobs:
+  unshallow:
+    runs-on: ${RUNS_ON}
+    outputs:
+      cnt: \${{ steps.chk.outputs.cnt }}
+      tags: \${{ steps.chk.outputs.tags }}
+      shallow: \${{ steps.chk.outputs.shallow }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: chk
+        shell: ${SHELL}
+        run: |
+          node -e "const cp=require('child_process'),fs=require('fs'); const cnt=cp.execFileSync('git',['rev-list','--count','HEAD'],{encoding:'utf8'}).trim(); const tags=cp.execFileSync('git',['tag','-l'],{encoding:'utf8'}).trim().replace(/\\r?\\n/g,','); const sh=fs.existsSync('.git/shallow')?'yes':'no'; fs.appendFileSync(process.env.GITHUB_OUTPUT,'cnt='+cnt+'\\ntags='+tags+'\\nshallow='+sh+'\\n');"
+  depth2:
+    runs-on: ${RUNS_ON}
+    outputs:
+      cnt: \${{ steps.chk.outputs.cnt }}
+      tags: \${{ steps.chk.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: chk
+        shell: ${SHELL}
+        run: |
+          node -e "const cp=require('child_process'),fs=require('fs'); const cnt=cp.execFileSync('git',['rev-list','--count','HEAD'],{encoding:'utf8'}).trim(); const tags=cp.execFileSync('git',['tag','-l'],{encoding:'utf8'}).trim(); fs.appendFileSync(process.env.GITHUB_OUTPUT,'cnt='+cnt+'\\ntags='+tags+'\\n');"
+  bad_depth:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: -1
+`);
+  await execFileAsync('git', ['add', '-A'], { cwd: seed });
+  await execFileAsync('git', ['commit', '-m', 'c3'], { cwd: seed });
+  await execFileAsync('git', ['remote', 'add', 'origin', bare], { cwd: seed });
+  await execFileAsync('git', ['push', '--all', 'origin'], { cwd: seed });
+  await execFileAsync('git', ['push', '--tags', 'origin'], { cwd: seed });
+
+  // Clone shallow (--no-local + --depth 1 + --no-tags) so .git/shallow exists with 1 commit and 0 tags.
+  await execFileAsync('git', ['clone', '--no-local', '--depth', '1', '--no-tags', bare, shallow]);
+  const preCnt = (await execFileAsync('git', ['rev-list', '--count', 'HEAD'], { cwd: shallow })).stdout.trim();
+  assert.equal(preCnt, '1', 'precondition: clone must be shallow (1 commit)');
+
+  // 1) fetch-depth: 0 unshallows to all 3 commits and fetches v1.2.3 tag in isolated job workspace.
+  const r0 = await runBr(['run', '.github/workflows/t189.yml', '-C', shallow, '-j', 'unshallow', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r0.code, 0, r0.stderr + r0.stdout);
+  const o0 = JSON.parse(r0.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(o0.cnt, '3');
+  assert.equal(o0.tags, 'v1.2.3');
+  assert.equal(o0.shallow, 'no');
+
+  // 2) fetch-depth: 2 deepens shallow clone to 2 commits without fetching tags.
+  const r2 = await runBr(['run', '.github/workflows/t189.yml', '-C', shallow, '-j', 'depth2', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const o2 = JSON.parse(r2.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(o2.cnt, '2');
+  assert.equal(o2.tags, '');
+
+  // 3) Invalid negative fetch-depth fails closed.
+  const rBad = await runBr(['run', '.github/workflows/t189.yml', '-C', shallow, '-j', 'bad_depth', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rBad.code, 0, 'negative fetch-depth must fail closed');
+
+  // 4) dotnet/nbgv exposes cached nbgv-cli toolchain on PATH when host lacks nbgv (matching ubuntu-latest/windows-latest).
+  const hasNbgv = await execFileAsync(isWin ? 'where' : 'which', ['nbgv']).then(() => true, () => false);
+  if (!hasNbgv) {
+    const nbgvHash = createHash('sha256').update('dotnet/nbgv@master').digest('hex');
+    const nbgvActDir = join(cdir, 'actions', nbgvHash);
+    await mkdir(nbgvActDir, { recursive: true });
+    await writeFile(join(nbgvActDir, '.bloodrun-ready'), '1');
+    await writeFile(join(nbgvActDir, 'action.yml'), 'name: nbgv-fake\nruns:\n  using: node20\n  main: index.js\n');
+    await writeFile(join(nbgvActDir, 'index.js'), 'process.exit(0);\n');
+    const nbgvTcDir = join(cdir, 'toolchains', 'nbgv-cli');
+    await mkdir(nbgvTcDir, { recursive: true });
+    await writeFile(join(nbgvTcDir, '.bloodrun-tc-ready'), '1');
+    if (isWin) {
+      await writeFile(join(nbgvTcDir, 'nbgv.exe'), 'dummy');
+    } else {
+      await writeFile(join(nbgvTcDir, 'nbgv'), '#!/bin/sh\necho "3.10.94-fake"\n', { mode: 0o755 });
+    }
+    const nbgvWf = join(shallow, '.github', 'workflows', 't189-nbgv.yml');
+    const checkNbgv = isWin
+      ? `if (-not (Test-Path (Join-Path '${nbgvTcDir.replace(/'/g, "''")}' 'nbgv.exe'))) { exit 1 }\n          if (-not ($env:PATH -like '*nbgv-cli*')) { exit 2 }`
+      : `test "$(nbgv --version)" = "3.10.94-fake"`;
+    await writeFile(nbgvWf, `name: T189NBGV
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: dotnet/nbgv@master
+      - shell: ${SHELL}
+        run: |
+          ${checkNbgv}
+`);
+    const rNbgv = await runBr(['run', '.github/workflows/t189-nbgv.yml', '-C', shallow, '--cache-dir', cdir, '--json']);
+    assert.equal(rNbgv.code, 0, rNbgv.stderr + rNbgv.stdout);
+  }
+
+  // 5) On POSIX, actions/setup-dotnet preserves host SDKs/runtimes alongside cached DOTNET_ROOT.
+  if (!isWin) {
+    const hDnRoot = join(root, 'fake-host-dotnet');
+    const hDnBin = join(root, 'fake-host-bin');
+    const cDn = join(root, 'cache-dn');
+    const tcDn = join(cDn, 'toolchains', 'dotnet');
+    await mkdir(join(hDnRoot, 'sdk', '10.0.115'), { recursive: true });
+    await mkdir(join(hDnRoot, 'shared', 'Microsoft.NETCore.App', '8.0.31'), { recursive: true });
+    await mkdir(hDnBin, { recursive: true });
+    await writeFile(join(hDnRoot, 'dotnet'), '#!/bin/sh\nif [ "$1" = "--list-sdks" ]; then echo "10.0.115 [./sdk]"; exit 0; fi\n', { mode: 0o755 });
+    await symlink(join(hDnRoot, 'dotnet'), join(hDnBin, 'dotnet'));
+    await mkdir(join(tcDn, 'sdk', '11.0.101'), { recursive: true });
+    await mkdir(join(tcDn, 'shared', 'Microsoft.NETCore.App', '11.0.1'), { recursive: true });
+    await writeFile(join(tcDn, '.bloodrun-tc-ready-11'), '1');
+    await writeFile(join(tcDn, 'dotnet'), '#!/bin/sh\nif [ "$1" = "--list-sdks" ]; then echo "11.0.101 [./sdk]"; exit 0; fi\n', { mode: 0o755 });
+    const dnWf = join(shallow, '.github', 'workflows', 't189-dotnet.yml');
+    await writeFile(dnWf, `name: T189Dotnet
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+          dotnet-quality: preview
+      - shell: bash
+        run: test -d "$DOTNET_ROOT/shared/Microsoft.NETCore.App/8.0.31" && test -d "$DOTNET_ROOT/sdk/10.0.115" && test -d "$DOTNET_ROOT/shared/Microsoft.NETCore.App/11.0.1"
+`);
+    const envDn = { ...process.env, PATH: `${hDnBin}:${process.env.PATH || ''}` };
+    const rDn = await runBr(['run', '.github/workflows/t189-dotnet.yml', '-C', shallow, '--cache-dir', cDn, '--json'], { env: envDn });
+    assert.equal(rDn.code, 0, rDn.stderr + rDn.stdout);
+  }
+});
