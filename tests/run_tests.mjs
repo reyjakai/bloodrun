@@ -17854,3 +17854,303 @@ jobs:
     }
   }
 });
+
+test('217. setup-java cache:maven MAVEN_ARGS=-ntp parity and fetch-depth:0 content-hashed git history step-cache folding', async (t) => {
+  // Part A (Cross-OS): actions/checkout with fetch-depth: 0 folds content-hashed .git history into ws_state_sig:
+  // unchanged commit/tags hit downstream step cache on Run 2; adding a new tag on origin invalidates on Run 3!
+  {
+    const remote = await mkWork(t);
+    const work = await mkWork(t);
+    const cdir = await mkWork(t);
+    const gitR = (args, cwd) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 30000 });
+      assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}${r.stdout}`);
+      return (r.stdout || '').trim();
+    };
+    gitR(['init', '-b', 'main'], remote);
+    gitR(['config', 'user.email', 'test@example.com'], remote);
+    gitR(['config', 'user.name', 'Test'], remote);
+    await writeFile(join(remote, 'README.md'), 'c1\n');
+    gitR(['add', '.'], remote);
+    gitR(['commit', '-m', 'c1'], remote);
+    await mkdir(join(remote, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(remote, '.github', 'workflows', 'fd0.yml'), `name: Fd0Cache216
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      tags: \${{ steps.chk.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: chk
+        shell: ${SHELL}
+        run: ${isWin
+          ? `$t = ((git tag --list | Sort-Object) -join ","); Add-Content -Path $env:GITHUB_OUTPUT -Value ("tags=" + $t)`
+          : `echo "tags=$(git tag --list | sort | paste -sd, -)" >> "$GITHUB_OUTPUT"`}
+`);
+    gitR(['add', '.'], remote);
+    gitR(['commit', '-m', 'c2'], remote);
+    gitR(['tag', 'v1.0.0'], remote);
+
+    // Shallow clone (--depth 1) from local file:// remote so fetch-depth: 0 genuinely unshallows via mirror!
+    const remoteUrl = isWin ? `file:///${remote.replace(/\\/g, '/')}` : `file://${remote}`;
+    gitR(['clone', '--depth', '1', remoteUrl, work], tmpdir());
+
+    const r1 = await runBr(['run', '.github/workflows/fd0.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+    assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+    const j1 = JSON.parse(r1.stdout).workflows[0].jobs[0];
+    assert.equal(j1.steps[1].cached, false);
+    assert.equal(j1.outputs.tags, 'v1.0.0');
+
+    // Run 2 on identical commit & tags -> MUST hit downstream step cache!
+    const r2 = await runBr(['run', '.github/workflows/fd0.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+    assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+    const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+    assert.equal(j2.steps[1].cached, true, 'unchanged fetch-depth:0 checkout must hit downstream step cache');
+    assert.equal(j2.outputs.tags, 'v1.0.0');
+
+    // Add a new tag on origin without changing HEAD -> MUST invalidate co-hist-v1 and see v1.1.0!
+    gitR(['tag', 'v1.1.0'], remote);
+    const r3 = await runBr(['run', '.github/workflows/fd0.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+    assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+    const j3 = JSON.parse(r3.stdout).workflows[0].jobs[0];
+    assert.equal(j3.steps[1].cached, false, 'new git tag on origin must invalidate fetch-depth:0 checkout cache');
+    assert.equal(j3.outputs.tags, 'v1.0.0,v1.1.0');
+  }
+
+  // Part B (POSIX): actions/setup-java@v6.1.0 (cache: maven) cold external -> warm native MAVEN_ARGS=-ntp parity
+  if (!isWin) {
+    const workJ = await mkWork(t);
+    const cdirJ = await mkWork(t);
+    const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+    const sjRef = 'v6.1.0';
+    const sjKey = createHash('sha256').update(`actions/setup-java@${sjRef}`).digest('hex');
+    const sjGen = join(cdirJ, 'actions', sjKey, 'gen1');
+    await mkdir(sjGen, { recursive: true });
+    await writeFile(join(cdirJ, 'actions', sjKey, 'CURRENT'), 'gen1');
+    await writeFile(join(sjGen, '.bloodrun-ready'), '1');
+
+    const jHome = join(cdirJ, 'Java_Zulu_jdk', '8.0.514-1', arch);
+    const jBin = join(jHome, 'bin');
+    const jComp = join(cdirJ, 'Java_Zulu_jdk', '8.0.514-1', `${arch}.complete`);
+    const fakeMvnBin = join(workJ, 'fake-mvn-bin');
+    await mkdir(fakeMvnBin, { recursive: true });
+    await writeFile(join(fakeMvnBin, 'mvn'), '#!/bin/sh\necho "Apache Maven 3.9.16"\n', { mode: 0o755 });
+
+    await writeFile(join(sjGen, 'action.yml'), `name: FakeSetupJavaV6
+inputs:
+  distribution:
+    required: true
+  java-version:
+    required: true
+  cache:
+    required: false
+  show-download-progress:
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        mkdir -p ${JSON.stringify(jBin)}
+        printf '#!/bin/sh\\necho "openjdk version 1.8.0_514" >&2\\n' > ${JSON.stringify(join(jBin, 'java'))}
+        printf '#!/bin/sh\\necho "javac 1.8.0_514" >&2\\n' > ${JSON.stringify(join(jBin, 'javac'))}
+        chmod 755 ${JSON.stringify(join(jBin, 'java'))} ${JSON.stringify(join(jBin, 'javac'))}
+        : > ${JSON.stringify(jComp)}
+        printf '%s\\n' ${JSON.stringify(jBin)} >> "$GITHUB_PATH"
+        printf 'JAVA_HOME=%s\\nJAVA_HOME_8_%s=%s\\n' ${JSON.stringify(jHome)} ${arch === 'arm64' ? 'ARM64' : 'X64'} ${JSON.stringify(jHome)} >> "$GITHUB_ENV"
+        if [ "\${{ inputs.show-download-progress }}" != "true" ]; then
+          case " \${MAVEN_ARGS:-} " in
+            *" -ntp "*|*" --no-transfer-progress "*) ;;
+            *) printf 'MAVEN_ARGS=%s\\n' "\${MAVEN_ARGS:+\$MAVEN_ARGS }-ntp" >> "$GITHUB_ENV" ;;
+          esac
+        fi
+`);
+    await mkdir(join(workJ, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(workJ, '.github', 'workflows', 'sj-v6.yml'), `name: SetupJavaV6Parity216
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    outputs:
+      ma: \${{ steps.chk.outputs.ma }}
+    steps:
+      - uses: actions/setup-java@${sjRef}
+        with:
+          distribution: zulu
+          java-version: '8'
+          cache: maven
+      - id: chk
+        shell: bash
+        run: echo "ma=\${MAVEN_ARGS:-}" >> "$GITHUB_OUTPUT"
+`);
+    await initGitRepo(workJ);
+    const jEnv = { ...process.env, PATH: `${fakeMvnBin}:${process.env.PATH || ''}` };
+    const jr1 = await runBr(['run', '.github/workflows/sj-v6.yml', '-C', workJ, '--cache', '--isolate-jobs', '--cache-dir', cdirJ, '--json'], { env: jEnv });
+    assert.equal(jr1.code, 0, jr1.stderr + jr1.stdout);
+    const jj1 = JSON.parse(jr1.stdout).workflows[0].jobs[0];
+    assert.equal(jj1.steps[0].native, false, 'Run 1 should fall through to cold external setup-java');
+    assert.equal(jj1.steps[1].cached, false);
+    assert.equal(jj1.outputs.ma, '-ntp');
+
+    const jr2 = await runBr(['run', '.github/workflows/sj-v6.yml', '-C', workJ, '--cache', '--isolate-jobs', '--cache-dir', cdirJ, '--json'], { env: jEnv });
+    assert.equal(jr2.code, 0, jr2.stderr + jr2.stdout);
+    const jj2 = JSON.parse(jr2.stdout).workflows[0].jobs[0];
+    assert.equal(jj2.steps[0].native, true, 'Run 2 must hit warm native setup-java');
+    assert.equal(jj2.steps[1].cached, true, 'Run 2 after cold setup-java@v6 cache:maven must hit downstream step cache');
+    assert.equal(jj2.outputs.ma, '-ntp', 'warm native setup-java@v6 must preserve MAVEN_ARGS=-ntp');
+
+    // Pre-existing MAVEN_ARGS=--no-transfer-progress must NOT append duplicate -ntp!
+    await writeFile(join(workJ, '.github', 'workflows', 'sj-v6-pre.yml'), `name: SetupJavaV6Pre216
+on: push
+env:
+  MAVEN_ARGS: --batch-mode --no-transfer-progress
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    outputs:
+      ma: \${{ steps.chk.outputs.ma }}
+    steps:
+      - uses: actions/setup-java@${sjRef}
+        with:
+          distribution: zulu
+          java-version: '8'
+          cache: maven
+      - id: chk
+        shell: bash
+        run: echo "ma=\${MAVEN_ARGS:-}" >> "$GITHUB_OUTPUT"
+`);
+    const jrPre = await runBr(['run', '.github/workflows/sj-v6-pre.yml', '-C', workJ, '--cache', '--isolate-jobs', '--cache-dir', cdirJ, '--json'], { env: jEnv });
+    assert.equal(jrPre.code, 0, jrPre.stderr + jrPre.stdout);
+    assert.equal(JSON.parse(jrPre.stdout).workflows[0].jobs[0].outputs.ma, '--batch-mode --no-transfer-progress');
+
+    // Part C (POSIX): Node actions/setup-java with Post hook must NOT block terminal >512-file step caching
+    // (unless cache env var overlaps workspace), and clean setup-java must allow unreferenced sibling-workflow exclusion!
+    const workP = await mkWork(t);
+    const cdirP = await mkWork(t);
+    const sjRefP = 'v6.3.0';
+    const sjKeyP = createHash('sha256').update(`actions/setup-java@${sjRefP}`).digest('hex');
+    const sjGenP = join(cdirP, 'actions', sjKeyP, 'gen1');
+    await mkdir(sjGenP, { recursive: true });
+    await writeFile(join(cdirP, 'actions', sjKeyP, 'CURRENT'), 'gen1');
+    await writeFile(join(sjGenP, '.bloodrun-ready'), '1');
+    const jHomeP = join(cdirP, 'Java_Temurin-Hotspot_jdk', '21.0.10-7', arch);
+    const jBinP = join(jHomeP, 'bin');
+    const jCompP = join(cdirP, 'Java_Temurin-Hotspot_jdk', '21.0.10-7', `${arch}.complete`);
+    await writeFile(join(sjGenP, 'action.yml'), `name: FakeNodeSetupJavaPost
+inputs:
+  distribution:
+    required: true
+  java-version:
+    required: true
+  cache:
+    required: false
+  show-download-progress:
+    required: false
+    default: 'false'
+runs:
+  using: node20
+  main: main.js
+  post: post.js
+`);
+    await writeFile(join(sjGenP, 'main.js'), `
+const fs = require('fs');
+const path = require('path');
+const jBin = ${JSON.stringify(jBinP)};
+const jHome = ${JSON.stringify(jHomeP)};
+const jComp = ${JSON.stringify(jCompP)};
+fs.mkdirSync(jBin, { recursive: true });
+fs.writeFileSync(path.join(jBin, 'java'), '#!/bin/sh\\necho "openjdk version 21.0.10" >&2\\n', { mode: 0o755 });
+fs.writeFileSync(path.join(jBin, 'javac'), '#!/bin/sh\\necho "javac 21.0.10" >&2\\n', { mode: 0o755 });
+fs.writeFileSync(jComp, '');
+fs.appendFileSync(process.env.GITHUB_PATH, jBin + '\\n');
+fs.appendFileSync(process.env.GITHUB_ENV, 'JAVA_HOME=' + jHome + '\\nJAVA_HOME_21_${arch === 'arm64' ? 'ARM64' : 'X64'}=' + jHome + '\\n');
+const curMa = process.env.MAVEN_ARGS || '';
+if (!curMa.includes('--no-transfer-progress') && !curMa.includes('-ntp')) {
+  fs.appendFileSync(process.env.GITHUB_ENV, 'MAVEN_ARGS=' + (curMa ? curMa + ' -ntp' : '-ntp') + '\\n');
+}
+`);
+    await writeFile(join(sjGenP, 'post.js'), `console.log('post-setup-java-ran');\n`);
+    await mkdir(join(workP, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(workP, '.github', 'workflows', 'other.yml'), 'name: Other\non: push\njobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo v1\n');
+    await writeFile(join(workP, '.github', 'workflows', 'build.yml'), `name: SetupJavaPostTerm216
+on: push
+env:
+  MAVEN_ARGS: --batch-mode --no-transfer-progress
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@${sjRefP}
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: ManyFiles
+        shell: bash
+        run: |
+          mkdir -p out
+          node -e "const fs=require('fs'); for(let i=0;i<540;i++) fs.writeFileSync('out/f'+i+'.txt','x');"
+          echo "BUILT_OK"
+`);
+    await initGitRepo(workP);
+    const p1 = await runBr(['run', '.github/workflows/build.yml', '-C', workP, '--cache', '--isolate-jobs', '--cache-dir', cdirP, '--json'], { env: jEnv });
+    assert.equal(p1.code, 0, p1.stderr + p1.stdout);
+    const pj1 = JSON.parse(p1.stdout).workflows[0].jobs[0];
+    assert.equal(pj1.steps[0].native, false, 'Part C run 1 must run cold Node setup-java with Post hook');
+    assert.equal(pj1.steps[1].cached, false);
+
+    // Warm run: native setup-java + terminal >512-file step hits term_ckey!
+    const p2 = await runBr(['run', '.github/workflows/build.yml', '-C', workP, '--cache', '--isolate-jobs', '--cache-dir', cdirP, '--json'], { env: jEnv });
+    assert.equal(p2.code, 0, p2.stderr + p2.stdout);
+    const pj2 = JSON.parse(p2.stdout).workflows[0].jobs[0];
+    assert.equal(pj2.steps[0].native, true, 'Part C run 2 must hit warm native setup-java');
+    assert.equal(pj2.steps[1].cached, true, 'Part C run 2 must hit terminal >512-file cache despite cold Post setup-java hook');
+
+    // Editing unreferenced sibling workflow other.yml must STILL hit cache after clean setup-java!
+    await writeFile(join(workP, '.github', 'workflows', 'other.yml'), 'name: Other\non: push\njobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo v2\n');
+    const p3 = await runBr(['run', '.github/workflows/build.yml', '-C', workP, '--cache', '--isolate-jobs', '--cache-dir', cdirP, '--json'], { env: jEnv });
+    assert.equal(p3.code, 0, p3.stderr + p3.stdout);
+    const pj3 = JSON.parse(p3.stdout).workflows[0].jobs[0];
+    assert.equal(pj3.steps[1].cached, true, 'sibling workflow edit after clean setup-java must hit excl-hash terminal cache');
+
+    // Fail-closed: if GRADLE_USER_HOME overlaps workspace, cold Post setup-java hook MUST block term_ckey!
+    const cdirP2 = await mkWork(t);
+    const sjGenP2 = join(cdirP2, 'actions', sjKeyP, 'gen1');
+    await mkdir(sjGenP2, { recursive: true });
+    await writeFile(join(cdirP2, 'actions', sjKeyP, 'CURRENT'), 'gen1');
+    await writeFile(join(sjGenP2, '.bloodrun-ready'), '1');
+    await writeFile(join(sjGenP2, 'action.yml'), await readFile(join(sjGenP, 'action.yml'), 'utf8'));
+    await writeFile(join(sjGenP2, 'main.js'), (await readFile(join(sjGenP, 'main.js'), 'utf8')).replaceAll(cdirP, cdirP2));
+    await writeFile(join(sjGenP2, 'post.js'), `console.log('post-setup-java-ran');\n`);
+    await writeFile(join(workP, '.github', 'workflows', 'build-ov.yml'), `name: SetupJavaPostOverlap216
+on: push
+env:
+  MAVEN_ARGS: --batch-mode --no-transfer-progress
+  GRADLE_USER_HOME: \${{ github.workspace }}/gcache
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@${sjRefP}
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: ManyFiles
+        shell: bash
+        run: |
+          mkdir -p out
+          node -e "const fs=require('fs'); for(let i=0;i<540;i++) fs.writeFileSync('out/f'+i+'.txt','x');"
+`);
+    const po1 = await runBr(['run', '.github/workflows/build-ov.yml', '-C', workP, '--cache', '--isolate-jobs', '--cache-dir', cdirP2, '--json'], { env: jEnv });
+    assert.equal(po1.code, 0, po1.stderr + po1.stdout);
+    const po2 = await runBr(['run', '.github/workflows/build-ov.yml', '-C', workP, '--cache', '--isolate-jobs', '--cache-dir', cdirP2, '--json'], { env: jEnv });
+    assert.equal(po2.code, 0, po2.stderr + po2.stdout);
+    assert.equal(JSON.parse(po2.stdout).workflows[0].jobs[0].steps[1].cached, false, 'GRADLE_USER_HOME inside workspace must block terminal cache');
+  }
+});

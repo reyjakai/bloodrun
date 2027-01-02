@@ -5918,7 +5918,7 @@ pub fn action_try_native_with_remote(
                 if sjv_lo == "true" { sj_check_latest = true }
             } else if sjk == "architecture" {
                 if !arch_spec_matches_host(sjv_lo, sj_arch) { sj_ok = false; break }
-            } else if sjk == "distribution" || sjk == "java-version" || sjk == "java-version-file" || sjk == "java-package" || sjk == "cache" || sjk == "cache-dependency-path" || sjk == "token" || sjk == "job-status" {
+            } else if sjk == "distribution" || sjk == "java-version" || sjk == "java-version-file" || sjk == "java-package" || sjk == "cache" || sjk == "cache-dependency-path" || sjk == "token" || sjk == "job-status" || sjk == "show-download-progress" {
                 // supported
             } else if !sjv.is_empty() && sjv_lo != "false" {
                 sj_ok = false
@@ -6373,6 +6373,58 @@ pub fn action_try_native_with_remote(
     }
 
     action_result_unhandled("")
+}
+
+// Matches `actions/setup-java@v6+` `configureMavenArgs()` behavior: appends `-ntp` to `MAVEN_ARGS`
+// unless `show-download-progress: true` or `MAVEN_ARGS` already contains `-ntp`/`--no-transfer-progress`.
+pub fn setup_java_maven_ntp_env(uses: str, with_map: KvMap, cache_dir: str, existing_maven_args: str) -> Option<str> needs { std.sys.Fs, BrCore } {
+    if !uses_matches(uses, "actions/setup-java") { return .None }
+    let sdp = (kv_get_ci(with_map, "show-download-progress") ?? "").trim()
+    if std.text.eq_ignore_ascii_case(sdp, "true") { return .None }
+
+    let ref_s = uses_after_at(uses)
+    let has_ntp: bool = false
+    if ref_s.len() >= 2u64 && (ref_s.byte(0u64) == 118u8 || ref_s.byte(0u64) == 86u8) && is_ascii_digit(ref_s.byte(1u64)) {
+        let i: u64 = 1u64
+        let maj: i64 = 0
+        while i < ref_s.len() && is_ascii_digit(ref_s.byte(i)) {
+            maj = maj * 10 + (ref_s.byte(i) - 48u8).to_i64()
+            if maj >= 1000 { break }
+            i += 1u64
+        }
+        if maj >= 6 && (i == ref_s.len() || ref_s.byte(i) == 46u8 || ref_s.byte(i) == 45u8) {
+            has_ntp = true
+        }
+    }
+    if !has_ntp && !cache_dir.is_empty() && !ref_s.is_empty() {
+        let key_hex = sha256_hex_str("actions/setup-java@${ref_s}")
+        let repo_dir = std.path.join(std.path.join(cache_dir, "actions"), key_hex)
+        let cur_ptr = std.path.join(repo_dir, "CURRENT")
+        if read_safe_regular_text_capped(cur_ptr, 256u64) is .Some(graw) {
+            let gname = graw.trim()
+            if !gname.is_empty() && !gname.contains("/") && !gname.contains("\\") && !gname.contains("..") {
+                let yml_p = std.path.join(std.path.join(repo_dir, str_own(gname)), "action.yml")
+                if read_safe_regular_text_capped(yml_p, 65536u64) is .Some(ytxt) {
+                    if ytxt.contains("show-download-progress:") { has_ntp = true }
+                }
+            }
+        }
+    }
+    if !has_ntp { return .None }
+
+    let ex_trim = existing_maven_args.trim()
+    if !ex_trim.is_empty() {
+        let norm = ex_trim.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+        let toks = norm.split(" ")
+        let ti: u64 = 0u64
+        while ti < toks.len() {
+            let tk = toks[ti].trim()
+            if tk == "-ntp" || tk == "--no-transfer-progress" { return .None }
+            ti += 1u64
+        }
+        return .Some("${ex_trim} -ntp")
+    }
+    .Some("-ntp")
 }
 
 priv fn is_exact_semver_xyz(s: str) -> bool {

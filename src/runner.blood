@@ -161,8 +161,9 @@ priv fn is_clean_setup_with_ok(uses: str, with_map: KvMap) -> bool {
         if k.is_empty() { return false }
         if uses_matches(uses, "actions/setup-go") {
             if k == "cache" {
-                if !v.is_empty() && v != "false" { return false }
-            } else if k != "go-version" && k != "go-version-file" && k != "architecture" && k != "check-latest" && k != "stable" {
+                if !v.is_empty() && v != "false" && v != "true" { return false }
+            } else if k != "go-version" && k != "go-version-file" && k != "architecture" && k != "check-latest" &&
+                      k != "stable" && k != "cache-dependency-path" && k != "token" {
                 return false
             }
         } else if uses_matches(uses, "dtolnay/rust-toolchain") {
@@ -171,14 +172,18 @@ priv fn is_clean_setup_with_ok(uses: str, with_map: KvMap) -> bool {
             }
         } else if uses_matches(uses, "actions/setup-java") {
             if k == "cache" {
-                if !v.is_empty() && v != "false" { return false }
-            } else if k != "distribution" && k != "java-version" && k != "java-version-file" && k != "java-package" && k != "architecture" && k != "jdkfile" && k != "check-latest" {
+                if !v.is_empty() && v != "false" && v != "maven" && v != "gradle" && v != "sbt" { return false }
+            } else if k != "distribution" && k != "java-version" && k != "java-version-file" && k != "java-package" &&
+                      k != "architecture" && k != "jdkfile" && k != "check-latest" &&
+                      k != "cache-dependency-path" && k != "token" && k != "job-status" &&
+                      k != "show-download-progress" {
                 return false
             }
         } else if uses_matches(uses, "actions/setup-dotnet") {
             if k == "cache" {
-                if !v.is_empty() && v != "false" { return false }
-            } else if k != "dotnet-version" && k != "global-json-file" && k != "dotnet-quality" && k != "include-prerelease" {
+                if !v.is_empty() && v != "false" && v != "true" { return false }
+            } else if k != "dotnet-version" && k != "global-json-file" && k != "dotnet-quality" &&
+                      k != "include-prerelease" && k != "cache-dependency-path" {
                 return false
             }
         } else if uses_matches(uses, "pnpm/action-setup") {
@@ -198,7 +203,8 @@ priv fn is_clean_setup_with_ok(uses: str, with_map: KvMap) -> bool {
 priv fn is_ephemeral_setup_env_key(k: str) -> bool {
     k == "GITHUB_WORKSPACE" || k == "RUNNER_TOOL_CACHE" || k == "RUNNER_TEMP" ||
     k == "BLOODRUN_ARTIFACTS_DIR" || k == "BLOODRUN_SELF" || k == "BLOODRUN_REAL_GH" ||
-    k == "GITHUB_EVENT_PATH" || k == "GITHUB_RUN_ID" || k == "GITHUB_RUN_NUMBER"
+    k == "GITHUB_EVENT_PATH" || k == "GITHUB_RUN_ID" || k == "GITHUB_RUN_NUMBER" ||
+    k == "GITHUB_SHA"
 }
 
 priv fn fold_clean_setup_v2_ws_sig(
@@ -4093,6 +4099,100 @@ priv fn git_dir_meta_hash(gdir: str, pfx: str, mut h: std.crypto.Sha256) -> bool
     true
 }
 
+priv fn git_refs_content_rec(dir: str, rel: str, depth: i64, mut h: std.crypto.Sha256, mut count: u64, mut ok: bool) needs { std.sys.Fs, BrCore } {
+    if !ok || depth > 8 { ok = false; return }
+    let entries = std.sys.Fs.list(dir) catch { _ => { ok = false; return } }
+    let names: Vec<str> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm != "." && nm != ".." { names.push(nm.clone()) }
+        i += 1u64
+    }
+    names.sort()
+    let ni: u64 = 0u64
+    while ni < names.len() && ok {
+        count += 1u64
+        if count > 4096u64 { ok = false; return }
+        let nm = names[ni]
+        let child = std.path.join(dir, nm)
+        let nrel = if rel.is_empty() { nm.clone() } else { "${rel}/${nm}" }
+        let .Ok(st) = (try std.sys.Fs.lstat(child)) else { ok = false; return }
+        if st.kind == .Dir {
+            sha_update_len(mut h, "D:${nrel}")
+            git_refs_content_rec(child, nrel, depth + 1, mut h, mut count, mut ok)
+        } else if st.kind == .File {
+            let .Some(txt) = ffi_read_file_safe_regular(child, 65536u64) else { ok = false; return }
+            sha_update_len(mut h, "F:${nrel}")
+            sha_update_len(mut h, txt)
+        } else {
+            ok = false
+            return
+        }
+        ni += 1u64
+    }
+}
+
+priv fn git_dir_history_content_hash(gdir: str, pfx: str, mut h: std.crypto.Sha256) -> bool needs { std.sys.Fs, BrCore } {
+    let .Ok(gst) = (try std.sys.Fs.lstat(gdir)) else { return false }
+    if gst.kind != .Dir { return false }
+    let files: [str; 3] = ["HEAD", "shallow", "packed-refs"]
+    let caps: [u64; 3] = [65536u64, 1048576u64, 4194304u64]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let p = std.path.join(gdir, files[i])
+        if (try std.sys.Fs.lstat(p)) is .Ok(st) {
+            if st.kind != .File { return false }
+            let .Some(txt) = ffi_read_file_safe_regular(p, caps[i]) else { return false }
+            sha_update_len(mut h, "${pfx}:${files[i]}")
+            sha_update_len(mut h, txt)
+        } else {
+            sha_update_len(mut h, "${pfx}:${files[i]}:ABSENT")
+        }
+        i += 1u64
+    }
+    let refs_dir = std.path.join(gdir, "refs")
+    if (try std.sys.Fs.lstat(refs_dir)) is .Ok(rst) {
+        if rst.kind != .Dir { return false }
+        let cnt: u64 = 0u64
+        let ok: bool = true
+        git_refs_content_rec(refs_dir, "${pfx}/refs", 0, mut h, mut cnt, mut ok)
+        if !ok { return false }
+    }
+    true
+}
+
+// Path-independent, mtime-independent content hash of `.git` refs/HEAD/shallow for clean `fetch-depth: 0` checkout folding.
+priv fn git_history_content_sig(root: str) -> Option<str> needs { std.sys.Fs, BrCore } {
+    let gpath = std.path.join(root, ".git")
+    let gdir = gpath.clone()
+    let cdir: str = ""
+    let .Ok(gst) = (try std.sys.Fs.lstat(gpath)) else { return .None }
+    if gst.kind == .File {
+        let .Some(txt) = ffi_read_file_safe_regular(gpath, 65536u64) else { return .None }
+        let trimmed = txt.trim()
+        if !trimmed.starts_with("gitdir:") { return .None }
+        let raw_gd = str_own(trimmed[7u64..trimmed.len()].trim())
+        if raw_gd.is_empty() { return .None }
+        gdir = if path_is_abs(raw_gd) { raw_gd } else { std.path.join(root, raw_gd) }
+        let cd_file = std.path.join(gdir, "commondir")
+        if (try std.sys.Fs.lstat(cd_file)) is .Ok(cst) {
+            if cst.kind != .File { return .None }
+            let .Some(ctxt) = ffi_read_file_safe_regular(cd_file, 65536u64) else { return .None }
+            let raw_cd = str_own(ctxt.trim())
+            if raw_cd.is_empty() { return .None }
+            cdir = if path_is_abs(raw_cd) { raw_cd } else { std.path.join(gdir, raw_cd) }
+        }
+    } else if gst.kind != .Dir {
+        return .None
+    }
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "git-hist-v1")
+    if !git_dir_history_content_hash(gdir, "G", mut h) { return .None }
+    if !cdir.is_empty() && !git_dir_history_content_hash(cdir, "C", mut h) { return .None }
+    .Some(std.enc.hex_32(h.finish()))
+}
+
 priv fn git_meta_sig(root: str) -> Option<str> needs { std.sys.Fs } {
     let gpath = std.path.join(root, ".git")
     let gdir = gpath.clone()
@@ -6275,15 +6375,19 @@ priv fn peek_downstream_all_cached(
             let co_ref = (kv_get_ci(with_res, "ref") ?? "").trim()
             let co_sub = (kv_get_ci(with_res, "submodules") ?? "").trim()
             let co_sub_en = std.text.eq_ignore_ascii_case(co_sub, "true") || std.text.eq_ignore_ascii_case(co_sub, "recursive")
+            let co_fd_p = (kv_get_ci(with_res, "fetch-depth") ?? "").trim()
+            let co_ft_p = (kv_get_ci(with_res, "fetch-tags") ?? "").trim()
+            let co_hist_p = (!co_fd_p.is_empty() && co_fd_p != "1") || std.text.eq_ignore_ascii_case(co_ft_p, "true")
             let is_ro_checkout = uses_matches(dst.uses, "actions/checkout") &&
                 (co_path.is_empty() || co_path == ".") &&
-                co_repo.is_empty() && co_ref.is_empty() && !co_sub_en &&
+                co_repo.is_empty() && co_ref.is_empty() && !co_sub_en && !co_hist_p &&
                 sim_ws_sig.is_empty()
             let is_ro_setup = uses_matches(dst.uses, "actions/setup-node") ||
                 uses_matches(dst.uses, "actions/setup-python") ||
                 uses_matches(dst.uses, "pnpm/action-setup") ||
                 uses_matches(dst.uses, "actions/setup-go") ||
                 uses_matches(dst.uses, "actions/setup-java") ||
+                uses_matches(dst.uses, "actions/setup-dotnet") ||
                 uses_matches(dst.uses, "dtolnay/rust-toolchain") ||
                 uses_matches(dst.uses, "oven-sh/setup-bun")
             if is_ro_setup && !sim_ws_sig.is_empty() &&
@@ -6291,6 +6395,7 @@ priv fn peek_downstream_all_cached(
                 !(kv_get_ci(with_res, "python-version-file") ?? "").trim().is_empty() ||
                 !(kv_get_ci(with_res, "go-version-file") ?? "").trim().is_empty() ||
                 !(kv_get_ci(with_res, "java-version-file") ?? "").trim().is_empty() ||
+                !(kv_get_ci(with_res, "global-json-file") ?? "").trim().is_empty() ||
                 !(kv_get_ci(with_res, "bun-version-file") ?? "").trim().is_empty() ||
                 (uses_matches(dst.uses, "pnpm/action-setup") && (kv_get_ci(with_res, "version") ?? "").trim().is_empty())) {
                 return false
@@ -6306,7 +6411,7 @@ priv fn peek_downstream_all_cached(
                 let nw_i: u64 = 0u64
                 while nw_i < norm_with.items.len() {
                     let nk = norm_with.items[nw_i].key
-                    if std.text.eq_ignore_ascii_case(nk, "node-version-file") || std.text.eq_ignore_ascii_case(nk, "python-version-file") || std.text.eq_ignore_ascii_case(nk, "go-version-file") || std.text.eq_ignore_ascii_case(nk, "java-version-file") || std.text.eq_ignore_ascii_case(nk, "bun-version-file") || std.text.eq_ignore_ascii_case(nk, "package_json_file") {
+                    if std.text.eq_ignore_ascii_case(nk, "node-version-file") || std.text.eq_ignore_ascii_case(nk, "python-version-file") || std.text.eq_ignore_ascii_case(nk, "go-version-file") || std.text.eq_ignore_ascii_case(nk, "java-version-file") || std.text.eq_ignore_ascii_case(nk, "global-json-file") || std.text.eq_ignore_ascii_case(nk, "bun-version-file") || std.text.eq_ignore_ascii_case(nk, "package_json_file") {
                         if extract_rel_within_dir(workspace, norm_with.items[nw_i].val) is .Some(rel_vf) {
                             norm_with.items[nw_i].val = rel_vf
                         }
@@ -6315,14 +6420,21 @@ priv fn peek_downstream_all_cached(
                 }
                 let nr = action_try_native(dst.uses, norm_with, sim_ectx.github, repo_root, repo_root, cache_dir, artifact_dir, true, true, opts.sandbox, opts.sandbox_strict, 0, opts.cancel_file, host_path, locks)
                 if !nr.handled || !nr.ok { return false }
+                let eff_nr_env = kv_clone(nr.out_env)
+                if uses_matches(dst.uses, "actions/setup-java") {
+                    let cur_ma = kv_get_ci(d_step_env, "MAVEN_ARGS") ?? ""
+                    if setup_java_maven_ntp_env(dst.uses, with_res, cache_dir, cur_ma) is .Some(new_ma) {
+                        kv_set(mut eff_nr_env, "MAVEN_ARGS", new_ma)
+                    }
+                }
                 if !opts.sandbox && !opts.sandbox_strict &&
-                   (uses_matches(dst.uses, "actions/setup-go") || uses_matches(dst.uses, "actions/setup-java") || uses_matches(dst.uses, "dtolnay/rust-toolchain")) &&
+                   (uses_matches(dst.uses, "actions/setup-go") || uses_matches(dst.uses, "actions/setup-java") || uses_matches(dst.uses, "actions/setup-dotnet") || uses_matches(dst.uses, "dtolnay/rust-toolchain")) &&
                    is_clean_setup_with_ok(dst.uses, with_res) && eval_step_own_env(dst, sim_ectx).items.is_empty() {
-                    if fold_clean_setup_v2_ws_sig(sim_ws_sig, dst.uses, with_res, d_step_env, nr.out_outputs, nr.out_env, nr.out_path.view_of(), host_path) is .Some(new_sig) {
+                    if fold_clean_setup_v2_ws_sig(sim_ws_sig, dst.uses, with_res, d_step_env, nr.out_outputs, eff_nr_env, nr.out_path.view_of(), host_path) is .Some(new_sig) {
                         sim_ws_sig = new_sig
                     }
                 }
-                kv_copy(mut sim_ectx.env, nr.out_env)
+                kv_copy(mut sim_ectx.env, eff_nr_env)
                 let npi: u64 = 0u64
                 while npi < nr.out_path.len() { extra_path_push(mut sim_path, nr.out_path[npi], opts.server_bin_dir); npi += 1u64 }
                 if !dst.id.is_empty() {
@@ -6944,11 +7056,60 @@ priv fn cache_path_may_overlap_workspace(cp: str, workspace: str) -> bool needs 
     !saw_any
 }
 
-priv fn post_hooks_may_read_workspace(post_nodes: [DeferredNodePost], post_caches: [PostCacheSave], workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+priv fn env_val_overlaps_workspace(env: KvMap, key: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if kv_get_ci(env, key) is .Some(v) {
+        if !v.trim().is_empty() && cache_path_may_overlap_workspace(v, workspace) { return true }
+    }
+    false
+}
+
+// Known setup-action Post hooks (setup-java/setup-go/setup-dotnet) only save external home dependency
+// caches (~/.m2, ~/.gradle, ~/go/pkg/mod, ~/.cache/go-build, ~/.nuget/packages), never workspace build
+// artifacts (target/, obj/, bin/), provided their cache env vars do not point inside the workspace.
+priv fn setup_post_hook_ignores_ws_artifacts(pn: DeferredNodePost, step_env: KvMap, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if uses_matches(pn.uses, "actions/setup-java") {
+        let cp = std.text.ascii_lower_str((kv_get_ci(pn.inputs, "cache") ?? "").trim())
+        if !cp.is_empty() && cp != "false" && cp != "maven" && cp != "gradle" && cp != "sbt" { return false }
+        if env_val_overlaps_workspace(pn.env, "GRADLE_USER_HOME", workspace) ||
+           env_val_overlaps_workspace(step_env, "GRADLE_USER_HOME", workspace) ||
+           env_val_overlaps_workspace(pn.env, "COURSIER_CACHE", workspace) ||
+           env_val_overlaps_workspace(step_env, "COURSIER_CACHE", workspace) ||
+           env_val_overlaps_workspace(pn.env, "SBT_IVY_HOME", workspace) ||
+           env_val_overlaps_workspace(step_env, "SBT_IVY_HOME", workspace) {
+            return false
+        }
+        return true
+    }
+    if uses_matches(pn.uses, "actions/setup-go") {
+        if env_val_overlaps_workspace(pn.env, "GOPATH", workspace) ||
+           env_val_overlaps_workspace(step_env, "GOPATH", workspace) ||
+           env_val_overlaps_workspace(pn.env, "GOMODCACHE", workspace) ||
+           env_val_overlaps_workspace(step_env, "GOMODCACHE", workspace) ||
+           env_val_overlaps_workspace(pn.env, "GOCACHE", workspace) ||
+           env_val_overlaps_workspace(step_env, "GOCACHE", workspace) {
+            return false
+        }
+        return true
+    }
+    if uses_matches(pn.uses, "actions/setup-dotnet") {
+        if env_val_overlaps_workspace(pn.env, "NUGET_PACKAGES", workspace) ||
+           env_val_overlaps_workspace(step_env, "NUGET_PACKAGES", workspace) {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn post_hooks_may_read_workspace(post_nodes: [DeferredNodePost], post_caches: [PostCacheSave], step_env: KvMap, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
     let i: u64 = 0u64
     while i < post_nodes.len() {
         let pn = post_nodes[i]
-        if !pn.is_cache_save { return true }
+        if !pn.is_cache_save {
+            if !setup_post_hook_ignores_ws_artifacts(pn, step_env, workspace) { return true }
+            i += 1u64
+            continue
+        }
         let cp = kv_get_ci(pn.inputs, "path") ?? ""
         if cache_path_may_overlap_workspace(cp, workspace) { return true }
         i += 1u64
@@ -7338,6 +7499,7 @@ priv fn execute_single_job(
     let tainted_ws: bool = false
     let has_live_services: bool = !job.services.is_empty()
     let ws_state_sig: str = ""
+    let ws_sig_has_ws_state: bool = false
     let last_nm_sig: Option<str> = .None
     let last_nm_ws: str = ""
     let last_nm_step: u64 = 0u64
@@ -7970,6 +8132,8 @@ priv fn execute_single_job(
                 continue
             }
             let co_path = kv_get_ci(with_res, "path") ?? ""
+            let co_ref = (kv_get_ci(with_res, "ref") ?? "").trim()
+            let co_repo = (kv_get_ci(with_res, "repository") ?? "").trim()
             let co_sub = (kv_get_ci(with_res, "submodules") ?? "").trim()
             let co_sub_en = std.text.eq_ignore_ascii_case(co_sub, "true") || std.text.eq_ignore_ascii_case(co_sub, "recursive")
             let co_fd = (kv_get_ci(with_res, "fetch-depth") ?? "").trim()
@@ -7977,6 +8141,9 @@ priv fn execute_single_job(
             let co_hist_mut = (!co_fd.is_empty() && co_fd != "1") || std.text.eq_ignore_ascii_case(co_ft, "true")
             let has_deferred_ws_files = !deferred_arts.is_empty() || !deferred_npm.is_empty() || !deferred_npm_cmd.is_empty() || !deferred_locals.is_empty()
             let checkout_after_mut = uses_matches(st.uses, "actions/checkout") && (workspace_mutated || has_deferred_ws_files || !ws_state_sig.is_empty())
+            let co_clean_hist_only = uses_matches(st.uses, "actions/checkout") &&
+                co_hist_mut && (co_path.is_empty() || co_path == ".") && !co_sub_en &&
+                co_ref.is_empty() && co_repo.is_empty() && !checkout_after_mut
             let mutating_native =
                 starts_with_ascii_ci(st.uses, "actions/cache") ||
                 starts_with_ascii_ci(st.uses, "actions/download-artifact") ||
@@ -7985,7 +8152,7 @@ priv fn execute_single_job(
                 (starts_with_ascii_ci(st.uses, "actions/checkout") && ((!co_path.is_empty() && co_path != ".") || co_sub_en || co_hist_mut || checkout_after_mut))
             if starts_with_ascii_ci(st.uses, "actions/download-artifact") ||
                (starts_with_ascii_ci(st.uses, "actions/cache") && !uses_matches(st.uses, "actions/cache/save")) ||
-               (starts_with_ascii_ci(st.uses, "actions/checkout") && ((!co_path.is_empty() && co_path != ".") || co_sub_en || co_hist_mut || checkout_after_mut)) {
+               (starts_with_ascii_ci(st.uses, "actions/checkout") && !co_clean_hist_only && ((!co_path.is_empty() && co_path != ".") || co_sub_en || co_hist_mut || checkout_after_mut)) {
                 tainted_ws = true
                 workspace_mutated = true
             }
@@ -8061,14 +8228,33 @@ priv fn execute_single_job(
                 }
                 let nmi: u64 = 0u64
                 while nmi < nr.out_masks.len() { masks.push(nr.out_masks[nmi].clone()); nmi += 1u64 }
-                kv_copy(mut out_env, nr.out_env)
+                let eff_nr_env = kv_clone(nr.out_env)
+                if step_ok && uses_matches(st.uses, "actions/setup-java") {
+                    let cur_ma = kv_get_ci(step_env, "MAVEN_ARGS") ?? ""
+                    if setup_java_maven_ntp_env(st.uses, with_res, cache_dir, cur_ma) is .Some(new_ma) {
+                        kv_set(mut eff_nr_env, "MAVEN_ARGS", new_ma)
+                    }
+                }
+                kv_copy(mut out_env, eff_nr_env)
                 kv_copy(mut out_outputs, nr.out_outputs)
                 let pi: u64 = 0u64
                 while pi < nr.out_path.len() { extra_path_push(mut extra_path, nr.out_path[pi], opts.server_bin_dir); pi += 1u64 }
+                if co_clean_hist_only {
+                    if step_ok && eff_use_cache && !tainted_ws && !opts.sandbox && !opts.sandbox_strict {
+                        if git_history_content_sig(eff_ws) is .Some(hsig) {
+                            ws_state_sig = sha256_hex_str("co-hist-v1\n${ws_state_sig}\n${hsig}")
+                            ws_sig_has_ws_state = true
+                        } else {
+                            tainted_ws = true
+                        }
+                    } else {
+                        tainted_ws = true
+                    }
+                }
                 if step_ok && eff_use_cache && !tainted_ws && !opts.sandbox && !opts.sandbox_strict &&
-                   (uses_matches(st.uses, "actions/setup-go") || uses_matches(st.uses, "actions/setup-java") || uses_matches(st.uses, "dtolnay/rust-toolchain")) &&
+                   (uses_matches(st.uses, "actions/setup-go") || uses_matches(st.uses, "actions/setup-java") || uses_matches(st.uses, "actions/setup-dotnet") || uses_matches(st.uses, "dtolnay/rust-toolchain")) &&
                    is_clean_setup_with_ok(st.uses, with_res) && eval_step_own_env(st, ectx).items.is_empty() {
-                    if fold_clean_setup_v2_ws_sig(ws_state_sig, st.uses, with_res, step_env, nr.out_outputs, nr.out_env, nr.out_path.view_of(), host_path) is .Some(new_sig) {
+                    if fold_clean_setup_v2_ws_sig(ws_state_sig, st.uses, with_res, step_env, nr.out_outputs, eff_nr_env, nr.out_path.view_of(), host_path) is .Some(new_sig) {
                         ws_state_sig = new_sig
                     }
                 }
@@ -8181,6 +8367,7 @@ priv fn execute_single_job(
                         while pi < centry.path_delta.len() { extra_path_push(mut extra_path, expand_cached_path_delta(cache_dir, centry.path_delta[pi]), opts.server_bin_dir); pi += 1u64 }
                         if !centry.artifacts.is_empty() {
                             ws_state_sig = fold_artifacts_into_ws_sig(ws_state_sig, ".", centry.artifacts.view_of())
+                            ws_sig_has_ws_state = true
                         }
                     } else {
                         tainted_ws = true
@@ -8295,6 +8482,7 @@ priv fn execute_single_job(
                         }
                     }
                     if xr.handled {
+                        let prev_ws_mut = workspace_mutated
                         workspace_mutated = true
                         let setup_taint_flag = kv_get(xr.out_state, "__BLOODRUN_TAINT_WS").is_some()
                         if !is_local_act && !is_clean_setup_cand { tainted_ws = true }
@@ -8329,6 +8517,7 @@ priv fn execute_single_job(
                             if ws_unchanged {
                                 if fold_clean_setup_v2_ws_sig(ws_state_sig, st.uses, with_res, step_env, xr.out_outputs, xr.out_env, xr.out_path.view_of(), host_path) is .Some(new_sig) {
                                     ws_state_sig = new_sig
+                                    workspace_mutated = prev_ws_mut
                                 } else {
                                     tainted_ws = true
                                 }
@@ -8351,6 +8540,7 @@ priv fn execute_single_job(
                                 if larts_opt is .Some(larts) {
                                     if !larts.is_empty() {
                                         ws_state_sig = fold_artifacts_into_ws_sig(ws_state_sig, ".", larts.view_of())
+                                        ws_sig_has_ws_state = true
                                     }
                                     if masks.len() == masks_before {
                                         safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, ckey, workspace, masks.view_of(), out_env, xr.out_path.view_of(), out_outputs, larts.view_of(), xr.out_log)
@@ -8478,7 +8668,7 @@ priv fn execute_single_job(
                 let used_excl_hash: bool = false
                 let base_step_repo_hash = if !scope_dec.use_full {
                     repo_scope_hash(repo_idx, scope_dec.scopes.view_of())
-                } else if !has_live_services && eff_use_cache && !tainted_ws && !is_npm_ci && !wd_is_external && ws_state_sig.is_empty() && !workspace_mutated && opts.smart_cache && repo_idx.valid {
+                } else if !has_live_services && eff_use_cache && !tainted_ws && !is_npm_ci && !wd_is_external && !ws_sig_has_ws_state && !workspace_mutated && opts.smart_cache && repo_idx.valid {
                     let wf_rel_sc = extract_rel_within_dir(repo_root, wf.path) ?? ""
                     if maybe_repo_hash_excluding_unreferenced(repo_root, repo_idx, wf_rel_sc, logical_wd, cmd_str, step_env) is .Some(eh) {
                         used_excl_hash = true
@@ -8515,6 +8705,7 @@ priv fn execute_single_job(
                     ) {
                         has_live_services = true
                         ws_state_sig = ws_sig_post_dc
+                        ws_sig_has_ws_state = true
                         if !opts.remote_cache.is_empty() {
                             remote_push_marker(cache_dir, dc_ok_sig, opts.remote_cache, opts.remote_token)
                         }
@@ -8565,7 +8756,7 @@ priv fn execute_single_job(
                     johi += 1u64
                 }
                 let is_ext_fx = is_external_api_side_effect_cmd(cmd_str) || is_deploy_named(job.id, eff_job_name, sname) || !job.environment.is_empty()
-                let is_terminal_step = isolate_this_run && !job_outs_use_hashfiles && si + 1u64 == job.steps.len() && !post_hooks_may_read_workspace(job_post_nodes.view_of(), job_post_caches.view_of(), workspace) && started_compose.is_empty() && !has_live_services && !is_ext_fx
+                let is_terminal_step = isolate_this_run && !job_outs_use_hashfiles && si + 1u64 == job.steps.len() && !post_hooks_may_read_workspace(job_post_nodes.view_of(), job_post_caches.view_of(), step_env, workspace) && started_compose.is_empty() && !has_live_services && !is_ext_fx
                 let term_ckey: str = ""
                 let wd_check_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
                 let has_def_ws_for_wd = !deferred_arts.is_empty() || !deferred_npm.is_empty() || !deferred_npm_cmd.is_empty() || !deferred_locals.is_empty()
@@ -8741,6 +8932,7 @@ priv fn execute_single_job(
                         while pi < centry.path_delta.len() { extra_path_push(mut extra_path, expand_cached_path_delta(cache_dir, centry.path_delta[pi]), opts.server_bin_dir); pi += 1u64 }
                         if !centry.artifacts.is_empty() {
                             ws_state_sig = fold_artifacts_into_ws_sig(ws_state_sig, ".", centry.artifacts.view_of())
+                            ws_sig_has_ws_state = true
                         }
                         if !scope_dec.use_full {
                             let isc: u64 = 0u64
@@ -8788,6 +8980,7 @@ priv fn execute_single_job(
                         }
                         if npm_hit_handled && step_ok {
                             ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${npm_full_norm}:${npm_key}")
+                            ws_sig_has_ws_state = true
                         }
                     } else if is_npm_ci && eff_use_cache && !opts.remote_cache.is_empty() &&
                               !step_coe && st.id.is_empty() && si + 1u64 < job.steps.len() {
@@ -8799,6 +8992,7 @@ priv fn execute_single_job(
                             extra_path.view_of(), masks.view_of(), job_scopes.view_of(), locks,
                         ) {
                             ws_state_sig = ws_sig_post_npm
+                            ws_sig_has_ws_state = true
                             let ep_snap_n: Vec<str> = []
                             let epi_n: u64 = 0u64
                             while epi_n < extra_path.len() { ep_snap_n.push(extra_path[epi_n].clone()); epi_n += 1u64 }
@@ -8824,6 +9018,7 @@ priv fn execute_single_job(
                                 if !isolated_ws.is_empty() && !isolated_materialized && deferred_npm.len() < 8u64 {
                                     deferred_npm.push(DeferredNpm { step_idx: si, pkg_rel: logical_wd.clone(), key: u_slot_key.clone() })
                                     ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${u_norm}:${u_slot_key}")
+                                    ws_sig_has_ws_state = true
                                     step_cached = true
                                     step_ms = now_ms_f64() - st0
                                     step_ok = true
@@ -8843,6 +9038,7 @@ priv fn execute_single_job(
                                     if art_mat_ok_u {
                                         if npm_ci_restore_slot(cache_dir, u_slot_key, workdir, false) is .Some(_) {
                                             ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${u_norm}:${u_slot_key}")
+                                            ws_sig_has_ws_state = true
                                             step_cached = true
                                             step_ms = now_ms_f64() - st0
                                             step_ok = true
@@ -8928,6 +9124,7 @@ priv fn execute_single_job(
                                     let is_iso_ws2 = !isolated_ws.is_empty() && isolated_materialized
                                     if npm_ci_restore_slot(cache_dir, npm_key, dst_pkg, is_iso_ws2) is .Some(nms) {
                                         ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${npm_full_norm}:${npm_key}")
+                                        ws_sig_has_ws_state = true
                                         step_cached = true
                                         step_ms = nms
                                         step_ok = true
@@ -9174,6 +9371,7 @@ priv fn execute_single_job(
                                                                     }
                                                                     if !arts.is_empty() {
                                                                         ws_state_sig = fold_artifacts_into_ws_sig(ws_state_sig, ".", arts.view_of())
+                                                                        ws_sig_has_ws_state = true
                                                                     }
                                                                     // Only store build's artifacts if all changed files belong cleanly to build's workdir!
                                                                     if !build_touched_outside_wd && !ckey.is_empty() && masks.len() == masks_before {
@@ -11014,12 +11212,14 @@ priv fn execute_single_job(
                                     if npm_post_same {
                                         npm_ci_save(cmd_str, workdir, cache_dir, npm_key, locks)
                                         ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${npm_full_norm}:${npm_key}")
+                                        ws_sig_has_ws_state = true
                                     } else {
                                         tainted_ws = true
                                     }
                                 } else if step_ok && !npm_unlock_sig.is_empty() && eff_use_cache && !(opts.sandbox || opts.sandbox_strict) {
                                     if npm_unlock_save(cmd_str, workdir, cache_dir, npm_unlock_sig, step_env, extra_path.view_of(), host_node_env, locks) is .Some(u_slot_key) {
                                         ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${normalize_slashes(logical_wd)}:${u_slot_key}")
+                                        ws_sig_has_ws_state = true
                                     } else {
                                         tainted_ws = true
                                     }
@@ -11044,6 +11244,7 @@ priv fn execute_single_job(
                                         has_live_services = true
                                         if !dc_ok_sig.is_empty() {
                                             ws_state_sig = sha256_hex_str("${ws_state_sig}\nDC:${dc_ok_sig}")
+                                            ws_sig_has_ws_state = true
                                         } else {
                                             tainted_ws = true
                                         }
@@ -11082,6 +11283,7 @@ priv fn execute_single_job(
                                             if arts_opt is .Some(arts) {
                                                 if !arts.is_empty() {
                                                     ws_state_sig = fold_artifacts_into_ws_sig(ws_state_sig, ".", arts.view_of())
+                                                    ws_sig_has_ws_state = true
                                                 }
                                                 if !accel_partial && !ckey.is_empty() && masks.len() == masks_before {
                                                     safe_cache_store(cache_dir, opts.remote_cache, opts.remote_token, ckey, workspace, masks.view_of(), out_env, step_path_delta.view_of(), out_outputs, arts.view_of(), step_log)
