@@ -10389,6 +10389,142 @@ pub fn npm_unlock_compute_sig(cmd: str, workdir: str, env: KvMap, extra_path: [s
     .Some(NpmCiKey { pkg_rel: ".", key: std.enc.hex_32(h.finish()) })
 }
 
+priv fn npm_unlock_etag_script() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("'use strict';\n")
+    b.push_str("const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),http=require('http'),https=require('https'),http2=require('http2');\n")
+    b.push_str("const mode=process.env.BR_ETAG_MODE||'';\n")
+    b.push_str("const DEF_REG='https://registry.npmjs.org';\n")
+    b.push_str("const DEF_ACC='application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*';\n")
+    b.push_str("const HEAD_ACC='application/vnd.npm.install-v1+json';\n")
+    b.push_str("function stripQ(s){if(s.length>=2&&((s[0]==='\"'&&s[s.length-1]==='\"')||(s[0]===\"'\"&&s[s.length-1]===\"'\")))return s.slice(1,-1);return s;}\n")
+    b.push_str("function parseNpmrc(fp,out){let txt;try{txt=fs.readFileSync(fp,'utf8');}catch{return true;}\n")
+    b.push_str("for(const rl of txt.split(/\\r?\\n/)){const ln=rl.trim();if(!ln||ln[0]==='#'||ln[0]===';')continue;const eq=ln.indexOf('=');if(eq<=0)return false;\n")
+    b.push_str("const k=ln.slice(0,eq).trim().toLowerCase(),v=stripQ(ln.slice(eq+1).trim());if(v.includes('$'+'{'))return false;\n")
+    b.push_str("if(k==='registry'){out.registry=v;}else if(k==='cache'){out.cache=v;}else if(k==='omit'){out.omit=v;}else if(k==='min-release-age'){out.minReleaseAge=v;}\n")
+    b.push_str("else if(k.includes(':registry')||k.includes('_auth')||k.includes('_password')||k.includes('token')||k.includes('username')||k.includes('always-auth')||k.includes('proxy')||k==='ca'||k==='cafile'||k==='certfile'||k==='keyfile'||k==='strict-ssl'||k==='offline'||k==='prefer-offline'||k==='before'||k==='globalconfig'||k==='userconfig'){return false;}}return true;}\n")
+    b.push_str("function resolveCfg(wd){const env=process.env;\n")
+    b.push_str("const bad=['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','NPM_CONFIG_BEFORE','NPM_CONFIG_OFFLINE','NPM_CONFIG_PREFER_OFFLINE','NPM_CONFIG_STRICT_SSL','NPM_CONFIG_CA','NPM_CONFIG_CAFILE','NPM_CONFIG_CERTFILE','NPM_CONFIG_KEYFILE','NPM_CONFIG_PROXY','NPM_CONFIG_HTTPS_PROXY','NPM_CONFIG__AUTH','NPM_CONFIG__AUTHTOKEN'];\n")
+    b.push_str("for(const k of Object.keys(env)){const u=k.toUpperCase();if(bad.includes(u)||(u.startsWith('NPM_CONFIG_')&&(u.includes('REGISTRY_')||u.includes('AUTH')||u.includes('TOKEN')||u.includes('PROXY')))){if(String(env[k]||'').trim()!=='')return null;}}\n")
+    b.push_str("const cfg={registry:DEF_REG,cache:'',omit:'',minReleaseAge:''};const home=os.homedir();\n")
+    b.push_str("if(home&&!parseNpmrc(path.join(home,'.npmrc'),cfg))return null;\n")
+    b.push_str("if(wd&&!parseNpmrc(path.join(wd,'.npmrc'),cfg))return null;\n")
+    b.push_str("for(const k of Object.keys(env)){const u=k.toUpperCase();if(u==='NPM_CONFIG_REGISTRY'&&env[k])cfg.registry=String(env[k]).trim();if(u==='NPM_CONFIG_CACHE'&&env[k])cfg.cache=String(env[k]).trim();if(u==='NPM_CONFIG_OMIT'&&env[k])cfg.omit=String(env[k]).trim();if(u==='NPM_CONFIG_MIN_RELEASE_AGE'&&env[k])cfg.minReleaseAge=String(env[k]).trim();}\n")
+    b.push_str("cfg.minReleaseAgeMs=0;if(cfg.minReleaseAge){const d=Number(cfg.minReleaseAge);if(!Number.isFinite(d)||d<0||d>365)return null;cfg.minReleaseAgeMs=Math.ceil(d*86400000);}\n")
+    b.push_str("cfg.registry=cfg.registry.replace(/\\/+$/,'');let u;try{u=new URL(cfg.registry);}catch{return null;}\n")
+    b.push_str("if(u.protocol!=='https:'&&u.protocol!=='http:')return null;if(u.username||u.password||u.search||u.hash)return null;\n")
+    b.push_str("cfg.url=u;cfg.isLocal=(u.hostname==='127.0.0.1'||u.hostname==='localhost'||u.hostname==='::1'||u.hostname==='[::1]');return cfg;}\n")
+    b.push_str("function encPkg(bp,nm){const pfx=bp==='/'?'':bp.replace(/\\/+$/,'');if(nm.startsWith('@')){const sl=nm.indexOf('/');return pfx+'/@'+encodeURIComponent(nm.slice(1,sl))+'%2f'+encodeURIComponent(nm.slice(sl+1));}return pfx+'/'+encodeURIComponent(nm);}\n")
+    b.push_str("function validPkg(s){if(!s||typeof s!=='string'||s.length>214||s.includes('..')||/[\\s?#\\\\]/.test(s))return false;if(s.startsWith('@')){const p=s.split('/');return p.length===2&&p[0].length>1&&p[1].length>0;}return !s.includes('/');}\n")
+    b.push_str("function hasCacacheTarball(roots,url,wantInt){if(!url||!wantInt||typeof wantInt!=='string')return false;const key='make-fetch-happen:request-cache:'+url;const h=crypto.createHash('sha256').update(key).digest('hex');\n")
+    b.push_str("for(const rt of roots){if(!rt)continue;const fp=path.join(rt,'_cacache','index-v5',h.slice(0,2),h.slice(2,4),h.slice(4));let raw;try{raw=fs.readFileSync(fp,'utf8');}catch{continue;}\n")
+    b.push_str("const lines=raw.trim().split('\\n');for(let i=lines.length-1;i>=0;i--){const ln=lines[i],tb=ln.indexOf('\\t');if(tb<0)continue;let o;try{o=JSON.parse(ln.slice(tb+1));}catch{continue;}\n")
+    b.push_str("if(o.key===key&&o.integrity===wantInt)return true;}}return false;}\n")
+    b.push_str("function lookupCacache(roots,reg,nm,startMs,isLocal,minAgeMs){\n")
+    b.push_str("const urls=nm.startsWith('@')?[reg+'/'+nm.replace('/','%2f'),reg+'/'+nm.replace('/','%2F'),reg+'/'+nm]:[reg+'/'+nm];\n")
+    b.push_str("const needLm=minAgeMs>0||(!isLocal&&startMs>0);const cut=minAgeMs>0?(startMs-minAgeMs-60000):(startMs-5000);\n")
+    b.push_str("for(const rt of roots){if(!rt)continue;const id=path.join(rt,'_cacache','index-v5');for(const u of urls){\n")
+    b.push_str("const key='make-fetch-happen:request-cache:'+u;const h=crypto.createHash('sha256').update(key).digest('hex');\n")
+    b.push_str("const fp=path.join(id,h.slice(0,2),h.slice(2,4),h.slice(4));let raw;try{raw=fs.readFileSync(fp,'utf8');}catch{continue;}\n")
+    b.push_str("const lines=raw.trim().split('\\n');for(let i=lines.length-1;i>=0;i--){const ln=lines[i],tb=ln.indexOf('\\t');if(tb<0)continue;let o;try{o=JSON.parse(ln.slice(tb+1));}catch{continue;}\n")
+    b.push_str("if(o.key!==key)continue;const rh=o.metadata&&o.metadata.resHeaders,qh=o.metadata&&o.metadata.reqHeaders;\n")
+    b.push_str("if(!rh||typeof rh.etag!=='string'||!rh.etag||rh.etag.startsWith('W/'))continue;\n")
+    b.push_str("if(needLm){const lm=rh['last-modified'];if(!lm)continue;const lmMs=Date.parse(lm);if(!Number.isFinite(lmMs)||lmMs>=cut)continue;}\n")
+    b.push_str("const acc=(qh&&typeof qh.accept==='string'&&qh.accept)?qh.accept:DEF_ACC;return [rh.etag,acc];}}}return null;}\n")
+    b.push_str("async function runPool(items,mc,fn,sr){let ix=0;const out=new Array(items.length),n=Math.min(mc,items.length);\n")
+    b.push_str("await Promise.all(Array.from({length:n},async()=>{while(!sr.stop&&ix<items.length){const i=ix++;out[i]=await fn(items[i],i);}}));return out;}\n")
+    b.push_str("function head1(u,rp,acc,et,ag,tmo){return new Promise(res=>{const m=u.protocol==='https:'?https:http;const hdrs={accept:acc};if(et)hdrs['if-none-match']=et;\n")
+    b.push_str("const q=m.request({protocol:u.protocol,hostname:u.hostname,port:u.port||undefined,method:'HEAD',path:rp,headers:hdrs,agent:ag,timeout:tmo},r=>{r.resume();r.on('end',()=>res({status:r.statusCode||0,etag:String(r.headers.etag||''),lm:String(r.headers['last-modified']||'')}));});\n")
+    b.push_str("q.on('timeout',()=>{q.destroy();res({status:0,etag:'',lm:''});});q.on('error',()=>res({status:0,etag:'',lm:''}));q.end();});}\n")
+    b.push_str("async function batchHead(u,reqs,tmo,only304){const dl=Date.now()+tmo,sr={stop:false};\n")
+    b.push_str("if(u.protocol==='https:'){try{const h2r=await new Promise((res,rej)=>{let done=false;const fin=(ok,v)=>{if(!done){done=true;try{cl.close();}catch{}ok?res(v):rej(v);}};\n")
+    b.push_str("const cl=http2.connect(u.origin);const tm=setTimeout(()=>fin(false,new Error('tmo')),tmo);cl.on('error',e=>{clearTimeout(tm);fin(false,e);});\n")
+    b.push_str("const one=r=>new Promise(rs=>{if(sr.stop)return rs({status:0,etag:'',lm:''});const hd={':method':'HEAD',':path':r.path,accept:r.accept};if(r.etag)hd['if-none-match']=r.etag;\n")
+    b.push_str("let st;try{st=cl.request(hd);}catch{sr.stop=true;return rs({status:0,etag:'',lm:''});}let sc=0,et='',lm='';\n")
+    b.push_str("st.setTimeout(Math.max(500,dl-Date.now()),()=>{try{st.close();}catch{}sr.stop=true;rs({status:0,etag:'',lm:''});});\n")
+    b.push_str("st.on('response',h=>{sc=Number(h[':status']||0);et=String(h.etag||'');lm=String(h['last-modified']||'');});st.on('data',()=>{});\n")
+    b.push_str("st.on('end',()=>{if(only304&&sc!==304)sr.stop=true;rs({status:sc,etag:et,lm:lm});});st.on('error',()=>{sr.stop=true;rs({status:0,etag:'',lm:''});});st.end();});\n")
+    b.push_str("runPool(reqs,64,one,sr).then(v=>{clearTimeout(tm);fin(true,v);},e=>{clearTimeout(tm);fin(false,e);});});\n")
+    b.push_str("if(h2r&&h2r.length===reqs.length&&(!only304||h2r.every(x=>x&&x.status===304)))return h2r;\n")
+    b.push_str("if(only304&&h2r&&h2r.some(x=>x&&x.status>=200))return h2r;}catch{}}\n")
+    b.push_str("sr.stop=false;const m=u.protocol==='https:'?https:http,ag=new m.Agent({keepAlive:true,maxSockets:32});\n")
+    b.push_str("try{return await runPool(reqs,32,async r=>{const v=await head1(u,r.path,r.accept,r.etag,ag,Math.max(500,dl-Date.now()));if(only304&&v.status!==304)sr.stop=true;return v;},sr);}finally{ag.destroy();}}\n")
+    b.push_str("function aliasTgt(dep,spec){const s=String(spec||'').trim();if(s.startsWith('npm:')){const r=s.slice(4);const at=r.startsWith('@')?r.indexOf('@',1):r.indexOf('@');return at>0?r.slice(0,at):r;}return dep;}\n")
+    b.push_str("async function doCapture(){const wd=process.env.BR_ETAG_WORKDIR||'',sk=process.env.BR_ETAG_SLOT||'',op=process.env.BR_ETAG_OUT||'',sm=Number(process.env.BR_ETAG_STEP_MS||'0'),cs=String(process.env.BR_ETAG_CMD||'');\n")
+    b.push_str("const startMs=Date.now()-Math.max(0,Math.ceil(sm));const cfg=resolveCfg(wd);if(!cfg||!sk||!op)process.exit(2);\n")
+    b.push_str("let pkg,lk;try{pkg=JSON.parse(fs.readFileSync(path.join(wd,'package.json'),'utf8'));lk=JSON.parse(fs.readFileSync(path.join(wd,'node_modules','.package-lock.json'),'utf8'));}catch{process.exit(2);}\n")
+    b.push_str("if(!lk||(lk.lockfileVersion!==2&&lk.lockfileVersion!==3)||!lk.packages||typeof lk.packages!=='object')process.exit(2);\n")
+    b.push_str("const roots=[];if(cfg.cache)roots.push(cfg.cache);if(process.platform==='win32'&&process.env.LOCALAPPDATA)roots.push(path.join(process.env.LOCALAPPDATA,'npm-cache'));if(os.homedir())roots.push(path.join(os.homedir(),'.npm'));\n")
+    b.push_str("const ps=new Set();let verifiedTarballs=0;for(const [k,mt] of Object.entries(lk.packages)){if(!k)continue;if(!mt||typeof mt!=='object'||mt.link)process.exit(2);if(mt.inBundle)continue;\n")
+    b.push_str("const ni=k.lastIndexOf('node_modules/');if(ni<0)process.exit(2);const nm=mt.name||k.slice(ni+13);if(!validPkg(nm))process.exit(2);\n")
+    b.push_str("const rs=mt.resolved;if(typeof rs!=='string'||!rs)process.exit(2);\n")
+    b.push_str("const okp=nm.startsWith('@')?(rs.startsWith(cfg.registry+'/'+nm+'/-/')||rs.startsWith(cfg.registry+'/'+nm.replace('/','%2f')+'/-/')||rs.startsWith(cfg.registry+'/'+nm.replace('/','%2F')+'/-/')):rs.startsWith(cfg.registry+'/'+nm+'/-/');\n")
+    b.push_str("if(!okp)process.exit(2);if(!mt.optional||fs.existsSync(path.join(wd,k))){if(!hasCacacheTarball(roots,rs,mt.integrity))process.exit(2);verifiedTarballs++;}ps.add(nm);}\n")
+    b.push_str("if(verifiedTarballs===0)process.exit(2);\n")
+    b.push_str("const clo=cs.toLowerCase(),omitDev=clo.includes('--omit=dev')||clo.includes('--production')||String(process.env.NODE_ENV||'').toLowerCase()==='production'||cfg.omit.toLowerCase().includes('dev');\n")
+    b.push_str("for(const [d,sp] of Object.entries(pkg.dependencies||{})){const r=aliasTgt(d,sp);if(!validPkg(r)||!ps.has(r))process.exit(2);}\n")
+    b.push_str("if(!omitDev){for(const [d,sp] of Object.entries(pkg.devDependencies||{})){const r=aliasTgt(d,sp);if(!validPkg(r)||!ps.has(r))process.exit(2);}}\n")
+    b.push_str("for(const [d,sp] of Object.entries(pkg.optionalDependencies||{})){const r=aliasTgt(d,sp);if(!validPkg(r))process.exit(2);ps.add(r);}\n")
+    b.push_str("for(const [d,sp] of Object.entries(pkg.peerDependencies||{})){if(pkg.peerDependenciesMeta&&pkg.peerDependenciesMeta[d]&&pkg.peerDependenciesMeta[d].optional)continue;const r=aliasTgt(d,sp);if(!validPkg(r)||!ps.has(r))process.exit(2);}\n")
+    b.push_str("for(const [k,mt] of Object.entries(lk.packages)){if(!k||!mt||mt.inBundle)continue;\n")
+    b.push_str("if(mt.optionalDependencies&&typeof mt.optionalDependencies==='object'){for(const [d,sp] of Object.entries(mt.optionalDependencies)){const r=aliasTgt(d,sp);if(validPkg(r))ps.add(r);}}\n")
+    b.push_str("if(mt.peerDependencies&&typeof mt.peerDependencies==='object'){for(const pn of Object.keys(mt.peerDependencies)){if(mt.peerDependenciesMeta&&mt.peerDependenciesMeta[pn]&&mt.peerDependenciesMeta[pn].optional)continue;if(!ps.has(pn))process.exit(2);}}}\n")
+    b.push_str("const names=Array.from(ps).sort();if(!names.length||names.length>2000)process.exit(2);\n")
+    b.push_str("const ents=new Map(),miss=[];for(const nm of names){const f=lookupCacache(roots,cfg.registry,nm,startMs,cfg.isLocal,cfg.minReleaseAgeMs);if(f)ents.set(nm,f);else miss.push(nm);}\n")
+    b.push_str("const needLm=cfg.minReleaseAgeMs>0||(!cfg.isLocal&&startMs>0);const cut=cfg.minReleaseAgeMs>0?(startMs-cfg.minReleaseAgeMs-60000):(startMs-5000);\n")
+    b.push_str("if(miss.length>0){const reqs=miss.map(nm=>({name:nm,path:encPkg(cfg.url.pathname,nm),accept:HEAD_ACC,etag:''}));\n")
+    b.push_str("const res=await batchHead(cfg.url,reqs,8000,false);for(let i=0;i<miss.length;i++){const r=res[i];if(!r||r.status!==200||!r.etag)process.exit(2);\n")
+    b.push_str("if(needLm){if(!r.lm)process.exit(2);const lmMs=Date.parse(r.lm);if(!Number.isFinite(lmMs)||lmMs>=cut)process.exit(2);}ents.set(miss[i],[r.etag,HEAD_ACC]);}}\n")
+    b.push_str("const out={v:1,slot_key:sk,registry:cfg.registry,min_release_age_ms:cfg.minReleaseAgeMs,pkgs:names.map(nm=>[nm,ents.get(nm)[0],ents.get(nm)[1]])};\n")
+    b.push_str("const tmp=op+'.'+process.pid+'.'+crypto.randomBytes(4).toString('hex')+'.tmp';fs.writeFileSync(tmp,JSON.stringify(out),{mode:0o600});fs.renameSync(tmp,op);process.exit(0);}\n")
+    b.push_str("async function doValidate(){const wd=process.env.BR_ETAG_WORKDIR||'',mp=process.env.BR_ETAG_OUT||'';const cfg=resolveCfg(wd);if(!cfg||!mp)process.exit(2);\n")
+    b.push_str("let man;try{man=JSON.parse(fs.readFileSync(mp,'utf8'));}catch{process.exit(2);}\n")
+    b.push_str("if(!man||man.v!==1||man.registry!==cfg.registry||(man.min_release_age_ms||0)!==cfg.minReleaseAgeMs||!Array.isArray(man.pkgs)||!man.pkgs.length||man.pkgs.length>2000)process.exit(2);\n")
+    b.push_str("const reqs=man.pkgs.map(([nm,et,acc])=>({name:nm,path:encPkg(cfg.url.pathname,nm),accept:acc||HEAD_ACC,etag:String(et||'')}));\n")
+    b.push_str("if(reqs.some(r=>!r.etag||!validPkg(r.name)))process.exit(2);\n")
+    b.push_str("const res=await batchHead(cfg.url,reqs,8000,true);if(res&&res.length===reqs.length&&res.every(r=>r&&r.status===304))process.exit(0);process.exit(1);}\n")
+    b.push_str("(mode==='capture'?doCapture():mode==='validate'?doValidate():Promise.resolve(process.exit(2))).catch(()=>process.exit(2));\n")
+    b.to_str() ?? ""
+}
+
+priv fn npm_unlock_etag_env(
+    step_env: KvMap,
+    mode: str,
+    workdir: str,
+    slot_key: str,
+    manifest_p: str,
+    step_ms: f64,
+    cmd: str,
+) -> KvMap {
+    let e = kv_new()
+    let i: u64 = 0u64
+    while i < step_env.items.len() {
+        let k = step_env.items[i].key
+        let ku = std.text.ascii_upper_str(k)
+        if ku == "NODE_ENV" || starts_with_ascii_ci(k, "NPM_CONFIG_") {
+            kv_set(mut e, k, step_env.items[i].val)
+        }
+        i += 1u64
+    }
+    kv_set(mut e, "BR_ETAG_MODE", mode)
+    kv_set(mut e, "BR_ETAG_WORKDIR", workdir)
+    kv_set(mut e, "BR_ETAG_SLOT", slot_key)
+    kv_set(mut e, "BR_ETAG_OUT", manifest_p)
+    kv_set(mut e, "BR_ETAG_STEP_MS", "${step_ms.to_i64()}")
+    kv_set(mut e, "BR_ETAG_CMD", cmd)
+    e
+}
+
+priv fn npm_unlock_read_etag_slot(etags_p: str) -> Option<str> needs { std.sys.Fs, BrCore } {
+    if !file_exists(etags_p) { return .None }
+    let .Some(txt) = read_safe_regular_text_capped(etags_p, 2097152u64) else { return .None }
+    let raw = std.bytes.of_str(txt)
+    let c = std.json.Cursor.new(raw.view_of())
+    let sk = (c.str_or("slot_key", "") catch { _ => "" }).trim()
+    if sk.is_empty() || sk.len() != 64u64 { return .None }
+    .Some(str_own(sk))
+}
+
 pub fn npm_unlock_probe_hit(
     cmd: str,
     workdir: str,
@@ -10402,7 +10538,8 @@ pub fn npm_unlock_probe_hit(
     cancel_file: str,
 ) -> Option<str> needs { std.sys.Fs, BrCore } {
     if cache_dir.is_empty() || pkg_sig.is_empty() { return .None }
-    let hint_p = std.path.join(std.path.join(cache_dir, "npm-unlock-v1"), "${pkg_sig}.hint")
+    let hdir = std.path.join(cache_dir, "npm-unlock-v1")
+    let hint_p = std.path.join(hdir, "${pkg_sig}.hint")
     if !file_exists(hint_p) { return .None }
     let .Some(pkg_src) = ffi_resolve_confined(workdir, "package.json") else { return .None }
     if !file_exists(pkg_src) { return .None }
@@ -10415,6 +10552,31 @@ pub fn npm_unlock_probe_hit(
         let _ = ffi_rm_rf(probe_dir)
         return .None
     }
+
+    // Fast-path: live HTTP/2 HEAD If-None-Match (304 Not Modified) revalidation of every resolved package's ETag.
+    // Falls back cleanly to `npm install --package-lock-only` on any non-304 status, error, or auth/proxy config.
+    let etags_p = std.path.join(hdir, "${pkg_sig}.etags")
+    if ffi_path_owned_no_symlink(hdir, true, false) {
+        if npm_unlock_read_etag_slot(etags_p) is .Some(etag_slot) {
+            if npm_ci_has_slot(cache_dir, etag_slot) {
+                let helper_p = std.path.join(probe_dir, "br-etag-helper.cjs")
+                if ffi_write_file_private(helper_p, npm_unlock_etag_script()) {
+                    let venv = npm_unlock_etag_env(step_env, "validate", workdir, etag_slot, etags_p, 0.0, cmd)
+                    let vtmo: i64 = if timeout_ms > 0 && timeout_ms < 10000 { timeout_ms } else { 10000 }
+                    let ver = ffi_exec_run_ws_ev(
+                        helper_p, "node-direct", probe_dir, probe_dir, "", venv, extra_path, masks,
+                        vtmo, false, false, false, "", cancel_file,
+                    )
+                    if ver.ran && ver.exit_code == 0 {
+                        let _ = ffi_rm_rf(probe_dir)
+                        return .Some(etag_slot)
+                    }
+                    let _ = ffi_rm_rf(helper_p)
+                }
+            }
+        }
+    }
+
     if !ffi_copy_file_fast(pkg_src, std.path.join(probe_dir, "package.json"), false) {
         let _ = ffi_rm_rf(probe_dir)
         return .None
@@ -10476,6 +10638,9 @@ pub fn npm_unlock_save(
     step_env: KvMap,
     extra_path: [str],
     host_node_env: str,
+    runner_temp: str,
+    step_ms: f64,
+    cancel_file: str,
     locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
 ) -> Option<str> needs { std.sys.Fs, BrCore } {
     if cache_dir.is_empty() || pkg_sig.is_empty() { return .None }
@@ -10491,6 +10656,26 @@ pub fn npm_unlock_save(
     let _ = try std.sys.Fs.make_dir_all(hdir)
     if ffi_path_owned_no_symlink(hdir, true, true) {
         let _ = ffi_write_file_private(std.path.join(hdir, "${pkg_sig}.hint"), "${slot_key}\n")
+        // Capture per-package ETags for fast live HTTP/2 304 revalidation on subsequent runs.
+        let etags_p = std.path.join(hdir, "${pkg_sig}.etags")
+        let tmp_base = if !runner_temp.is_empty() && dir_exists(runner_temp) { runner_temp.clone() } else { ffi_temp_dir() }
+        let cap_dir = std.path.join(tmp_base, "br-npm-etag-${ffi_random_hex(6)}")
+        let _ = ffi_rm_rf(cap_dir)
+        let _ = try std.sys.Fs.make_dir_all(cap_dir)
+        if ffi_path_owned_no_symlink(cap_dir, true, true) {
+            let helper_p = std.path.join(cap_dir, "br-etag-helper.cjs")
+            if ffi_write_file_private(helper_p, npm_unlock_etag_script()) {
+                let cenv = npm_unlock_etag_env(step_env, "capture", workdir, slot_key, etags_p, step_ms, cmd)
+                let cer = ffi_exec_run_ws_ev(
+                    helper_p, "node-direct", cap_dir, cap_dir, "", cenv, extra_path, [],
+                    10000, false, false, false, "", cancel_file,
+                )
+                if !(cer.ran && cer.exit_code == 0) {
+                    let _ = ffi_rm_rf(etags_p)
+                }
+            }
+            let _ = ffi_rm_rf(cap_dir)
+        }
     }
     .Some(slot_key)
 }

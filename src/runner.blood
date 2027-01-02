@@ -11204,6 +11204,7 @@ priv fn execute_single_job(
                                     }
                                 }
 
+                                let npm_unlock_saved: bool = false
                                 if step_ok && is_npm_ci && eff_use_cache && !npm_key.is_empty() {
                                     // For `npm install` / `yarn`, verify lockfile/manifest/.npmrc did not mutate during install before caching.
                                     let base_ws_p = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
@@ -11217,9 +11218,11 @@ priv fn execute_single_job(
                                         tainted_ws = true
                                     }
                                 } else if step_ok && !npm_unlock_sig.is_empty() && eff_use_cache && !(opts.sandbox || opts.sandbox_strict) {
-                                    if npm_unlock_save(cmd_str, workdir, cache_dir, npm_unlock_sig, step_env, extra_path.view_of(), host_node_env, locks) is .Some(u_slot_key) {
+                                    let save_rt_u = if job_rt_created { job_rt_dir.clone() } else { "" }
+                                    if npm_unlock_save(cmd_str, workdir, cache_dir, npm_unlock_sig, step_env, extra_path.view_of(), host_node_env, save_rt_u, step_ms, step_cancel_file, locks) is .Some(u_slot_key) {
                                         ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${normalize_slashes(logical_wd)}:${u_slot_key}")
                                         ws_sig_has_ws_state = true
+                                        npm_unlock_saved = true
                                     } else {
                                         tainted_ws = true
                                     }
@@ -11278,7 +11281,13 @@ priv fn execute_single_job(
                                             (.Some(a), .Some(b)) => a != b
                                             _ => true
                                         }
-                                        if take_art_snap && !pre_inc && !nm_changed && !git_changed {
+                                        if npm_unlock_saved {
+                                            // `npm_unlock_save` already captured `node_modules/` and folded NPM:<wd>:<u_slot_key> into `ws_state_sig`.
+                                            // Keep `tainted_ws == false` as long as no non-node_modules files or `.git` metadata changed!
+                                            if !(take_art_snap && !pre_inc && !git_changed && workspace_is_unchanged(workspace, pre_snap.view_of())) {
+                                                tainted_ws = true
+                                            }
+                                        } else if take_art_snap && !pre_inc && !nm_changed && !git_changed {
                                             let arts_opt = capture_changed_artifacts(workspace, pre_snap.view_of(), cache_dir, masks.view_of())
                                             if arts_opt is .Some(arts) {
                                                 if !arts.is_empty() {

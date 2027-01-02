@@ -18154,3 +18154,186 @@ jobs:
     assert.equal(JSON.parse(po2.stdout).workflows[0].jobs[0].steps[1].cached, false, 'GRADLE_USER_HOME inside workspace must block terminal cache');
   }
 });
+
+test('218. Unlocked npm install HTTP/2 ETag 304 fast-path revalidation and live publish invalidation', async (t) => {
+  const { gzipSync } = await import('node:zlib');
+  const makeTarball = (pkgObj) => {
+    const content = Buffer.from(JSON.stringify(pkgObj, null, 2));
+    const hdr = Buffer.alloc(512, 0);
+    hdr.write('package/package.json', 0, 'utf8');
+    hdr.write('0000644\0', 100, 'ascii');
+    hdr.write('0000000\0', 108, 'ascii');
+    hdr.write('0000000\0', 116, 'ascii');
+    hdr.write(content.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii');
+    hdr.write('14500000000\0', 136, 'ascii');
+    hdr.write('        ', 148, 'ascii');
+    hdr.write('0', 156, 'ascii');
+    hdr.write('ustar\0', 257, 'ascii');
+    hdr.write('00', 263, 'ascii');
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i];
+    hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+    const pad = Buffer.alloc((512 - (content.length % 512)) % 512, 0);
+    return gzipSync(Buffer.concat([hdr, content, pad, Buffer.alloc(1024, 0)]));
+  };
+
+  const tgzA1 = makeTarball({ name: 'pkg-a', version: '1.0.0' });
+  const tgzA2 = makeTarball({ name: 'pkg-a', version: '1.1.0' });
+  const tgzB1 = makeTarball({ name: '@sc/pkg-b', version: '1.0.0' });
+  const sha = (b) => 'sha512-' + createHash('sha512').update(b).digest('base64');
+  const shaA1 = sha(tgzA1), shaA2 = sha(tgzA2), shaB1 = sha(tgzB1);
+
+  let publishA2 = false;
+  let etagA = '"a-v1"';
+  const etagB = '"b-v1"';
+  let lastModHeader = '';
+  let getPackumentCount = 0;
+  let head304Count = 0;
+
+  const srv = createServer((req, res) => {
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const u = req.url || '/';
+    const lmHdr = lastModHeader ? { 'last-modified': lastModHeader } : {};
+    if (u === '/pkg-a/-/pkg-a-1.0.0.tgz') { res.writeHead(200, { 'content-type': 'application/octet-stream' }); return res.end(tgzA1); }
+    if (u === '/pkg-a/-/pkg-a-1.1.0.tgz') { res.writeHead(200, { 'content-type': 'application/octet-stream' }); return res.end(tgzA2); }
+    if (u === '/@sc/pkg-b/-/pkg-b-1.0.0.tgz' || u === '/@sc%2fpkg-b/-/pkg-b-1.0.0.tgz') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      return res.end(tgzB1);
+    }
+    if (u === '/pkg-a') {
+      if (req.method === 'HEAD') {
+        if (req.headers['if-none-match'] === etagA) { head304Count++; res.writeHead(304, { etag: etagA, ...lmHdr }); return res.end(); }
+        res.writeHead(200, { 'content-type': 'application/json', etag: etagA, 'cache-control': 'no-store', ...lmHdr });
+        return res.end();
+      }
+      getPackumentCount++;
+      const vers = {
+        '1.0.0': { name: 'pkg-a', version: '1.0.0', dist: { tarball: `${base}/pkg-a/-/pkg-a-1.0.0.tgz`, integrity: shaA1 } },
+      };
+      if (publishA2) {
+        vers['1.1.0'] = { name: 'pkg-a', version: '1.1.0', dist: { tarball: `${base}/pkg-a/-/pkg-a-1.1.0.tgz`, integrity: shaA2 } };
+      }
+      const doc = JSON.stringify({ name: 'pkg-a', 'dist-tags': { latest: publishA2 ? '1.1.0' : '1.0.0' }, versions: vers });
+      res.writeHead(200, { 'content-type': 'application/json', etag: etagA, 'cache-control': 'no-store', ...lmHdr });
+      return res.end(doc);
+    }
+    if (u === '/@sc%2fpkg-b' || u === '/@sc%2Fpkg-b' || u === '/@sc/pkg-b') {
+      if (req.method === 'HEAD') {
+        if (req.headers['if-none-match'] === etagB) { head304Count++; res.writeHead(304, { etag: etagB, ...lmHdr }); return res.end(); }
+        res.writeHead(200, { 'content-type': 'application/json', etag: etagB, 'cache-control': 'no-store', ...lmHdr });
+        return res.end();
+      }
+      getPackumentCount++;
+      const doc = JSON.stringify({
+        name: '@sc/pkg-b', 'dist-tags': { latest: '1.0.0' },
+        versions: { '1.0.0': { name: '@sc/pkg-b', version: '1.0.0', dist: { tarball: `${base}/@sc/pkg-b/-/pkg-b-1.0.0.tgz`, integrity: shaB1 } } },
+      });
+      res.writeHead(200, { 'content-type': 'application/json', etag: etagB, 'cache-control': 'no-store', ...lmHdr });
+      return res.end(doc);
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => srv.close(() => resolve())));
+  const regUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const npmCache = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, 'package.json'), JSON.stringify({
+    name: 't217-etag-demo',
+    version: '1.0.0',
+    dependencies: { 'alias-a': 'npm:pkg-a@^1.0.0', '@sc/pkg-b': '^1.0.0' },
+  }, null, 2));
+  await writeFile(join(work, '.github', 'workflows', 'ci.yml'), `name: T217NpmEtag
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      vers: \${{ steps.chk.outputs.vers }}
+    env:
+      NPM_CONFIG_REGISTRY: ${JSON.stringify(regUrl)}
+      NPM_CONFIG_CACHE: ${JSON.stringify(npmCache)}
+      NPM_CONFIG_PACKAGE_LOCK: "false"
+      NPM_CONFIG_AUDIT: "false"
+      NPM_CONFIG_FUND: "false"
+    steps:
+      - name: Install
+        shell: ${SHELL}
+        run: npm install
+      - id: chk
+        shell: ${SHELL}
+        run: node -e "const fs=require('fs');const a=JSON.parse(fs.readFileSync('node_modules/alias-a/package.json','utf8')).version;const b=JSON.parse(fs.readFileSync('node_modules/@sc/pkg-b/package.json','utf8')).version;fs.appendFileSync(process.env.GITHUB_OUTPUT,'vers='+a+','+b+'\\n');"
+`);
+  await initGitRepo(work);
+
+  // Run 1 (cold): runs real npm install and saves slot + .etags manifest
+  const r1 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const j1 = JSON.parse(r1.stdout).workflows[0].jobs[0];
+  assert.equal(j1.steps[0].cached, false, 'Run 1 must run real npm install');
+  assert.equal(j1.outputs.vers, '1.0.0,1.0.0');
+  const unlockFiles = await readdir(join(cdir, 'npm-unlock-v1'));
+  assert.ok(unlockFiles.some((f) => f.endsWith('.etags')), `Run 1 must write .etags manifest: ${unlockFiles}`);
+
+  // Run 2 (warm, unchanged registry ETags): MUST hit HTTP HEAD 304 fast-path with ZERO GET packument fetches!
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r2 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.steps[0].cached, true, 'Run 2 must hit npm-unlock cache via ETag 304');
+  assert.equal(j2.steps[1].cached, true, 'Run 2 downstream step must also hit cache');
+  assert.equal(j2.outputs.vers, '1.0.0,1.0.0');
+  assert.equal(head304Count, 2, `Run 2 must send 2 HEAD If-None-Match 304 checks, got ${head304Count}`);
+  assert.equal(getPackumentCount, 0, `Run 2 ETag 304 hit must NOT run npm install --package-lock-only GETs, got ${getPackumentCount}`);
+
+  // Run 3 (live registry publishes pkg-a@1.1.0 with new ETag): MUST miss ETag fast-path and install 1.1.0!
+  publishA2 = true;
+  etagA = '"a-v2"';
+  getPackumentCount = 0;
+  const r3 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  const j3 = JSON.parse(r3.stdout).workflows[0].jobs[0];
+  assert.equal(j3.steps[0].cached, false, 'Run 3 must miss cache after live registry publish');
+  assert.equal(j3.outputs.vers, '1.1.0,1.0.0', 'Run 3 must install newly published pkg-a@1.1.0');
+  assert.ok(getPackumentCount > 0, 'Run 3 miss must fall back to npm');
+
+  // Run 4 (warm at 1.1.0): MUST hit 304 fast-path again with ZERO GETs!
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r4 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r4.code, 0, r4.stderr + r4.stdout);
+  const j4 = JSON.parse(r4.stdout).workflows[0].jobs[0];
+  assert.equal(j4.steps[0].cached, true, 'Run 4 must hit cache at 1.1.0 via ETag 304');
+  assert.equal(j4.outputs.vers, '1.1.0,1.0.0');
+  assert.equal(head304Count, 2, `Run 4 must validate both packages via HEAD 304, got ${head304Count}`);
+  assert.equal(getPackumentCount, 0, `Run 4 must NOT issue GET packument requests, got ${getPackumentCount}`);
+
+  // Run 5 (min-release-age=7 with recent Last-Modified 1 day ago): MUST fail closed and NOT save .etags!
+  const cdirAge = await mkWork(t);
+  await writeFile(join(work, '.npmrc'), 'package-lock=false\nmin-release-age=7\n');
+  lastModHeader = new Date(Date.now() - 1 * 86400_000).toUTCString();
+  const r5 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdirAge, '--json']);
+  assert.equal(r5.code, 0, r5.stderr + r5.stdout);
+  const ageFiles1 = await readdir(join(cdirAge, 'npm-unlock-v1'));
+  assert.equal(ageFiles1.some((f) => f.endsWith('.etags')), false, `min-release-age=7 with recent Last-Modified must NOT save .etags: ${ageFiles1}`);
+
+  // Run 6 (min-release-age=7 with old Last-Modified 30 days ago): MUST save .etags and hit 304 fast-path!
+  const cdirAgeOld = await mkWork(t);
+  lastModHeader = new Date(Date.now() - 30 * 86400_000).toUTCString();
+  const r6a = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdirAgeOld, '--json']);
+  assert.equal(r6a.code, 0, r6a.stderr + r6a.stdout);
+  const ageFiles2 = await readdir(join(cdirAgeOld, 'npm-unlock-v1'));
+  assert.ok(ageFiles2.some((f) => f.endsWith('.etags')), `min-release-age=7 with 30d-old Last-Modified must save .etags: ${ageFiles2}`);
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r6b = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdirAgeOld, '--json']);
+  assert.equal(r6b.code, 0, r6b.stderr + r6b.stdout);
+  assert.equal(JSON.parse(r6b.stdout).workflows[0].jobs[0].steps[0].cached, true);
+  assert.equal(head304Count, 2, 'min-release-age=7 old packages must hit HEAD 304 fast-path');
+  assert.equal(getPackumentCount, 0, 'min-release-age=7 old packages must NOT run npm GETs');
+});
