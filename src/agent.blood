@@ -1045,6 +1045,7 @@ priv fn execute_acquired_job(
 
                 let step_wd = job_ws.clone()
                 let logical_wd: str = "."
+                let wd_is_external: bool = false
                 if suses.is_empty() && !swd_raw.is_empty() {
                     let wdi_r = try expr_interpolate(swd_raw, step_ectx)
                     let .Ok(wdi) = wdi_r else {
@@ -1066,7 +1067,14 @@ priv fn execute_acquired_job(
                                 logical_wd = rel_wd.clone()
                                 ffi_resolve_confined(job_ws, rel_wd)
                             }
-                            .None => Option<str>.None
+                            .None => match resolve_temp_workdir("", job_ws, cache_dir, job_rt_dir, wdi, sandbox, sandbox) {
+                                .Some(twd) => {
+                                    wd_is_external = true
+                                    logical_wd = twd.clone()
+                                    Option<str>.Some(twd)
+                                }
+                                .None => Option<str>.None
+                            }
                         }
                         let .Some(wd_abs) = wd_abs_opt else {
                             all_ok = false
@@ -1287,7 +1295,7 @@ priv fn execute_acquired_job(
                         (!raw_job_name.is_empty() && is_deploy_named(raw_job_name, raw_job_name, sname))
                     let is_side_eff = is_external_api_side_effect_cmd(cmd) || is_dep_job
                     let cache_job_key = if job_disp_eff != job_id_eff { "${job_id_eff}::${job_disp_eff}" } else { job_id_eff.clone() }
-                    if !tainted_ws && eff_use_cache && wd_exists_for_cache && !cache_dir.is_empty() && !tree_h.is_empty() && !is_side_eff {
+                    if !tainted_ws && !wd_is_external && eff_use_cache && wd_exists_for_cache && !cache_dir.is_empty() && !tree_h.is_empty() && !is_side_eff {
                         ckey = cache_compute_key(plat, cache_job_key, sname, cmd, eff_shell, logical_wd, step_env, extra_path.view_of(), false, eff_tree_h)
                         ce = cache_lookup_in_ws(cache_dir, ckey, job_ws)
                     }
@@ -1334,7 +1342,19 @@ priv fn execute_acquired_job(
                             git_pre = git_meta_sig(job_ws)
                         }
                         let masks_before = masks.len()
-                        let er = ffi_exec_run_ws(cmd, eff_shell, step_wd, job_ws, step_env, extra_path.view_of(), masks.view_of(), stms, sandbox, sandbox, !json_out, "[agent] ", "")
+                        let ag_ep: Vec<str> = []
+                        let ag_fb_applied: bool = false
+                        if ensure_job_python_fallback_dir(job_rt_dir, step_env, extra_path.view_of(), host_path, sandbox, sandbox) is .Some(py_fb) {
+                            ag_ep.push(py_fb)
+                            let aei: u64 = 0u64
+                            while aei < extra_path.len() { ag_ep.push(extra_path[aei].clone()); aei += 1u64 }
+                            ag_fb_applied = true
+                        }
+                        let er = if ag_fb_applied {
+                            ffi_exec_run_ws(cmd, eff_shell, step_wd, job_ws, step_env, ag_ep.view_of(), masks.view_of(), stms, sandbox, sandbox, !json_out, "[agent] ", "")
+                        } else {
+                            ffi_exec_run_ws(cmd, eff_shell, step_wd, job_ws, step_env, extra_path.view_of(), masks.view_of(), stms, sandbox, sandbox, !json_out, "[agent] ", "")
+                        }
                         if er.timed_out { step_timed_out_self = true }
                         if !er.ran || er.exit_code != 0 { step_ok = false }
                         kv_copy(mut out_env, er.out_env)
@@ -1348,7 +1368,7 @@ priv fn execute_acquired_job(
                         } else {
                             er.out_log.clone()
                         }
-                        if !step_ok || is_side_eff {
+                        if !step_ok || is_side_eff || wd_is_external {
                             tainted_ws = true
                         } else if !tainted_ws && eff_use_cache && !ckey.is_empty() {
                             let nm_chg = match (nm_pre, node_modules_sig_checked(job_ws)) {

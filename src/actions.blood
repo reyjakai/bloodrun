@@ -2855,7 +2855,7 @@ priv fn is_allowed_runner_temp_cache_sub(tmp_base: str, runner_temp: str, cand_s
         si += 1u64
     }
     if first.is_empty() || first.starts_with("br-") || first.starts_with("bloodrun-") ||
-       first.starts_with("cp-shims-") || first == "npm-global" ||
+       first.starts_with("cp-shims-") || first == "npm-global" || first == "py-fallback" ||
        first == "env" || first == "path" || first == "output" || first == "state" || first == "summary" {
         return false
     }
@@ -2962,6 +2962,98 @@ priv fn resolve_cache_path(repo_root: str, workspace: str, cache_dir: str, runne
         }
     }
     .Some(resolved)
+}
+
+// Outside --sandbox, allow clean non-internal absolute subdirs under tmp_base (or safe runner.temp subdirs)
+// as a step `working-directory:` (e.g. `/tmp/baipp`, `${{ runner.temp }}/build`), matching GitHub Actions
+// while preserving strict sandbox, symlink, ownership, cache_dir, and isolated-repo confinement.
+pub fn resolve_temp_workdir(
+    repo_root: str,
+    workspace: str,
+    cache_dir: str,
+    runner_temp: str,
+    raw_p: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+) -> Option<str> needs { std.sys.Fs, BrCore } {
+    if sandbox || sandbox_strict { return .None }
+    let p = raw_p.trim()
+    if p.is_empty() || has_dotdot_segment(p) { return .None }
+    let p_is_abs = p.starts_with("/") ||
+        (p.len() >= 3u64 && p.byte(1u64) == 58u8 && (p.byte(2u64) == 47u8 || p.byte(2u64) == 92u8))
+    if !p_is_abs { return .None }
+    let tmp_base = ffi_temp_dir()
+    let t_cmp = if !tmp_base.is_empty() { norm_cmp_path(tmp_base) } else { "" }
+    if t_cmp.is_empty() { return .None }
+    let p_cmp = norm_cmp_path(p)
+    if !p_cmp.starts_with("${t_cmp}/") { return .None }
+    let .Some(safe_p) = resolve_cache_path(repo_root, workspace, cache_dir, runner_temp, p, sandbox, sandbox_strict) else {
+        return .None
+    }
+    if !norm_cmp_path(safe_p).starts_with("${t_cmp}/") { return .None }
+    .Some(safe_p)
+}
+
+priv fn find_exe_in_step_paths(exe_name: str, extra_path: [str], base_path: str) -> Option<str> needs { std.sys.Fs } {
+    let i = extra_path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let d = extra_path[i]
+        if !d.is_empty() {
+            let full = std.path.join(d, exe_name)
+            if file_exists(full) { return .Some(full) }
+        }
+    }
+    if find_exe_on_path(exe_name, base_path) is .Some(hd) {
+        return .Some(std.path.join(hd, exe_name))
+    }
+    .None
+}
+
+// On GitHub Actions ubuntu-latest, `python` is preinstalled on PATH (python-is-python3).
+// On POSIX hosts with only `python3`, provide a lowest-precedence per-job fallback shim
+// inside `job_rt_dir/py-fallback` ONLY when `python` is absent from the step's effective PATH
+// (never overrides host `python`, `actions/setup-python`, or restricted PATHs without `python3`,
+// and disabled in `--sandbox` / `sandbox_strict`).
+pub fn ensure_job_python_fallback_dir(
+    job_rt_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    host_path: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if is_windows_target() || sandbox || sandbox_strict || job_rt_dir.is_empty() { return .None }
+    let base_path = kv_get(step_env, "PATH") ?? host_path
+    if find_exe_in_step_paths("python", extra_path, base_path).is_some() { return .None }
+    let .Some(py3_cand) = find_exe_in_step_paths("python3", extra_path, base_path) else { return .None }
+    let want_real = ffi_realpath(py3_cand)
+    let py3_target = if py3_cand.starts_with("/") {
+        py3_cand
+    } else if want_real.starts_with("/") {
+        want_real.clone()
+    } else {
+        return .None
+    }
+    if !ffi_path_owned_no_symlink(job_rt_dir, true, true) { return .None }
+    let fb_dir = std.path.join(job_rt_dir, "py-fallback")
+    if (try std.sys.Fs.make_dir_all(fb_dir)).is_err() { return .None }
+    let _ = ffi_chmod(fb_dir, 0o700u32)
+    if !ffi_path_owned_no_symlink(fb_dir, true, true) { return .None }
+    let py_link = std.path.join(fb_dir, "python")
+    let need_write = !(file_exists(py_link) && !want_real.is_empty() && ffi_realpath(py_link) == want_real)
+    if need_write {
+        let tmp_link = std.path.join(fb_dir, ".python.${ffi_random_hex(6)}.tmp")
+        let ln_cmd = std.sys.command("ln")
+        ln_cmd.args.push("-s")
+        ln_cmd.args.push("--")
+        ln_cmd.args.push(py3_target)
+        ln_cmd.args.push(tmp_link.clone())
+        let _ = try std.sys.Process.run_status(ln_cmd)
+        if (try std.sys.Fs.rename(tmp_link, py_link)).is_err() { let _ = ffi_rm_rf(tmp_link) }
+    }
+    if !file_exists(py_link) { return .None }
+    .Some(fb_dir)
 }
 
 priv fn slot_is_legacy_single_file(slot_dir: str) -> bool needs { std.sys.Fs } {
@@ -6237,6 +6329,7 @@ pub fn action_run_external_with_remote(
                     pin_sandbox_event_path(mut senv, parent_ctx.github, sandbox, sandbox_strict)
                     step_ctx_sub.env = kv_clone(senv)
 
+                    let comp_wd_external: bool = false
                     let workdir: str = if !swd.is_empty() {
                         let wdi_r = try expr_interpolate(swd, step_ctx_sub)
                         let .Ok(wdi) = wdi_r else {
@@ -6256,9 +6349,16 @@ pub fn action_run_external_with_remote(
                             si += 1u64
                             continue
                         }
+                        let comp_rt_wd = kv_get(act_ctx.runner, "temp") ?? ""
                         let wd_opt = match resolve_workdir_confined(workspace, wdi) {
                             .Some(p) => Option<str>.Some(p)
-                            .None => resolve_workdir_confined(action_dir, wdi)
+                            .None => match resolve_workdir_confined(action_dir, wdi) {
+                                .Some(p) => Option<str>.Some(p)
+                                .None => match resolve_temp_workdir(repo_root, workspace, cache_dir, comp_rt_wd, wdi, sandbox, sandbox_strict) {
+                                    .Some(p) => { comp_wd_external = true; any_sub_tainted = true; Option<str>.Some(p) }
+                                    .None => Option<str>.None
+                                }
+                            }
                         }
                         let .Some(wd_abs) = wd_opt else {
                             all_ok = false
@@ -6415,7 +6515,7 @@ pub fn action_run_external_with_remote(
                                 let comp_npm_leader: bool = false
                                 let comp_npm_key: str = ""
                                 let comp_npm_rel: str = "."
-                                if use_cache && !sandbox_strict && !cache_dir.is_empty() {
+                                if use_cache && !sandbox_strict && !cache_dir.is_empty() && !comp_wd_external {
                                     if npm_install_pre_clean(cmd_str, workdir) {
                                         if npm_ci_compute_key(cmd_str, workdir, senv, cur_path.view_of(), host_node_env) is .Some(nk) {
                                             comp_npm_key = nk.key.clone()
@@ -6460,8 +6560,23 @@ pub fn action_run_external_with_remote(
                                             any_sub_tainted = true
                                         }
                                     }
+                                    let c_rt_tmp = kv_get(parent_ctx.runner, "temp") ?? ""
+                                    let c_use_custom_ep = !c_npmg_pfx.is_empty()
+                                    if !c_use_custom_ep {
+                                        let cpi0: u64 = 0u64
+                                        while cpi0 < cur_path.len() { c_exec_ep.push(cur_path[cpi0].clone()); cpi0 += 1u64 }
+                                    }
+                                    if ensure_job_python_fallback_dir(c_rt_tmp, if !c_npmg_pfx.is_empty() { c_exec_env } else { senv }, c_exec_ep.view_of(), host_path, sandbox, sandbox_strict) is .Some(py_fb) {
+                                        let fb_ep: Vec<str> = [py_fb]
+                                        let fbi: u64 = 0u64
+                                        while fbi < c_exec_ep.len() { fb_ep.push(c_exec_ep[fbi].clone()); fbi += 1u64 }
+                                        c_exec_ep = fb_ep
+                                        c_use_custom_ep = true
+                                    }
                                     let er = if !c_npmg_pfx.is_empty() {
                                         ffi_exec_run_ws_ev(cmd_str, eff_sshell, workdir, workspace, trusted_ev, c_exec_env, c_exec_ep.view_of(), cur_masks.view_of(), stms, sandbox, sandbox_strict, stream_live, log_prefix, sub_cancel)
+                                    } else if c_use_custom_ep {
+                                        ffi_exec_run_ws_ev(cmd_str, eff_sshell, workdir, workspace, trusted_ev, senv, c_exec_ep.view_of(), cur_masks.view_of(), stms, sandbox, sandbox_strict, stream_live, log_prefix, sub_cancel)
                                     } else {
                                         ffi_exec_run_ws_ev(cmd_str, eff_sshell, workdir, workspace, trusted_ev, senv, cur_path.view_of(), cur_masks.view_of(), stms, sandbox, sandbox_strict, stream_live, log_prefix, sub_cancel)
                                     }

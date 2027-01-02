@@ -13289,3 +13289,170 @@ jobs:
   assert.equal(re2.code, 0, re2.stderr + re2.stdout);
   assert.equal(JSON.parse(re2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'script opening GITHUB_EVENT_PATH must invalidate on event payload change');
 });
+
+test('195. Step and composite working-directory allows clean temp subdirs (uncached, confined) and POSIX python fallback shim', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  // Clean non-internal dir directly under os.tmpdir() (not br-* / bloodrun-*)
+  const extTag = `tmpwd-t195-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const extDir = join(tmpdir(), extTag);
+  const extSub = join(extDir, 'sub');
+  await mkdir(extSub, { recursive: true });
+  t.after(async () => { await rm(extDir, { recursive: true, force: true }); });
+  await writeFile(join(extSub, 'val.txt'), 'v1\n');
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, '.github', 'actions', 'tmp-wd-act'), { recursive: true });
+
+  const extSubYaml = extSub.replace(/\\/g, '/');
+  const tmpRootYaml = tmpdir().replace(/\\/g, '/');
+
+  await writeFile(join(work, '.github', 'actions', 'tmp-wd-act', 'action.yml'), `name: Temp WD Composite
+runs:
+  using: composite
+  steps:
+    - name: create runner temp sub
+      shell: ${SHELL}
+      run: node -e "require('fs').mkdirSync(process.env.RUNNER_TEMP + '/csub', { recursive: true }); require('fs').writeFileSync(process.env.RUNNER_TEMP + '/csub/mark.txt', 'ok');"
+    - name: run in runner temp sub
+      shell: ${SHELL}
+      working-directory: \${{ runner.temp }}/csub
+      run: node -e "if (require('fs').readFileSync('mark.txt', 'utf8').trim() !== 'ok') process.exit(2);"
+    - name: run in clean tmpdir sub
+      shell: ${SHELL}
+      working-directory: ${extSubYaml}
+      run: node -e "if (require('fs').readFileSync('val.txt', 'utf8').trim() !== 'v1') process.exit(3);"
+`);
+
+  await writeFile(join(work, '.github', 'workflows', 't195.yml'), `name: T195
+on: push
+jobs:
+  ok_comp:
+    runs-on: ${RUNS_ON}
+    steps:
+      - uses: ./.github/actions/tmp-wd-act
+  ok_step:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: read ext
+        shell: ${SHELL}
+        working-directory: ${extSubYaml}
+        run: node -e "if (require('fs').readFileSync('val.txt', 'utf8').trim() !== 'v1') process.exit(4);"
+  bad_root:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        working-directory: ${tmpRootYaml}
+        run: echo nope
+  bad_internal:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        working-directory: ${tmpRootYaml}/br-step-rt-fake/sub
+        run: echo nope
+  bad_rt_pyfb:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        working-directory: \${{ runner.temp }}/py-fallback
+        run: echo nope
+  bad_dotdot:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        working-directory: ${extSubYaml}/../..
+        run: echo nope
+`);
+  await initGitRepo(work);
+
+  // 195a: composite action with runner.temp subdir + clean tmpdir subdir succeeds.
+  const rComp = await runBr(['run', '.github/workflows/t195.yml', '-C', work, '-j', 'ok_comp', '--cache-dir', cdir, '--json']);
+  assert.equal(rComp.code, 0, rComp.stderr + rComp.stdout);
+
+  // 195b: regular step with clean tmpdir subdir succeeds AND never falsely caches when external file mutates!
+  const rStep1 = await runBr(['run', '.github/workflows/t195.yml', '-C', work, '-j', 'ok_step', '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rStep1.code, 0, rStep1.stderr + rStep1.stdout);
+  await writeFile(join(extSub, 'val.txt'), 'v2\n');
+  const rStep2 = await runBr(['run', '.github/workflows/t195.yml', '-C', work, '-j', 'ok_step', '--cache', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rStep2.code, 0, 'external temp working-directory must never return a false cached green');
+  assert.equal(JSON.parse(rStep2.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // 195c: temp root, foreign br-step-rt-*, runner.temp/py-fallback, and .. traversal MUST all fail closed!
+  for (const jid of ['bad_root', 'bad_internal', 'bad_rt_pyfb', 'bad_dotdot']) {
+    const rb = await runBr(['run', '.github/workflows/t195.yml', '-C', work, '-j', jid, '--cache-dir', cdir, '--json']);
+    assert.notEqual(rb.code, 0, `${jid} must fail closed: ${rb.stdout}`);
+  }
+
+  // 195d (POSIX): symlink under /tmp -> /etc fails closed, --sandbox rejects external /tmp wd,
+  // and python->python3 fallback works when python is absent on PATH without overriding real python!
+  if (!isWin) {
+    const badLink = join(tmpdir(), `tmpwd-link-t195-${Date.now()}`);
+    await symlink('/etc', badLink);
+    t.after(async () => { await rm(badLink, { force: true }); });
+    await writeFile(join(work, '.github', 'workflows', 't195-posix.yml'), `name: T195Posix
+on: push
+jobs:
+  bad_link:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        working-directory: ${badLink}
+        run: echo nope
+  ext_ok:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        working-directory: ${extSubYaml}
+        run: pwd
+`);
+    const rLink = await runBr(['run', '.github/workflows/t195-posix.yml', '-C', work, '-j', 'bad_link', '--cache-dir', cdir, '--json']);
+    assert.notEqual(rLink.code, 0, `symlink /tmp working-directory must fail closed: ${rLink.stdout}`);
+
+    const rSb = await runBr(['run', '.github/workflows/t195-posix.yml', '-C', work, '-j', 'ext_ok', '--sandbox', '--cache-dir', cdir, '--json']);
+    assert.notEqual(rSb.code, 0, `--sandbox must reject external /tmp working-directory: ${rSb.stdout}`);
+
+    // Python fallback test: PATH containing only fake python3 (no python) -> python invokes python3;
+    // PATH containing real python -> real python wins; PATH without python3 -> python fails 127.
+    const binOnly3 = await mkWork(t);
+    const binBoth = await mkWork(t);
+    const binNone = await mkWork(t);
+    const bashPath = (await execFileAsync('which', ['bash']).then((r) => r.stdout.trim(), () => '/bin/bash')) || '/bin/bash';
+    for (const bd of [binOnly3, binBoth, binNone]) {
+      await symlink(bashPath, join(bd, 'bash'));
+    }
+    await writeFile(join(binOnly3, 'python3'), '#!/bin/sh\necho FROM_PY3\n', { mode: 0o755 });
+    await writeFile(join(binBoth, 'python3'), '#!/bin/sh\necho FROM_PY3\n', { mode: 0o755 });
+    await writeFile(join(binBoth, 'python'), '#!/bin/sh\necho FROM_REAL_PY\n', { mode: 0o755 });
+    await writeFile(join(work, '.github', 'workflows', 't195-pyfb.yml'), `name: T195PyFb
+on: push
+jobs:
+  only3:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        env:
+          PATH: ${binOnly3}
+        run: test "$(python)" = "FROM_PY3"
+  both:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        env:
+          PATH: ${binBoth}
+        run: test "$(python)" = "FROM_REAL_PY"
+  none:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        env:
+          PATH: ${binNone}
+        run: python
+`);
+    const rPy3 = await runBr(['run', '.github/workflows/t195-pyfb.yml', '-C', work, '-j', 'only3', '--cache-dir', cdir, '--json']);
+    assert.equal(rPy3.code, 0, rPy3.stderr + rPy3.stdout);
+    const rBoth = await runBr(['run', '.github/workflows/t195-pyfb.yml', '-C', work, '-j', 'both', '--cache-dir', cdir, '--json']);
+    assert.equal(rBoth.code, 0, rBoth.stderr + rBoth.stdout);
+    const rNone = await runBr(['run', '.github/workflows/t195-pyfb.yml', '-C', work, '-j', 'none', '--cache-dir', cdir, '--json']);
+    assert.notEqual(rNone.code, 0, `restricted PATH without python3 must not inject python: ${rNone.stdout}`);
+  }
+});

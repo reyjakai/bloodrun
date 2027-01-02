@@ -4785,6 +4785,7 @@ priv fn execute_single_job(
 
         // Per GitHub Actions semantics, `defaults.run.working-directory` and `defaults.run.shell` apply ONLY to `run:` steps (never `uses:` steps!)
         let logical_wd: str = "."
+        let wd_is_external: bool = false
         let workdir: str = workspace.clone()
         let shell: str = ""
         if st.uses.is_empty() {
@@ -4810,7 +4811,7 @@ priv fn execute_single_job(
                     si += 1u64
                     continue
                 }
-                // Support both relative paths and confined absolute paths like `${{ github.workspace }}/apps/web`
+                // Support relative paths, confined absolute workspace paths, and (outside --sandbox) clean temp subdirs.
                 let rel_wd_opt = if wdi.is_empty() { Option<str>.Some(".") } else { extract_rel_within_dir(workspace, wdi) }
                 let wd_abs_opt: Option<str> = match rel_wd_opt {
                     .Some(rel_wd) => {
@@ -4822,7 +4823,14 @@ priv fn execute_single_job(
                         } else { true }
                         if pre_check_ok { ffi_resolve_confined(workspace, rel_wd) } else { Option<str>.None }
                     }
-                    .None => Option<str>.None
+                    .None => match resolve_temp_workdir(repo_root, workspace, cache_dir, if job_rt_created { job_rt_dir } else { "" }, wdi, opts.sandbox, opts.sandbox_strict) {
+                        .Some(twd) => {
+                            wd_is_external = true
+                            logical_wd = twd.clone()
+                            Option<str>.Some(twd)
+                        }
+                        .None => Option<str>.None
+                    }
                 }
                 let .Some(wd_abs) = wd_abs_opt else {
                     step_reports.push(StepReport { name: mask_text_with(sname, masks.view_of()), outcome: "failure", ms: 0.0, cached: false, native_action: false, log: "", summary: "" })
@@ -5325,7 +5333,7 @@ priv fn execute_single_job(
                         job_err = "deferred setup/service replay failed"
                     }
                 }
-                let npm_opt: Option<NpmCiKey> = if npm_pre_mat_ok && eff_use_cache && !tainted_ws {
+                let npm_opt: Option<NpmCiKey> = if npm_pre_mat_ok && eff_use_cache && !tainted_ws && !wd_is_external {
                     let base_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
                     let check_wd_opt: Option<str> = if logical_wd != "." { ffi_resolve_confined(base_ws, logical_wd) } else { .Some(base_ws.clone()) }
                     if check_wd_opt is .Some(check_wd) {
@@ -5360,7 +5368,7 @@ priv fn execute_single_job(
                 }
 
                 // Compute Tier 3 scoped repo hash (disable narrow subdir scope when live services/compose exist or subdir can escape!)
-                let scope_dec = if !has_live_services && eff_use_cache && !is_npm_ci && opts.smart_cache && repo_idx.valid && !subdir_manifest_has_parent_ref(repo_root, logical_wd) {
+                let scope_dec = if !has_live_services && eff_use_cache && !is_npm_ci && !wd_is_external && opts.smart_cache && repo_idx.valid && !subdir_manifest_has_parent_ref(repo_root, logical_wd) {
                     let sd0 = infer_step_scope(repo_idx, cmd_str, logical_wd, step_env, job_scopes.view_of())
                     if !sd0.use_full && !logical_wd.is_empty() && logical_wd != "." && subdir_files_may_escape_parent(repo_root, repo_idx, sd0.scopes.view_of()) {
                         ScopeDecision { scopes: [], use_full: true }
@@ -5371,7 +5379,7 @@ priv fn execute_single_job(
                 let used_excl_hash: bool = false
                 let base_step_repo_hash = if !scope_dec.use_full {
                     repo_scope_hash(repo_idx, scope_dec.scopes.view_of())
-                } else if !has_live_services && eff_use_cache && !tainted_ws && !is_npm_ci && ws_state_sig.is_empty() && !workspace_mutated && opts.smart_cache && repo_idx.valid {
+                } else if !has_live_services && eff_use_cache && !tainted_ws && !is_npm_ci && !wd_is_external && ws_state_sig.is_empty() && !workspace_mutated && opts.smart_cache && repo_idx.valid {
                     let wf_rel_sc = extract_rel_within_dir(repo_root, wf.path) ?? ""
                     if maybe_repo_hash_excluding_unreferenced(repo_root, repo_idx, wf_rel_sc, logical_wd, cmd_str, step_env) is .Some(eh) {
                         used_excl_hash = true
@@ -5392,7 +5400,7 @@ priv fn execute_single_job(
                 let is_dc_up = is_docker_compose_up(cmd_str)
                 let is_dc_down = is_docker_compose_down(cmd_str)
                 // Only compute/use compose-ok markers when the workspace has not been mutated by prior steps!
-                let dc_ok_sig: str = if is_dc_up && eff_use_cache && ws_state_sig.is_empty() && !workspace_mutated && !tainted_ws {
+                let dc_ok_sig: str = if is_dc_up && eff_use_cache && !wd_is_external && ws_state_sig.is_empty() && !workspace_mutated && !tainted_ws {
                     compute_compose_ok_sig(plat, repo_root, logical_wd, cmd_str, shell, step_env, extra_path.view_of(), repo_hash)
                 } else { "" }
                 let dc_peek_skipped: bool = false
@@ -5462,7 +5470,7 @@ priv fn execute_single_job(
                 let term_ckey: str = ""
                 let wd_check_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
                 let has_def_ws_for_wd = !deferred_arts.is_empty() || !deferred_npm.is_empty() || !deferred_npm_cmd.is_empty() || !deferred_locals.is_empty()
-                let wd_exists_for_cache = logical_wd.is_empty() || logical_wd == "." || has_def_ws_for_wd || dir_exists(std.path.join(wd_check_ws, logical_wd))
+                let wd_exists_for_cache = !wd_is_external && (logical_wd.is_empty() || logical_wd == "." || has_def_ws_for_wd || dir_exists(std.path.join(wd_check_ws, logical_wd)))
                 if step_ok && npm_pre_mat_ok && eff_use_cache && !tainted_ws && !is_npm_ci && !is_dc_up && !is_dc_down && !dc_peek_skipped && !is_ext_fx && wd_exists_for_cache {
                     let excl_sha = (!scope_dec.use_full || used_excl_hash) && kv_get(st.env, "GITHUB_SHA").is_none()
                     ckey = cache_compute_key(plat, job.instance_id, sname, cmd_str, shell, logical_wd, step_env, extra_path.view_of(), excl_sha, step_repo_hash)
@@ -5791,7 +5799,7 @@ priv fn execute_single_job(
                                 root_pkg_txt.contains("\"workspaces\"") ||
                                 root_cargo_txt.contains("[workspace]")
                             let did_spec_pair: bool = false
-                            if job_ok && !job_cancelled && !job_timed_out && !is_npm_ci && !npm_sf_leader && !step_coe && !tainted_ws && !is_mono_ws &&
+                            if job_ok && !job_cancelled && !job_timed_out && !is_npm_ci && !npm_sf_leader && !step_coe && !tainted_ws && !is_mono_ws && !wd_is_external &&
                                eff_use_cache && take_art_snap && !pre_inc &&
                                !is_deploy_named(job.id, eff_job_name, sname) && job.environment.is_empty() &&
                                is_standalone_build_cmd(cmd_str) && !cmd_str.contains("..") && logical_wd != "." &&
@@ -6228,7 +6236,7 @@ priv fn execute_single_job(
                                 if !job.steps[pci_a].if_cond.trim().is_empty() { has_post_cond_a = true; break }
                                 pci_a += 1u64
                             }
-                            if !did_spec_pair && !isolated_ws.is_empty() && !has_post_cond_a && job_ok && !job_cancelled && !job_timed_out && is_dc_up && !cmd_str.contains("--build") && !compose_file_unsafe_for_spec_pair(workspace, workdir, cmd_str, step_env) &&
+                            if !did_spec_pair && !isolated_ws.is_empty() && !has_post_cond_a && !wd_is_external && job_ok && !job_cancelled && !job_timed_out && is_dc_up && !cmd_str.contains("--build") && !compose_file_unsafe_for_spec_pair(workspace, workdir, cmd_str, step_env) &&
                                !step_coe && !tainted_ws &&
                                !is_deploy_named(job.id, eff_job_name, sname) && job.environment.is_empty() &&
                                st.id.is_empty() && si + 1u64 < job.steps.len() {
@@ -6456,7 +6464,7 @@ priv fn execute_single_job(
                             }
 
                             // v0.8.0 Speculative Overlap Pair B: read-only `eslint` + immediately-following `prettier --check`!
-                            if !did_spec_pair && job_ok && !job_cancelled && !job_timed_out && !is_npm_ci && !npm_sf_leader && !step_coe && !tainted_ws &&
+                            if !did_spec_pair && !wd_is_external && job_ok && !job_cancelled && !job_timed_out && !is_npm_ci && !npm_sf_leader && !step_coe && !tainted_ws &&
                                !is_deploy_named(job.id, eff_job_name, sname) && job.environment.is_empty() &&
                                eff_use_cache && take_art_snap && opts.smart_cache && accel_is_eslint_cmd(cmd_str, workdir) &&
                                si + 1u64 < job.steps.len() {
@@ -6792,7 +6800,7 @@ priv fn execute_single_job(
 
                             // Parallel batch of up to 4 consecutive pure read-only `cargo test` steps OR JS/TS static checks
                             // (`prettier --check|--list-different`, `tsc --noEmit`, `eslint`, and pure `vitest run`).
-                            if !did_spec_pair && job_ok && !job_cancelled && !job_timed_out && !is_npm_ci && !npm_sf_leader &&
+                            if !did_spec_pair && !wd_is_external && job_ok && !job_cancelled && !job_timed_out && !is_npm_ci && !npm_sf_leader &&
                                !step_coe && !(opts.sandbox || opts.sandbox_strict) && !has_live_services &&
                                !is_deploy_named(job.id, eff_job_name, sname) && job.environment.is_empty() &&
                                st.id.is_empty() && st.if_cond.is_empty() && st.env.items.is_empty() &&
@@ -6917,7 +6925,7 @@ priv fn execute_single_job(
                                 let accel_partial: bool = false
                                 let step_path_delta: Vec<str> = []
                                 let step_log: str = ""
-                                if !is_npm_ci && (eff_use_cache || opts.shard_tests > 1) {
+                                if !is_npm_ci && !wd_is_external && (eff_use_cache || opts.shard_tests > 1) {
                                     let empty_acc = AccelOutput { handled: false, ok: false, timed_out: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
                                     let ar = if eff_use_cache && opts.smart_cache {
                                         ffi_accel_tsc(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, true, opts.shard_tests, opts.no_subshard, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file, eff_event_path)
@@ -7128,16 +7136,30 @@ priv fn execute_single_job(
                                             trace_dep_file = std.path.join(tr_tmp_dir, "tr-${ffi_random_hex(8)}.dep")
                                         }
                                     }
+                                    let py_fb_applied: bool = false
+                                    if job_rt_created {
+                                        let py_fb_env = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied { exec_env } else { step_env }
+                                        if ensure_job_python_fallback_dir(job_rt_dir, py_fb_env, exec_ep.view_of(), host_path, opts.sandbox, opts.sandbox_strict) is .Some(py_fb) {
+                                            let fb_ep: Vec<str> = [py_fb]
+                                            let fbi: u64 = 0u64
+                                            while fbi < exec_ep.len() { fb_ep.push(exec_ep[fbi].clone()); fbi += 1u64 }
+                                            exec_ep = fb_ep
+                                            py_fb_applied = true
+                                        }
+                                    }
                                     let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied {
                                         ffi_exec_run_ws_ev(exec_cmd, shell, workdir, workspace, eff_event_path, exec_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     } else if !trace_dep_file.is_empty() {
-                                        ffi_exec_run_ws_rw_ev_tr(cmd_str, shell, workdir, workspace, "", eff_event_path, trace_dep_file, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
+                                        let tr_ep = if py_fb_applied { exec_ep.view_of() } else { extra_path.view_of() }
+                                        ffi_exec_run_ws_rw_ev_tr(cmd_str, shell, workdir, workspace, "", eff_event_path, trace_dep_file, step_env, tr_ep, masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
+                                    } else if py_fb_applied {
+                                        ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     } else {
                                         ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
-                                    // External CARGO_TARGET_DIR, GOMODCACHE, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if cargo_env_applied || npmg_applied || gomod_applied { tainted_ws = true }
+                                    // External working-directory, CARGO_TARGET_DIR, GOMODCACHE, or ephemeral per-job npm-global prefix must never be step-cached.
+                                    if wd_is_external || cargo_env_applied || npmg_applied || gomod_applied { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
