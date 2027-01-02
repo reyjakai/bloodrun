@@ -17,6 +17,10 @@ pub shareable extern service BrCore {
 
     fn copy_tree_fast(src: [u8], dst: [u8], try_hl: i32, skip_git: i32) -> i32 = "br_ffi_copy_tree_fast"
     fn copy_tree_workspace(src: [u8], dst: [u8]) -> i32 = "br_ffi_copy_tree_workspace"
+    fn ws_list_nm_dirs(ws: [u8]) -> u64 = "br_ffi_ws_list_nm_dirs"
+    fn ws_nm_save(ws: [u8], pre_nm: [u8], stage: [u8]) -> i32 = "br_ffi_ws_nm_save"
+    fn ws_nm_restore(slot: [u8], ws: [u8]) -> i32 = "br_ffi_ws_nm_restore"
+    fn ws_non_nm_hash(ws: [u8], pre_nm: [u8], skip_non_pre: i32) -> u64 = "br_ffi_ws_non_nm_hash"
     fn touch_mtime_ns(path: [u8], mtime_ns: i64) -> i32 = "br_ffi_touch_mtime_ns"
     fn move_dir_fast(src: [u8], dst: [u8]) -> i32 = "br_ffi_move_dir_fast"
     fn copy_file_fast(src: [u8], dst: [u8], try_hl: i32) -> i32 = "br_ffi_copy_file_fast"
@@ -151,6 +155,32 @@ pub fn ffi_copy_tree_workspace(src: str, dst: str) -> bool needs { BrCore } {
     let sb = std.bytes.of_str(src)
     let db = std.bytes.of_str(dst)
     BrCore.copy_tree_workspace(sb.view_of(), db.view_of()) != 0
+}
+
+pub fn ffi_ws_list_nm_dirs(ws: str) -> Option<str> needs { BrCore } {
+    let wb = std.bytes.of_str(ws)
+    let raw = ffi_take_str(BrCore.ws_list_nm_dirs(wb.view_of()))
+    if !raw.starts_with("OK\n") { return .None }
+    .Some(str_own(raw[3u64..raw.len()]))
+}
+
+pub fn ffi_ws_nm_save(ws: str, pre_nm_list: str, stage: str) -> bool needs { BrCore } {
+    let wb = std.bytes.of_str(ws)
+    let pb = std.bytes.of_str(pre_nm_list)
+    let sb = std.bytes.of_str(stage)
+    BrCore.ws_nm_save(wb.view_of(), pb.view_of(), sb.view_of()) != 0
+}
+
+pub fn ffi_ws_nm_restore(slot: str, ws: str) -> bool needs { BrCore } {
+    let sb = std.bytes.of_str(slot)
+    let wb = std.bytes.of_str(ws)
+    BrCore.ws_nm_restore(sb.view_of(), wb.view_of()) != 0
+}
+
+pub fn ffi_ws_non_nm_hash(ws: str, pre_nm_list: str, skip_non_pre: bool) -> str needs { BrCore } {
+    let wb = std.bytes.of_str(ws)
+    let pb = std.bytes.of_str(pre_nm_list)
+    ffi_take_str(BrCore.ws_non_nm_hash(wb.view_of(), pb.view_of(), if skip_non_pre { 1 } else { 0 }))
 }
 
 pub fn ffi_touch_mtime_ns(path: str, mtime_ns: i64) -> bool needs { BrCore } {

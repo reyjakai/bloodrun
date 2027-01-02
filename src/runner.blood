@@ -4748,7 +4748,7 @@ priv fn cmd_is_trace_eligible(cmd: str) -> bool {
            t.contains("/dev/urandom") || t.contains("/dev/random") {
             return false
         }
-        if (t == "npm" || t == "pnpm" || t == "yarn" || t == "bun") &&
+        if (t == "npm" || t == "pnpm" || t == "yarn" || t == "bun" || t == "nub") &&
            (next == "install" || next == "i" || next == "ci" || next == "add" || next == "update" || next == "upgrade" ||
             next == "config" || next == "set" || next == "--version" || next == "-v" || next == "version") {
             return false
@@ -4764,7 +4764,7 @@ priv fn cmd_is_trace_eligible(cmd: str) -> bool {
             let n2 = if ti + 2u64 < toks.len() { toks[ti + 2u64] } else { "" }
             if n2 == "download" || n2 == "tidy" { return false }
         }
-        if t == "npm" || t == "pnpm" || t == "yarn" || t == "bun" || t == "npx" ||
+        if t == "npm" || t == "pnpm" || t == "yarn" || t == "bun" || t == "nub" || t == "npx" ||
            t == "mvn" || t == "./mvnw" || t == "mvnw" || t == "gradle" || t == "./gradlew" || t == "gradlew" ||
            t == "go" || t == "golangci-lint" || t == "staticcheck" ||
            t == "cargo" || t == "rustc" || t == "dotnet" ||
@@ -8247,19 +8247,41 @@ priv fn execute_single_job(
                         psi_lk += 1u64
                     }
                     if st_pre_mode == 0 && (job_cancelled || job_timed_out) { st_pre_mode = 1 }
+                    let is_pnpm_setup_cand = !is_local_act && !is_windows_target() &&
+                        uses_matches(st.uses, "pnpm/setup") && eff_use_cache &&
+                        !opts.sandbox && !opts.sandbox_strict && !cache_dir.is_empty() && st_pre_mode == 0
+                    let pnpm_setup_pre_hash: str = ""
+                    let pnpm_setup_pre_nm: str = ""
+                    let pnpm_setup_hit: bool = false
                     let xr = if st_pre_mode == 2 && !st_pre_ok {
                         ActionResult {
                             handled: true, ok: false, ms: 0.0, err: "skipped because pre hook failed",
                             out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
                             out_masks: [], out_summary: "", out_log: "",
                         }
+                    } else if is_pnpm_setup_cand && pnpm_setup_try_warm_restore(st.uses, with_res, xws, cache_dir, step_env, extra_path.view_of(), host_node_env) is .Some(wres) {
+                        pnpm_setup_hit = true
+                        step_cached = true
+                        wres
                     } else {
+                        if is_pnpm_setup_cand && !ws_has_root_node_modules(xws) {
+                            if ffi_ws_list_nm_dirs(xws) is .Some(pre_nms) {
+                                pnpm_setup_pre_nm = pre_nms
+                                pnpm_setup_pre_hash = ffi_ws_non_nm_hash(xws, "", false)
+                            }
+                        }
                         action_run_external_with_pre(
                             st.uses, with_res, step_env, st_own_env, step_ectx, extra_path.view_of(), masks.view_of(),
                             repo_root, xws, cache_dir, artifact_dir, eff_persist_arts, tms, 0, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file,
                             !opts.quiet && !opts.json_out, "[${job.instance_id}] ", host_path, host_node_env, locks, mut job_post_nodes, mut job_post_caches,
                             st_pre_mode, st_pre_state, opts.server_bin_dir,
                         )
+                    }
+                    if is_pnpm_setup_cand && !pnpm_setup_hit && xr.handled && xr.ok && !pnpm_setup_pre_hash.is_empty() {
+                        let pnpm_setup_post_hash = ffi_ws_non_nm_hash(xws, pnpm_setup_pre_nm, true)
+                        if !pnpm_setup_post_hash.is_empty() && pnpm_setup_post_hash == pnpm_setup_pre_hash {
+                            pnpm_setup_save_warm(st.uses, with_res, xws, pnpm_setup_pre_nm, cache_dir, step_env, extra_path.view_of(), host_node_env, xr, locks)
+                        }
                     }
                     if st_pre_post_idx >= 0 && st_pre_post_idx.to_u64() < job_post_nodes.len() {
                         let ppi_st = st_pre_post_idx.to_u64()
@@ -8402,6 +8424,22 @@ priv fn execute_single_job(
                         if npm_install_pre_clean(cmd_str, check_wd_u) {
                             if npm_unlock_compute_sig(cmd_str, check_wd_u, step_env, extra_path.view_of(), host_node_env) is .Some(uk) {
                                 npm_unlock_sig = uk.key
+                            }
+                        }
+                    }
+                }
+                let pnpm_ws_inst_key: str = ""
+                let pnpm_ws_pre_hash: str = ""
+                let pnpm_ws_pre_nm: str = ""
+                if !is_npm_ci && npm_unlock_sig.is_empty() && !is_windows_target() && npm_pre_mat_ok && eff_use_cache &&
+                   !wd_is_external && !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() &&
+                   is_pnpm_or_nub_ws_install_cmd(cmd_str) {
+                    let base_ws_pw = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                    let check_wd_pw_opt: Option<str> = if logical_wd != "." { ffi_resolve_confined(base_ws_pw, logical_wd) } else { .Some(base_ws_pw.clone()) }
+                    if check_wd_pw_opt is .Some(check_wd_pw) {
+                        if !ws_has_root_node_modules(check_wd_pw) {
+                            if pnpm_ws_compute_key(check_wd_pw, "cmd:${cmd_str.trim()}", step_env, extra_path.view_of(), host_node_env) is .Some(pwk) {
+                                pnpm_ws_inst_key = pwk
                             }
                         }
                     }
@@ -8816,6 +8854,34 @@ priv fn execute_single_job(
                         }
                     }
 
+                    if !npm_hit_handled && !pnpm_ws_inst_key.is_empty() && pnpm_ws_has_slot(cache_dir, pnpm_ws_inst_key) {
+                        let mat_pw_ok: bool = true
+                        if !isolated_ws.is_empty() && !isolated_materialized {
+                            mat_pw_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, mut workspace_mutated, repo_root, cache_dir, artifact_dir, eff_persist_arts, job_tmo_min, opts.default_timeout_min, job_deadline_ms, job_cancelled || job_timed_out, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_npm_cmd, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, mut job_post_caches, locks)
+                            if !mat_pw_ok {
+                                step_ok = false
+                                deferred_replay_failed = true
+                                if any_cancel_path_hit(step_cancel_file) { deferred_replay_cancelled = true }
+                                job_err = "deferred setup/service replay failed"
+                                npm_hit_handled = true
+                            }
+                        }
+                        if mat_pw_ok {
+                            let dst_pw_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                            let dst_pw_opt: Option<str> = if logical_wd != "." { ffi_resolve_confined(dst_pw_ws, logical_wd) } else { .Some(dst_pw_ws.clone()) }
+                            if dst_pw_opt is .Some(dst_pw) && !ws_has_root_node_modules(dst_pw) {
+                                if pnpm_ws_restore_slot(cache_dir, pnpm_ws_inst_key, dst_pw) is .Some(pw_ms) {
+                                    step_cached = true
+                                    step_ms = pw_ms
+                                    step_ok = true
+                                    workspace_mutated = true
+                                    tainted_ws = true
+                                    npm_hit_handled = true
+                                }
+                            }
+                        }
+                    }
+
                     if !npm_hit_handled {
                         let mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, mut workspace_mutated, repo_root, cache_dir, artifact_dir, eff_persist_arts, job_tmo_min, opts.default_timeout_min, job_deadline_ms, job_cancelled || job_timed_out, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_npm_cmd, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, mut job_post_caches, locks)
                         if !mat_ok || !npm_pre_mat_ok {
@@ -8848,6 +8914,12 @@ priv fn execute_single_job(
 
                         let npm_sf_leader: bool = false
                         let npm_sf_restored: bool = false
+                        if step_ok && !pnpm_ws_inst_key.is_empty() && !ws_has_root_node_modules(workdir) {
+                            if ffi_ws_list_nm_dirs(workdir) is .Some(pre_nms2) {
+                                pnpm_ws_pre_nm = pre_nms2
+                                pnpm_ws_pre_hash = ffi_ws_non_nm_hash(workdir, "", false)
+                            }
+                        }
                         if step_ok && is_npm_ci && eff_use_cache && !npm_key.is_empty() {
                             npm_sf_leader = npm_ci_begin(cache_dir, npm_key, locks)
                             if !npm_sf_leader {
@@ -10905,6 +10977,13 @@ priv fn execute_single_job(
                                 } else if step_ok && !npm_unlock_sig.is_empty() && eff_use_cache && !(opts.sandbox || opts.sandbox_strict) {
                                     if npm_unlock_save(cmd_str, workdir, cache_dir, npm_unlock_sig, step_env, extra_path.view_of(), host_node_env, locks) is .Some(u_slot_key) {
                                         ws_state_sig = sha256_hex_str("${ws_state_sig}\nNPM:${normalize_slashes(logical_wd)}:${u_slot_key}")
+                                    } else {
+                                        tainted_ws = true
+                                    }
+                                } else if step_ok && !pnpm_ws_inst_key.is_empty() && !pnpm_ws_pre_hash.is_empty() && eff_use_cache && !(opts.sandbox || opts.sandbox_strict) {
+                                    let pw_post_hash = ffi_ws_non_nm_hash(workdir, pnpm_ws_pre_nm, true)
+                                    if !pw_post_hash.is_empty() && pw_post_hash == pnpm_ws_pre_hash {
+                                        pnpm_ws_save_slot(workdir, pnpm_ws_pre_nm, cache_dir, pnpm_ws_inst_key, locks)
                                     } else {
                                         tainted_ws = true
                                     }

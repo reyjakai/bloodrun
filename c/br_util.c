@@ -2050,6 +2050,482 @@ bool br_copy_tree_workspace(const char *src, const char *dst) {
     return true;
 }
 
+#ifndef _WIN32
+static bool br_path_within_real(const char *cand, const char *root_real) {
+    if (!cand || !root_real || !*root_real) return false;
+    size_t rlen = strlen(root_real);
+    while (rlen > 1 && root_real[rlen - 1] == '/') rlen--;
+    if (strncmp(cand, root_real, rlen) != 0) return false;
+    return cand[rlen] == '\0' || cand[rlen] == '/';
+}
+
+static bool br_symlink_confined_ws_or_dangling(const char *full_link, const char *rel_link, const char *target, const char *ws_real) {
+    if (!target || !*target || target[0] == '/' || strchr(target, '\\') ||
+        strchr(target, '\n') || strchr(target, '\r') || strchr(target, '\t')) return false;
+    int depth = 0;
+    for (const char *p = rel_link; *p; p++) if (*p == '/') depth++;
+    if (!is_safe_rel_symlink(target, depth)) return false;
+    char resolved[4096];
+    if (realpath(full_link, resolved)) {
+        return br_path_within_real(resolved, ws_real);
+    }
+    if (errno != ENOENT) return false;
+    /* Dangling relative link (e.g. workspace .bin/cli -> ../pkg/dist/cli.js before build):
+     * resolve parent dir realpath, apply target lexically, and verify deepest existing ancestor stays inside ws_real. */
+    char par_path[4096];
+    const char *sl = strrchr(full_link, '/');
+    if (!sl || (size_t)(sl - full_link) >= sizeof(par_path)) return false;
+    memcpy(par_path, full_link, (size_t)(sl - full_link));
+    par_path[sl - full_link] = '\0';
+    char par_real[4096];
+    if (!realpath(par_path, par_real) || !br_path_within_real(par_real, ws_real)) return false;
+    char joined[4096];
+    if (snprintf(joined, sizeof(joined), "%s/%s", par_real, target) >= (int)sizeof(joined)) return false;
+    /* Lexically normalize joined path and verify every ancestor stays inside ws_real */
+    char norm[4096];
+    size_t npos = 0;
+    const char *q = joined;
+    while (*q) {
+        while (*q == '/') q++;
+        if (!*q) break;
+        const char *seg = q;
+        while (*q && *q != '/') q++;
+        size_t slen = (size_t)(q - seg);
+        if (slen == 1 && seg[0] == '.') continue;
+        if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            while (npos > 0 && norm[npos - 1] != '/') npos--;
+            if (npos > 0) npos--;
+            norm[npos] = '\0';
+            continue;
+        }
+        if (npos + 1 + slen + 1 >= sizeof(norm)) return false;
+        norm[npos++] = '/';
+        memcpy(norm + npos, seg, slen);
+        npos += slen;
+        norm[npos] = '\0';
+    }
+    if (npos == 0) { norm[0] = '/'; norm[1] = '\0'; }
+    if (!br_path_within_real(norm, ws_real)) return false;
+    char anc[4096];
+    memcpy(anc, norm, strlen(norm) + 1);
+    for (;;) {
+        char anc_real[4096];
+        if (realpath(anc, anc_real)) {
+            return br_path_within_real(anc_real, ws_real);
+        }
+        char *ls = strrchr(anc, '/');
+        if (!ls || ls == anc) return false;
+        *ls = '\0';
+    }
+}
+
+typedef struct {
+    char **items;
+    size_t len;
+    size_t cap;
+    bool   overflow;
+} BrWsStrList;
+
+static bool br_ws_sl_push(BrWsStrList *sl, const char *s, size_t max_items) {
+    if (sl->len >= max_items) { sl->overflow = true; return false; }
+    if (sl->len == sl->cap) {
+        size_t nc = sl->cap ? sl->cap * 2 : 32;
+        char **ni = (char **)realloc(sl->items, nc * sizeof(char *));
+        if (!ni) { sl->overflow = true; return false; }
+        sl->items = ni;
+        sl->cap = nc;
+    }
+    sl->items[sl->len] = strdup(s);
+    if (!sl->items[sl->len]) { sl->overflow = true; return false; }
+    sl->len++;
+    return true;
+}
+
+static void br_ws_sl_free(BrWsStrList *sl) {
+    for (size_t i = 0; i < sl->len; i++) free(sl->items[i]);
+    free(sl->items);
+    sl->items = NULL; sl->len = sl->cap = 0;
+}
+
+static int br_cmp_cstr_ptr(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static bool br_nm_list_contains(const char *list, const char *rel) {
+    if (!list || !*list || !rel || !*rel) return false;
+    size_t rlen = strlen(rel);
+    const char *p = list;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len == rlen && memcmp(p, rel, rlen) == 0) return true;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static bool br_ws_find_nm_dirs(const char *ws_root, const char *rel, int depth, BrWsStrList *out) {
+    if (depth > 24 || out->overflow) return false;
+    char dir[4096];
+    if (*rel) {
+        if (snprintf(dir, sizeof(dir), "%s/%s", ws_root, rel) >= (int)sizeof(dir)) return false;
+    } else {
+        if (snprintf(dir, sizeof(dir), "%s", ws_root) >= (int)sizeof(dir)) return false;
+    }
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    struct dirent *de;
+    bool ok = true;
+    while ((de = readdir(d)) != NULL && ok) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (depth == 0 && strcmp(de->d_name, ".git") == 0) continue;
+        char child[4096], nrel[4096];
+        if (snprintf(child, sizeof(child), "%s/%s", dir, de->d_name) >= (int)sizeof(child)) { ok = false; break; }
+        if (*rel) {
+            if (snprintf(nrel, sizeof(nrel), "%s/%s", rel, de->d_name) >= (int)sizeof(nrel)) { ok = false; break; }
+        } else {
+            if (snprintf(nrel, sizeof(nrel), "%s", de->d_name) >= (int)sizeof(nrel)) { ok = false; break; }
+        }
+        struct stat st;
+        if (lstat(child, &st) != 0) { ok = false; break; }
+        if (!S_ISDIR(st.st_mode)) continue;
+        if (strcmp(de->d_name, "node_modules") == 0) {
+            if (!br_ws_sl_push(out, nrel, 2048)) { ok = false; break; }
+            continue; /* never recurse inside node_modules when enumerating workspace node_modules roots */
+        }
+        if (strcmp(de->d_name, ".git") == 0) continue;
+        if (!br_ws_find_nm_dirs(ws_root, nrel, depth + 1, out)) { ok = false; break; }
+    }
+    closedir(d);
+    return ok && !out->overflow;
+}
+
+static bool br_ws_scan_nm_links(
+    const char *ws_root, const char *ws_real, const char *nm_real,
+    const char *rel_cur, int nm_depth, size_t *seen, br_strbuf *links_sb
+) {
+    if (nm_depth > 32 || *seen > 1048576U) return false;
+    char dir[4096];
+    if (snprintf(dir, sizeof(dir), "%s/%s", ws_root, rel_cur) >= (int)sizeof(dir)) return false;
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    struct dirent *de;
+    bool ok = true;
+    while ((de = readdir(d)) != NULL && ok) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (++(*seen) > 1048576U) { ok = false; break; }
+        char full[4096], nrel[4096];
+        if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) >= (int)sizeof(full)) { ok = false; break; }
+        if (snprintf(nrel, sizeof(nrel), "%s/%s", rel_cur, de->d_name) >= (int)sizeof(nrel)) { ok = false; break; }
+        struct stat st;
+        if (lstat(full, &st) != 0) { ok = false; break; }
+        if (S_ISLNK(st.st_mode)) {
+            char target[4096];
+            ssize_t tn = readlink(full, target, sizeof(target) - 1);
+            if (tn <= 0) { ok = false; break; }
+            target[tn] = '\0';
+            if (!br_symlink_confined_ws_or_dangling(full, nrel, target, ws_real)) { ok = false; break; }
+            /* If br_copy_tree_fast will skip this symlink (crosses out of nm_real or dangling), save in manifest! */
+            if (!(is_safe_rel_symlink(target, nm_depth) && symlink_target_confined(full, nm_real))) {
+                br_sb_append_str(links_sb, nrel);
+                br_sb_append_char(links_sb, '\t');
+                br_sb_append_str(links_sb, target);
+                br_sb_append_char(links_sb, '\n');
+            }
+        } else if (S_ISDIR(st.st_mode)) {
+            if (!br_ws_scan_nm_links(ws_root, ws_real, nm_real, nrel, nm_depth + 1, seen, links_sb)) { ok = false; break; }
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
+static bool br_ws_non_nm_hash_rec(
+    const char *ws_root, const char *rel, int depth,
+    const char *pre_nm_list, bool skip_non_pre_nm,
+    size_t *seen, br_sha256_ctx *h
+) {
+    if (depth > 28 || *seen > 262144U) return false;
+    char dir[4096];
+    if (*rel) {
+        if (snprintf(dir, sizeof(dir), "%s/%s", ws_root, rel) >= (int)sizeof(dir)) return false;
+    } else {
+        if (snprintf(dir, sizeof(dir), "%s", ws_root) >= (int)sizeof(dir)) return false;
+    }
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    BrWsStrList names = { NULL, 0, 0, false };
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (strcmp(de->d_name, ".git") == 0) continue;
+        if (!br_ws_sl_push(&names, de->d_name, 32768)) break;
+    }
+    closedir(d);
+    if (names.overflow) { br_ws_sl_free(&names); return false; }
+    if (names.len > 1) qsort(names.items, names.len, sizeof(char *), br_cmp_cstr_ptr);
+    bool ok = true;
+    for (size_t i = 0; i < names.len && ok; i++) {
+        char full[4096], nrel[4096];
+        if (snprintf(full, sizeof(full), "%s/%s", dir, names.items[i]) >= (int)sizeof(full)) { ok = false; break; }
+        if (*rel) {
+            if (snprintf(nrel, sizeof(nrel), "%s/%s", rel, names.items[i]) >= (int)sizeof(nrel)) { ok = false; break; }
+        } else {
+            if (snprintf(nrel, sizeof(nrel), "%s", names.items[i]) >= (int)sizeof(nrel)) { ok = false; break; }
+        }
+        struct stat st;
+        if (lstat(full, &st) != 0) { ok = false; break; }
+        if (skip_non_pre_nm && S_ISDIR(st.st_mode) && strcmp(names.items[i], "node_modules") == 0 &&
+            !br_nm_list_contains(pre_nm_list, nrel)) {
+            continue;
+        }
+        if (++(*seen) > 262144U) { ok = false; break; }
+        char rec[4352];
+        int rlen = 0;
+        if (S_ISDIR(st.st_mode)) {
+            rlen = snprintf(rec, sizeof(rec), "D:%s\n", nrel);
+            if (rlen <= 0 || (size_t)rlen >= sizeof(rec)) { ok = false; break; }
+            br_sha256_update(h, rec, (size_t)rlen);
+            if (!br_ws_non_nm_hash_rec(ws_root, nrel, depth + 1, pre_nm_list, skip_non_pre_nm, seen, h)) { ok = false; break; }
+        } else if (S_ISREG(st.st_mode)) {
+#ifdef __APPLE__
+            int64_t mt = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
+#else
+            int64_t mt = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+#endif
+            rlen = snprintf(rec, sizeof(rec), "F:%s:%lld:%lld:%u\n",
+                            nrel, (long long)st.st_size, (long long)mt, (unsigned)(st.st_mode & 0777U));
+            if (rlen <= 0 || (size_t)rlen >= sizeof(rec)) { ok = false; break; }
+            br_sha256_update(h, rec, (size_t)rlen);
+        } else if (S_ISLNK(st.st_mode)) {
+            char lt[4096];
+            ssize_t ln = readlink(full, lt, sizeof(lt) - 1);
+            if (ln < 0) { ok = false; break; }
+            lt[ln] = '\0';
+            rlen = snprintf(rec, sizeof(rec), "L:%s:", nrel);
+            if (rlen <= 0 || (size_t)rlen >= sizeof(rec)) { ok = false; break; }
+            br_sha256_update(h, rec, (size_t)rlen);
+            br_sha256_update(h, lt, (size_t)ln);
+            br_sha256_update(h, "\n", 1);
+        } else {
+            ok = false; break;
+        }
+    }
+    br_ws_sl_free(&names);
+    return ok;
+}
+#endif
+
+bool br_ws_list_nm_dirs(const char *ws_root, char **out_list) {
+    if (out_list) *out_list = NULL;
+#ifdef _WIN32
+    (void)ws_root;
+    return false;
+#else
+    if (!ws_root || !*ws_root || !out_list) return false;
+    char ws_real[4096];
+    if (!realpath(ws_root, ws_real)) return false;
+    BrWsStrList nm_dirs = { NULL, 0, 0, false };
+    if (!br_ws_find_nm_dirs(ws_real, "", 0, &nm_dirs)) {
+        br_ws_sl_free(&nm_dirs);
+        return false;
+    }
+    if (nm_dirs.len > 1) qsort(nm_dirs.items, nm_dirs.len, sizeof(char *), br_cmp_cstr_ptr);
+    br_strbuf sb;
+    br_sb_init(&sb);
+    for (size_t i = 0; i < nm_dirs.len; i++) {
+        br_sb_append_str(&sb, nm_dirs.items[i]);
+        br_sb_append_char(&sb, '\n');
+    }
+    br_ws_sl_free(&nm_dirs);
+    *out_list = strdup(sb.data ? sb.data : "");
+    br_sb_free(&sb);
+    return *out_list != NULL;
+#endif
+}
+
+bool br_ws_nm_save(const char *ws_root, const char *pre_nm_list, const char *stage_dir) {
+#ifdef _WIN32
+    (void)ws_root; (void)pre_nm_list; (void)stage_dir;
+    return false;
+#else
+    if (!ws_root || !*ws_root || !stage_dir || !*stage_dir) return false;
+    char ws_real[4096];
+    if (!realpath(ws_root, ws_real)) return false;
+    BrWsStrList all_nm = { NULL, 0, 0, false };
+    if (!br_ws_find_nm_dirs(ws_real, "", 0, &all_nm) || all_nm.len == 0) {
+        br_ws_sl_free(&all_nm);
+        return false;
+    }
+    if (all_nm.len > 1) qsort(all_nm.items, all_nm.len, sizeof(char *), br_cmp_cstr_ptr);
+    BrWsStrList nm_dirs = { NULL, 0, 0, false };
+    bool has_root_nm = false;
+    for (size_t i = 0; i < all_nm.len; i++) {
+        if (br_nm_list_contains(pre_nm_list, all_nm.items[i])) continue;
+        if (strcmp(all_nm.items[i], "node_modules") == 0) has_root_nm = true;
+        if (!br_ws_sl_push(&nm_dirs, all_nm.items[i], 2048)) break;
+    }
+    br_ws_sl_free(&all_nm);
+    if (nm_dirs.overflow || nm_dirs.len == 0 || !has_root_nm) {
+        br_ws_sl_free(&nm_dirs);
+        return false;
+    }
+    char nm_base[4096];
+    br_path_join(nm_base, sizeof(nm_base), stage_dir, "nm");
+    if (!br_mkdir_p(nm_base)) { br_ws_sl_free(&nm_dirs); return false; }
+
+    br_strbuf dirs_sb, links_sb;
+    br_sb_init(&dirs_sb);
+    br_sb_init(&links_sb);
+    size_t seen_links = 0;
+    bool ok = true;
+    for (size_t i = 0; i < nm_dirs.len && ok; i++) {
+        const char *rel_nm = nm_dirs.items[i];
+        char src_nm[4096], nm_real[4096], dst_nm[4096];
+        if (snprintf(src_nm, sizeof(src_nm), "%s/%s", ws_real, rel_nm) >= (int)sizeof(src_nm)) { ok = false; break; }
+        if (!realpath(src_nm, nm_real) || !br_path_within_real(nm_real, ws_real)) { ok = false; break; }
+        if (!br_ws_scan_nm_links(ws_real, ws_real, nm_real, rel_nm, 0, &seen_links, &links_sb)) { ok = false; break; }
+        if (snprintf(dst_nm, sizeof(dst_nm), "%s/%zu", nm_base, i) >= (int)sizeof(dst_nm)) { ok = false; break; }
+        if (!br_copy_tree_fast(nm_real, dst_nm, false, false)) { ok = false; break; }
+        br_sb_append_fmt(&dirs_sb, "%zu\t%s\n", i, rel_nm);
+    }
+    if (ok) {
+        char p_dirs[4096], p_links[4096];
+        br_path_join(p_dirs, sizeof(p_dirs), stage_dir, ".bloodrun-ws-dirs");
+        br_path_join(p_links, sizeof(p_links), stage_dir, ".bloodrun-ws-links");
+        if (!br_write_file_private(p_dirs, dirs_sb.data ? dirs_sb.data : "", dirs_sb.len)) ok = false;
+        if (ok && links_sb.len > 0) {
+            if (!br_write_file_private(p_links, links_sb.data, links_sb.len)) ok = false;
+        }
+    }
+    br_sb_free(&dirs_sb);
+    br_sb_free(&links_sb);
+    br_ws_sl_free(&nm_dirs);
+    return ok;
+#endif
+}
+
+bool br_ws_nm_restore(const char *slot_dir, const char *dst_ws_root) {
+#ifdef _WIN32
+    (void)slot_dir; (void)dst_ws_root;
+    return false;
+#else
+    if (!slot_dir || !*slot_dir || !dst_ws_root || !*dst_ws_root) return false;
+    char dst_real[4096];
+    if (!realpath(dst_ws_root, dst_real)) return false;
+    char p_dirs[4096];
+    br_path_join(p_dirs, sizeof(p_dirs), slot_dir, ".bloodrun-ws-dirs");
+    size_t dlen = 0;
+    char *dirs_txt = br_read_file_safe_regular(p_dirs, 2U * 1024U * 1024U, &dlen);
+    if (!dirs_txt) return false;
+
+    bool ok = true;
+    char *cur = dirs_txt;
+    while (*cur && ok) {
+        char *nl = strchr(cur, '\n');
+        if (nl) *nl = '\0';
+        if (*cur) {
+            char *tab = strchr(cur, '\t');
+            if (!tab) { ok = false; break; }
+            *tab = '\0';
+            const char *idx_s = cur;
+            const char *rel_nm = tab + 1;
+            if (!*idx_s || !*rel_nm || rel_nm[0] == '/' || strstr(rel_nm, "..") || strchr(rel_nm, '\\')) { ok = false; break; }
+            for (const char *p = idx_s; *p; p++) if (*p < '0' || *p > '9') { ok = false; break; }
+            if (!ok) break;
+            size_t rnl = strlen(rel_nm);
+            if (!(strcmp(rel_nm, "node_modules") == 0 ||
+                  (rnl > 13 && strcmp(rel_nm + rnl - 13, "/node_modules") == 0))) { ok = false; break; }
+            /* Verify parent directory exists and is strictly confined inside dst_real */
+            char dst_nm[4096], src_nm[4096], par_chk[4096], par_real[4096];
+            if (snprintf(dst_nm, sizeof(dst_nm), "%s/%s", dst_real, rel_nm) >= (int)sizeof(dst_nm)) { ok = false; break; }
+            const char *ls = strrchr(dst_nm, '/');
+            if (!ls || (size_t)(ls - dst_nm) >= sizeof(par_chk)) { ok = false; break; }
+            memcpy(par_chk, dst_nm, (size_t)(ls - dst_nm));
+            par_chk[ls - dst_nm] = '\0';
+            if (!realpath(par_chk, par_real) || !br_path_within_real(par_real, dst_real)) { ok = false; break; }
+            if (snprintf(src_nm, sizeof(src_nm), "%s/nm/%s", slot_dir, idx_s) >= (int)sizeof(src_nm)) { ok = false; break; }
+            struct stat est;
+            if (lstat(dst_nm, &est) == 0 || errno != ENOENT) {
+                /* Never overwrite a pre-existing directory/file/fixture node_modules! */
+                ok = false; break;
+            }
+            if (!br_copy_tree_fast(src_nm, dst_nm, false, false)) { ok = false; break; }
+        }
+        cur = nl ? nl + 1 : cur + strlen(cur);
+    }
+    free(dirs_txt);
+    if (!ok) return false;
+
+    char p_links[4096];
+    br_path_join(p_links, sizeof(p_links), slot_dir, ".bloodrun-ws-links");
+    if (br_file_exists(p_links)) {
+        size_t llen = 0;
+        char *ltxt = br_read_file_safe_regular(p_links, 16U * 1024U * 1024U, &llen);
+        if (!ltxt) return false;
+        char *lc = ltxt;
+        while (*lc && ok) {
+            char *nl = strchr(lc, '\n');
+            if (nl) *nl = '\0';
+            if (*lc) {
+                char *tab = strchr(lc, '\t');
+                if (!tab) { ok = false; break; }
+                *tab = '\0';
+                const char *rel_link = lc;
+                const char *target = tab + 1;
+                if (!*rel_link || rel_link[0] == '/' || strstr(rel_link, "..") || strchr(rel_link, '\\') ||
+                    strstr(rel_link, "node_modules/") == NULL ||
+                    !*target || target[0] == '/' || strchr(target, '\\')) { ok = false; break; }
+                int depth = 0;
+                for (const char *p = rel_link; *p; p++) if (*p == '/') depth++;
+                if (!is_safe_rel_symlink(target, depth)) { ok = false; break; }
+                char full_lp[4096], par_lp[4096], par_real[4096];
+                if (snprintf(full_lp, sizeof(full_lp), "%s/%s", dst_real, rel_link) >= (int)sizeof(full_lp)) { ok = false; break; }
+                const char *ls = strrchr(full_lp, '/');
+                if (!ls || (size_t)(ls - full_lp) >= sizeof(par_lp)) { ok = false; break; }
+                memcpy(par_lp, full_lp, (size_t)(ls - full_lp));
+                par_lp[ls - full_lp] = '\0';
+                if (!br_mkdir_p(par_lp) || !realpath(par_lp, par_real) || !br_path_within_real(par_real, dst_real)) { ok = false; break; }
+                struct stat lst;
+                if (lstat(full_lp, &lst) == 0 && S_ISDIR(lst.st_mode)) { ok = false; break; }
+                (void)unlink(full_lp);
+                if (symlink(target, full_lp) != 0) { ok = false; break; }
+            }
+            lc = nl ? nl + 1 : lc + strlen(lc);
+        }
+        free(ltxt);
+    }
+    return ok;
+#endif
+}
+
+bool br_ws_non_nm_hash(const char *ws_root, const char *pre_nm_list, bool skip_non_pre_nm, char out_hex[65]) {
+    if (out_hex) out_hex[0] = '\0';
+#ifdef _WIN32
+    (void)ws_root; (void)pre_nm_list; (void)skip_non_pre_nm;
+    return false;
+#else
+    if (!ws_root || !*ws_root || !out_hex) return false;
+    char ws_real[4096];
+    if (!realpath(ws_root, ws_real)) return false;
+    br_sha256_ctx h;
+    br_sha256_init(&h);
+    br_sha256_update(&h, "ws-non-nm-v2\n", 13);
+    size_t seen = 0;
+    if (!br_ws_non_nm_hash_rec(ws_real, "", 0, pre_nm_list, skip_non_pre_nm, &seen, &h)) return false;
+    uint8_t dig[32];
+    br_sha256_final(&h, dig);
+    static const char hx[16] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2] = hx[dig[i] >> 4];
+        out_hex[i * 2 + 1] = hx[dig[i] & 15];
+    }
+    out_hex[64] = '\0';
+    return true;
+#endif
+}
+
 bool br_touch_mtime_ns(const char *path, int64_t mtime_ns) {
     if (!path || !*path || mtime_ns <= 0) return false;
 #ifdef _WIN32

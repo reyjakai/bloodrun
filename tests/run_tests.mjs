@@ -17307,3 +17307,362 @@ jobs:
   assert.equal(tPlug.code, 0, tPlug.stderr + tPlug.stdout);
   assert.ok(!tPlug.stdout.includes('--tsBuildInfoFile'), `SC11: tsconfig plugins must bypass tsc accelerator: ${tPlug.stdout}`);
 });
+
+test('215. Lever 3e: setup-nub which memoization, pnpm/nub multi-importer workspace node_modules + pnpm/setup warm cache, and br_trace fchown/flistxattr/nub', async (t) => {
+  const pathSep = isWin ? ';' : ':';
+  const basePath = process.env.PATH || '';
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+
+  // --- Part A (Windows + Linux): setup-nub `nub node which` memoization + .nvmrc & deleted-binary invalidation ---
+  const wNb = await mkWork(t);
+  const cNb = await mkWork(t);
+  const fakeNodes = await mkWork(t);
+  const whichCntFile = join(fakeNodes, 'which.count');
+  await writeFile(whichCntFile, '0');
+  const node22Dir = join(fakeNodes, 'node', '22.0.0', 'bin');
+  const node24Dir = join(fakeNodes, 'node', '24.1.0', 'bin');
+  await mkdir(node22Dir, { recursive: true });
+  await mkdir(node24Dir, { recursive: true });
+  const nodeExeNm = isWin ? 'node.exe' : 'node';
+  await writeFile(join(node22Dir, nodeExeNm), 'stub22\n', { mode: 0o755 });
+  await writeFile(join(node24Dir, nodeExeNm), 'stub24\n', { mode: 0o755 });
+
+  const nubDest = join(cNb, 'tool-caches', 'nub', `0.11.6-${arch}`);
+  const nubBinDir = isWin ? nubDest : join(nubDest, 'bin');
+  await mkdir(nubBinDir, { recursive: true });
+  if (!isWin) {
+    for (const d of [join(cNb, 'tool-caches'), join(cNb, 'tool-caches', 'nub'), nubDest, nubBinDir]) {
+      await chmod(d, 0o755);
+    }
+  }
+  const nubJs = join(nubDest, 'nub-stub.mjs');
+  await writeFile(nubJs, `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('v0.11.6'); process.exit(0); }
+if (args[0] === 'node' && args[1] === 'which') {
+  const cf = ${JSON.stringify(whichCntFile)};
+  const n = parseInt(readFileSync(cf, 'utf8').trim() || '0', 10) + 1;
+  writeFileSync(cf, String(n));
+  const ver = existsSync('.nvmrc') ? readFileSync('.nvmrc', 'utf8').trim() : '22.0.0';
+  const dir = ver.startsWith('24') ? ${JSON.stringify(node24Dir)} : ${JSON.stringify(node22Dir)};
+  console.log(join(dir, ${JSON.stringify(nodeExeNm)}));
+  process.exit(0);
+}
+if (args[0] === 'node' && args[1] === 'install') { process.exit(0); }
+process.exit(0);
+`);
+  if (isWin) {
+    await writeFile(join(nubBinDir, 'nub.cmd'), `@echo off\r\n"${process.execPath}" "${nubJs}" %*\r\n`);
+  } else {
+    await writeFile(join(nubBinDir, 'nub'), `#!/bin/sh\nexec "${process.execPath}" "${nubJs}" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(nubDest, '.bloodrun-nub-ready'), '1');
+
+  await mkdir(join(wNb, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(wNb, '.nvmrc'), '22.0.0\n');
+  await writeFile(join(wNb, 'package.json'), JSON.stringify({ name: 't215-nb', version: '1.0.0' }));
+  await writeFile(join(wNb, '.github', 'workflows', 'nb.yml'), `name: T215Nb
+on: push
+jobs:
+  lint:
+    runs-on: ${RUNS_ON}
+    outputs:
+      nodev: \${{ steps.sn.outputs.node-version }}
+    steps:
+      - id: sn
+        uses: nubjs/setup-nub@47e5e7393d50f4e9544ddaf756aa277972afba2d
+        with:
+          nub-version: "0.11.6"
+      - shell: ${SHELL}
+        run: echo "NUB_OUT=\${{ steps.sn.outputs.node-version }}"
+`);
+  await initGitRepo(wNb);
+
+  const nb1 = await runBr(['run', '.github/workflows/nb.yml', '-C', wNb, '--cache', '--cache-dir', cNb, '--json']);
+  assert.equal(nb1.code, 0, nb1.stderr + nb1.stdout);
+  assert.equal(JSON.parse(nb1.stdout).workflows[0].jobs[0].outputs.nodev, '22.0.0', `run 1 must resolve node 22.0.0: ${nb1.stdout}`);
+  assert.equal((await readFile(whichCntFile, 'utf8')).trim(), '1', 'run 1 must invoke nub node which once');
+
+  const nb2 = await runBr(['run', '.github/workflows/nb.yml', '-C', wNb, '--cache', '--cache-dir', cNb, '--json']);
+  assert.equal(nb2.code, 0, nb2.stderr + nb2.stdout);
+  assert.equal(JSON.parse(nb2.stdout).workflows[0].jobs[0].outputs.nodev, '22.0.0', `run 2 must return memoized node 22.0.0: ${nb2.stdout}`);
+  assert.equal((await readFile(whichCntFile, 'utf8')).trim(), '1', 'run 2 with unchanged .nvmrc must hit memo without spawning nub node which');
+
+  await writeFile(join(wNb, '.nvmrc'), '24.1.0\n');
+  const nb3 = await runBr(['run', '.github/workflows/nb.yml', '-C', wNb, '--cache', '--cache-dir', cNb, '--json']);
+  assert.equal(nb3.code, 0, nb3.stderr + nb3.stdout);
+  assert.equal(JSON.parse(nb3.stdout).workflows[0].jobs[0].outputs.nodev, '24.1.0', `changing .nvmrc must invalidate memo and resolve 24.1.0: ${nb3.stdout}`);
+  assert.equal((await readFile(whichCntFile, 'utf8')).trim(), '2', 'changing .nvmrc must re-invoke nub node which');
+
+  await rm(join(node24Dir, nodeExeNm));
+  const nb4 = await runBr(['run', '.github/workflows/nb.yml', '-C', wNb, '--cache', '--cache-dir', cNb, '--json']);
+  assert.equal(nb4.code, 0, nb4.stderr + nb4.stdout);
+  assert.equal((await readFile(whichCntFile, 'utf8')).trim(), '3', 'deleted cached node binary must invalidate which memo');
+
+  if (isWin) return;
+
+  // --- Part B (POSIX): Multi-importer pnpm workspace node_modules cache preserving pre-existing fixture node_modules ---
+  const wPw = await mkWork(t);
+  const cPw = await mkWork(t);
+  const bPw = await mkWork(t);
+  const pwCntFile = join(bPw, 'pnpm.count');
+  await writeFile(pwCntFile, '0');
+  const pwJs = join(bPw, 'pnpm-stub.mjs');
+  await writeFile(pwJs, `
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const cf = ${JSON.stringify(pwCntFile)};
+const n = parseInt(readFileSync(cf, 'utf8').trim() || '0', 10) + 1;
+writeFileSync(cf, String(n));
+mkdirSync(join('node_modules', '.pnpm', 'dep'), { recursive: true });
+mkdirSync(join('node_modules', '.bin'), { recursive: true });
+mkdirSync(join('packages', 'a', 'node_modules'), { recursive: true });
+writeFileSync(join('node_modules', '.pnpm', 'dep', 'index.js'), 'export const X = 1;\\n');
+symlinkSync('../../../node_modules/.pnpm/dep', join('packages', 'a', 'node_modules', 'dep'));
+symlinkSync('../packages/a/dist/cli.js', join('node_modules', '.bin', 'a-cli'));
+if (process.env.MUTATE_OUTSIDE === '1') {
+  mkdirSync(join('.husky', '_'), { recursive: true });
+  writeFileSync(join('.husky', '_', 'hook'), 'mutated\\n');
+}
+if (process.env.ESCAPE_LINK === '1') {
+  symlinkSync('/etc/passwd', join('node_modules', 'escape-link'));
+}
+console.log('PNPM_STUB_RUN:' + n);
+`);
+  await writeFile(join(bPw, 'pnpm'), `#!/bin/sh\nexec "${process.execPath}" "${pwJs}" "$@"\n`, { mode: 0o755 });
+
+  await mkdir(join(wPw, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wPw, 'packages', 'a'), { recursive: true });
+  await mkdir(join(wPw, 'patches'), { recursive: true });
+  await mkdir(join(wPw, 'fixtures', 'demo', 'node_modules'), { recursive: true });
+  await writeFile(join(wPw, 'package.json'), JSON.stringify({ name: 'root-ws', private: true }));
+  await writeFile(join(wPw, 'packages', 'a', 'package.json'), JSON.stringify({ name: '@ws/a', version: '1.0.0' }));
+  await writeFile(join(wPw, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
+  await writeFile(join(wPw, 'pnpm-lock.yaml'), 'lockfileVersion: "9.0"\nimporters:\n  .:\n    dependencies: {}\n');
+  await writeFile(join(wPw, 'patches', 'dep@1.0.0.patch'), 'diff --git a/x b/x\n');
+  await writeFile(join(wPw, 'fixtures', 'demo', 'node_modules', 'tracked.txt'), 'fixture-v1\n');
+  await writeFile(join(wPw, 'README.md'), 'doc-v1\n');
+  const mkPwWf = (extraEnv = '') => `name: T215Pw
+on: push
+jobs:
+  ws:
+    runs-on: ${RUNS_ON}
+    outputs:
+      fix: \${{ steps.chk.outputs.fix }}
+    env:
+      PATH: ${JSON.stringify(bPw + pathSep + basePath)}${extraEnv ? '\n' + extraEnv : ''}
+    steps:
+      - shell: bash
+        run: pnpm install --frozen-lockfile
+      - id: chk
+        shell: bash
+        run: |
+          test -f packages/a/node_modules/dep/index.js
+          test -L node_modules/.bin/a-cli
+          echo "fix=$(cat fixtures/demo/node_modules/tracked.txt)" >> "$GITHUB_OUTPUT"
+`;
+  await writeFile(join(wPw, '.github', 'workflows', 'pw.yml'), mkPwWf());
+  await initGitRepo(wPw);
+
+  const pw1 = await runBr(['run', '.github/workflows/pw.yml', '-C', wPw, '--cache', '--isolate-jobs', '--cache-dir', cPw, '--json']);
+  assert.equal(pw1.code, 0, pw1.stderr + pw1.stdout);
+  const pw1j = JSON.parse(pw1.stdout).workflows[0].jobs[0];
+  assert.equal(pw1j.steps[0].cached, false, 'run 1 must execute pnpm install');
+  assert.equal(pw1j.outputs.fix, 'fixture-v1');
+  assert.equal((await readFile(pwCntFile, 'utf8')).trim(), '1');
+
+  // Edit unrelated README.md AND tracked fixture node_modules -> workspace cache MUST HIT and MUST preserve fixture v2!
+  await writeFile(join(wPw, 'README.md'), 'doc-v2\n');
+  await writeFile(join(wPw, 'fixtures', 'demo', 'node_modules', 'tracked.txt'), 'fixture-v2\n');
+  const pw2 = await runBr(['run', '.github/workflows/pw.yml', '-C', wPw, '--cache', '--isolate-jobs', '--cache-dir', cPw, '--json']);
+  assert.equal(pw2.code, 0, pw2.stderr + pw2.stdout);
+  const pw2j = JSON.parse(pw2.stdout).workflows[0].jobs[0];
+  assert.equal(pw2j.steps[0].cached, true, 'run 2 must hit multi-importer pnpm workspace node_modules cache');
+  assert.equal((await readFile(pwCntFile, 'utf8')).trim(), '1', 'cached hit must not spawn pnpm');
+  assert.equal(pw2j.outputs.fix, 'fixture-v2', 'workspace restore must never overwrite tracked fixture node_modules');
+
+  // Edit nested package.json -> MUST INVALIDATE!
+  await writeFile(join(wPw, 'packages', 'a', 'package.json'), JSON.stringify({ name: '@ws/a', version: '1.0.1' }));
+  const pw3 = await runBr(['run', '.github/workflows/pw.yml', '-C', wPw, '--cache', '--isolate-jobs', '--cache-dir', cPw, '--json']);
+  assert.equal(pw3.code, 0, pw3.stderr + pw3.stdout);
+  assert.equal(JSON.parse(pw3.stdout).workflows[0].jobs[0].steps[0].cached, false, 'nested package.json edit must invalidate pnpm workspace cache');
+  assert.equal((await readFile(pwCntFile, 'utf8')).trim(), '2');
+
+  // Edit patches/*.patch -> MUST INVALIDATE!
+  await writeFile(join(wPw, 'patches', 'dep@1.0.0.patch'), 'diff --git a/x b/x\n+patched\n');
+  const pw4 = await runBr(['run', '.github/workflows/pw.yml', '-C', wPw, '--cache', '--isolate-jobs', '--cache-dir', cPw, '--json']);
+  assert.equal(pw4.code, 0, pw4.stderr + pw4.stdout);
+  assert.equal(JSON.parse(pw4.stdout).workflows[0].jobs[0].steps[0].cached, false, 'patches/ edit must invalidate pnpm workspace cache');
+  assert.equal((await readFile(pwCntFile, 'utf8')).trim(), '3');
+
+  // Edit pnpm-lock.yaml -> MUST INVALIDATE!
+  await writeFile(join(wPw, 'pnpm-lock.yaml'), 'lockfileVersion: "9.0"\nimporters:\n  .:\n    dependencies:\n      foo: 1.0.0\n');
+  const pw5 = await runBr(['run', '.github/workflows/pw.yml', '-C', wPw, '--cache', '--isolate-jobs', '--cache-dir', cPw, '--json']);
+  assert.equal(pw5.code, 0, pw5.stderr + pw5.stdout);
+  assert.equal(JSON.parse(pw5.stdout).workflows[0].jobs[0].steps[0].cached, false, 'pnpm-lock.yaml edit must invalidate pnpm workspace cache');
+  assert.equal((await readFile(pwCntFile, 'utf8')).trim(), '4');
+
+  // Postinstall mutating a file outside node_modules -> MUST REFUSE to cache (soundness)!
+  const cPwMut = await mkWork(t);
+  await writeFile(join(wPw, '.github', 'workflows', 'pw.yml'), mkPwWf('      MUTATE_OUTSIDE: "1"'));
+  const pwMut1 = await runBr(['run', '.github/workflows/pw.yml', '-C', wPw, '--cache', '--isolate-jobs', '--cache-dir', cPwMut, '--json']);
+  assert.equal(pwMut1.code, 0, pwMut1.stderr + pwMut1.stdout);
+  const pwMut2 = await runBr(['run', '.github/workflows/pw.yml', '-C', wPw, '--cache', '--isolate-jobs', '--cache-dir', cPwMut, '--json']);
+  assert.equal(pwMut2.code, 0, pwMut2.stderr + pwMut2.stdout);
+  assert.equal(JSON.parse(pwMut2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'install step mutating non-node_modules files must refuse to cache');
+
+  // Escaping symlink inside node_modules -> MUST REFUSE to cache (confinement)!
+  const cPwEsc = await mkWork(t);
+  await writeFile(join(wPw, '.github', 'workflows', 'pw.yml'), mkPwWf('      ESCAPE_LINK: "1"'));
+  const pwEsc1 = await runBr(['run', '.github/workflows/pw.yml', '-C', wPw, '--cache', '--isolate-jobs', '--cache-dir', cPwEsc, '--json']);
+  assert.equal(pwEsc1.code, 0, pwEsc1.stderr + pwEsc1.stdout);
+  const pwEsc2 = await runBr(['run', '.github/workflows/pw.yml', '-C', wPw, '--cache', '--isolate-jobs', '--cache-dir', cPwEsc, '--json']);
+  assert.equal(pwEsc2.code, 0, pwEsc2.stderr + pwEsc2.stdout);
+  assert.equal(JSON.parse(pwEsc2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'escaping symlink inside node_modules must refuse to cache');
+
+  // --- Part C (POSIX): Warm-cached pnpm/setup fast-path + .node-version & binary-tamper invalidation ---
+  const wPs = await mkWork(t);
+  const cPs = await mkWork(t);
+  const fakePnpmHome = await mkWork(t);
+  const fakePnpmDist = join(fakePnpmHome, 'dist-real');
+  await mkdir(fakePnpmDist, { recursive: true });
+  await writeFile(join(fakePnpmHome, 'pnpm'), '#!/bin/sh\necho "FAKE_PNPM_V12"\n', { mode: 0o755 });
+  await symlink(fakePnpmDist, join(fakePnpmHome, 'dist'));
+
+  const psSha = '731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1';
+  const psKeyHex = createHash('sha256').update(`pnpm/setup@${psSha}`).digest('hex');
+  const psGen = join(cPs, 'actions', psKeyHex, 'gen1');
+  await mkdir(join(psGen, 'dist'), { recursive: true });
+  await writeFile(join(cPs, 'actions', psKeyHex, 'CURRENT'), 'gen1');
+  await writeFile(join(psGen, '.bloodrun-ready'), '1');
+  await writeFile(join(psGen, 'action.yml'), `name: Setup pnpm stub\nruns:\n  using: node20\n  main: dist/index.js\n`);
+  await writeFile(join(psGen, 'dist', 'index.js'), `
+const fs = require('fs');
+const path = require('path');
+const ws = process.env.GITHUB_WORKSPACE || process.cwd();
+fs.mkdirSync(path.join(ws, 'node_modules', '.pnpm', 'ok'), { recursive: true });
+fs.mkdirSync(path.join(ws, 'packages', 'a', 'node_modules'), { recursive: true });
+fs.writeFileSync(path.join(ws, 'node_modules', '.pnpm', 'ok', 'v.txt'), 'installed');
+fs.symlinkSync('../../../node_modules/.pnpm/ok', path.join(ws, 'packages', 'a', 'node_modules', 'ok'));
+fs.appendFileSync(process.env.GITHUB_PATH, ${JSON.stringify(fakePnpmHome)} + '\\n');
+fs.appendFileSync(process.env.GITHUB_ENV, 'PNPM_HOME=' + ${JSON.stringify(fakePnpmHome)} + '\\n');
+fs.appendFileSync(process.env.GITHUB_OUTPUT, 'runtime-version=26.0.0\\n');
+console.log('PNPM_SETUP_LIVE');
+`);
+  await mkdir(join(wPs, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wPs, 'packages', 'a'), { recursive: true });
+  await writeFile(join(wPs, 'package.json'), JSON.stringify({ name: 'ps-root', private: true }));
+  await writeFile(join(wPs, 'packages', 'a', 'package.json'), JSON.stringify({ name: '@ps/a', version: '1.0.0' }));
+  await writeFile(join(wPs, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
+  await writeFile(join(wPs, 'pnpm-lock.yaml'), 'lockfileVersion: "9.0"\n');
+  await writeFile(join(wPs, '.node-version'), '26\n');
+  await writeFile(join(wPs, 'README.md'), 'ps-v1\n');
+  await writeFile(join(wPs, '.github', 'workflows', 'ps.yml'), `name: T215Ps
+on: push
+jobs:
+  lint:
+    runs-on: ${RUNS_ON}
+    steps:
+      - id: ps
+        uses: pnpm/setup@${psSha}
+        with:
+          runtime: node@26
+          cache: true
+      - shell: bash
+        run: |
+          test "$(cat packages/a/node_modules/ok/v.txt)" = "installed"
+          echo "PS_ENV=$PNPM_HOME|OUT=\${{ steps.ps.outputs.runtime-version }}|HIT=\${{ steps.ps.outputs.cache-hit }}"
+`);
+  await initGitRepo(wPs);
+
+  const ps1 = await runBr(['run', '.github/workflows/ps.yml', '-C', wPs, '--cache', '--isolate-jobs', '--cache-dir', cPs, '--json']);
+  assert.equal(ps1.code, 0, ps1.stderr + ps1.stdout);
+  assert.equal(JSON.parse(ps1.stdout).workflows[0].jobs[0].steps[0].cached, false, `run 1 must run pnpm/setup live: ${ps1.stdout}`);
+
+  await writeFile(join(wPs, 'README.md'), 'ps-v2\n');
+  const ps2 = await runBr(['run', '.github/workflows/ps.yml', '-C', wPs, '--cache', '--isolate-jobs', '--cache-dir', cPs, '--json']);
+  assert.equal(ps2.code, 0, ps2.stderr + ps2.stdout);
+  assert.equal(JSON.parse(ps2.stdout).workflows[0].jobs[0].steps[0].cached, true, `run 2 must hit warm pnpm/setup cache: ${ps2.stdout}`);
+  const ps2v = await runBr(['run', '.github/workflows/ps.yml', '-C', wPs, '--cache', '--isolate-jobs', '--cache-dir', cPs]);
+  assert.equal(ps2v.code, 0, ps2v.stderr + ps2v.stdout);
+  assert.ok(!ps2v.stdout.includes('PNPM_SETUP_LIVE'), `warm pnpm/setup must not spawn live action: ${ps2v.stdout}`);
+  assert.ok(ps2v.stdout.includes(`PS_ENV=${fakePnpmHome}|OUT=26.0.0|HIT=true`), `warm pnpm/setup must replay env/outputs: ${ps2v.stdout}`);
+
+  await writeFile(join(wPs, '.node-version'), '24\n');
+  const ps3 = await runBr(['run', '.github/workflows/ps.yml', '-C', wPs, '--cache', '--isolate-jobs', '--cache-dir', cPs, '--json']);
+  assert.equal(ps3.code, 0, ps3.stderr + ps3.stdout);
+  assert.equal(JSON.parse(ps3.stdout).workflows[0].jobs[0].steps[0].cached, false, `editing .node-version must invalidate warm pnpm/setup: ${ps3.stdout}`);
+
+  // Mutating cached pnpm binary size/mtime must invalidate warm pnpm/setup!
+  await writeFile(join(fakePnpmHome, 'pnpm'), '#!/bin/sh\necho "FAKE_PNPM_V12_MODIFIED"\n', { mode: 0o755 });
+  const ps4 = await runBr(['run', '.github/workflows/ps.yml', '-C', wPs, '--cache', '--isolate-jobs', '--cache-dir', cPs, '--json']);
+  assert.equal(ps4.code, 0, ps4.stderr + ps4.stdout);
+  assert.equal(JSON.parse(ps4.stdout).workflows[0].jobs[0].steps[0].cached, false, `mutating PATH pnpm binary must invalidate warm pnpm/setup: ${ps4.stdout}`);
+
+  // --- Part D (Linux only): br_trace SYS_fchown, step-created vs pre-existing SYS_flistxattr, and `nub run` tracing ---
+  if (process.platform === 'linux') {
+    const wTr = await mkWork(t);
+    const cTr = await mkWork(t);
+    const bTr = await mkWork(t);
+    const trJs = join(bTr, 'nub-tr.mjs');
+    await writeFile(trJs, `
+import { closeSync, fchownSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+const src = readFileSync('src.txt', 'utf8').trim();
+const fd = openSync('out.txt', 'w');
+writeFileSync(fd, 'built:' + src + '\\n');
+fchownSync(fd, process.getuid(), process.getgid());
+closeSync(fd);
+console.log('NUB_TR_RAN:' + src);
+`);
+    await writeFile(join(bTr, 'nub'), `#!/bin/sh
+if [ "$2" = "xattr_created" ]; then
+  exec python3 -c "import os; _=open('src.txt').read(); f=open('created.tmp','w'); f.write('hi'); f.flush(); os.listxattr(f.fileno()); f.close(); print('XATTR_CREATED_OK')"
+fi
+if [ "$2" = "xattr_pre" ]; then
+  exec python3 -c "import os; f=open('pre.txt','r'); os.listxattr(f.fileno()); f.close(); print('XATTR_PRE_OK')"
+fi
+exec "${process.execPath}" "${trJs}" "$@"
+`, { mode: 0o755 });
+    await mkdir(join(wTr, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(wTr, 'src.txt'), 'alpha\n');
+    await writeFile(join(wTr, 'pre.txt'), 'preexisting\n');
+    await writeFile(join(wTr, 'README.md'), 'doc1\n');
+    await writeFile(join(wTr, '.github', 'workflows', 'tr.yml'), `name: T215Tr
+on: push
+jobs:
+  tr:
+    runs-on: ${RUNS_ON}
+    env:
+      PATH: ${JSON.stringify(bTr + ':' + basePath)}
+    steps:
+      - shell: bash
+        run: nub run check
+      - shell: bash
+        run: nub run xattr_created
+      - shell: bash
+        run: nub run xattr_pre
+`);
+    await initGitRepo(wTr);
+
+    const tr1 = await runBr(['run', '.github/workflows/tr.yml', '-C', wTr, '--cache', '--isolate-jobs', '--cache-dir', cTr, '--json']);
+    assert.equal(tr1.code, 0, tr1.stderr + tr1.stdout);
+    const s1 = JSON.parse(tr1.stdout).workflows[0].jobs[0].steps;
+    assert.equal(s1[0].cached, false);
+
+    await writeFile(join(wTr, 'README.md'), 'doc2\n');
+    const tr2 = await runBr(['run', '.github/workflows/tr.yml', '-C', wTr, '--cache', '--isolate-jobs', '--cache-dir', cTr, '--json']);
+    assert.equal(tr2.code, 0, tr2.stderr + tr2.stdout);
+    const s2 = JSON.parse(tr2.stdout).workflows[0].jobs[0].steps;
+    assert.equal(s2[0].cached, true, 'nub run check (with SYS_fchown) must hit br_trace cache on unrelated doc edit');
+    assert.equal(s2[1].cached, true, 'SYS_flistxattr on step-created file must hit br_trace cache');
+    assert.equal(s2[2].cached, false, 'SYS_flistxattr on pre-existing file must fail closed (never cache)');
+
+    await writeFile(join(wTr, 'src.txt'), 'beta\n');
+    const tr3 = await runBr(['run', '.github/workflows/tr.yml', '-C', wTr, '--cache', '--isolate-jobs', '--cache-dir', cTr, '--json']);
+    assert.equal(tr3.code, 0, tr3.stderr + tr3.stdout);
+    const s3 = JSON.parse(tr3.stdout).workflows[0].jobs[0].steps;
+    assert.equal(s3[0].cached, false, 'editing src.txt must invalidate traced nub run check');
+  }
+});

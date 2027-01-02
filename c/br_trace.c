@@ -2021,6 +2021,71 @@ static bool tr_handle_syscall(tr_ctx *c, pid_t tid, tr_tid_slot *ts) {
         }
         return false;
     }
+    if (nr == SYS_fchownat
+#ifdef SYS_chown
+        || nr == SYS_chown
+#endif
+#ifdef SYS_lchown
+        || nr == SYS_lchown
+#endif
+    ) {
+        int dfd = (nr == SYS_fchownat) ? (int)a0 : AT_FDCWD;
+        uint64_t pptr = (nr == SYS_fchownat) ? a1 : a0;
+        bool follow = true;
+#ifdef SYS_lchown
+        if (nr == SYS_lchown) follow = false;
+#endif
+        if (nr == SYS_fchownat) follow = !(a4 & AT_SYMLINK_NOFOLLOW);
+        if (tr_read_cstr(tid, pptr, raw, sizeof(raw))) {
+            int r = tr_resolve_at(c, tid, dfd, raw, follow, true, abs_p, &st, NULL);
+            if (r == 0) tr_record_miss(c, abs_p);
+            else if (r == 1) {
+                tr_record_file(c, abs_p, &st);
+                tr_mark_written(c, abs_p, false, false);
+            }
+        }
+        return false;
+    }
+    if (nr == SYS_fchown) {
+        if ((int)a0 >= 0 && tr_read_proc_link(tid, (int)a0, false, abs_p, sizeof(abs_p)) && abs_p[0] == '/') {
+            if (lstat(abs_p, &st) == 0) {
+                tr_record_file(c, abs_p, &st);
+                tr_mark_written(c, abs_p, false, false);
+            }
+        }
+        return false;
+    }
+#ifdef SYS_flistxattr
+    if (nr == SYS_flistxattr) {
+        if ((int)a0 >= 0 && tr_read_proc_link(tid, (int)a0, false, abs_p, sizeof(abs_p)) && abs_p[0] == '/') {
+            if (tr_is_created_or_under(&c->all_created, abs_p)) return false;
+        }
+        tr_set_untraced(c, "XATTR_PRE_FILE");
+        return false;
+    }
+#endif
+#if defined(SYS_listxattr) || defined(SYS_llistxattr)
+    if (0
+#ifdef SYS_listxattr
+        || nr == SYS_listxattr
+#endif
+#ifdef SYS_llistxattr
+        || nr == SYS_llistxattr
+#endif
+    ) {
+        bool follow = true;
+#ifdef SYS_llistxattr
+        if (nr == SYS_llistxattr) follow = false;
+#endif
+        if (tr_read_cstr(tid, a0, raw, sizeof(raw))) {
+            int r = tr_resolve_at(c, tid, AT_FDCWD, raw, follow, true, abs_p, &st, NULL);
+            if (r == 0) { tr_record_miss(c, abs_p); return false; }
+            if (r == 1 && tr_is_created_or_under(&c->all_created, abs_p)) return false;
+        }
+        tr_set_untraced(c, "XATTR_PRE_FILE");
+        return false;
+    }
+#endif
 
     /* ---- Network & Fail-closed syscalls ---- */
     if (nr == SYS_bind) {

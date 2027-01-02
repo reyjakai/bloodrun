@@ -387,6 +387,46 @@ int32_t br_ffi_copy_tree_workspace(const uint8_t *src, size_t slen, const uint8_
     return ok ? 1 : 0;
 }
 
+uint64_t br_ffi_ws_list_nm_dirs(const uint8_t *ws, size_t wlen) {
+    char *w = dup_slice(ws, wlen);
+    char *lst = NULL;
+    bool ok = w ? br_ws_list_nm_dirs(w, &lst) : false;
+    free(w);
+    if (!ok) { free(lst); return 0; }
+    br_strbuf sb;
+    br_sb_init(&sb);
+    br_sb_append_str(&sb, "OK\n");
+    if (lst && *lst) br_sb_append_str(&sb, lst);
+    free(lst);
+    uint64_t id = make_ffi_str(sb.data ? sb.data : "OK\n");
+    br_sb_free(&sb);
+    return id;
+}
+
+int32_t br_ffi_ws_nm_save(const uint8_t *ws, size_t wlen, const uint8_t *pre_nm, size_t plen, const uint8_t *stage, size_t slen) {
+    char *w = dup_slice(ws, wlen), *p = dup_slice(pre_nm, plen), *s = dup_slice(stage, slen);
+    bool ok = (w && p && s) ? br_ws_nm_save(w, p, s) : false;
+    free(w); free(p); free(s);
+    return ok ? 1 : 0;
+}
+
+int32_t br_ffi_ws_nm_restore(const uint8_t *slot, size_t slen, const uint8_t *ws, size_t wlen) {
+    char *s = dup_slice(slot, slen), *w = dup_slice(ws, wlen);
+    bool ok = (s && w) ? br_ws_nm_restore(s, w) : false;
+    free(s); free(w);
+    return ok ? 1 : 0;
+}
+
+uint64_t br_ffi_ws_non_nm_hash(const uint8_t *ws, size_t wlen, const uint8_t *pre_nm, size_t plen, int32_t skip_non_pre) {
+    char *w = dup_slice(ws, wlen), *p = dup_slice(pre_nm, plen);
+    char hex[65];
+    hex[0] = '\0';
+    bool ok = (w && p) ? br_ws_non_nm_hash(w, p, skip_non_pre != 0, hex) : false;
+    free(w); free(p);
+    if (!ok || !hex[0]) return 0;
+    return make_ffi_str(hex);
+}
+
 int32_t br_ffi_copy_file_fast(const uint8_t *src, size_t slen, const uint8_t *dst, size_t dlen, int32_t try_hardlink) {
     char *s = dup_slice(src, slen), *d = dup_slice(dst, dlen);
     bool ok = (s && d) ? br_copy_file_fast(s, d, try_hardlink != 0) : false;

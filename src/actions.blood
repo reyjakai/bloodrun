@@ -6243,46 +6243,104 @@ pub fn action_try_native_with_remote(
                 out_path.push(nb_bin_dir.clone())
                 let sep = if is_windows_target() { ";" } else { ":" }
                 let nb_search = "${nb_bin_dir}${sep}${host_path}"
-                let wa: Vec<str> = ["node", "which"]
-                let (w_ok0, w_out0, w_err0) = run_nub_cmd(nb_exe, wa.view_of(), workspace, nb_search, 15000000000u64)
-                let w_out = w_out0
-                let w_err = w_err0
-                let w_ok = w_ok0
-                let fell_back_host = !w_ok || w_out.trim().is_empty() || std.text.ascii_lower_str(w_err).contains("from node on path")
-                if fell_back_host && !no_download &&
-                   (file_exists(std.path.join(workspace, ".node-version")) || file_exists(std.path.join(workspace, ".nvmrc")) || file_exists(std.path.join(workspace, "package.json"))) {
-                    let ia: Vec<str> = ["node", "install"]
-                    let _ = run_nub_cmd(nb_exe, ia.view_of(), workspace, nb_search, 120000000000u64)
-                    let (w_ok2, w_out2, w_err2) = run_nub_cmd(nb_exe, wa.view_of(), workspace, nb_search, 15000000000u64)
-                    w_ok = w_ok2
-                    w_out = w_out2
-                    w_err = w_err2
-                }
                 let node_ver_out: str = ""
-                let w_lines = w_out.replace("\r", "").lines()
-                let resolved_raw: str = ""
-                let wli: u64 = 0u64
-                while wli < w_lines.len() {
-                    let t = w_lines[wli].trim()
-                    if !t.is_empty() { resolved_raw = str_own(t); break }
-                    wli += 1u64
-                }
-                let is_managed = w_ok && !resolved_raw.is_empty() && !std.text.ascii_lower_str(w_err).contains("from node on path")
-                if is_managed {
-                    let res_norm = resolved_raw.replace("\\", "/")
-                    let last_sl: i64 = -1
-                    let rci: u64 = 0u64
-                    while rci < res_norm.len() {
-                        if res_norm.byte(rci) == 47u8 { last_sl = rci.to_i64() }
-                        rci += 1u64
+                let which_memo_hit: bool = false
+                let which_memo_path: str = ""
+                if !cache_dir.is_empty() {
+                    let wh = std.crypto.Sha256.new()
+                    sha_update_cstr(mut wh, "nub-which-v1:${nb_ver}:${nb_exe}:${host_path}")
+                    let wf_names: [str; 3] = [".node-version", ".nvmrc", "package.json"]
+                    let wfi: u64 = 0u64
+                    let wf_ok: bool = true
+                    while wfi < 3u64 {
+                        let wfn = wf_names[wfi]
+                        if read_confined_regular_text(workspace, wfn, 4194304u64) is .Some(wft) {
+                            let wfb = std.bytes.of_str(wft)
+                            sha_update_cstr(mut wh, "F:${wfn}:${std.enc.hex_32(std.crypto.sha256(wfb.view_of()))}")
+                        } else if (try std.sys.Fs.lstat(std.path.join(workspace, wfn))).is_ok() {
+                            wf_ok = false
+                            break
+                        } else {
+                            sha_update_cstr(mut wh, "M:${wfn}")
+                        }
+                        wfi += 1u64
                     }
-                    if last_sl > 0 {
-                        let which_dir = str_own(res_norm[0u64..last_sl.to_u64()])
-                        if dir_exists(which_dir) {
-                            out_path.push(which_dir)
+                    if wf_ok {
+                    let wkey = std.enc.hex_32(wh.finish())
+                    let wdir = std.path.join(std.path.join(cache_dir, "tool-caches"), "nub")
+                    which_memo_path = std.path.join(wdir, "which-${wkey[0u64..32u64]}.txt")
+                    if ffi_path_owned_no_symlink(which_memo_path, false, false) {
+                        if read_safe_regular_text_capped(which_memo_path, 4096u64) is .Some(mtxt) {
+                            let mlines = mtxt.replace("\r", "").lines()
+                            if mlines.len() >= 2u64 {
+                                let mdir = mlines[0u64].trim()
+                                let mver = mlines[1u64].trim()
+                                let node_exe_nm = if is_windows_target() { "node.exe" } else { "node" }
+                                if mdir.is_empty() {
+                                    if find_exe_on_path(node_exe_nm, host_path).is_some() {
+                                        node_ver_out = str_own(mver)
+                                        which_memo_hit = true
+                                    }
+                                } else if dir_exists(mdir) && file_exists(std.path.join(mdir, node_exe_nm)) {
+                                    out_path.push(str_own(mdir))
+                                    node_ver_out = str_own(mver)
+                                    which_memo_hit = true
+                                }
+                            }
                         }
                     }
-                    node_ver_out = extract_nub_node_ver(res_norm)
+                    }
+                }
+                if !which_memo_hit {
+                    let wa: Vec<str> = ["node", "which"]
+                    let (w_ok0, w_out0, w_err0) = run_nub_cmd(nb_exe, wa.view_of(), workspace, nb_search, 15000000000u64)
+                    let w_out = w_out0
+                    let w_err = w_err0
+                    let w_ok = w_ok0
+                    let fell_back_host = !w_ok || w_out.trim().is_empty() || std.text.ascii_lower_str(w_err).contains("from node on path")
+                    if fell_back_host && !no_download &&
+                       (file_exists(std.path.join(workspace, ".node-version")) || file_exists(std.path.join(workspace, ".nvmrc")) || file_exists(std.path.join(workspace, "package.json"))) {
+                        let ia: Vec<str> = ["node", "install"]
+                        let _ = run_nub_cmd(nb_exe, ia.view_of(), workspace, nb_search, 120000000000u64)
+                        let (w_ok2, w_out2, w_err2) = run_nub_cmd(nb_exe, wa.view_of(), workspace, nb_search, 15000000000u64)
+                        w_ok = w_ok2
+                        w_out = w_out2
+                        w_err = w_err2
+                    }
+                    let w_lines = w_out.replace("\r", "").lines()
+                    let resolved_raw: str = ""
+                    let wli: u64 = 0u64
+                    while wli < w_lines.len() {
+                        let t = w_lines[wli].trim()
+                        if !t.is_empty() { resolved_raw = str_own(t); break }
+                        wli += 1u64
+                    }
+                    let is_managed = w_ok && !resolved_raw.is_empty() && !std.text.ascii_lower_str(w_err).contains("from node on path")
+                    let memo_dir_val: str = ""
+                    if is_managed {
+                        let res_norm = resolved_raw.replace("\\", "/")
+                        let last_sl: i64 = -1
+                        let rci: u64 = 0u64
+                        while rci < res_norm.len() {
+                            if res_norm.byte(rci) == 47u8 { last_sl = rci.to_i64() }
+                            rci += 1u64
+                        }
+                        if last_sl > 0 {
+                            let which_dir = str_own(res_norm[0u64..last_sl.to_u64()])
+                            if dir_exists(which_dir) {
+                                out_path.push(which_dir.clone())
+                                memo_dir_val = which_dir
+                            }
+                        }
+                        node_ver_out = extract_nub_node_ver(res_norm)
+                    }
+                    if w_ok && !which_memo_path.is_empty() {
+                        let tmp_m = "${which_memo_path}.${ffi_random_hex(4)}.tmp"
+                        if ffi_write_file_private(tmp_m, "${memo_dir_val}\n${node_ver_out}\n") {
+                            let _ = try std.sys.Fs.rename(tmp_m, which_memo_path)
+                            let _ = ffi_rm_rf(tmp_m)
+                        }
+                    }
                 }
                 let cache_lo = std.text.ascii_lower_str(nb_cache_in)
                 let pmc_lo = std.text.ascii_lower_str(nb_pmc_in)
@@ -10805,6 +10863,549 @@ pub fn cmd_artifact(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
 
     write_stderr_str("bloodrun artifact: unknown action '${sub}' (expected api or download)")
     2u8
+}
+
+// ============================================================================
+// Multi-importer pnpm/nub workspace node_modules cache & pnpm/setup warm cache
+// ============================================================================
+
+priv fn node_options_is_heap_only(val: str) -> bool {
+    let toks = val.trim().split(" ")
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let t = toks[i].trim()
+        if t.is_empty() { i += 1u64; continue }
+        let rest: str = if t.starts_with("--max-old-space-size=") {
+            str_own(t[21u64..t.len()])
+        } else if t.starts_with("--max-semi-space-size=") {
+            str_own(t[22u64..t.len()])
+        } else {
+            return false
+        }
+        if rest.is_empty() || rest.len() > 8u64 { return false }
+        let ci: u64 = 0u64
+        while ci < rest.len() {
+            if !is_ascii_digit(rest.byte(ci)) { return false }
+            ci += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn ws_has_root_node_modules(dir: str) -> bool needs { std.sys.Fs } {
+    let nm = std.path.join(dir, "node_modules")
+    (try std.sys.Fs.lstat(nm)).is_ok()
+}
+
+priv fn collect_ws_pkg_jsons_rec(
+    root: str,
+    rel: str,
+    depth: i64,
+    mut seen_entries: Vec<u64>,
+    mut out_rels: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    if depth > 24 || seen_entries[0u64] > 131072u64 || out_rels.len() > 1024u64 { return false }
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." || nm == ".git" || nm == "node_modules" { i += 1u64; continue }
+        seen_entries[0u64] = seen_entries[0u64] + 1u64
+        if seen_entries[0u64] > 131072u64 { return false }
+        let nrel = if rel.is_empty() { nm.clone() } else { "${rel}/${nm}" }
+        let full = std.path.join(dir, nm)
+        let .Ok(st) = (try std.sys.Fs.lstat(full)) else { return false }
+        if st.kind == .Dir {
+            if !collect_ws_pkg_jsons_rec(root, nrel, depth + 1, mut seen_entries, mut out_rels) { return false }
+        } else if nm == "package.json" {
+            if st.kind != .File { return false }
+            if out_rels.len() >= 1024u64 { return false }
+            out_rels.push(nrel)
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hash_ws_patches_dir(ws_dir: str, mut h: std.crypto.Sha256) -> bool needs { std.sys.Fs, BrCore } {
+    let pdir = std.path.join(ws_dir, "patches")
+    let st_r = try std.sys.Fs.lstat(pdir)
+    let .Ok(st) = st_r else { return true }
+    if st.kind != .Dir { return false }
+    let entries = std.sys.Fs.list(pdir) catch { _ => return false }
+    let names: Vec<str> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm != "." && nm != ".." { names.push(nm.clone()) }
+        i += 1u64
+    }
+    if names.len() > 64u64 { return false }
+    names.sort()
+    let total_sz: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let full = std.path.join(pdir, names[ni])
+        let .Ok(fst) = (try std.sys.Fs.lstat(full)) else { return false }
+        if fst.kind != .File || fst.len > 1048576u64 { return false }
+        total_sz += fst.len
+        if total_sz > 4194304u64 { return false }
+        let .Some(pt) = read_safe_regular_text_capped(full, 1048576u64) else { return false }
+        let pb = std.bytes.of_str(pt)
+        sha_update_cstr(mut h, "PATCH:${names[ni]}:${std.enc.hex_32(std.crypto.sha256(pb.view_of()))}")
+        ni += 1u64
+    }
+    true
+}
+
+priv fn hash_safe_ws_env_and_path(
+    mut h: std.crypto.Sha256,
+    env: KvMap,
+    extra_path: [str],
+    host_node_env: str,
+) -> bool needs { std.sys.Fs, BrCore } {
+    let pi: u64 = 0u64
+    while pi < extra_path.len() {
+        let ep_item = extra_path[pi]
+        let pb = std.bytes.of_str("P:")
+        h.update(pb.view_of())
+        if corepack_shims_dir_sig(ep_item) is .Some(csig) {
+            sha_update_cstr(mut h, csig)
+        } else {
+            sha_update_cstr(mut h, ep_item)
+        }
+        pi += 1u64
+    }
+    if !env.items.is_empty() {
+        let keys: Vec<str> = []
+        let i: u64 = 0u64
+        while i < env.items.len() { keys.push(env.items[i].key.clone()); i += 1u64 }
+        keys.sort()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let k = keys[ki]
+            let ku = std.text.ascii_upper_str(k)
+            let v = kv_get(env, k) ?? ""
+            if ku == "LD_PRELOAD" || ku == "DYLD_INSERT_LIBRARIES" ||
+               ku == "HOME" || ku == "USERPROFILE" || ku == "XDG_CONFIG_HOME" || ku == "XDG_DATA_HOME" || ku == "APPDATA" ||
+               ku == "HTTP_PROXY" || ku == "HTTPS_PROXY" || ku == "ALL_PROXY" ||
+               ku == "NODE_EXTRA_CA_CERTS" || ku == "SSL_CERT_FILE" || ku == "SSL_CERT_DIR" ||
+               ku == "NPM_CONFIG_USERCONFIG" || ku == "NPM_CONFIG_GLOBALCONFIG" || ku == "NPM_CONFIG_PREFIX" ||
+               ku == "NPM_CONFIG_MODULES_DIR" || ku == "PNPM_CONFIG_MODULES_DIR" ||
+               ku == "PNPM_CONFIG_USERCONFIG" || ku == "PNPM_CONFIG_GLOBALCONFIG" || ku == "PNPM_VIRTUAL_STORE_DIR" {
+                return false
+            }
+            if ku == "NODE_OPTIONS" {
+                if !node_options_is_heap_only(v) { return false }
+                let eb = std.bytes.of_str("E:")
+                h.update(eb.view_of())
+                sha_update_cstr(mut h, ku)
+                sha_update_cstr(mut h, v)
+            } else if ku == "NODE_ENV" || ku == "CI" || ku == "PATH" || ku == "GITHUB_REPOSITORY" || ku == "GITHUB_REF" ||
+                      ku == "LEFTHOOK" || ku == "HUSKY" || ku == "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD" ||
+                      starts_with_ascii_ci(k, "NPM_CONFIG_") || starts_with_ascii_ci(k, "PNPM_") || starts_with_ascii_ci(k, "NUB_") {
+                let eb = std.bytes.of_str("E:")
+                h.update(eb.view_of())
+                sha_update_cstr(mut h, ku)
+                sha_update_cstr(mut h, v)
+            }
+            ki += 1u64
+        }
+    }
+    if kv_get(env, "NODE_ENV") is .None && !host_node_env.is_empty() {
+        sha_update_cstr(mut h, "PE:NODE_ENV=${host_node_env}")
+    }
+    true
+}
+
+pub fn is_pnpm_or_nub_ws_install_cmd(cmd: str) -> bool {
+    let s = cmd.trim()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 10u8 || c == 13u8 || c == 38u8 || c == 59u8 || c == 124u8 || c == 62u8 || c == 60u8 ||
+           c == 36u8 || c == 96u8 || c == 40u8 || c == 41u8 || c == 34u8 || c == 39u8 || c == 37u8 || c == 126u8 {
+            return false
+        }
+        i += 1u64
+    }
+    let toks = s.split(" ")
+    let parts: Vec<str> = []
+    let ti: u64 = 0u64
+    while ti < toks.len() {
+        let tok = toks[ti].trim()
+        if !tok.is_empty() { parts.push(str_own(tok)) }
+        ti += 1u64
+    }
+    if parts.len() < 2u64 { return false }
+    let t0 = std.text.ascii_lower_str(parts[0u64])
+    let t1 = std.text.ascii_lower_str(parts[1u64])
+    if !((t0 == "pnpm" || t0 == "nub") && (t1 == "install" || t1 == "i")) { return false }
+    let pi: u64 = 2u64
+    while pi < parts.len() {
+        let fl = std.text.ascii_lower_str(parts[pi])
+        if fl == "--frozen-lockfile" || fl == "--prefer-offline" || fl == "--offline" ||
+           fl == "--ignore-scripts" || fl == "--silent" || fl == "--quiet" ||
+           fl == "--no-runtime" || fl == "--prod" || fl == "--dev" {
+            // safe deterministic install flags
+        } else {
+            return false
+        }
+        pi += 1u64
+    }
+    true
+}
+
+pub fn pnpm_ws_compute_key(
+    ws_dir: str,
+    extra_tag: str,
+    env: KvMap,
+    extra_path: [str],
+    host_node_env: str,
+) -> Option<str> needs { std.sys.Fs, BrCore } {
+    if is_windows_target() || ws_dir.is_empty() { return .None }
+    if file_exists(std.path.join(ws_dir, ".pnpmfile.cjs")) ||
+       file_exists(std.path.join(ws_dir, ".pnpmfile.mjs")) ||
+       file_exists(std.path.join(ws_dir, "pnpmfile.cjs")) {
+        return .None
+    }
+    let .Some(lock_p) = ffi_resolve_confined(ws_dir, "pnpm-lock.yaml") else { return .None }
+    if !file_exists(lock_p) { return .None }
+    let .Some(lock_txt) = read_safe_regular_text_capped(lock_p, 67108864u64) else { return .None }
+    let lock_b = std.bytes.of_str(lock_txt)
+    let lock_h = std.enc.hex_32(std.crypto.sha256(lock_b.view_of()))
+
+    let .Ok(ws_real) = (try std.sys.Fs.resolve(ws_dir)) else { return .None }
+    let h = std.crypto.Sha256.new()
+    sha_update_cstr(mut h, "pnpm-ws-nm-v2:${platform_tag_live()}:${npm_host_libc_tag()}:${extra_tag}")
+    sha_update_cstr(mut h, "WS:${ws_real}")
+    sha_update_cstr(mut h, "LOCK:${lock_h}")
+
+    let opt_files: [str; 3] = ["pnpm-workspace.yaml", ".npmrc", ".pnpmrc"]
+    let oi: u64 = 0u64
+    while oi < 3u64 {
+        let fnm = opt_files[oi]
+        let raw_p = std.path.join(ws_dir, fnm)
+        if ffi_resolve_confined(ws_dir, fnm) is .Some(cp) {
+            if file_exists(cp) {
+                let .Some(ft) = read_safe_regular_text_capped(cp, 262144u64) else { return .None }
+                if fnm == ".npmrc" {
+                    let lo = std.text.ascii_lower_str(ft).replace("_", "-").replace(" ", "")
+                    if lo.contains("modules-dir") || lo.contains("virtual-store-dir") || lo.contains("node-linker=pnp") || ft.contains("$${") {
+                        return .None
+                    }
+                }
+                let fb = std.bytes.of_str(ft)
+                sha_update_cstr(mut h, "OPT:${fnm}:${std.enc.hex_32(std.crypto.sha256(fb.view_of()))}")
+            }
+        } else if file_exists(raw_p) {
+            return .None
+        }
+        oi += 1u64
+    }
+    if !hash_ws_patches_dir(ws_dir, mut h) { return .None }
+
+    let seen: Vec<u64> = [0u64]
+    let pkg_rels: Vec<str> = []
+    if !collect_ws_pkg_jsons_rec(ws_dir, "", 0, mut seen, mut pkg_rels) || pkg_rels.is_empty() {
+        return .None
+    }
+    pkg_rels.sort()
+    let pji: u64 = 0u64
+    while pji < pkg_rels.len() {
+        let prel = pkg_rels[pji]
+        let .Some(pabs) = ffi_resolve_confined(ws_dir, prel) else { return .None }
+        let .Some(ptxt) = read_safe_regular_text_capped(pabs, 4194304u64) else { return .None }
+        let pb = std.bytes.of_str(ptxt)
+        sha_update_cstr(mut h, "PKG:${prel}:${std.enc.hex_32(std.crypto.sha256(pb.view_of()))}")
+        pji += 1u64
+    }
+    if !hash_safe_ws_env_and_path(mut h, env, extra_path, host_node_env) { return .None }
+    .Some(std.enc.hex_32(h.finish()))
+}
+
+pub fn pnpm_ws_has_slot(cache_dir: str, key: str) -> bool needs { std.sys.Fs } {
+    if cache_dir.is_empty() || key.is_empty() { return false }
+    let slot = std.path.join(std.path.join(cache_dir, "pnpm-ws-nm-v1"), key)
+    file_exists(std.path.join(slot, ".bloodrun-pnpm-ws-ready")) && file_exists(std.path.join(slot, ".bloodrun-ws-dirs"))
+}
+
+pub fn pnpm_ws_restore_slot(cache_dir: str, key: str, dst_ws: str) -> Option<f64> needs { std.sys.Fs, BrCore } {
+    if is_windows_target() || !pnpm_ws_has_slot(cache_dir, key) { return .None }
+    let t0 = now_ms_f64()
+    let slot = std.path.join(std.path.join(cache_dir, "pnpm-ws-nm-v1"), key)
+    if !ffi_ws_nm_restore(slot, dst_ws) { return .None }
+    .Some(now_ms_f64() - t0)
+}
+
+pub fn pnpm_ws_save_slot(ws_dir: str, pre_nm_list: str, cache_dir: str, key: str, locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>) needs { std.sys.Fs, BrCore } {
+    if is_windows_target() || cache_dir.is_empty() || key.is_empty() { return }
+    let store = std.path.join(cache_dir, "pnpm-ws-nm-v1")
+    let slot = std.path.join(store, key)
+    let ready = std.path.join(slot, ".bloodrun-pnpm-ws-ready")
+    if file_exists(ready) { return }
+    let save_key = "pnpm-ws-save:${key}"
+    let claim: i64 = std.sync.Shared.with_mutex(locks) { mut st =>
+        if file_exists(ready) || st.cache_inflight.contains(save_key) { 0 } else {
+            st.cache_inflight.push(save_key.clone())
+            2
+        }
+    }
+    if claim == 2 {
+        let _ = try std.sys.Fs.make_dir_all(store)
+        let rnd = ffi_random_hex(4)
+        let stage = "${slot}.${rnd}.tmp"
+        let _ = ffi_rm_rf(stage)
+        let _ = try std.sys.Fs.make_dir_all(stage)
+        if ffi_ws_nm_save(ws_dir, pre_nm_list, stage) {
+            let _ = publish_staged_dir(stage, slot, ".bloodrun-pnpm-ws-ready", false)
+        } else {
+            let _ = ffi_rm_rf(stage)
+        }
+        std.sync.Shared.with_mutex(locks) { mut st =>
+            st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), save_key)
+        }
+    }
+}
+
+priv fn pnpm_setup_with_supported(with_map: KvMap) -> Option<(bool, bool)> {
+    let do_install: bool = true
+    let cache_en: bool = false
+    let i: u64 = 0u64
+    while i < with_map.items.len() {
+        let k = std.text.ascii_lower_str(with_map.items[i].key.trim())
+        let v = with_map.items[i].val.trim()
+        let vlo = std.text.ascii_lower_str(v)
+        if k == "install" {
+            if vlo == "false" { do_install = false }
+            else if vlo != "true" && !vlo.is_empty() { return .None }
+        } else if k == "cache" {
+            if vlo == "true" { cache_en = true }
+            else if vlo != "false" && !vlo.is_empty() { return .None }
+        } else if k == "working-directory" {
+            if !v.is_empty() && v != "." && v != "./" { return .None }
+        } else if k == "package-json-file" || k == "registry" {
+            if !v.is_empty() { return .None }
+        } else if k == "version" || k == "dest" || k == "runtime" || k == "node-version-file" ||
+                  k == "save-cache" || k == "cache-dependency-path" || k == "require-lockfile" || k == "token" {
+            // supported
+        } else if !v.is_empty() {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some((do_install, cache_en))
+}
+
+pub fn pnpm_setup_compute_key(
+    uses: str,
+    with_map: KvMap,
+    ws_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    host_node_env: str,
+) -> Option<(str, bool, bool)> needs { std.sys.Fs, BrCore } {
+    if is_windows_target() || ws_dir.is_empty() { return .None }
+    let .Some((do_install, cache_en)) = pnpm_setup_with_supported(with_map) else { return .None }
+    let h = std.crypto.Sha256.new()
+    sha_update_cstr(mut h, "pnpm-setup-warm-v1:${platform_tag_live()}:${npm_host_libc_tag()}:${uses}")
+    let wkeys: Vec<str> = []
+    let wi: u64 = 0u64
+    while wi < with_map.items.len() {
+        let k = std.text.ascii_lower_str(with_map.items[wi].key.trim())
+        if k != "token" { wkeys.push("${k}=${with_map.items[wi].val.trim()}") }
+        wi += 1u64
+    }
+    wkeys.sort()
+    let wj: u64 = 0u64
+    while wj < wkeys.len() { sha_update_cstr(mut h, "W:${wkeys[wj]}"); wj += 1u64 }
+    let cfg_files: [str; 4] = ["package.json", ".node-version", ".nvmrc", ".tool-versions"]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let cfn = cfg_files[ci]
+        let raw_p = std.path.join(ws_dir, cfn)
+        if ffi_resolve_confined(ws_dir, cfn) is .Some(cp) {
+            if file_exists(cp) {
+                let .Some(ct) = read_safe_regular_text_capped(cp, 4194304u64) else { return .None }
+                let cb = std.bytes.of_str(ct)
+                sha_update_cstr(mut h, "CFG:${cfn}:${std.enc.hex_32(std.crypto.sha256(cb.view_of()))}")
+            }
+        } else if file_exists(raw_p) {
+            return .None
+        }
+        ci += 1u64
+    }
+    if !hash_safe_ws_env_and_path(mut h, step_env, extra_path, host_node_env) { return .None }
+    .Some((std.enc.hex_32(h.finish()), do_install, cache_en))
+}
+
+priv fn pnpm_setup_meta_path(cache_dir: str, setup_key: str) -> str {
+    std.path.join(std.path.join(std.path.join(cache_dir, "tool-caches"), "pnpm-setup-v1"), "${setup_key}.meta")
+}
+
+priv fn pnpm_setup_verify_bin_entry(bin_path: str, want_real: str, want_sz: u64, want_mt: i64) -> bool needs { std.sys.Fs } {
+    if bin_path.is_empty() || want_real.is_empty() { return false }
+    let .Ok(cur_real) = (try std.sys.Fs.resolve(bin_path)) else { return false }
+    if cur_real != want_real { return false }
+    let .Ok(st) = (try std.sys.Fs.lstat(cur_real)) else { return false }
+    st.kind == .File && st.len == want_sz && st.modified.ns == want_mt
+}
+
+pub fn pnpm_setup_try_warm_restore(
+    uses: str,
+    with_map: KvMap,
+    ws_dir: str,
+    cache_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    host_node_env: str,
+) -> Option<ActionResult> needs { std.sys.Fs, BrCore } {
+    if is_windows_target() || cache_dir.is_empty() { return .None }
+    let t0 = now_ms_f64()
+    let .Some((setup_key, do_install, cache_en)) = pnpm_setup_compute_key(uses, with_map, ws_dir, step_env, extra_path, host_node_env) else { return .None }
+    let meta_p = pnpm_setup_meta_path(cache_dir, setup_key)
+    if !ffi_path_owned_no_symlink(meta_p, false, false) { return .None }
+    let .Some(mtxt) = read_safe_regular_text_capped(meta_p, 262144u64) else { return .None }
+
+    let out_env = kv_new()
+    let out_outputs = kv_new()
+    let out_path: Vec<str> = []
+    let verified_bins: u64 = 0u64
+    let lines = mtxt.replace("\r", "").lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let ln = lines[li]
+        if ln.is_empty() { li += 1u64; continue }
+        let parts = ln.split("\t")
+        if parts.is_empty() { li += 1u64; continue }
+        let kind = parts[0u64]
+        if kind == "PATH" && parts.len() == 2u64 {
+            let pdir = parts[1u64]
+            if pdir.is_empty() || !dir_exists(pdir) { return .None }
+            out_path.push(str_own(pdir))
+        } else if kind == "ENV" && parts.len() == 3u64 {
+            kv_set(mut out_env, parts[1u64], parts[2u64])
+        } else if kind == "OUT" && parts.len() == 3u64 {
+            kv_set(mut out_outputs, parts[1u64], parts[2u64])
+        } else if kind == "BIN" && parts.len() == 5u64 {
+            let bp = parts[1u64]
+            let breal = parts[2u64]
+            let bsz_opt: Option<u64> = try std.num.parse_u64(parts[3u64])
+            let .Some(bsz) = bsz_opt else { return .None }
+            let bmt_opt: Option<i64> = try std.num.parse_i64(parts[4u64])
+            let .Some(bmt) = bmt_opt else { return .None }
+            if !pnpm_setup_verify_bin_entry(bp, breal, bsz, bmt) { return .None }
+            verified_bins += 1u64
+        } else if kind == "DIR" && parts.len() == 3u64 {
+            let dp = parts[1u64]
+            let dreal = parts[2u64]
+            let .Ok(cur_dr) = (try std.sys.Fs.resolve(dp)) else { return .None }
+            if cur_dr != dreal || !dir_exists(cur_dr) { return .None }
+        } else {
+            return .None
+        }
+        li += 1u64
+    }
+    if out_path.is_empty() || verified_bins == 0u64 { return .None }
+
+    if do_install {
+        if ws_has_root_node_modules(ws_dir) { return .None }
+        let .Some(nm_key) = pnpm_ws_compute_key(ws_dir, "pnpm-setup:${setup_key}", step_env, extra_path, host_node_env) else { return .None }
+        if pnpm_ws_restore_slot(cache_dir, nm_key, ws_dir).is_none() { return .None }
+        if cache_en { kv_set(mut out_outputs, "cache-hit", "true") }
+    }
+    .Some(ActionResult {
+        handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+        out_state: kv_new(), out_masks: [], out_summary: "",
+        out_log: "[bloodrun/pnpm-setup] restored warm pnpm toolchain and workspace node_modules\n",
+    })
+}
+
+pub fn pnpm_setup_save_warm(
+    uses: str,
+    with_map: KvMap,
+    ws_dir: str,
+    pre_nm_list: str,
+    cache_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    host_node_env: str,
+    xr: ActionResult,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) needs { std.sys.Fs, BrCore } {
+    if is_windows_target() || cache_dir.is_empty() || !xr.ok || xr.out_path.is_empty() || !xr.out_masks.is_empty() { return }
+    let .Some((setup_key, do_install, _)) = pnpm_setup_compute_key(uses, with_map, ws_dir, step_env, extra_path, host_node_env) else { return }
+
+    let meta = std.bytes.Bytes.new()
+    let bins_found: u64 = 0u64
+    let bin_names: [str; 4] = ["pnpm", "node", "bun", "deno"]
+    let pi: u64 = 0u64
+    while pi < xr.out_path.len() {
+        let pdir = xr.out_path[pi]
+        if pdir.contains("\t") || pdir.contains("\n") || pdir.contains("\r") || !dir_exists(pdir) { return }
+        meta.push_str("PATH\t${pdir}\n")
+        let dist_p = std.path.join(pdir, "dist")
+        if (try std.sys.Fs.lstat(dist_p)).is_ok() {
+            let .Ok(dreal) = (try std.sys.Fs.resolve(dist_p)) else { return }
+            if dreal.contains("\t") || dreal.contains("\n") || !dir_exists(dreal) { return }
+            meta.push_str("DIR\t${dist_p}\t${dreal}\n")
+        }
+        let bi: u64 = 0u64
+        while bi < 4u64 {
+            let bp = std.path.join(pdir, bin_names[bi])
+            if file_exists(bp) {
+                if (try std.sys.Fs.resolve(bp)) is .Ok(breal) {
+                    if !breal.contains("\t") && !breal.contains("\n") {
+                        if (try std.sys.Fs.lstat(breal)) is .Ok(bst) && bst.kind == .File {
+                            meta.push_str("BIN\t${bp}\t${breal}\t${bst.len}\t${bst.modified.ns}\n")
+                            bins_found += 1u64
+                        }
+                    }
+                }
+            }
+            bi += 1u64
+        }
+        pi += 1u64
+    }
+    if bins_found == 0u64 { return }
+
+    let ei: u64 = 0u64
+    while ei < xr.out_env.items.len() {
+        let k = xr.out_env.items[ei].key
+        let v = xr.out_env.items[ei].val
+        if k.contains("\t") || k.contains("\n") || v.contains("\t") || v.contains("\n") || v.contains("\r") { return }
+        meta.push_str("ENV\t${k}\t${v}\n")
+        ei += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < xr.out_outputs.items.len() {
+        let k = xr.out_outputs.items[oi].key
+        let v = xr.out_outputs.items[oi].val
+        if k.contains("\t") || k.contains("\n") || v.contains("\t") || v.contains("\n") || v.contains("\r") { return }
+        meta.push_str("OUT\t${k}\t${v}\n")
+        oi += 1u64
+    }
+
+    if do_install {
+        if !dir_exists(std.path.join(ws_dir, "node_modules")) { return }
+        let .Some(nm_key) = pnpm_ws_compute_key(ws_dir, "pnpm-setup:${setup_key}", step_env, extra_path, host_node_env) else { return }
+        pnpm_ws_save_slot(ws_dir, pre_nm_list, cache_dir, nm_key, locks)
+        if !pnpm_ws_has_slot(cache_dir, nm_key) { return }
+    }
+
+    let meta_p = pnpm_setup_meta_path(cache_dir, setup_key)
+    let meta_dir = std.path.join(std.path.join(cache_dir, "tool-caches"), "pnpm-setup-v1")
+    let _ = try std.sys.Fs.make_dir_all(meta_dir)
+    if !ffi_path_owned_no_symlink(meta_dir, true, true) { return }
+    let tmp_p = "${meta_p}.${ffi_random_hex(4)}.tmp"
+    let mstr = meta.to_str() ?? ""
+    if !mstr.is_empty() && ffi_write_file_private(tmp_p, mstr) {
+        let _ = try std.sys.Fs.rename(tmp_p, meta_p)
+        let _ = ffi_rm_rf(tmp_p)
+    }
 }
 
 test "version_matches_spec enforces major, minor, patch and range constraints" {
