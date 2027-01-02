@@ -16284,15 +16284,32 @@ jobs:
   const reapTag = `${tagBase}-reap`;
   t.after(() => cleanupDockerTag(reapTag));
   {
+    // On Linux, use a real live dummy process as `bloodrun.owner` while creating the network and container so a
+    // concurrent `bloodrun` on the same Docker host cannot reap the network before `docker run` attaches to it;
+    // then kill & wait for the dummy process so its owner ID becomes genuinely dead right before calling `runBr`.
+    let deadOwner = '999999999-1';
+    let dummyProc = null;
+    if (process.platform === 'linux') {
+      dummyProc = spawn('sleep', ['60'], { stdio: 'ignore' });
+      t.after(() => { try { dummyProc.kill('SIGKILL'); } catch {} });
+      const dst = await readFile(`/proc/${dummyProc.pid}/stat`, 'utf8');
+      const dFields = dst.slice(dst.lastIndexOf(')') + 1).trim().split(/\s+/);
+      deadOwner = `${dummyProc.pid}-${dFields[19]}`;
+    }
     const netName = `br-net-dead-${randomBytes(4).toString('hex')}`;
     const ctrName = `br-svc-dead-${randomBytes(4).toString('hex')}`;
-    const nr = spawnSync('docker', ['network', 'create', '--label', 'bloodrun.managed=1', '--label', 'bloodrun.owner=999999999-1', '--label', `bloodrun.run-tag=${reapTag}`, netName], { encoding: 'utf8', timeout: 30000 });
+    const nr = spawnSync('docker', ['network', 'create', '--label', 'bloodrun.managed=1', '--label', `bloodrun.owner=${deadOwner}`, '--label', `bloodrun.run-tag=${reapTag}`, netName], { encoding: 'utf8', timeout: 30000 });
     assert.equal(nr.status, 0, `docker network create failed (status=${nr.status}, signal=${nr.signal}): ${nr.stderr}`);
-    const cr = spawnSync('docker', ['run', '-d', '--name', ctrName, '--network', netName, '--label', 'bloodrun.managed=1', '--label', 'bloodrun.owner=999999999-1', '--label', `bloodrun.run-tag=${reapTag}`, testImg], { encoding: 'utf8', timeout: 90000 });
+    const cr = spawnSync('docker', ['run', '-d', '--name', ctrName, '--network', netName, '--label', 'bloodrun.managed=1', '--label', `bloodrun.owner=${deadOwner}`, '--label', `bloodrun.run-tag=${reapTag}`, testImg], { encoding: 'utf8', timeout: 90000 });
     assert.equal(cr.status, 0, `docker run failed (status=${cr.status}, signal=${cr.signal}): ${cr.stderr}`);
     const cid = cr.stdout.trim();
     const volsR = spawnSync('docker', ['inspect', '--format', '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\\n"}}{{end}}{{end}}', cid], { encoding: 'utf8', timeout: 20000 });
     const deadVols = (volsR.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+    if (dummyProc) {
+      const dummyDone = new Promise((resolve) => dummyProc.once('close', resolve));
+      dummyProc.kill('SIGKILL');
+      await dummyDone;
+    }
 
     const dirD = await mkWork(t);
     const wfD = join(dirD, 'noop.yml');
