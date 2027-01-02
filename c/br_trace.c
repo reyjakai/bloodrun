@@ -55,6 +55,30 @@ extern char **environ;
 #ifndef SECCOMP_RET_ALLOW
 #define SECCOMP_RET_ALLOW 0x7fff0000U
 #endif
+#ifndef SYS_open_tree
+#define SYS_open_tree 428
+#endif
+#ifndef SYS_move_mount
+#define SYS_move_mount 429
+#endif
+#ifndef SYS_fsopen
+#define SYS_fsopen 430
+#endif
+#ifndef SYS_fsconfig
+#define SYS_fsconfig 431
+#endif
+#ifndef SYS_fsmount
+#define SYS_fsmount 432
+#endif
+#ifndef SYS_fspick
+#define SYS_fspick 433
+#endif
+#ifndef SYS_pidfd_getfd
+#define SYS_pidfd_getfd 438
+#endif
+#ifndef SYS_mount_setattr
+#define SYS_mount_setattr 442
+#endif
 #ifndef SYS_openat2
 #define SYS_openat2 437
 #endif
@@ -67,11 +91,29 @@ extern char **environ;
 #ifndef SYS_io_uring_setup
 #define SYS_io_uring_setup 425
 #endif
+#ifndef PTRACE_O_TRACESYSGOOD
+#define PTRACE_O_TRACESYSGOOD 0x00000001
+#endif
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE 2
+#endif
+#ifndef RENAME_WHITEOUT
+#define RENAME_WHITEOUT 4
+#endif
+#ifndef AT_SYMLINK_FOLLOW
+#define AT_SYMLINK_FOLLOW 0x400
+#endif
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
 #endif
 #ifndef AT_SYMLINK_NOFOLLOW
 #define AT_SYMLINK_NOFOLLOW 0x100
+#endif
+#ifndef AT_EACCESS
+#define AT_EACCESS 0x200
 #endif
 
 #if defined(__x86_64__)
@@ -100,6 +142,12 @@ extern char **environ;
  *    <cache_dir>/traced-steps/<key>.json (0600 atomic write under .cas-put.lock).
  *  - On lookup, verifies EVERY F/D/K/L/M/E dependency against live disk before
  *    reporting a cache hit or restoring artifacts.
+ *
+ * Threat-model note:
+ *  - SECCOMP_RET_TRACE inspects pointer arguments (paths, open_how, sockaddr,
+ *    msghdr) in tracee memory before the kernel re-reads them, so adversarial
+ *    multi-threaded (CLONE_VM) code can race arguments (TOCTOU). br_trace runs
+ *    only when !sandbox && !sandbox_strict; untrusted code MUST use --sandbox.
  * ============================================================================ */
 
 #define TR_ARENA_BYTES      (48U * 1024U * 1024U)
@@ -125,7 +173,8 @@ enum {
 
 typedef struct {
     pid_t   tid;
-    uint8_t state; /* 0=empty, 1=expect_attach, 2=running, 3=tombstone */
+    uint8_t state;     /* 0=empty, 1=expect_attach, 2=running, 3=tombstone, 4=expect_bind_exit */
+    int8_t  bind_slot; /* -1 or index in tr_ctx.bind_paths[] */
 } tr_tid_slot;
 
 typedef struct {
@@ -173,7 +222,7 @@ typedef struct {
     size_t       ws_len;
     const char  *step_canon;
     size_t       step_len;
-    const char  *rtemp_canon;
+    char         rtemp_canon[4096];
     size_t       rtemp_len;
     const char  *ev_canon;
     size_t       ev_len;
@@ -187,12 +236,15 @@ typedef struct {
     size_t       npm_logs_len;
     char         hsperf_prefix[256];
     size_t       hsperf_len;
+    char         bind_paths[64][4096];
+    uint8_t      bind_used[64];
     int64_t      start_sec;
 
     bool         needs_sha;
     bool         needs_event_sha;
     bool         del_preexisting;
     bool         sym_out;
+    bool         tid_overflow;
     char         untraced[96];
 } tr_ctx;
 
@@ -284,6 +336,7 @@ static tr_tid_slot *tr_tid_find(tr_ctx *c, pid_t tid, bool create) {
             tr_tid_slot *dst = first_tomb ? first_tomb : s;
             dst->tid = tid;
             dst->state = 0;
+            dst->bind_slot = -1;
             return dst;
         }
         if (s->state == 3) {
@@ -292,12 +345,23 @@ static tr_tid_slot *tr_tid_find(tr_ctx *c, pid_t tid, bool create) {
         }
         if (s->tid == tid) return s;
     }
-    return create ? first_tomb : NULL;
+    if (create && first_tomb) {
+        first_tomb->tid = tid;
+        first_tomb->state = 0;
+        first_tomb->bind_slot = -1;
+        return first_tomb;
+    }
+    return NULL;
 }
 
 static void tr_tid_remove(tr_ctx *c, pid_t tid) {
     tr_tid_slot *s = tr_tid_find(c, tid, false);
-    if (s) { s->tid = 0; s->state = 3; }
+    if (s) {
+        if (s->bind_slot >= 0 && s->bind_slot < 64) c->bind_used[s->bind_slot] = 0;
+        s->bind_slot = -1;
+        s->tid = 0;
+        s->state = 3;
+    }
 }
 
 /* ---- Pathset hash table ---- */
@@ -367,6 +431,16 @@ static void tr_ps_set(tr_ctx *c, tr_pathset *ps, const char *path, uint8_t add_f
 static void tr_ps_mark_deleted(tr_pathset *ps, const char *path) {
     int idx = tr_ps_find_idx(ps, path);
     if (idx >= 0) ps->flags[idx] = (uint8_t)((ps->flags[idx] & ~3U) | 8U);
+}
+
+static void tr_ps_invalidate_prefix(tr_pathset *ps, const char *dir) {
+    if (!dir || !*dir) return;
+    size_t dlen = strlen(dir);
+    for (uint32_t i = 0; i < ps->len; i++) {
+        if ((ps->flags[i] & 8U) == 0 && tr_path_prefix_eq(ps->paths[i], dir, dlen)) {
+            ps->flags[i] = (uint8_t)((ps->flags[i] & ~3U) | 8U);
+        }
+    }
 }
 
 /* ---- Dep table ---- */
@@ -597,8 +671,15 @@ static bool tr_hash_file_and_scan(const char *path, bool scan_github_sha, char o
                     }
                 }
             }
-            tail_len = (size_t)n < 9 ? (size_t)n : 9;
-            memcpy(tail, buf + ((size_t)n - tail_len), tail_len);
+            if ((size_t)n >= 9) {
+                memcpy(tail, buf + ((size_t)n - 9), 9);
+                tail_len = 9;
+            } else {
+                size_t keep = (tail_len + (size_t)n > 9) ? (9 - (size_t)n) : tail_len;
+                if (keep > 0) memmove(tail, tail + (tail_len - keep), keep);
+                memcpy(tail + keep, buf, (size_t)n);
+                tail_len = keep + (size_t)n;
+            }
         }
     }
     close(fd);
@@ -609,15 +690,72 @@ static bool tr_hash_file_and_scan(const char *path, bool scan_github_sha, char o
     return true;
 }
 
+static bool tr_is_proc_safe_stat(const char *p) {
+    if (strcmp(p, "/proc/cpuinfo") == 0 || strcmp(p, "/proc/meminfo") == 0 ||
+        strcmp(p, "/proc/stat") == 0 || strcmp(p, "/proc/loadavg") == 0 ||
+        strcmp(p, "/proc/uptime") == 0 || strcmp(p, "/proc/version") == 0 ||
+        strcmp(p, "/proc/filesystems") == 0 || strcmp(p, "/proc/partitions") == 0 ||
+        tr_path_prefix_eq(p, "/proc/sys/kernel", 16)) {
+        return true;
+    }
+    if (strcmp(p, "/proc/self/stat") == 0 || strcmp(p, "/proc/self/status") == 0 ||
+        strcmp(p, "/proc/self/cgroup") == 0 || strcmp(p, "/proc/self/auxv") == 0 ||
+        strcmp(p, "/proc/self/limits") == 0 || strcmp(p, "/proc/self/oom_score_adj") == 0 ||
+        strcmp(p, "/proc/self/schedstat") == 0 || strcmp(p, "/proc/self/comm") == 0 ||
+        strcmp(p, "/proc/thread-self/stat") == 0 || strcmp(p, "/proc/thread-self/status") == 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool tr_is_proc_sensitive(const char *p) {
+    if (!tr_path_prefix_eq(p, "/proc", 5)) return false;
+    const char *s = p + 5;
+    if (*s != '/') return false;
+    s++;
+    const char *sl = strchr(s, '/');
+    if (!sl) return false;
+    const char *leaf = sl + 1;
+    if (strcmp(leaf, "environ") == 0 || strcmp(leaf, "cmdline") == 0 ||
+        strcmp(leaf, "mem") == 0 || strcmp(leaf, "maps") == 0 ||
+        strcmp(leaf, "smaps") == 0 || strcmp(leaf, "mounts") == 0 ||
+        strcmp(leaf, "mountinfo") == 0 || tr_path_prefix_eq(leaf, "fdinfo", 6)) {
+        return true;
+    }
+    /* Also catch /proc/<pid>/task/<tid>/{environ,cmdline,mem,...} */
+    if (strncmp(leaf, "task/", 5) == 0) {
+        const char *sl2 = strchr(leaf + 5, '/');
+        if (sl2) {
+            const char *tl = sl2 + 1;
+            if (strcmp(tl, "environ") == 0 || strcmp(tl, "cmdline") == 0 ||
+                strcmp(tl, "mem") == 0 || strcmp(tl, "maps") == 0 ||
+                strcmp(tl, "smaps") == 0 || strcmp(tl, "mounts") == 0 ||
+                strcmp(tl, "mountinfo") == 0 || tr_path_prefix_eq(tl, "fdinfo", 6)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool tr_is_step_cmd_file(const tr_ctx *c, const char *p) {
+    if (c->step_len == 0 || strncmp(p, c->step_canon, c->step_len) != 0) return false;
+    if (p[c->step_len] != '/') return false;
+    const char *f = p + c->step_len + 1;
+    return strcmp(f, "env") == 0 || strcmp(f, "path") == 0 || strcmp(f, "output") == 0 ||
+           strcmp(f, "state") == 0 || strcmp(f, "summary") == 0 ||
+           strncmp(f, "run.", 4) == 0;
+}
+
 /* ---- Classify paths: ignored virtual/ephemeral/tool-cache vs workspace vs external ---- */
 static bool tr_is_ignored_path(const tr_ctx *c, const char *p, uint8_t dep_kind) {
     if (!p || p[0] != '/') return true;
-    if (tr_path_prefix_eq(p, c->step_canon, c->step_len)) return true;
+    if (tr_is_step_cmd_file(c, p)) return true;
     if (c->ev_len > 0 && strcmp(p, c->ev_canon) == 0) return true;
-    /* Virtual kernel & device filesystems */
-    if (tr_path_prefix_eq(p, "/proc", 5)) return true;
+    /* Virtual kernel & device filesystems (never ignore /dev/shm or /proc magic links/environ!) */
+    if (tr_is_proc_safe_stat(p)) return true;
     if (tr_path_prefix_eq(p, "/sys", 4)) return true;
-    if (tr_path_prefix_eq(p, "/dev", 4)) return true;
+    if (tr_path_prefix_eq(p, "/dev", 4) && !tr_path_prefix_eq(p, "/dev/shm", 8)) return true;
     /* Standard immutable OS runtime & resolver configs */
     if (strcmp(p, "/etc/localtime") == 0 || tr_path_prefix_eq(p, "/usr/share/zoneinfo", 19)) return true;
     if (strcmp(p, "/etc/ld.so.cache") == 0 || strcmp(p, "/etc/ld.so.preload") == 0) return true;
@@ -629,13 +767,15 @@ static bool tr_is_ignored_path(const tr_ctx *c, const char *p, uint8_t dep_kind)
     if (tr_path_prefix_eq(p, "/etc/ssl", 8) || tr_path_prefix_eq(p, "/etc/ca-certificates", 20) ||
         tr_path_prefix_eq(p, "/usr/share/ca-certificates", 26)) return true;
     if (tr_path_prefix_eq(p, "/run/systemd/resolve", 20)) return true;
-    /* JVM HotSpot perf data, Node V8 compile cache, & Go / golangci-lint / npm log self-mutated internal caches */
-    if (strncmp(p, "/tmp/hsperfdata_", 16) == 0) return true;
-    if (tr_path_prefix_eq(p, "/tmp/node-compile-cache", 23)) return true;
-    if (c->gocache_len > 0 && tr_path_prefix_eq(p, c->gocache_canon, c->gocache_len)) return true;
-    if (c->gotelem_len > 0 && tr_path_prefix_eq(p, c->gotelem_canon, c->gotelem_len)) return true;
-    if (c->glint_cache_len > 0 && tr_path_prefix_eq(p, c->glint_cache_canon, c->glint_cache_len)) return true;
-    if (c->npm_logs_len > 0 && tr_path_prefix_eq(p, c->npm_logs_canon, c->npm_logs_len)) return true;
+    /* JVM HotSpot perf data (own user only), Node V8 compile cache, & Go / golangci-lint / npm log internal caches */
+    if (dep_kind != TR_DEP_LINK) {
+        if (c->hsperf_len > 0 && tr_path_prefix_eq(p, c->hsperf_prefix, c->hsperf_len)) return true;
+        if (tr_path_prefix_eq(p, "/tmp/node-compile-cache", 23)) return true;
+        if (c->gocache_len > 0 && tr_path_prefix_eq(p, c->gocache_canon, c->gocache_len)) return true;
+        if (c->gotelem_len > 0 && tr_path_prefix_eq(p, c->gotelem_canon, c->gotelem_len)) return true;
+        if (c->glint_cache_len > 0 && tr_path_prefix_eq(p, c->glint_cache_canon, c->glint_cache_len)) return true;
+        if (c->npm_logs_len > 0 && tr_path_prefix_eq(p, c->npm_logs_canon, c->npm_logs_len)) return true;
+    }
     /* Volatile /tmp, /var/tmp, RUNNER_TEMP directory listings/stats (specific user fixtures inside /tmp are NOT ignored!) */
     if (dep_kind == TR_DEP_DIR || dep_kind == TR_DEP_KIND) {
         if (strcmp(p, "/tmp") == 0 || strcmp(p, "/var/tmp") == 0) return true;
@@ -912,15 +1052,14 @@ static int tr_resolve_at(
 
     /* Fast path for clean absolute paths (no "..", no "//", no "/.") */
     if (raw_path[0] == '/' && strstr(raw_path, "..") == NULL && strstr(raw_path, "//") == NULL) {
-        /* Instant bypass for high-volume virtual/ignored subtrees (zero lstat!) */
-        if (tr_path_prefix_eq(raw_path, "/proc", 5) ||
-            tr_path_prefix_eq(raw_path, "/sys", 4) ||
-            tr_path_prefix_eq(raw_path, "/dev", 4) ||
-            strncmp(raw_path, "/tmp/hsperfdata_", 16) == 0 ||
-            tr_path_prefix_eq(raw_path, "/tmp/node-compile-cache", 23) ||
-            (c->step_len > 0 && tr_path_prefix_eq(raw_path, c->step_canon, c->step_len)) ||
-            (c->gocache_len > 0 && tr_path_prefix_eq(raw_path, c->gocache_canon, c->gocache_len)) ||
-            (c->gotelem_len > 0 && tr_path_prefix_eq(raw_path, c->gotelem_canon, c->gotelem_len))) {
+        /* Fail closed on sensitive /proc entries (environ, cmdline, mem, maps, mounts, fdinfo) */
+        if (tr_is_proc_sensitive(raw_path)) {
+            tr_set_untraced(c, "PROC_SENSITIVE");
+            return -1;
+        }
+        /* Instant bypass ONLY for immutable non-symlink kernel pseudo-trees (never /proc magic links, /dev/shm, or writable caches!) */
+        if (tr_path_prefix_eq(raw_path, "/sys", 4) ||
+            (tr_path_prefix_eq(raw_path, "/dev", 4) && !tr_path_prefix_eq(raw_path, "/dev/shm", 8))) {
             return -1;
         }
         /* Single-lstat fast path when parent directory is already cached symlink-free! */
@@ -1049,7 +1188,17 @@ static int tr_resolve_at(
             ssize_t tn = readlink(cur, target, sizeof(target) - 1);
             if (tn <= 0) return -1;
             target[tn] = '\0';
-            if (record_intermediates) tr_record_link(c, cur, target);
+            /* Handle /proc/<pid>/fd/N pointing to deleted files or non-FS kernel objects */
+            if (tr_path_prefix_eq(cur, "/proc", 5)) {
+                size_t tln = (size_t)tn;
+                if (tln > 10 && strcmp(target + tln - 10, " (deleted)") == 0) {
+                    tr_set_untraced(c, "DELETED_FD");
+                    return -1;
+                }
+                if (target[0] != '/') return -1;
+            } else if (record_intermediates) {
+                tr_record_link(c, cur, target);
+            }
             if (!is_last || follow_last) {
                 if (++sym_depth > 40) return -1; /* ELOOP */
                 /* Prepend target to remaining path */
@@ -1086,6 +1235,10 @@ static int tr_resolve_at(
             tr_ps_set(c, &c->nosym_dirs, cur, 1U);
         }
         if (is_last) {
+            if (tr_is_proc_sensitive(cur)) {
+                tr_set_untraced(c, "PROC_SENSITIVE");
+                return -1;
+            }
             *out_st = st;
             memcpy(out_abs, cur, strlen(cur) + 1);
             if (out_parent_exists) *out_parent_exists = true;
@@ -1112,9 +1265,8 @@ static bool tr_check_sockaddr(tr_ctx *c, pid_t tid, uint64_t addr_ptr, uint64_t 
         memcpy(&sin, sa_buf, sizeof(sin));
         uint32_t ip = ntohl(sin.sin_addr.s_addr);
         uint16_t port = ntohs(sin.sin_port);
-        if ((ip & 0xFF000000U) == 0x7F000000U || ip == 0U) return true; /* 127.0.0.0/8 or 0.0.0.0 */
-        /* glibc getaddrinfo() RFC 6724 calls connect(SOCK_DGRAM, ip:0) for local route-table sort (zero packets sent) */
-        if (is_connect && port == 0U) return true;
+        if ((ip & 0xFF000000U) == 0x7F000000U) return true; /* 127.0.0.0/8 */
+        if (is_connect && ip == 0U) return true; /* 0.0.0.0 connect stays local; bind(0.0.0.0) exposes externally! */
         char why[80];
         size_t pos = 0;
         memcpy(why, "NET_IPV4:", 9); pos = 9;
@@ -1135,12 +1287,11 @@ static bool tr_check_sockaddr(tr_ctx *c, pid_t tid, uint64_t addr_ptr, uint64_t 
         uint16_t port = ntohs(sin6.sin6_port);
         bool all_zero = true;
         for (int i = 0; i < 15; i++) if (b[i] != 0) { all_zero = false; break; }
-        if (all_zero && (b[15] == 0 || b[15] == 1)) return true; /* :: or ::1 */
+        if (all_zero && (b[15] == 1 || (is_connect && b[15] == 0))) return true; /* ::1 (or :: on connect only) */
         /* IPv4-mapped ::ffff:127.x.x.x */
         bool v4map = true;
         for (int i = 0; i < 10; i++) if (b[i] != 0) { v4map = false; break; }
         if (v4map && b[10] == 0xFF && b[11] == 0xFF && b[12] == 127) return true;
-        if (is_connect && port == 0U) return true;
         static const char hx[16] = "0123456789abcdef";
         char why[80];
         size_t pos = 0;
@@ -1169,16 +1320,18 @@ static bool tr_check_sockaddr(tr_ctx *c, pid_t tid, uint64_t addr_ptr, uint64_t 
         size_t n = 0;
         while (n < plen && n + 1 < sizeof(spath) && up[n] != '\0') { spath[n] = up[n]; n++; }
         spath[n] = '\0';
-        if (strcmp(spath, "/run/nscd/socket") == 0 || strcmp(spath, "/var/run/nscd/socket") == 0 ||
-            tr_path_prefix_eq(spath, "/run/systemd/resolve", 20)) return true;
-        if (c->step_len > 0 && tr_path_prefix_eq(spath, c->step_canon, c->step_len)) return true;
-        if (c->rtemp_len > 0 && tr_path_prefix_eq(spath, c->rtemp_canon, c->rtemp_len)) return true;
-        if (tr_ps_has(&c->bound_unix, spath, 1U)) return true;
-        /* Also check canonicalized version of unix socket path against bound_unix */
+        /* Always canonicalize AF_UNIX paths (resolves ".." and symlinks) before checking allowlists! */
         char uabs[4096];
         struct stat ust;
-        if (tr_resolve_at(c, tid, AT_FDCWD, spath, true, false, uabs, &ust, NULL) == 1) {
-            if (tr_ps_has(&c->bound_unix, uabs, 1U)) return true;
+        bool u_pok = false;
+        int ur = tr_resolve_at(c, tid, AT_FDCWD, spath, true, false, uabs, &ust, &u_pok);
+        const char *chk = (ur == 1 || (ur == 0 && u_pok)) ? uabs : NULL;
+        if (chk) {
+            if (strcmp(chk, "/run/nscd/socket") == 0 || strcmp(chk, "/var/run/nscd/socket") == 0 ||
+                tr_path_prefix_eq(chk, "/run/systemd/resolve", 20)) return true;
+            if (c->step_len > 0 && tr_path_prefix_eq(chk, c->step_canon, c->step_len)) return true;
+            if (c->rtemp_len > 0 && tr_path_prefix_eq(chk, c->rtemp_canon, c->rtemp_len)) return true;
+            if (tr_ps_has(&c->bound_unix, chk, 1U)) return true;
         }
         tr_set_untraced(c, "NET_UNIX");
         return false;
@@ -1221,8 +1374,8 @@ static void tr_handle_open(tr_ctx *c, pid_t tid, int dirfd, uint64_t path_ptr, u
         return;
     }
     /* Pure create/overwrite that discards or does not depend on pre-existing content */
-    bool target_writable_reg = (r == 1 && S_ISREG(st.st_mode) && (st.st_mode & 0222U));
-    bool pure_create = (r == 0 && parent_ok && is_creat && !is_excl && !is_append);
+    bool target_writable_reg = (r == 1 && S_ISREG(st.st_mode) && faccessat(AT_FDCWD, abs_p, W_OK, AT_EACCESS) == 0);
+    bool pure_create = (r == 0 && parent_ok && acc == O_WRONLY && is_creat && is_trunc && !is_excl && !is_append);
     bool pure_trunc  = (target_writable_reg && is_trunc && !is_excl && !is_append);
     if (pure_create) {
         tr_mark_written(c, abs_p, true, false);
@@ -1240,27 +1393,27 @@ static void tr_handle_open(tr_ctx *c, pid_t tid, int dirfd, uint64_t path_ptr, u
     }
 }
 
-/* ---- Handle trapped seccomp syscall ---- */
-static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
+/* ---- Handle trapped seccomp syscall (returns true to stop at syscall exit) ---- */
+static bool tr_handle_syscall(tr_ctx *c, pid_t tid, tr_tid_slot *ts) {
     unsigned long msg = 0;
     if (ptrace(PTRACE_GETEVENTMSG, tid, NULL, &msg) == 0 && msg == 0xFFFFUL) {
         tr_set_untraced(c, "ARCH_MISMATCH");
-        return;
+        return false;
     }
-    if (c->untraced[0]) return;
+    if (c->untraced[0]) return false;
 
     uint64_t nr = 0, a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0;
 #if defined(__x86_64__)
     struct user_regs_struct regs;
     struct iovec iov = { &regs, sizeof(regs) };
-    if (ptrace(PTRACE_GETREGSET, tid, (void *)NT_PRSTATUS, &iov) != 0) return;
+    if (ptrace(PTRACE_GETREGSET, tid, (void *)NT_PRSTATUS, &iov) != 0) return false;
     nr = (uint64_t)regs.orig_rax;
     a0 = (uint64_t)regs.rdi; a1 = (uint64_t)regs.rsi; a2 = (uint64_t)regs.rdx;
     a3 = (uint64_t)regs.r10; a4 = (uint64_t)regs.r8;  a5 = (uint64_t)regs.r9;
 #elif defined(__aarch64__)
     struct user_pt_regs regs;
     struct iovec iov = { &regs, sizeof(regs) };
-    if (ptrace(PTRACE_GETREGSET, tid, (void *)NT_PRSTATUS, &iov) != 0) return;
+    if (ptrace(PTRACE_GETREGSET, tid, (void *)NT_PRSTATUS, &iov) != 0) return false;
     nr = (uint64_t)regs.regs[8];
     a0 = (uint64_t)regs.regs[0]; a1 = (uint64_t)regs.regs[1]; a2 = (uint64_t)regs.regs[2];
     a3 = (uint64_t)regs.regs[3]; a4 = (uint64_t)regs.regs[4]; a5 = (uint64_t)regs.regs[5];
@@ -1273,20 +1426,47 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
 
     /* ---- Opens ---- */
 #ifdef SYS_open
-    if (nr == SYS_open) { tr_handle_open(c, tid, AT_FDCWD, a0, a1); return; }
+    if (nr == SYS_open) { tr_handle_open(c, tid, AT_FDCWD, a0, a1); return false; }
 #endif
-    if (nr == SYS_openat) { tr_handle_open(c, tid, (int)a0, a1, a2); return; }
+    if (nr == SYS_openat) { tr_handle_open(c, tid, (int)a0, a1, a2); return false; }
     if (nr == SYS_openat2) {
-        uint64_t how_flags = 0;
-        if (tr_read_mem(tid, a2, &how_flags, sizeof(how_flags))) {
-            tr_handle_open(c, tid, (int)a0, a1, how_flags);
+        struct { uint64_t flags; uint64_t mode; uint64_t resolve; } how;
+        if (a3 < 24 || a3 > 4096) {
+            tr_set_untraced(c, "OPENAT2_SIZE");
+            return false;
+        }
+        if (tr_read_mem(tid, a2, &how, sizeof(how))) {
+            if (how.resolve != 0) {
+                tr_set_untraced(c, "OPENAT2_RESOLVE");
+                return false;
+            }
+            if (a3 > 24) {
+                uint8_t extra[64];
+                size_t rem = (size_t)(a3 - 24);
+                size_t off = 0;
+                while (off < rem) {
+                    size_t chk = (rem - off) < sizeof(extra) ? (rem - off) : sizeof(extra);
+                    if (!tr_read_mem(tid, a2 + 24 + off, extra, chk)) {
+                        tr_set_untraced(c, "OPENAT2_MEM");
+                        return false;
+                    }
+                    for (size_t ei = 0; ei < chk; ei++) {
+                        if (extra[ei] != 0) {
+                            tr_set_untraced(c, "OPENAT2_EXT");
+                            return false;
+                        }
+                    }
+                    off += chk;
+                }
+            }
+            tr_handle_open(c, tid, (int)a0, a1, how.flags);
         } else {
             tr_set_untraced(c, "OPENAT2_MEM");
         }
-        return;
+        return false;
     }
 #ifdef SYS_creat
-    if (nr == SYS_creat) { tr_handle_open(c, tid, AT_FDCWD, a0, O_CREAT | O_WRONLY | O_TRUNC); return; }
+    if (nr == SYS_creat) { tr_handle_open(c, tid, AT_FDCWD, a0, O_CREAT | O_WRONLY | O_TRUNC); return false; }
 #endif
 
     /* ---- Stat / Access / Readlink / Exec / Chdir ---- */
@@ -1297,7 +1477,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
             if (r == 1) tr_record_file(c, abs_p, &st);
             else if (r == 0) tr_record_miss(c, abs_p);
         }
-        return;
+        return false;
     }
 #endif
 #ifdef SYS_lstat
@@ -1307,7 +1487,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
             if (r == 1 && !S_ISLNK(st.st_mode)) tr_record_file(c, abs_p, &st);
             else if (r == 0) tr_record_miss(c, abs_p);
         }
-        return;
+        return false;
     }
 #endif
     if (nr == SYS_newfstatat || nr == SYS_statx) {
@@ -1324,7 +1504,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 else if (r == 0) tr_record_miss(c, abs_p);
             }
         }
-        return;
+        return false;
     }
 #ifdef SYS_access
     if (nr == SYS_access) {
@@ -1333,7 +1513,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
             if (r == 1) tr_record_kind(c, abs_p, &st);
             else if (r == 0) tr_record_miss(c, abs_p);
         }
-        return;
+        return false;
     }
 #endif
     if (nr == SYS_faccessat || nr == SYS_faccessat2) {
@@ -1343,7 +1523,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
             if (r == 1 && !S_ISLNK(st.st_mode)) tr_record_kind(c, abs_p, &st);
             else if (r == 0) tr_record_miss(c, abs_p);
         }
-        return;
+        return false;
     }
 #ifdef SYS_readlink
     if (nr == SYS_readlink) {
@@ -1352,7 +1532,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
             if (r == 1 && !S_ISLNK(st.st_mode)) tr_record_kind(c, abs_p, &st);
             else if (r == 0) tr_record_miss(c, abs_p);
         }
-        return;
+        return false;
     }
 #endif
     if (nr == SYS_readlinkat) {
@@ -1361,7 +1541,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
             if (r == 1 && !S_ISLNK(st.st_mode)) tr_record_kind(c, abs_p, &st);
             else if (r == 0) tr_record_miss(c, abs_p);
         }
-        return;
+        return false;
     }
     if (nr == SYS_execve || nr == SYS_execveat) {
         int dfd = (nr == SYS_execve) ? AT_FDCWD : (int)a0;
@@ -1378,7 +1558,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 else if (r == 0) tr_record_miss(c, abs_p);
             }
         }
-        return;
+        return false;
     }
     if (nr == SYS_chdir) {
         if (tr_read_cstr(tid, a0, raw, sizeof(raw))) {
@@ -1386,7 +1566,21 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
             if (r == 1) tr_record_kind(c, abs_p, &st);
             else if (r == 0) tr_record_miss(c, abs_p);
         }
-        return;
+        return false;
+    }
+    if (nr == SYS_statfs) {
+        if (tr_read_cstr(tid, a0, raw, sizeof(raw))) {
+            int r = tr_resolve_at(c, tid, AT_FDCWD, raw, true, true, abs_p, &st, NULL);
+            if (r == 1) tr_record_kind(c, abs_p, &st);
+            else if (r == 0) tr_record_miss(c, abs_p);
+        }
+        return false;
+    }
+    if (nr == SYS_fstatfs) {
+        if ((int)a0 >= 0 && tr_read_proc_link(tid, (int)a0, false, abs_p, sizeof(abs_p)) && abs_p[0] == '/') {
+            if (lstat(abs_p, &st) == 0) tr_record_kind(c, abs_p, &st);
+        }
+        return false;
     }
     if (nr == SYS_getdents64
 #ifdef SYS_getdents
@@ -1395,10 +1589,10 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
     ) {
         if ((int)a0 >= 0 && tr_read_proc_link(tid, (int)a0, false, abs_p, sizeof(abs_p)) && abs_p[0] == '/') {
             size_t al = strlen(abs_p);
-            if (al > 10 && strcmp(abs_p + al - 10, " (deleted)") == 0) return;
+            if (al > 10 && strcmp(abs_p + al - 10, " (deleted)") == 0) return false;
             tr_record_dir_listing(c, abs_p);
         }
-        return;
+        return false;
     }
 
     /* ---- Mutations ---- */
@@ -1412,7 +1606,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 if (parent_ok) tr_mark_written(c, abs_p, true, false);
             }
         }
-        return;
+        return false;
     }
 #endif
     if (nr == SYS_mkdirat) {
@@ -1424,7 +1618,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 if (parent_ok) tr_mark_written(c, abs_p, true, false);
             }
         }
-        return;
+        return false;
     }
     if (nr == SYS_unlinkat
 #ifdef SYS_unlink
@@ -1441,8 +1635,6 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
             if (r == 0) {
                 tr_record_miss(c, abs_p);
             } else if (r == 1) {
-                /* Keep all_created / all_written monotonic so failed unlinkat(dir, 0) (EISDIR in Go os.RemoveAll)
-                 * never turns a self-created temp directory into a spurious pre-step input dependency! */
                 if (tr_is_created_or_under(&c->all_created, abs_p)) {
                     bool is_dir_rm = (nr == SYS_unlinkat) ? ((a2 & AT_REMOVEDIR) != 0) :
 #ifdef SYS_rmdir
@@ -1451,12 +1643,12 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                                      false;
 #endif
                     if (!S_ISDIR(st.st_mode) || is_dir_rm) {
-                        if (S_ISDIR(st.st_mode)) tr_ps_mark_deleted(&c->nosym_dirs, abs_p);
+                        if (S_ISDIR(st.st_mode)) tr_ps_invalidate_prefix(&c->nosym_dirs, abs_p);
                         const char *rel = NULL;
                         if (tr_is_in_ws(c, abs_p, &rel)) tr_ps_mark_deleted(&c->ws_writes, rel);
                     }
                 } else {
-                    if (S_ISDIR(st.st_mode)) tr_ps_mark_deleted(&c->nosym_dirs, abs_p);
+                    if (S_ISDIR(st.st_mode)) tr_ps_invalidate_prefix(&c->nosym_dirs, abs_p);
                     tr_record_file(c, abs_p, &st);
                     tr_ensure_hashed_before_mutate(c, abs_p);
                     const char *rel = NULL;
@@ -1466,7 +1658,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 }
             }
         }
-        return;
+        return false;
     }
     if (nr == SYS_renameat || nr == SYS_renameat2
 #ifdef SYS_rename
@@ -1474,9 +1666,14 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
 #endif
     ) {
         int odfd = AT_FDCWD, ndfd = AT_FDCWD;
-        uint64_t optr = a0, nptr = a1;
+        uint64_t optr = a0, nptr = a1, rflags = 0;
         if (nr == SYS_renameat || nr == SYS_renameat2) {
             odfd = (int)a0; optr = a1; ndfd = (int)a2; nptr = a3;
+            if (nr == SYS_renameat2) rflags = a4;
+        }
+        if ((rflags & ~(uint64_t)(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT)) != 0) {
+            tr_set_untraced(c, "RENAME2_FLAG");
+            return false;
         }
         char raw_old[4096], raw_new[4096], abs_old[4096], abs_new[4096];
         struct stat st_old, st_new;
@@ -1487,13 +1684,39 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
             int rn = tr_resolve_at(c, tid, ndfd, raw_new, false, true, abs_new, &st_new, &new_parent_ok);
             if (ro == 0) {
                 tr_record_miss(c, abs_old);
-                return;
+                return false;
             }
             if (ro == 1 && (rn == 1 || new_parent_ok)) {
                 bool old_was_created = tr_is_created_or_under(&c->all_created, abs_old);
                 bool old_is_dir = S_ISDIR(st_old.st_mode);
+                if (old_is_dir && !old_was_created) {
+                    tr_set_untraced(c, "RENAME_PRE_DIR");
+                    return false;
+                }
+                if (rflags & RENAME_EXCHANGE) {
+                    if (rn != 1) { tr_record_miss(c, abs_new); return false; }
+                    bool new_was_created = tr_is_created_or_under(&c->all_created, abs_new);
+                    bool new_is_dir = S_ISDIR(st_new.st_mode);
+                    if (new_is_dir && !new_was_created) {
+                        tr_set_untraced(c, "RENAME_PRE_DIR");
+                        return false;
+                    }
+                    if (old_is_dir) tr_ps_invalidate_prefix(&c->nosym_dirs, abs_old);
+                    if (new_is_dir) tr_ps_invalidate_prefix(&c->nosym_dirs, abs_new);
+                    tr_record_file(c, abs_old, &st_old);
+                    tr_ensure_hashed_before_mutate(c, abs_old);
+                    tr_record_file(c, abs_new, &st_new);
+                    tr_ensure_hashed_before_mutate(c, abs_new);
+                    tr_mark_written(c, abs_old, false, new_is_dir);
+                    tr_mark_written(c, abs_new, false, old_is_dir);
+                    return false;
+                }
+                if (rflags & RENAME_NOREPLACE) {
+                    if (rn == 1) { tr_record_kind(c, abs_new, &st_new); return false; }
+                    tr_record_miss(c, abs_new);
+                }
                 const char *rel_old = NULL;
-                if (old_is_dir) tr_ps_mark_deleted(&c->nosym_dirs, abs_old);
+                if (old_is_dir) tr_ps_invalidate_prefix(&c->nosym_dirs, abs_old);
                 if (old_was_created) {
                     if (tr_is_in_ws(c, abs_old, &rel_old)) tr_ps_mark_deleted(&c->ws_writes, rel_old);
                 } else {
@@ -1510,7 +1733,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 tr_mark_written(c, abs_new, (rn == 0), old_is_dir);
             }
         }
-        return;
+        return false;
     }
     if (nr == SYS_symlinkat
 #ifdef SYS_symlink
@@ -1527,7 +1750,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 if (tr_is_in_ws(c, abs_p, &rel)) c->sym_out = true;
             }
         }
-        return;
+        return false;
     }
     if (nr == SYS_linkat
 #ifdef SYS_link
@@ -1535,20 +1758,40 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
 #endif
     ) {
         int odfd = AT_FDCWD, ndfd = AT_FDCWD;
-        uint64_t optr = a0, nptr = a1;
-        if (nr == SYS_linkat) { odfd = (int)a0; optr = a1; ndfd = (int)a2; nptr = a3; }
+        uint64_t optr = a0, nptr = a1, lflags = 0;
+        if (nr == SYS_linkat) { odfd = (int)a0; optr = a1; ndfd = (int)a2; nptr = a3; lflags = a4; }
+        bool follow_old = (lflags & AT_SYMLINK_FOLLOW) != 0;
         char raw_old[4096], raw_new[4096], abs_old[4096], abs_new[4096];
         struct stat st_old, st_new;
         bool new_parent_ok = false;
         if (tr_read_cstr(tid, optr, raw_old, sizeof(raw_old)) &&
             tr_read_cstr(tid, nptr, raw_new, sizeof(raw_new))) {
-            int ro = tr_resolve_at(c, tid, odfd, raw_old, false, true, abs_old, &st_old, NULL);
-            if (ro == 1) tr_record_file(c, abs_old, &st_old);
-            else if (ro == 0) tr_record_miss(c, abs_old);
+            int ro = -1;
+            if (raw_old[0] == '\0' && (lflags & AT_EMPTY_PATH)) {
+                if (odfd >= 0 && tr_read_proc_link(tid, odfd, false, abs_old, sizeof(abs_old)) && abs_old[0] == '/' && lstat(abs_old, &st_old) == 0) {
+                    ro = 1;
+                }
+            } else {
+                ro = tr_resolve_at(c, tid, odfd, raw_old, follow_old, true, abs_old, &st_old, NULL);
+            }
+            if (ro == 1) {
+                tr_record_file(c, abs_old, &st_old);
+                if (!tr_is_created_or_under(&c->all_created, abs_old)) {
+                    const char *rel_o = NULL;
+                    if (tr_is_in_ws(c, abs_old, &rel_o)) {
+                        tr_ensure_hashed_before_mutate(c, abs_old);
+                    } else if (S_ISREG(st_old.st_mode)) {
+                        tr_set_untraced(c, "LINK_EXT_PRE");
+                        return false;
+                    }
+                }
+            } else if (ro == 0) {
+                tr_record_miss(c, abs_old);
+            }
             int rn = tr_resolve_at(c, tid, ndfd, raw_new, false, true, abs_new, &st_new, &new_parent_ok);
             if (rn == 0 && new_parent_ok) tr_mark_written(c, abs_new, true, false);
         }
-        return;
+        return false;
     }
     if (nr == SYS_truncate) {
         if (tr_read_cstr(tid, a0, raw, sizeof(raw))) {
@@ -1559,7 +1802,52 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 tr_mark_written(c, abs_p, false, false);
             }
         }
-        return;
+        return false;
+    }
+    if (nr == SYS_ftruncate) {
+        if ((int)a0 >= 0 && tr_read_proc_link(tid, (int)a0, false, abs_p, sizeof(abs_p)) && abs_p[0] == '/') {
+            if (!tr_is_ignored_path(c, abs_p, TR_DEP_FILE) && !tr_is_created_or_under(&c->all_created, abs_p)) {
+                if (lstat(abs_p, &st) == 0) {
+                    if (a1 > 0) tr_record_file(c, abs_p, &st);
+                    tr_mark_written(c, abs_p, false, false);
+                }
+            }
+        }
+        return false;
+    }
+    if (nr == SYS_utimensat
+#ifdef SYS_utime
+        || nr == SYS_utime
+#endif
+#ifdef SYS_utimes
+        || nr == SYS_utimes
+#endif
+#ifdef SYS_futimesat
+        || nr == SYS_futimesat
+#endif
+    ) {
+        int dfd = AT_FDCWD;
+        uint64_t pptr = a0;
+        bool follow = true;
+        if (nr == SYS_utimensat) { dfd = (int)a0; pptr = a1; follow = !(a3 & AT_SYMLINK_NOFOLLOW); }
+#ifdef SYS_futimesat
+        else if (nr == SYS_futimesat) { dfd = (int)a0; pptr = a1; }
+#endif
+        if (pptr == 0) {
+            if (dfd >= 0 && tr_read_proc_link(tid, dfd, false, abs_p, sizeof(abs_p)) && abs_p[0] == '/') {
+                if (!tr_is_ignored_path(c, abs_p, TR_DEP_FILE) && !tr_is_created_or_under(&c->all_created, abs_p)) {
+                    if (lstat(abs_p, &st) == 0) { tr_record_file(c, abs_p, &st); tr_mark_written(c, abs_p, false, false); }
+                }
+            }
+        } else if (tr_read_cstr(tid, pptr, raw, sizeof(raw))) {
+            int r = tr_resolve_at(c, tid, dfd, raw, follow, true, abs_p, &st, NULL);
+            if (r == 0) tr_record_miss(c, abs_p);
+            else if (r == 1 && !tr_is_ignored_path(c, abs_p, TR_DEP_FILE) && !tr_is_created_or_under(&c->all_created, abs_p)) {
+                tr_record_file(c, abs_p, &st);
+                tr_mark_written(c, abs_p, false, false);
+            }
+        }
+        return false;
     }
     if (nr == SYS_fchmodat || nr == SYS_fchmodat2
 #ifdef SYS_chmod
@@ -1576,7 +1864,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 tr_mark_written(c, abs_p, false, false);
             }
         }
-        return;
+        return false;
     }
     if (nr == SYS_fchmod) {
         if ((int)a0 >= 0 && tr_read_proc_link(tid, (int)a0, false, abs_p, sizeof(abs_p)) && abs_p[0] == '/') {
@@ -1585,50 +1873,66 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 tr_mark_written(c, abs_p, false, false);
             }
         }
-        return;
+        return false;
     }
 
     /* ---- Network & Fail-closed syscalls ---- */
     if (nr == SYS_bind) {
-        if (a1 != 0 && a2 > offsetof(struct sockaddr_un, sun_path)) {
-            uint8_t sb[160];
+        if (a1 != 0 && a2 >= 2) {
+            uint8_t sb[256];
             size_t to_r = a2 < sizeof(sb) ? (size_t)a2 : sizeof(sb);
-            if (tr_read_mem(tid, a1, sb, to_r)) {
-                sa_family_t fam = 0;
-                memcpy(&fam, sb, sizeof(fam));
-                if (fam == AF_UNIX) {
-                    const char *up = (const char *)(sb + offsetof(struct sockaddr_un, sun_path));
-                    size_t plen = to_r - offsetof(struct sockaddr_un, sun_path);
-                    if (plen > 0 && up[0] != '\0') {
-                        char sp[128];
-                        size_t n = 0;
-                        while (n < plen && n + 1 < sizeof(sp) && up[n] != '\0') { sp[n] = up[n]; n++; }
-                        sp[n] = '\0';
-                        tr_ps_set(c, &c->bound_unix, sp, 1U);
-                        char uabs[4096];
-                        if (sp[0] != '/') {
-                            if (tr_read_proc_link(tid, 0, true, uabs, sizeof(uabs))) {
-                                size_t ul = strlen(uabs);
-                                if (ul + 1 + n + 1 < sizeof(uabs)) {
-                                    if (ul > 1) uabs[ul++] = '/';
-                                    memcpy(uabs + ul, sp, n + 1);
-                                    tr_ps_set(c, &c->bound_unix, uabs, 1U);
-                                }
+            if (!tr_read_mem(tid, a1, sb, to_r)) {
+                tr_set_untraced(c, "NET_MEMREAD");
+                return false;
+            }
+            sa_family_t fam = 0;
+            memcpy(&fam, sb, sizeof(fam));
+            if (fam == AF_INET || fam == AF_INET6) {
+                (void)tr_check_sockaddr(c, tid, a1, a2, false);
+                return false;
+            }
+            if (fam == AF_UNIX && to_r > offsetof(struct sockaddr_un, sun_path)) {
+                const char *up = (const char *)(sb + offsetof(struct sockaddr_un, sun_path));
+                size_t plen = to_r - offsetof(struct sockaddr_un, sun_path);
+                if (plen > 0 && up[0] != '\0') {
+                    char sp[128];
+                    size_t n = 0;
+                    while (n < plen && n + 1 < sizeof(sp) && up[n] != '\0') { sp[n] = up[n]; n++; }
+                    sp[n] = '\0';
+                    char uabs[4096];
+                    struct stat ust;
+                    bool u_pok = false;
+                    int ur = tr_resolve_at(c, tid, AT_FDCWD, sp, false, false, uabs, &ust, &u_pok);
+                    if ((ur == 0 && u_pok) || ur == 1) {
+                        if (ts) {
+                            int bslot = -1;
+                            for (int bi = 0; bi < 64; bi++) {
+                                if (!c->bind_used[bi]) { bslot = bi; break; }
                             }
+                            if (bslot < 0) {
+                                tr_set_untraced(c, "BIND_OVERFLOW");
+                                return false;
+                            }
+                            size_t ul = strlen(uabs);
+                            memcpy(c->bind_paths[bslot], uabs, ul + 1);
+                            c->bind_used[bslot] = 1;
+                            ts->bind_slot = (int8_t)bslot;
+                            ts->state = 4;
+                            return true; /* commit to bound_unix ONLY if bind() returns 0! */
                         }
                     }
                 }
             }
         }
-        return;
+        return false;
     }
     if (nr == SYS_connect) {
         (void)tr_check_sockaddr(c, tid, a1, a2, true);
-        return;
+        return false;
     }
     if (nr == SYS_sendto) {
         if (a4 != 0 && a5 > 0) (void)tr_check_sockaddr(c, tid, a4, a5, false);
-        return;
+        return false;
     }
     if (nr == SYS_sendmsg) {
         struct msghdr mh;
@@ -1639,11 +1943,14 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
         } else {
             tr_set_untraced(c, "SENDMSG_MEM");
         }
-        return;
+        return false;
     }
     if (nr == SYS_sendmmsg) {
-        uint64_t vlen = a2 > 64 ? 64 : a2;
-        for (uint64_t i = 0; i < vlen && !c->untraced[0]; i++) {
+        if (a2 > 64) {
+            tr_set_untraced(c, "SENDMMSG_OVERFLOW");
+            return false;
+        }
+        for (uint64_t i = 0; i < a2 && !c->untraced[0]; i++) {
             struct mmsghdr mmh;
             if (tr_read_mem(tid, a1 + i * sizeof(struct mmsghdr), &mmh, sizeof(mmh))) {
                 if (mmh.msg_hdr.msg_name != NULL && mmh.msg_hdr.msg_namelen > 0) {
@@ -1654,9 +1961,9 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
                 break;
             }
         }
-        return;
+        return false;
     }
-    /* Anything else trapped is an explicit fail-closed syscall (open_by_handle_at, mount, ptrace, bpf, mknod, etc.) */
+    /* Anything else trapped is an explicit fail-closed syscall (open_by_handle_at, mount, unshare, setns, xattr, ptrace, bpf, etc.) */
     {
         char why[64];
         memcpy(why, "UNSUPPORTED_SYSCALL:", 20);
@@ -1664,6 +1971,7 @@ static void tr_handle_syscall(tr_ctx *c, pid_t tid) {
         why[20 + n] = '\0';
         tr_set_untraced(c, why);
     }
+    return false;
 }
 
 /* ---- Write trace report file (async-signal-safe buffered writer, 0600 O_EXCL|O_NOFOLLOW) ---- */
@@ -1839,6 +2147,7 @@ static void tr_write_report(const tr_ctx *c, const char *path) {
             tr_w_ch(&w, '\n');
         }
     }
+    tr_w_str(&w, "END\t1\n");
     tr_w_flush(&w);
     close(fd);
     if (w.err) (void)unlink(path);
@@ -1856,6 +2165,11 @@ static size_t tr_build_bpf(struct sock_filter *f, size_t max_len) {
 
     /* 2. Load syscall nr */
     EMIT(BPF_LD | BPF_W | BPF_ABS, 0, 0, (uint32_t)offsetof(struct seccomp_data, nr));
+#if defined(__x86_64__)
+    /* 2b. Reject x32 ABI syscalls (nr & 0x40000000) which share AUDIT_ARCH_X86_64 */
+    EMIT(BPF_JMP | BPF_JSET | BPF_K, 0, 1, 0x40000000U);
+    EMIT(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_TRACE | 0xFFFFU);
+#endif
 
     /* 3. Special fast-path for sendto: ALLOW if dest_addr (arg4) == NULL! */
     EMIT(BPF_JMP | BPF_JEQ | BPF_K, 0, 6, (uint32_t)SYS_sendto);
@@ -1929,12 +2243,25 @@ static size_t tr_build_bpf(struct sock_filter *f, size_t max_len) {
 #endif
         SYS_linkat,
         SYS_truncate,
+        SYS_ftruncate,
 #ifdef SYS_chmod
         SYS_chmod,
 #endif
         SYS_fchmodat,
         SYS_fchmodat2,
         SYS_fchmod,
+#ifdef SYS_utime
+        SYS_utime,
+#endif
+#ifdef SYS_utimes
+        SYS_utimes,
+#endif
+#ifdef SYS_futimesat
+        SYS_futimesat,
+#endif
+        SYS_utimensat,
+        SYS_statfs,
+        SYS_fstatfs,
         SYS_bind,
         SYS_connect,
         SYS_sendmsg,
@@ -1942,6 +2269,15 @@ static size_t tr_build_bpf(struct sock_filter *f, size_t max_len) {
         SYS_open_by_handle_at,
         SYS_mount,
         SYS_umount2,
+        SYS_unshare,
+        SYS_setns,
+        SYS_open_tree,
+        SYS_move_mount,
+        SYS_fsopen,
+        SYS_fsconfig,
+        SYS_fsmount,
+        SYS_fspick,
+        SYS_mount_setattr,
         SYS_chroot,
         SYS_pivot_root,
         SYS_ptrace,
@@ -1949,7 +2285,64 @@ static size_t tr_build_bpf(struct sock_filter *f, size_t max_len) {
 #ifdef SYS_mknod
         SYS_mknod,
 #endif
-        SYS_mknodat
+        SYS_mknodat,
+#ifdef SYS_chown
+        SYS_chown,
+#endif
+#ifdef SYS_lchown
+        SYS_lchown,
+#endif
+        SYS_fchown,
+        SYS_fchownat,
+#ifdef SYS_getxattr
+        SYS_getxattr,
+#endif
+#ifdef SYS_lgetxattr
+        SYS_lgetxattr,
+#endif
+#ifdef SYS_listxattr
+        SYS_listxattr,
+#endif
+#ifdef SYS_llistxattr
+        SYS_llistxattr,
+#endif
+#ifdef SYS_setxattr
+        SYS_setxattr,
+#endif
+#ifdef SYS_lsetxattr
+        SYS_lsetxattr,
+#endif
+#ifdef SYS_removexattr
+        SYS_removexattr,
+#endif
+#ifdef SYS_lremovexattr
+        SYS_lremovexattr,
+#endif
+#ifdef SYS_fgetxattr
+        SYS_fgetxattr,
+#endif
+#ifdef SYS_flistxattr
+        SYS_flistxattr,
+#endif
+#ifdef SYS_fsetxattr
+        SYS_fsetxattr,
+#endif
+#ifdef SYS_fremovexattr
+        SYS_fremovexattr,
+#endif
+#ifdef SYS_inotify_add_watch
+        SYS_inotify_add_watch,
+#endif
+#ifdef SYS_fanotify_mark
+        SYS_fanotify_mark,
+#endif
+        SYS_pidfd_getfd,
+#ifdef SYS_process_vm_readv
+        SYS_process_vm_readv,
+#endif
+#ifdef SYS_process_vm_writev
+        SYS_process_vm_writev,
+#endif
     };
     size_t n_traps = sizeof(trap_nrs) / sizeof(trap_nrs[0]);
     for (size_t i = 0; i < n_traps; i++) {
@@ -1984,6 +2377,24 @@ static void tr_copy_strip_slash(char *dst, size_t cap, const char *src) {
     while (n > 1 && dst[n - 1] == '/') dst[--n] = '\0';
 }
 
+static void tr_set_safe_ignored_dir(tr_ctx *c, char dst[4096], size_t *out_len, const char *raw) {
+    dst[0] = '\0';
+    *out_len = 0;
+    if (!raw || raw[0] != '/') return;
+    char rc[4096];
+    if (!realpath(raw, rc)) return;
+    size_t n = strlen(rc);
+    while (n > 1 && rc[n - 1] == '/') rc[--n] = '\0';
+    if (n <= 1) return; /* never ignore "/" */
+    struct stat st;
+    if (lstat(rc, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    if (c->ws_len > 0 && (tr_path_prefix_eq(rc, c->ws_canon, c->ws_len) || tr_path_prefix_eq(c->ws_canon, rc, n))) {
+        return; /* never ignore any prefix overlapping workspace! */
+    }
+    memcpy(dst, rc, n + 1);
+    *out_len = n;
+}
+
 void br_trace_middleman_exec(
     pid_t parent_pid,
     const char *trace_dep_file,
@@ -2007,19 +2418,22 @@ void br_trace_middleman_exec(
     (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
     if (getppid() != parent_pid) _exit(126);
 
-    struct sock_filter bpf[128];
-    size_t bpf_len = tr_build_bpf(bpf, 128);
-    if (bpf_len == 0 || bpf_len > 128) goto fallback_exec;
+    struct sock_filter bpf[256];
+    size_t bpf_len = tr_build_bpf(bpf, 256);
+    if (bpf_len == 0 || bpf_len > 256) goto fallback_exec;
 
     int probe_pipe[2];
     if (pipe2(probe_pipe, O_CLOEXEC) != 0) goto fallback_exec;
 
+    pid_t mid_pid = getpid();
     pid_t child = fork();
     if (child < 0) {
         close(probe_pipe[0]); close(probe_pipe[1]);
         goto fallback_exec;
     }
     if (child == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != mid_pid) _exit(126);
         close(probe_pipe[0]);
         if (workdir && *workdir && chdir(workdir) != 0) {
             char b = 'W'; ssize_t r = write(probe_pipe[1], &b, 1); (void)r;
@@ -2081,8 +2495,7 @@ void br_trace_middleman_exec(
     if (ctx->ws_len > 0) tr_ps_set(ctx, &ctx->nosym_dirs, ctx->ws_canon, 1U);
     ctx->step_canon  = step_dir_canon ? step_dir_canon : "";
     ctx->step_len    = strlen(ctx->step_canon);
-    ctx->rtemp_canon = runner_temp_canon ? runner_temp_canon : "";
-    ctx->rtemp_len   = strlen(ctx->rtemp_canon);
+    tr_set_safe_ignored_dir(ctx, ctx->rtemp_canon, &ctx->rtemp_len, runner_temp_canon);
     ctx->ev_canon    = event_path_canon ? event_path_canon : "";
     ctx->ev_len      = strlen(ctx->ev_canon);
 
@@ -2090,69 +2503,51 @@ void br_trace_middleman_exec(
     clock_gettime(CLOCK_REALTIME, &ts_now);
     ctx->start_sec = (int64_t)ts_now.tv_sec;
 
-    /* Populate well-known self-mutated internal tool cache paths (never source inputs) */
+    /* Populate well-known self-mutated internal tool cache paths (canonicalized & never overlapping workspace!) */
     const char *home = tr_envp_get(envp, "HOME");
     const char *xdg  = tr_envp_get(envp, "XDG_CACHE_HOME");
     const char *xdgc = tr_envp_get(envp, "XDG_CONFIG_HOME");
     const char *gc   = tr_envp_get(envp, "GOCACHE");
     const char *user = tr_envp_get(envp, "USER");
+    char raw_tmp[4096];
+    raw_tmp[0] = '\0';
     if (gc && gc[0] == '/') {
-        tr_copy_strip_slash(ctx->gocache_canon, sizeof(ctx->gocache_canon), gc);
+        tr_copy_strip_slash(raw_tmp, sizeof(raw_tmp), gc);
     } else if (xdg && xdg[0] == '/') {
         size_t xl = strlen(xdg);
-        if (xl + 10 < sizeof(ctx->gocache_canon)) {
-            memcpy(ctx->gocache_canon, xdg, xl);
-            memcpy(ctx->gocache_canon + xl, "/go-build", 10);
-            tr_copy_strip_slash(ctx->gocache_canon, sizeof(ctx->gocache_canon), ctx->gocache_canon);
-        }
+        if (xl + 10 < sizeof(raw_tmp)) { memcpy(raw_tmp, xdg, xl); memcpy(raw_tmp + xl, "/go-build", 10); }
     } else if (home && home[0] == '/') {
         size_t hl = strlen(home);
-        if (hl + 17 < sizeof(ctx->gocache_canon)) {
-            memcpy(ctx->gocache_canon, home, hl);
-            memcpy(ctx->gocache_canon + hl, "/.cache/go-build", 17);
-        }
+        if (hl + 17 < sizeof(raw_tmp)) { memcpy(raw_tmp, home, hl); memcpy(raw_tmp + hl, "/.cache/go-build", 17); }
     }
-    ctx->gocache_len = strlen(ctx->gocache_canon);
+    tr_set_safe_ignored_dir(ctx, ctx->gocache_canon, &ctx->gocache_len, raw_tmp);
 
+    raw_tmp[0] = '\0';
     if (xdgc && xdgc[0] == '/') {
         size_t xl = strlen(xdgc);
-        if (xl + 14 < sizeof(ctx->gotelem_canon)) {
-            memcpy(ctx->gotelem_canon, xdgc, xl);
-            memcpy(ctx->gotelem_canon + xl, "/go/telemetry", 14);
-            tr_copy_strip_slash(ctx->gotelem_canon, sizeof(ctx->gotelem_canon), ctx->gotelem_canon);
-        }
+        if (xl + 14 < sizeof(raw_tmp)) { memcpy(raw_tmp, xdgc, xl); memcpy(raw_tmp + xl, "/go/telemetry", 14); }
     } else if (home && home[0] == '/') {
         size_t hl = strlen(home);
-        if (hl + 22 < sizeof(ctx->gotelem_canon)) {
-            memcpy(ctx->gotelem_canon, home, hl);
-            memcpy(ctx->gotelem_canon + hl, "/.config/go/telemetry", 22);
-        }
+        if (hl + 22 < sizeof(raw_tmp)) { memcpy(raw_tmp, home, hl); memcpy(raw_tmp + hl, "/.config/go/telemetry", 22); }
     }
-    ctx->gotelem_len = strlen(ctx->gotelem_canon);
+    tr_set_safe_ignored_dir(ctx, ctx->gotelem_canon, &ctx->gotelem_len, raw_tmp);
 
+    raw_tmp[0] = '\0';
     if (xdg && xdg[0] == '/') {
         size_t xl = strlen(xdg);
-        if (xl + 16 < sizeof(ctx->glint_cache_canon)) {
-            memcpy(ctx->glint_cache_canon, xdg, xl);
-            memcpy(ctx->glint_cache_canon + xl, "/golangci-lint", 15);
-        }
+        if (xl + 16 < sizeof(raw_tmp)) { memcpy(raw_tmp, xdg, xl); memcpy(raw_tmp + xl, "/golangci-lint", 15); }
     } else if (home && home[0] == '/') {
         size_t hl = strlen(home);
-        if (hl + 23 < sizeof(ctx->glint_cache_canon)) {
-            memcpy(ctx->glint_cache_canon, home, hl);
-            memcpy(ctx->glint_cache_canon + hl, "/.cache/golangci-lint", 22);
-        }
+        if (hl + 23 < sizeof(raw_tmp)) { memcpy(raw_tmp, home, hl); memcpy(raw_tmp + hl, "/.cache/golangci-lint", 22); }
     }
-    ctx->glint_cache_len = strlen(ctx->glint_cache_canon);
+    tr_set_safe_ignored_dir(ctx, ctx->glint_cache_canon, &ctx->glint_cache_len, raw_tmp);
 
+    raw_tmp[0] = '\0';
     if (home && home[0] == '/') {
         size_t hl = strlen(home);
-        if (hl + 13 < sizeof(ctx->npm_logs_canon)) {
-            memcpy(ctx->npm_logs_canon, home, hl);
-            memcpy(ctx->npm_logs_canon + hl, "/.npm/_logs", 12);
-        }
+        if (hl + 13 < sizeof(raw_tmp)) { memcpy(raw_tmp, home, hl); memcpy(raw_tmp + hl, "/.npm/_logs", 12); }
     }
-    ctx->npm_logs_len = strlen(ctx->npm_logs_canon);
+    tr_set_safe_ignored_dir(ctx, ctx->npm_logs_canon, &ctx->npm_logs_len, raw_tmp);
 
     if (user && *user) {
         size_t ul = strlen(user);
@@ -2191,26 +2586,60 @@ void br_trace_middleman_exec(
         if (WIFSTOPPED(st)) {
             int sig = WSTOPSIG(st);
             unsigned int ev = (unsigned int)(st >> 16);
-            if (sig == SIGTRAP && ev != 0) {
-                if (ev == PTRACE_EVENT_SECCOMP) {
-                    tr_handle_syscall(ctx, w);
-                } else if (ev == PTRACE_EVENT_FORK || ev == PTRACE_EVENT_VFORK || ev == PTRACE_EVENT_CLONE) {
-                    unsigned long new_tid = 0;
-                    if (ptrace(PTRACE_GETEVENTMSG, w, NULL, &new_tid) == 0 && new_tid > 0) {
-                        tr_tid_slot *ns = tr_tid_find(ctx, (pid_t)new_tid, true);
-                        if (ns && ns->state == 0) ns->state = 1;
+            if (sig == (SIGTRAP | 0x80) && ev == 0) {
+                tr_tid_slot *bs = tr_tid_find(ctx, w, false);
+                if (bs && bs->state == 4) {
+                    int64_t ret = -1;
+#if defined(__x86_64__)
+                    struct user_regs_struct bregs;
+                    struct iovec biov = { &bregs, sizeof(bregs) };
+                    if (ptrace(PTRACE_GETREGSET, w, (void *)NT_PRSTATUS, &biov) == 0) ret = (int64_t)bregs.rax;
+#elif defined(__aarch64__)
+                    struct user_pt_regs bregs;
+                    struct iovec biov = { &bregs, sizeof(bregs) };
+                    if (ptrace(PTRACE_GETREGSET, w, (void *)NT_PRSTATUS, &biov) == 0) ret = (int64_t)bregs.regs[0];
+#endif
+                    if (bs->bind_slot >= 0 && bs->bind_slot < 64) {
+                        if (ret == 0) tr_ps_set(ctx, &ctx->bound_unix, ctx->bind_paths[bs->bind_slot], 1U);
+                        ctx->bind_used[bs->bind_slot] = 0;
+                        bs->bind_slot = -1;
                     }
+                    bs->state = 2;
                 }
                 (void)ptrace(PTRACE_CONT, w, NULL, (void *)0);
                 continue;
             }
+            if (sig == SIGTRAP && ev != 0) {
+                bool step_exit = false;
+                if (ev == PTRACE_EVENT_SECCOMP) {
+                    tr_tid_slot *ss = tr_tid_find(ctx, w, true);
+                    if (!ss) { ctx->tid_overflow = true; tr_set_untraced(ctx, "TID_OVERFLOW"); }
+                    step_exit = tr_handle_syscall(ctx, w, ss);
+                } else if (ev == PTRACE_EVENT_FORK || ev == PTRACE_EVENT_VFORK || ev == PTRACE_EVENT_CLONE) {
+                    unsigned long new_tid = 0;
+                    if (ptrace(PTRACE_GETEVENTMSG, w, NULL, &new_tid) == 0 && new_tid > 0) {
+                        tr_tid_slot *ns = tr_tid_find(ctx, (pid_t)new_tid, true);
+                        if (!ns) { ctx->tid_overflow = true; tr_set_untraced(ctx, "TID_OVERFLOW"); }
+                        else if (ns->state == 0) ns->state = 1;
+                    }
+                }
+                (void)ptrace(step_exit ? PTRACE_SYSCALL : PTRACE_CONT, w, NULL, (void *)0);
+                continue;
+            }
             if (sig == SIGSTOP) {
                 tr_tid_slot *ts = tr_tid_find(ctx, w, true);
-                if (ts && (ts->state == 0 || ts->state == 1)) {
+                if (!ts) {
+                    ctx->tid_overflow = true;
+                    tr_set_untraced(ctx, "TID_OVERFLOW");
+                    (void)ptrace(PTRACE_CONT, w, NULL, (void *)0);
+                    continue;
+                }
+                if (ts->state == 0 || ts->state == 1) {
                     ts->state = 2; /* initial attach SIGSTOP consumed */
                     if (w == child && !options_set) {
                         long opts = PTRACE_O_TRACESECCOMP | PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK |
-                                    PTRACE_O_TRACEVFORK | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
+                                    PTRACE_O_TRACEVFORK | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL |
+                                    PTRACE_O_TRACESYSGOOD;
                         if (ptrace(PTRACE_SETOPTIONS, w, NULL, (void *)opts) != 0) {
                             tr_set_untraced(ctx, "SETOPTIONS_FAIL");
                         }
@@ -2552,8 +2981,9 @@ static bool tr_debug_enabled(void) {
 }
 
 static void tr_debug_miss(const char *key, const char *why, const char *detail) {
+    (void)detail;
     if (!tr_debug_enabled()) return;
-    fprintf(stderr, "[bloodrun:trace-miss] %.12s %s %s\n", key ? key : "", why ? why : "", detail ? detail : "");
+    fprintf(stderr, "[bloodrun:trace-miss] %.12s %s\n", key ? key : "", why ? why : "");
 }
 
 /* ---- Verify all deps in manifest against live check_ws ---- */
@@ -2844,7 +3274,7 @@ char *br_trace_lookup_json(const char *req_json, size_t req_len) {
         if (*restore_ws) {
             if (!tr_restore_manifest_artifacts(cache_dir, man, restore_ws, &restored_any)) {
                 br_json_free(man); br_json_free(req);
-                return br_strdup("{\"hit\":false}");
+                return br_strdup("{\"hit\":false,\"restore_error\":true}");
             }
         } else {
             needs_restore = true;
@@ -2943,9 +3373,11 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
     }
 
     size_t rlen = 0;
-    char *raw = br_read_file_safe_regular(trace_dep_file, 32U * 1024U * 1024U, &rlen);
-    if (!raw) {
-        tr_debug_miss(key, "SAVE_NO_DEP_FILE", trace_dep_file);
+    const size_t max_report_bytes = 32U * 1024U * 1024U;
+    char *raw = br_read_file_safe_regular(trace_dep_file, max_report_bytes + 1U, &rlen);
+    if (!raw || rlen > max_report_bytes) {
+        free(raw);
+        tr_debug_miss(key, raw ? "SAVE_REPORT_TRUNC" : "SAVE_NO_DEP_FILE", trace_dep_file);
         br_json_free(req);
         return br_strdup("{\"saved\":false}");
     }
@@ -2970,6 +3402,7 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
     const char *wsc = realpath(workspace, ws_canon) ? ws_canon : workspace;
 
     bool ok_trace = false;
+    bool saw_end = false;
     bool needs_sha = false;
     bool needs_event_sha = force_needs_ev;
     bool del_pre = false;
@@ -3018,6 +3451,8 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
 
         if (fl[0] == 2 && memcmp(f[0], "OK", 2) == 0) {
             ok_trace = (fl[1] == 1 && f[1][0] == '1');
+        } else if (fl[0] == 3 && memcmp(f[0], "END", 3) == 0) {
+            saw_end = (fl[1] == 1 && f[1][0] == '1');
         } else if (fl[0] == 8 && memcmp(f[0], "UNTRACED", 8) == 0) {
             size_t cp = fl[1] < sizeof(untraced_why) - 1 ? fl[1] : sizeof(untraced_why) - 1;
             memcpy(untraced_why, f[1], cp);
@@ -3078,6 +3513,9 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
                 br_sb_append_str(b, ",\"h\":");
                 br_sb_append_json_str(b, uh, 64);
                 br_sb_append_char(b, '}');
+            } else {
+                ok_trace = false;
+                snprintf(untraced_why, sizeof(untraced_why), "BAD_DEP_D");
             }
             free(up); free(uh);
         } else if (fl[0] == 1 && f[0][0] == 'K' && nf >= 5) {
@@ -3090,6 +3528,9 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
                 br_sb_append_fmt(b, "{\"t\":\"K\",\"sc\":\"%c\",\"p\":", f[1][0]);
                 br_sb_append_json_str(b, up, strlen(up));
                 br_sb_append_fmt(b, ",\"k\":\"%c\",\"m\":%lu}", f[3][0], mode & 0777UL);
+            } else {
+                ok_trace = false;
+                snprintf(untraced_why, sizeof(untraced_why), "BAD_DEP_K");
             }
             free(up); free(um);
         } else if (fl[0] == 1 && f[0][0] == 'L' && nf >= 4) {
@@ -3103,6 +3544,9 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
                 br_sb_append_str(b, ",\"tgt\":");
                 br_sb_append_json_str(b, ut, strlen(ut));
                 br_sb_append_char(b, '}');
+            } else {
+                ok_trace = false;
+                snprintf(untraced_why, sizeof(untraced_why), "BAD_DEP_L");
             }
             free(up); free(ut);
         } else if (fl[0] == 1 && f[0][0] == 'M' && nf >= 3) {
@@ -3113,6 +3557,9 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
                 br_sb_append_fmt(b, "{\"t\":\"M\",\"sc\":\"%c\",\"p\":", f[1][0]);
                 br_sb_append_json_str(b, up, strlen(up));
                 br_sb_append_char(b, '}');
+            } else {
+                ok_trace = false;
+                snprintf(untraced_why, sizeof(untraced_why), "BAD_DEP_M");
             }
             free(up);
         } else if (fl[0] == 1 && f[0][0] == 'E' && nf >= 9) {
@@ -3149,9 +3596,18 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
                                      racy ? "true" : "false");
                     br_sb_append_json_str(&b_ext, hex, strlen(hex));
                     br_sb_append_char(&b_ext, '}');
+                } else {
+                    ok_trace = false;
+                    snprintf(untraced_why, sizeof(untraced_why), "HASH_FAIL_EXT");
                 }
+            } else {
+                ok_trace = false;
+                snprintf(untraced_why, sizeof(untraced_why), "BAD_DEP_E");
             }
             free(up); free(uh);
+        } else if ((fl[0] == 1 && (f[0][0] == 'F' || f[0][0] == 'D' || f[0][0] == 'K' || f[0][0] == 'L' || f[0][0] == 'M' || f[0][0] == 'E'))) {
+            ok_trace = false;
+            snprintf(untraced_why, sizeof(untraced_why), "BAD_DEP_ARITY");
         } else if (fl[0] == 1 && f[0][0] == 'W' && nf >= 2) {
             char *up = tr_unescape_field(f[1], fl[1]);
             if (up) { br_sl_push(&w_paths, up); free(up); }
@@ -3176,8 +3632,14 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
     br_sb_append_char(&deps_json, ']');
     br_sb_free(&b_ws_src); br_sb_free(&b_ws_meta); br_sb_free(&b_ws_nm); br_sb_free(&b_ext);
 
-    if (!ok_trace || ws_file_count == 0) {
-        tr_debug_miss(key, !ok_trace ? "SAVE_UNTRACED" : "SAVE_NO_WS_FILES", !ok_trace ? untraced_why : "");
+    if (!ok_trace || !saw_end || ws_file_count == 0) {
+        tr_debug_miss(key, !saw_end ? "SAVE_NO_END" : (!ok_trace ? "SAVE_UNTRACED" : "SAVE_NO_WS_FILES"), !ok_trace ? untraced_why : "");
+        br_sb_free(&deps_json); br_sl_free(&w_paths); br_sl_free(&t_paths); br_sl_free(&p_paths); br_sl_free(&masks);
+        br_json_free(req);
+        return br_strdup("{\"saved\":false}");
+    }
+    if (tr_blob_has_secret((const uint8_t *)deps_json.data, deps_json.len, &masks)) {
+        tr_debug_miss(key, "SAVE_SECRET_DEP", "");
         br_sb_free(&deps_json); br_sl_free(&w_paths); br_sl_free(&t_paths); br_sl_free(&p_paths); br_sl_free(&masks);
         br_json_free(req);
         return br_strdup("{\"saved\":false}");
@@ -3236,6 +3698,14 @@ char *br_trace_save_json(const char *req_json, size_t req_len) {
         }
         for (size_t i = 0; i < t_paths.len; i++) {
             tr_art_collect_path(&bag, wsc, cache_dir, t_paths.items[i], &masks, true, 0);
+        }
+        if (!bag.secret_hit) {
+            for (size_t i = 0; i < bag.dlen; i++) {
+                if (tr_blob_has_secret((const uint8_t *)bag.dirs[i], strlen(bag.dirs[i]), &masks)) { bag.secret_hit = true; break; }
+            }
+            for (size_t i = 0; !bag.secret_hit && i < bag.flen; i++) {
+                if (tr_blob_has_secret((const uint8_t *)bag.files[i].rel, strlen(bag.files[i].rel), &masks)) { bag.secret_hit = true; break; }
+            }
         }
         if (bag.secret_hit) {
             tr_debug_miss(key, "SAVE_SECRET_BLOB", "");

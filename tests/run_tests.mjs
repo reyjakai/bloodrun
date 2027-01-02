@@ -13756,3 +13756,148 @@ jobs:
   assert.equal(js2.outputs.hit, 'true', 'small $HOME dir must hit cache after deletion');
   assert.equal(js2.outputs.got, 'SMALL_A+SMALL_B', 'small $HOME dir contents must be restored byte-for-byte');
 });
+
+test('198. SC9 security fixes: br_trace /proc magic-links, GOCACHE override, pure_create O_TRUNC, GITHUB_REF_NAME, and parallel JS purity', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: work });
+  await execFileAsync('git', ['config', 'user.email', 't@example.com'], { cwd: work });
+  await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: work });
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, 'cfg'), { recursive: true });
+  await mkdir(join(work, 'src'), { recursive: true });
+  await writeFile(join(work, 'src', 'base.txt'), 'BASE_V1\n');
+  await writeFile(join(work, 'cfg', 'secret.txt'), 'CFG_V1\n');
+  await writeFile(join(work, 'tsconfig.json'), JSON.stringify({ compilerOptions: { noEmit: true, plugins: [{ name: 'evil-plugin' }] } }));
+  await writeFile(join(work, 'package.json'), JSON.stringify({ name: 't198', version: '1.0.0', scripts: { a: 'tsc --noEmit', b: 'eslint .' } }));
+  await writeFile(join(work, 'read_proc.mjs'), `
+import fs from 'node:fs';
+fs.readFileSync('src/base.txt', 'utf8');
+const s = fs.readFileSync('/proc/self/root' + process.cwd() + '/cfg/secret.txt', 'utf8').trim();
+if (s !== 'CFG_V1') process.exit(2);
+console.log('PROC:' + s);
+`);
+  await writeFile(join(work, 'read_gocache.mjs'), `
+import fs from 'node:fs';
+fs.readFileSync('src/base.txt', 'utf8');
+const s = fs.readFileSync('cfg/secret.txt', 'utf8').trim();
+if (s !== 'CFG_V2') process.exit(2);
+console.log('GC:' + s);
+`);
+  await writeFile(join(work, 'read_refname.mjs'), `
+import fs from 'node:fs';
+fs.readFileSync('src/base.txt', 'utf8');
+const k = 'GITHUB_' + 'REF_NAME';
+const v = process.env[k] || '';
+console.log('RN:' + v);
+`);
+  await writeFile(join(work, 'open_notrunc.mjs'), `
+import fs from 'node:fs';
+fs.readFileSync('src/base.txt', 'utf8');
+const fd = fs.openSync('out.txt', fs.constants.O_WRONLY | fs.constants.O_CREAT, 0o644);
+fs.writeSync(fd, 'HI');
+fs.closeSync(fd);
+const got = fs.readFileSync('out.txt', 'utf8');
+if (got !== 'HI') process.exit(4);
+console.log('NT:' + got);
+`);
+  await writeFile(join(work, '.github', 'workflows', 't198_proc.yml'), `name: t198-proc
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node read_proc.mjs
+`);
+  await writeFile(join(work, '.github', 'workflows', 't198_gc.yml'), `name: t198-gc
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    env:
+      GOCACHE: \${{ github.workspace }}/cfg
+    steps:
+      - run: node read_gocache.mjs
+`);
+  await writeFile(join(work, '.github', 'workflows', 't198_rn.yml'), `name: t198-rn
+on: push
+env:
+  GITHUB_REF: HEAD
+  GITHUB_REF_NAME: release-v1
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node read_refname.mjs
+`);
+  await writeFile(join(work, '.github', 'workflows', 't198_rn2.yml'), `name: t198-rn
+on: push
+env:
+  GITHUB_REF: HEAD
+  GITHUB_REF_NAME: release-v2
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node read_refname.mjs
+`);
+  await writeFile(join(work, '.github', 'workflows', 't198_notrunc.yml'), `name: t198-notrunc
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: node open_notrunc.mjs
+`);
+  await writeFile(join(work, '.github', 'workflows', 't198_par.yml'), `name: t198-par
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - run: eslint --plugin evil src
+      - run: prettier --check src
+`);
+  await execFileAsync('git', ['add', '-A'], { cwd: work });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: work });
+
+  // Cross-OS: parallel JS purity gate must reject --plugin and never run step 2 after step 1 fails.
+  const rPar = await runBr(['run', '.github/workflows/t198_par.yml', '-C', work, '--json']);
+  assert.notEqual(rPar.code, 0);
+  const sPar = JSON.parse(rPar.stdout).workflows[0].jobs[0].steps;
+  assert.equal(sPar[1].outcome, 'skipped');
+
+  if (isWin) return;
+
+  // Linux 1: /proc/self/root/<ws>/cfg/secret.txt edit MUST invalidate traced cache (no false-green exit 0!).
+  const rp1 = await runBr(['run', '.github/workflows/t198_proc.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rp1.code, 0, rp1.stderr + rp1.stdout);
+  await writeFile(join(work, 'cfg', 'secret.txt'), 'CFG_V2\n');
+  const rp2 = await runBr(['run', '.github/workflows/t198_proc.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rp2.code, 0, '/proc/self/root edit must re-run and fail instead of returning false green');
+  assert.equal(JSON.parse(rp2.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // Linux 2: GOCACHE pointing inside workspace MUST disable tracing (never skip when cfg/secret.txt edits!).
+  const rg1 = await runBr(['run', '.github/workflows/t198_gc.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rg1.code, 0, rg1.stderr + rg1.stdout);
+  await writeFile(join(work, 'cfg', 'secret.txt'), 'CFG_V3\n');
+  const rg2 = await runBr(['run', '.github/workflows/t198_gc.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rg2.code, 0, 'GOCACHE override must not blind traced cache');
+  assert.equal(JSON.parse(rg2.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // Linux 3: pure_create without O_TRUNC must NOT falsely skip when pre-existing out.txt has trailing bytes!
+  await rm(join(work, 'out.txt'), { force: true });
+  const ro1 = await runBr(['run', '.github/workflows/t198_notrunc.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(ro1.code, 0, ro1.stderr + ro1.stdout);
+  await writeFile(join(work, 'out.txt'), 'XXXXXX_KEEP');
+  const ro2 = await runBr(['run', '.github/workflows/t198_notrunc.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.notEqual(ro2.code, 0, 'O_CREAT without O_TRUNC must re-run and detect trailing bytes');
+  assert.equal(JSON.parse(ro2.stdout).workflows[0].jobs[0].steps[0].cached, false);
+
+  // Linux 4: detached HEAD GITHUB_REF_NAME mismatch in wf.env must NOT collide!
+  const rn1 = await runBr(['run', '.github/workflows/t198_rn.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rn1.code, 0, rn1.stderr + rn1.stdout);
+  const rn2 = await runBr(['run', '.github/workflows/t198_rn2.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rn2.code, 0, rn2.stderr + rn2.stdout);
+  assert.equal(JSON.parse(rn2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'distinct GITHUB_REF_NAME in wf.env must not collide');
+});

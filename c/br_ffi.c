@@ -533,8 +533,10 @@ int32_t br_ffi_path_owned_no_symlink(const uint8_t *path, size_t plen, int32_t w
         if (fstat(fd, &st) == 0 && st.st_uid == getuid()) {
             bool kind_ok = want_dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
             if (kind_ok) {
-                if (chmod_0700 != 0) {
+                if (chmod_0700 == 1) {
                     ok = (fchmod(fd, 0700) == 0);
+                } else if (chmod_0700 == 2) {
+                    ok = ((st.st_mode & 0022U) == 0);
                 } else {
                     ok = !(want_dir && (st.st_mode & S_IWOTH) != 0);
                 }

@@ -159,6 +159,11 @@ pub fn ffi_chmod(path: str, mode: u32) -> bool needs { BrCore } {
     BrCore.chmod(pb.view_of(), mode) != 0
 }
 
+pub fn ffi_path_owned_strict_no_symlink(path: str, want_dir: bool) -> bool needs { BrCore } {
+    let pb = std.bytes.of_str(path)
+    BrCore.path_owned_no_symlink(pb.view_of(), if want_dir { 1 } else { 0 }, 2) != 0
+}
+
 pub fn ffi_path_owned_no_symlink(path: str, want_dir: bool, chmod_0700: bool) -> bool needs { BrCore } {
     let pb = std.bytes.of_str(path)
     BrCore.path_owned_no_symlink(pb.view_of(), if want_dir { 1 } else { 0 }, if chmod_0700 { 1 } else { 0 }) != 0
@@ -716,6 +721,7 @@ pub fn read_safe_regular_text_capped(path: str, max_bytes: u64) -> Option<str> n
 
 pub struct TraceLookupResult {
     pub hit: bool
+    pub restore_error: bool
     pub needs_restore: bool
     pub restored_any: bool
     pub is_terminal: bool
@@ -730,6 +736,7 @@ pub struct TraceLookupResult {
 pub fn trace_lookup_empty() -> TraceLookupResult {
     TraceLookupResult {
         hit: false,
+        restore_error: false,
         needs_restore: false,
         restored_any: false,
         is_terminal: false,
@@ -775,9 +782,21 @@ pub fn ffi_trace_lookup(
     let rb = std.bytes.of_str(resp)
     let c = std.json.Cursor.new(rb.view_of())
     let hit = c.bool_or("hit", false) catch { _ => false }
-    if !hit { return trace_lookup_empty() }
+    let r_err = c.bool_or("restore_error", false) catch { _ => false }
+    if !hit {
+        let e = trace_lookup_empty()
+        if r_err {
+            return TraceLookupResult {
+                hit: false, restore_error: true, needs_restore: false, restored_any: false,
+                is_terminal: false, exit_code: 0, env_delta: kv_new(), path_delta: [],
+                outputs: kv_new(), summary: "", log: "",
+            }
+        }
+        return e
+    }
     TraceLookupResult {
         hit: true,
+        restore_error: false,
         needs_restore: c.bool_or("needs_restore", false) catch { _ => false },
         restored_any: c.bool_or("restored_any", false) catch { _ => false },
         is_terminal: c.bool_or("is_terminal", false) catch { _ => false },

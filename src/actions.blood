@@ -616,9 +616,9 @@ priv fn ensure_trusted_tc_root(tc_root: str) -> bool needs { std.sys.Fs, BrCore 
 }
 
 priv fn is_trusted_tc_ready(dest: str, ready: str, exe_path: str) -> bool needs { std.sys.Fs, BrCore } {
-    ffi_path_owned_no_symlink(dest, true, false) &&
+    ffi_path_owned_strict_no_symlink(dest, true) &&
     ffi_path_owned_no_symlink(ready, false, false) &&
-    file_exists(exe_path)
+    ffi_path_owned_strict_no_symlink(exe_path, false)
 }
 
 priv fn node_tc_paths(cache_dir: str, tag_dir: str) -> (str, str, str, str) {
@@ -1729,10 +1729,9 @@ priv fn provision_pwsh_toolchain(
                         o.status == (std.sys.Exit.Code { code: 0u8 })
                     } else { false }
                     let stage_pwsh = std.path.join(stage, "pwsh")
-                    if ex_ok && file_exists(stage_pwsh) {
+                    if ex_ok && ffi_path_owned_no_symlink(stage_pwsh, false, false) {
                         let _ = ffi_chmod(stage_pwsh, 0o755u32)
-                        let one: Vec<u8> = [49u8]
-                        let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
+                        let _ = ffi_write_file_private(std.path.join(stage, ".bloodrun-tc-ready"), "1")
                         if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, pwsh_exe) {
                             let _ = ffi_rm_rf(stage)
                             result_opt = .Some(dest)
@@ -7122,7 +7121,13 @@ pub fn action_run_external_with_remote(
                             last_err = "composite action '${uses}' run step is missing required 'shell' attribute"
                         } else {
                             if ensure_pwsh_on_path(eff_sshell, cur_path.view_of(), host_path, cache_dir, sandbox, sandbox_strict, locks) is .Some(pwsh_dir) {
-                                cur_path.push(pwsh_dir)
+                                if !server_bin_dir.is_empty() && !cur_path.is_empty() && cur_path[cur_path.len() - 1u64] == server_bin_dir {
+                                    let _ = try cur_path.pop()
+                                    cur_path.push(pwsh_dir)
+                                    cur_path.push(server_bin_dir.clone())
+                                } else {
+                                    cur_path.push(pwsh_dir)
+                                }
                             }
                             let cmd_r = try expr_interpolate(srun, step_ctx_sub)
                             if cmd_r is .Ok(cmd_str) {
@@ -7214,7 +7219,16 @@ pub fn action_run_external_with_remote(
                                     kv_copy(mut step_out, er.out_outputs)
                                     kv_copy(mut total_out_state, er.out_state)
                                     let epi: u64 = 0u64
-                                    while epi < er.out_path.len() { cur_path.push(er.out_path[epi].clone()); epi += 1u64 }
+                                    while epi < er.out_path.len() {
+                                        if !server_bin_dir.is_empty() && !cur_path.is_empty() && cur_path[cur_path.len() - 1u64] == server_bin_dir {
+                                            let _ = try cur_path.pop()
+                                            cur_path.push(er.out_path[epi].clone())
+                                            cur_path.push(server_bin_dir.clone())
+                                        } else {
+                                            cur_path.push(er.out_path[epi].clone())
+                                        }
+                                        epi += 1u64
+                                    }
                                     if er.ran && er.exit_code == 0 && !c_npmg_pfx.is_empty() {
                                         if !npmg_bin_shadows_host(c_npmg_bin, host_path) {
                                             if !server_bin_dir.is_empty() && !cur_path.is_empty() && cur_path[cur_path.len() - 1u64] == server_bin_dir {

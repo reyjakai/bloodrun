@@ -1656,6 +1656,19 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     bool use_sandbox = req->sandbox || req->sandbox_strict;
     bool use_trace = (!use_sandbox && req->trace_dep_file && req->trace_dep_file[0] != '\0');
     pid_t pre_ppid = getpid();
+    if (use_trace && req->env) {
+        static const char *const tr_sens_envs[] = { "GOCACHE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "HOME", NULL };
+        for (int si = 0; tr_sens_envs[si]; si++) {
+            const char *ov = br_kv_get(req->env, tr_sens_envs[si]);
+            if (ov) {
+                const char *hv = getenv(tr_sens_envs[si]);
+                if (!hv || strcmp(ov, hv) != 0) {
+                    use_trace = false;
+                    break;
+                }
+            }
+        }
+    }
     if (use_trace) {
         const char *ws_src = (req->workspace && req->workspace[0]) ? req->workspace : req->workdir;
         if (ws_src && *ws_src) {
@@ -1668,9 +1681,31 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
         while (sl > 1 && tr_step_canon[sl - 1] == '/') tr_step_canon[--sl] = '\0';
         const char *rt_env = br_kv_get(&merged_env, "RUNNER_TEMP");
         if (rt_env && *rt_env) {
-            if (!realpath(rt_env, tr_rtemp_canon)) snprintf(tr_rtemp_canon, sizeof(tr_rtemp_canon), "%s", rt_env);
-            size_t rl = strlen(tr_rtemp_canon);
-            while (rl > 1 && tr_rtemp_canon[rl - 1] == '/') tr_rtemp_canon[--rl] = '\0';
+            char *tmp_base = (char *)malloc(4096);
+            char *tmp_canon = (char *)malloc(4096);
+            char *rt_try = (char *)malloc(4096);
+            if (tmp_base && tmp_canon && rt_try) {
+                tmp_base[0] = '\0';
+                br_temp_dir(tmp_base, 4096);
+                const char *tc = (tmp_base[0] && realpath(tmp_base, tmp_canon)) ? tmp_canon : tmp_base;
+                if (tc && *tc && realpath(rt_env, rt_try)) {
+                    size_t tcl = strlen(tc);
+                    if (tc == tmp_canon) {
+                        while (tcl > 1 && tmp_canon[tcl - 1] == '/') tmp_canon[--tcl] = '\0';
+                    }
+                    /* Only trust RUNNER_TEMP as an ignore prefix when it is a bloodrun-owned br-step-rt-* dir under temp_dir! */
+                    if (strncmp(rt_try, tc, tcl) == 0 && strncmp(rt_try + tcl, "/br-step-rt-", 12) == 0 &&
+                        strchr(rt_try + tcl + 12, '/') == NULL) {
+                        struct stat rst;
+                        if (lstat(rt_try, &rst) == 0 && S_ISDIR(rst.st_mode) && rst.st_uid == getuid() && (rst.st_mode & 0022U) == 0) {
+                            snprintf(tr_rtemp_canon, sizeof(tr_rtemp_canon), "%s", rt_try);
+                        }
+                    }
+                }
+            }
+            free(tmp_base);
+            free(tmp_canon);
+            free(rt_try);
         }
         if (req->event_path && req->event_path[0]) {
             if (!realpath(req->event_path, tr_ev_canon)) snprintf(tr_ev_canon, sizeof(tr_ev_canon), "%s", req->event_path);

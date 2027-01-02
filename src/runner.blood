@@ -419,7 +419,7 @@ priv fn maybe_run_golangci_lint_native(
         let tc_dest = std.path.join(std.path.join(cache_dir, "toolchains"), "golangci-lint-2.16.0")
         let tc_ready = std.path.join(tc_dest, ".bloodrun-tc-ready")
         let tc_exe = std.path.join(tc_dest, bin_name)
-        if ffi_path_owned_no_symlink(tc_dest, true, false) && ffi_path_owned_no_symlink(tc_ready, false, false) && file_exists(tc_exe) {
+        if ffi_path_owned_strict_no_symlink(tc_dest, true) && ffi_path_owned_no_symlink(tc_ready, false, false) && ffi_path_owned_strict_no_symlink(tc_exe, false) {
             gcl_dir = tc_dest
         } else if provision_golangci_lint_toolchain(cache_dir, locks) is .Some(pd) {
             gcl_dir = pd
@@ -725,11 +725,18 @@ priv fn has_js_mutating_api(lo: str, strict_fs: bool) -> bool {
        lo.contains("fs.rename") || lo.contains("createwritestream") || lo.contains("execsync") ||
        lo.contains("execfile") || lo.contains("spawnsync") || lo.contains("spawn(") || lo.contains("child_process") ||
        lo.contains("process.chdir") || lo.contains("listen(") || lo.contains("createserver") ||
+       lo.contains("process.env[") || lo.contains("globalthis[") || lo.contains("eval(") || lo.contains("new function") ||
        lo.contains("github_env") || lo.contains("github_output") || lo.contains("github_path") ||
        lo.contains("github_step_summary") {
         return true
     }
-    if strict_fs && (lo.contains("require('fs')") || lo.contains("require(\"fs\")") || lo.contains("from 'node:fs'") || lo.contains("from \"node:fs\"") || lo.contains("from 'fs'") || lo.contains("from \"fs\"")) {
+    if strict_fs && (lo.contains("require('fs')") || lo.contains("require(\"fs\")") ||
+                     lo.contains("require('node:fs')") || lo.contains("require(\"node:fs\")") ||
+                     lo.contains("import('fs')") || lo.contains("import(\"fs\")") ||
+                     lo.contains("import('node:fs')") || lo.contains("import(\"node:fs\")") ||
+                     lo.contains("fs/promises") ||
+                     lo.contains("from 'node:fs'") || lo.contains("from \"node:fs\"") ||
+                     lo.contains("from 'fs'") || lo.contains("from \"fs\"")) {
         return true
     }
     false
@@ -797,7 +804,7 @@ priv fn classify_parallel_js_check_cmd(cmd: str, workdir: str) -> i64 needs { st
             let t = toks[ti]
             if t == "--check" || t == "-c" || t == "--list-different" || t == "-l" { has_chk = true }
             else if t == "--write" || t == "-w" || t == "--cache" || t == "--cache-location" || t == "--cache-strategy" ||
-                    t == "--config" || t == "--stdin-filepath" || t == "-o" || t == "--output" {
+                    t == "--config" || t == "--plugin" || t == "--stdin-filepath" || t == "-o" || t == "--output" {
                 return 0
             }
             ti += 1u64
@@ -826,7 +833,10 @@ priv fn classify_parallel_js_check_cmd(cmd: str, workdir: str) -> i64 needs { st
             let t = toks[ti]
             if t == "--fix" || t == "--fix-dry-run" || t == "--cache" || t == "--cache-location" ||
                t == "--cache-file" || t == "--cache-strategy" || t == "-o" || t == "--output-file" ||
-               t == "--stdin" || t == "--init" || t == "--print-config" {
+               t == "--stdin" || t == "--init" || t == "--print-config" ||
+               t == "-c" || t == "--config" || t == "--plugin" || t == "--rulesdir" ||
+               t == "--parser" || t == "--format" || t == "-f" || t == "--resolve-plugins-relative-to" ||
+               t == "--ext" {
                 return 0
             }
             ti += 1u64
@@ -868,37 +878,59 @@ priv fn dir_has_pure_js_sources_rec(dir: str, depth: i64, mut count: u64) -> boo
     true
 }
 
-priv fn is_pure_js_check_ws(workdir: str, workspace: str, need_full_scan: bool) -> bool needs { std.sys.Fs } {
-    if !file_exists(std.path.join(workdir, "package.json")) { return false }
-    let check_dirs: Vec<str> = [workdir.clone()]
-    if workspace != workdir { check_dirs.push(workspace.clone()) }
-    let di: u64 = 0u64
-    while di < check_dirs.len() {
-        let d = check_dirs[di]
-        let entries = std.sys.Fs.list(d) catch { _ => return false }
-        let ei: u64 = 0u64
-        while ei < entries.len() {
-            let nm = entries[ei].name
+priv fn dir_has_pure_js_configs_rec(dir: str, depth: i64) -> bool needs { std.sys.Fs } {
+    if depth > 6 { return false }
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let nm = entries[ei].name
+        if nm == "." || nm == ".." || nm == ".git" || nm == "node_modules" || nm == "dist" || nm == "build" {
+            ei += 1u64; continue
+        }
+        let full = std.path.join(dir, nm)
+        let st_r = try std.sys.Fs.lstat(full)
+        let .Ok(st) = st_r else { return false }
+        if st.kind == .Dir {
+            if !dir_has_pure_js_configs_rec(full, depth + 1) { return false }
+        } else if st.kind == .File {
             let lo_nm = std.text.ascii_lower_str(nm)
             let is_cfg = lo_nm.starts_with("eslint.config.") || lo_nm.starts_with(".eslintrc") ||
                          lo_nm.starts_with("prettier.config.") || lo_nm.starts_with(".prettierrc") ||
-                         lo_nm.starts_with("vitest.config.") || lo_nm.starts_with("vite.config.")
+                         lo_nm.starts_with("vitest.config.") || lo_nm.starts_with("vite.config.") ||
+                         lo_nm == "tsconfig.json" || lo_nm.starts_with("tsconfig.")
             if is_cfg {
-                let full = std.path.join(d, nm)
-                let st_r = try std.sys.Fs.lstat(full)
-                let .Ok(st) = st_r else { return false }
-                if st.kind != .File || st.len > 262144u64 { return false }
+                if st.len > 262144u64 { return false }
                 let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
                 let .Some(txt) = txt_opt else { return false }
-                if has_js_mutating_api(std.text.ascii_lower_str(txt), false) { return false }
+                let tlo = std.text.ascii_lower_str(txt)
+                if has_js_mutating_api(tlo, false) || (lo_nm.starts_with("tsconfig") && tlo.contains("\"plugins\"")) {
+                    return false
+                }
+            } else if lo_nm == "package.json" {
+                if st.len > 1048576u64 { return false }
+                let ptxt_opt: Option<str> = try std.sys.Fs.read_text(full)
+                let .Some(ptxt) = ptxt_opt else { return false }
+                let plo = std.text.ascii_lower_str(ptxt)
+                if plo.contains("\"eslintconfig\"") || plo.contains("\"prettier\"") {
+                    return false
+                }
             }
-            ei += 1u64
+        } else {
+            return false
         }
-        di += 1u64
+        ei += 1u64
     }
+    true
+}
+
+priv fn is_pure_js_check_ws(workdir: str, workspace: str, need_full_scan: bool) -> bool needs { std.sys.Fs } {
+    if !file_exists(std.path.join(workdir, "package.json")) { return false }
+    if !dir_has_pure_js_configs_rec(workdir, 0) { return false }
+    if workspace != workdir && !dir_has_pure_js_configs_rec(workspace, 0) { return false }
     if need_full_scan {
         let cnt: u64 = 0u64
         if !dir_has_pure_js_sources_rec(workdir, 0, mut cnt) { return false }
+        if workspace != workdir && !dir_has_pure_js_sources_rec(workspace, 0, mut cnt) { return false }
     }
     true
 }
@@ -1925,7 +1957,10 @@ priv fn compute_traced_step_key(
 ) -> str {
     let mode_tag = if is_terminal_mode { "T" } else { "N" }
     let domain = sha256_hex_str("traced-v1\nREPO:${stable_repo_key}\nHENV:${host_env_sig}\nMODE:${mode_tag}")
-    if excl_detached_ref_name && !cmd_str.contains("GITHUB_REF") && (kv_get(step_env, "GITHUB_REF") ?? "") == "HEAD" {
+    if excl_detached_ref_name && !cmd_str.contains("GITHUB_REF") &&
+       (kv_get(step_env, "GITHUB_REF") ?? "") == "HEAD" &&
+       (kv_get(step_env, "GITHUB_REF_NAME") ?? "") == (kv_get(step_env, "GITHUB_SHA") ?? "") &&
+       !(kv_get(step_env, "GITHUB_SHA") ?? "").is_empty() {
         // On detached HEAD, GITHUB_REF_NAME holds the commit SHA; exclude from base key (still verified via needs_sha when read!).
         let norm_env = kv_clone(step_env)
         kv_set(mut norm_env, "GITHUB_REF_NAME", "HEAD")
@@ -5512,7 +5547,9 @@ priv fn execute_single_job(
                 let tr_res = trace_lookup_empty()
                 if can_traced_cache && !centry.hit {
                     let tr_excl_sha = kv_get(st.env, "GITHUB_SHA").is_none()
-                    let tr_excl_det_ref = kv_get(st.env, "GITHUB_REF_NAME").is_none()
+                    let tr_excl_det_ref = kv_get(st.env, "GITHUB_REF_NAME").is_none() &&
+                                          kv_get(job.env, "GITHUB_REF_NAME").is_none() &&
+                                          kv_get(wf.env, "GITHUB_REF_NAME").is_none()
                     let tr_henv = ffi_trace_host_env_sig(step_env)
                     tr_key = compute_traced_step_key(plat, stable_repo_key, job.instance_id, sname, cmd_str, shell, logical_wd, step_env, extra_path.view_of(), tr_henv, tr_excl_sha, tr_excl_det_ref, false)
                     if is_terminal_step {
@@ -5553,6 +5590,11 @@ priv fn execute_single_job(
                     step_cached = true
                     step_ms = now_ms_f64() - st0
                     step_ok = true
+                } else if tr_res.restore_error {
+                    step_ok = false
+                    step_cached = false
+                    tainted_ws = true
+                    job_err = "traced cached artifact restore failed"
                 } else if tr_res.hit {
                     step_cached = true
                     step_ms = now_ms_f64() - st0
