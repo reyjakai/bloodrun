@@ -14876,3 +14876,210 @@ jobs:
   assert.equal(rs2.code, 0, rs2.stderr + rs2.stdout);
   assert.equal(JSON.parse(rs2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'JSON-escaped secret in GITHUB_OUTPUT must refuse cache');
 });
+
+test('202. Lever 3c: missing /run/nscd AF_UNIX ENOENT trace support, clock cmd refusal, pnpm-aware Prettier cache, and pure Biome overlap', async (t) => {
+  // Part A (Linux): probing non-existent /var/run/nscd/socket caches cleanly in br_trace & invalidates on input edit,
+  // while a step explicitly invoking `date` refuses traced caching!
+  if (!isWin) {
+    const workA = await mkWork(t);
+    const cdirA = await mkWork(t);
+    await mkdir(join(workA, '.github', 'workflows'), { recursive: true });
+    await writeFile(join(workA, 'data.txt'), 'NSCD_V1\n');
+    await writeFile(join(workA, 'docs.md'), 'doc1\n');
+    await writeFile(join(workA, 'probe.mjs'), `
+import fs from 'node:fs';
+import net from 'node:net';
+const v = fs.readFileSync('data.txt', 'utf8').trim();
+if (v !== 'NSCD_V1') process.exit(4);
+if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'ok\\n');
+try { fs.readFileSync('/proc/' + process.pid + '/cgroup', 'utf8'); } catch {}
+const w = fs.watch('.', () => {});
+w.close();
+await new Promise((resolve) => {
+  const s = net.createConnection('/var/run/nscd/socket');
+  s.on('error', () => resolve());
+  s.on('connect', () => { s.destroy(); resolve(); });
+});
+console.log('PROBED:' + v);
+`);
+    await writeFile(join(workA, 'package.json'), JSON.stringify({
+      name: 't202-nscd', version: '1.0.0', scripts: { probe: 'node probe.mjs' },
+    }));
+    await writeFile(join(workA, '.github', 'workflows', 't202a.yml'), `name: T202A
+on: push
+jobs:
+  nscd:
+    runs-on: ubuntu-latest
+    steps:
+      - name: prep-taint
+        shell: bash
+        run: mkdir -p node_modules/x && echo 1 > node_modules/x/a
+      - name: run-probe
+        shell: bash
+        run: npm run probe
+  clock:
+    runs-on: ubuntu-latest
+    steps:
+      - name: prep-taint
+        shell: bash
+        run: mkdir -p node_modules/x && echo 1 > node_modules/x/a
+      - name: run-clock
+        shell: bash
+        run: T=$(date +%s) && npm run probe
+`);
+    await initGitRepo(workA);
+    if (!existsSync('/run/nscd/socket') && !existsSync('/var/run/nscd/socket')) {
+      const ra1 = await runBr(['run', '.github/workflows/t202a.yml', '-C', workA, '-j', 'nscd', '--cache', '--cache-dir', cdirA, '--json']);
+      assert.equal(ra1.code, 0, ra1.stderr + ra1.stdout);
+      await writeFile(join(workA, 'docs.md'), 'doc2\n');
+      const ra2 = await runBr(['run', '.github/workflows/t202a.yml', '-C', workA, '-j', 'nscd', '--cache', '--cache-dir', cdirA, '--json']);
+      assert.equal(ra2.code, 0, ra2.stderr + ra2.stdout);
+      assert.equal(JSON.parse(ra2.stdout).workflows[0].jobs[0].steps[1].cached, true, `missing /var/run/nscd/socket probe should hit br_trace on unrelated edit: ${ra2.stdout}`);
+      await writeFile(join(workA, 'data.txt'), 'NSCD_V2\n');
+      const ra3 = await runBr(['run', '.github/workflows/t202a.yml', '-C', workA, '-j', 'nscd', '--cache', '--cache-dir', cdirA, '--json']);
+      assert.notEqual(ra3.code, 0, 'editing read data.txt must invalidate nscd-probing traced step');
+      await writeFile(join(workA, 'data.txt'), 'NSCD_V1\n');
+    }
+    const rc1 = await runBr(['run', '.github/workflows/t202a.yml', '-C', workA, '-j', 'clock', '--cache', '--cache-dir', cdirA, '--json']);
+    assert.equal(rc1.code, 0, rc1.stderr + rc1.stdout);
+    const rc2 = await runBr(['run', '.github/workflows/t202a.yml', '-C', workA, '-j', 'clock', '--cache', '--cache-dir', cdirA, '--json']);
+    assert.equal(rc2.code, 0, rc2.stderr + rc2.stdout);
+    assert.equal(JSON.parse(rc2.stdout).workflows[0].jobs[0].steps[1].cached, false, 'command invoking date must never be served from traced cache');
+  }
+
+  // Part B (Linux & Windows): pnpm-aware Prettier accelerator hits on pnpm run <script>,
+  // invalidates when pnpm-lock.yaml changes, and refuses when a workspace symlink escapes .pnpm/!
+  const workB = await mkWork(t);
+  const cdirB = await mkWork(t);
+  await mkdir(join(workB, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(workB, 'node_modules', '.bin'), { recursive: true });
+  const prRealDir = isWin
+    ? join(workB, 'node_modules', 'prettier')
+    : join(workB, 'node_modules', '.pnpm', 'prettier@3.10.3', 'node_modules', 'prettier');
+  await mkdir(prRealDir, { recursive: true });
+  await writeFile(join(prRealDir, 'package.json'), JSON.stringify({ name: 'prettier', version: '3.10.3' }));
+  if (!isWin) {
+    await execFileAsync('ln', ['-s', '.pnpm/prettier@3.10.3/node_modules/prettier', join(workB, 'node_modules', 'prettier')]);
+  }
+  await writeFile(join(workB, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\npackages:\n  prettier@3.10.3: {}\n");
+  await writeFile(join(workB, 'package.json'), JSON.stringify({
+    name: 't202-prettier-pnpm', version: '1.0.0',
+    scripts: { 'test:format': 'prettier . --list-different' },
+  }, null, 2));
+  await writeFile(join(workB, 'node_modules', '.bin', 'prettier-stub.mjs'), `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const ci = args.indexOf('--cache-location');
+if (ci >= 0 && args[ci + 1]) {
+  const cf = args[ci + 1];
+  const had = fs.existsSync(cf);
+  console.log('PR_ACCEL:' + (had ? 'WARM' : 'COLD'));
+  fs.writeFileSync(cf, 'cached-v1');
+} else {
+  console.log('PR_ACCEL:RAW');
+}
+`);
+  if (isWin) {
+    await writeFile(join(workB, 'node_modules', '.bin', 'prettier.cmd'), `@echo off\r\nnode "%~dp0prettier-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(workB, 'node_modules', '.bin', 'prettier'), `#!/bin/sh\nexec node "$(dirname "$0")/prettier-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(workB, '.github', 'workflows', 't202b.yml'), `name: T202B
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: prep-taint
+        shell: ${SHELL}
+        run: ${isWin ? `New-Item -ItemType Directory -Force node_modules\\t | Out-Null; Set-Content -Path node_modules\\t\\x -Value 1` : `mkdir -p node_modules/t && echo 1 > node_modules/t/x`}
+      - shell: ${SHELL}
+        run: pnpm run test:format
+`);
+  await initGitRepo(workB);
+
+  const rb1 = await runBr(['run', '.github/workflows/t202b.yml', '-C', workB, '--cache', '--cache-dir', cdirB]);
+  assert.equal(rb1.code, 0, rb1.stderr + rb1.stdout);
+  assert.ok(rb1.stdout.includes('PR_ACCEL:COLD'), `first pnpm run test:format must invoke Prettier accel cold: ${rb1.stdout}`);
+  const rb2 = await runBr(['run', '.github/workflows/t202b.yml', '-C', workB, '--cache', '--cache-dir', cdirB]);
+  assert.equal(rb2.code, 0, rb2.stderr + rb2.stdout);
+  assert.ok(rb2.stdout.includes('PR_ACCEL:WARM'), `second pnpm run test:format must reuse Prettier cache: ${rb2.stdout}`);
+  // Mutating pnpm-lock.yaml MUST invalidate the Prettier cache key (cold again)!
+  await writeFile(join(workB, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\npackages:\n  prettier@3.10.4: {}\n");
+  const rb3 = await runBr(['run', '.github/workflows/t202b.yml', '-C', workB, '--cache', '--cache-dir', cdirB]);
+  assert.equal(rb3.code, 0, rb3.stderr + rb3.stdout);
+  assert.ok(rb3.stdout.includes('PR_ACCEL:COLD'), `changing pnpm-lock.yaml must invalidate Prettier cache key: ${rb3.stdout}`);
+
+  if (!isWin) {
+    // Workspace symlink escaping .pnpm/ MUST disable Prettier accel (fail closed -> PR_ACCEL:RAW)!
+    await mkdir(join(workB, 'packages', 'local-pkg'), { recursive: true });
+    await writeFile(join(workB, 'packages', 'local-pkg', 'package.json'), '{"name":"local-pkg","version":"1.0.0"}');
+    await execFileAsync('ln', ['-s', '../packages/local-pkg', join(workB, 'node_modules', 'local-pkg')]);
+    // Provide a fake `pnpm` stub that runs `node_modules/.bin/prettier . --list-different` when accel declines.
+    const pbin = await mkWork(t);
+    await writeFile(join(pbin, 'pnpm'), `#!/bin/sh\nexec ./node_modules/.bin/prettier . --list-different\n`, { mode: 0o755 });
+    const rbEsc = await runBr(['run', '.github/workflows/t202b.yml', '-C', workB, '--cache', '--cache-dir', cdirB], {
+      env: { ...process.env, PATH: `${pbin}:${process.env.PATH || ''}` },
+    });
+    assert.equal(rbEsc.code, 0, rbEsc.stderr + rbEsc.stdout);
+    assert.ok(rbEsc.stdout.includes('PR_ACCEL:RAW'), `workspace symlink outside .pnpm/ must fail closed and skip Prettier accel: ${rbEsc.stdout}`);
+  }
+
+  // Part C (Linux & Windows): pure read-only Biome steps overlap concurrently even with an unrelated symlink in repo,
+  // and fail-fast cleanly when a checked file breaks!
+  const workC = await mkWork(t);
+  const cdirC = await mkWork(t);
+  const binC = await mkWork(t);
+  await mkdir(join(workC, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(workC, 'docs'), { recursive: true });
+  await writeFile(join(workC, 'docs', 'readme.md'), 'hi\n');
+  if (!isWin) {
+    await execFileAsync('ln', ['-s', 'docs/readme.md', join(workC, 'README.md')]);
+  }
+  await writeFile(join(workC, 'biome.jsonc'), '{\n  // no plugins\n  "formatter": { "enabled": true }\n}\n');
+  await writeFile(join(workC, 'src.ts'), 'export const OK = true;\n');
+  await writeFile(join(workC, 'package.json'), JSON.stringify({
+    name: 't202-biome', version: '1.0.0',
+    scripts: { 'format:check': 'biome check .', 'lint:check': 'biome lint .' },
+  }, null, 2));
+  await writeFile(join(binC, 'biome-stub.mjs'), `
+import fs from 'node:fs';
+const sub = process.argv[2] || '';
+const txt = fs.readFileSync('src.ts', 'utf8');
+const t0 = Date.now(); while (Date.now() - t0 < 900) {}
+if (sub === 'check' && txt.includes('BAD_FMT')) { console.error('FMT_FAIL'); process.exit(1); }
+console.log('BIOME:' + sub);
+`);
+  if (isWin) {
+    await writeFile(join(binC, 'biome.cmd'), `@echo off\r\nnode "%~dp0biome-stub.mjs" %*\r\n`);
+    await writeFile(join(binC, 'npm.cmd'), `@echo off\r\nif "%1"=="run" if "%2"=="format:check" goto fmt\r\nif "%1"=="run" if "%2"=="lint:check" goto lnt\r\nexit /b 1\r\n:fmt\r\nnode "%~dp0biome-stub.mjs" check\r\nexit /b %errorlevel%\r\n:lnt\r\nnode "%~dp0biome-stub.mjs" lint\r\nexit /b %errorlevel%\r\n`);
+  } else {
+    await writeFile(join(binC, 'biome'), `#!/bin/sh\nexec node "$(dirname "$0")/biome-stub.mjs" "$@"\n`, { mode: 0o755 });
+    await writeFile(join(binC, 'npm'), `#!/bin/sh\nif [ "$1" = "run" ] && [ "$2" = "format:check" ]; then exec node "$(dirname "$0")/biome-stub.mjs" check; fi\nif [ "$1" = "run" ] && [ "$2" = "lint:check" ]; then exec node "$(dirname "$0")/biome-stub.mjs" lint; fi\nexit 1\n`, { mode: 0o755 });
+  }
+  await writeFile(join(workC, '.github', 'workflows', 't202c.yml'), `name: T202C
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    env:
+      PATH: ${JSON.stringify(binC + (isWin ? ';' : ':') + (process.env.PATH || ''))}
+    steps:
+      - shell: ${SHELL}
+        run: npm run format:check
+      - shell: ${SHELL}
+        run: npm run lint:check
+`);
+  await initGitRepo(workC);
+  const rcOk = await runBr(['run', '.github/workflows/t202c.yml', '-C', workC, '--cache-dir', cdirC]);
+  assert.equal(rcOk.code, 0, rcOk.stderr + rcOk.stdout);
+  const i1 = rcOk.stdout.indexOf('BIOME:check');
+  const i2 = rcOk.stdout.indexOf('BIOME:lint');
+  assert.ok(i1 >= 0 && i2 > i1, `biome batch must preserve output order: ${rcOk.stdout}`);
+  await writeFile(join(workC, 'src.ts'), 'export const BAD_FMT = 1;\n');
+  const rcFail = await runBr(['run', '.github/workflows/t202c.yml', '-C', workC, '--cache-dir', cdirC, '--json']);
+  assert.notEqual(rcFail.code, 0, 'broken format must fail biome batch');
+  const cs = JSON.parse(rcFail.stdout).workflows[0].jobs[0].steps;
+  assert.equal(cs[0].outcome, 'failure');
+  assert.equal(cs[1].outcome, 'skipped', 'second biome step must be skipped on fail-fast');
+});

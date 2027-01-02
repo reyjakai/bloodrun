@@ -708,8 +708,23 @@ static bool tr_is_proc_safe_stat(const char *p) {
         strcmp(p, "/proc/self/schedstat") == 0 || strcmp(p, "/proc/self/comm") == 0 ||
         strcmp(p, "/proc/thread-self/stat") == 0 || strcmp(p, "/proc/thread-self/status") == 0 ||
         strcmp(p, "/proc/thread-self/statm") == 0 || strcmp(p, "/proc/thread-self/maps") == 0 ||
-        strcmp(p, "/proc/thread-self/mountinfo") == 0) {
+        strcmp(p, "/proc/thread-self/cgroup") == 0 || strcmp(p, "/proc/thread-self/mountinfo") == 0) {
         return true;
+    }
+    /* Also allow numeric /proc/<pid>/<safe-stat> (e.g. Node/vitest/JVM reading /proc/<pid>/cgroup);
+     * never includes sensitive entries (environ/cmdline/mem/maps/mounts/fdinfo/root/cwd). */
+    if (strncmp(p, "/proc/", 6) == 0 && p[6] >= '0' && p[6] <= '9') {
+        const char *q = p + 6;
+        while (*q >= '0' && *q <= '9') q++;
+        if (*q == '/') {
+            const char *leaf = q + 1;
+            if (strcmp(leaf, "cgroup") == 0 || strcmp(leaf, "stat") == 0 ||
+                strcmp(leaf, "status") == 0 || strcmp(leaf, "statm") == 0 ||
+                strcmp(leaf, "limits") == 0 || strcmp(leaf, "oom_score_adj") == 0 ||
+                strcmp(leaf, "schedstat") == 0 || strcmp(leaf, "comm") == 0) {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -751,7 +766,9 @@ static bool tr_is_step_cmd_file(const tr_ctx *c, const char *p) {
     if (c->step_len == 0 || strncmp(p, c->step_canon, c->step_len) != 0) return false;
     if (p[c->step_len] != '/') return false;
     const char *f = p + c->step_len + 1;
-    return strcmp(f, "env") == 0 || strcmp(f, "path") == 0 || strcmp(f, "output") == 0 ||
+    return strcmp(f, "github_env") == 0 || strcmp(f, "github_path") == 0 || strcmp(f, "github_output") == 0 ||
+           strcmp(f, "github_state") == 0 || strcmp(f, "github_summary") == 0 ||
+           strcmp(f, "env") == 0 || strcmp(f, "path") == 0 || strcmp(f, "output") == 0 ||
            strcmp(f, "state") == 0 || strcmp(f, "summary") == 0 ||
            strncmp(f, "run.", 4) == 0;
 }
@@ -785,10 +802,21 @@ static bool tr_is_ignored_path(const tr_ctx *c, const char *p, uint8_t dep_kind)
         if (c->glint_cache_len > 0 && tr_path_prefix_eq(p, c->glint_cache_canon, c->glint_cache_len)) return true;
         if (c->npm_logs_len > 0 && tr_path_prefix_eq(p, c->npm_logs_canon, c->npm_logs_len)) return true;
     }
-    /* Volatile /tmp, /var/tmp, RUNNER_TEMP directory listings/stats (specific user fixtures inside /tmp are NOT ignored!) */
+    /* Volatile /tmp, /var/tmp, RUNNER_TEMP, and bloodrun's isolated-workspace slot container (/tmp/br-u<uid>)
+     * directory listings/stats (specific file probes like /tmp/br-u1000/package.json are NOT ignored!). */
     if (dep_kind == TR_DEP_DIR || dep_kind == TR_DEP_KIND) {
         if (strcmp(p, "/tmp") == 0 || strcmp(p, "/var/tmp") == 0) return true;
         if (c->rtemp_len > 0 && strcmp(p, c->rtemp_canon) == 0) return true;
+        size_t plen = strlen(p);
+        if (c->ws_len > plen + 1 && strncmp(c->ws_canon, p, plen) == 0 && c->ws_canon[plen] == '/' &&
+            strchr(c->ws_canon + plen + 1, '/') == NULL) {
+            const char *base = strrchr(p, '/');
+            if (base && strncmp(base, "/br-u", 5) == 0 && base[5] >= '0' && base[5] <= '9') {
+                const char *dg = base + 5;
+                while (*dg >= '0' && *dg <= '9') dg++;
+                if (*dg == '\0') return true;
+            }
+        }
     }
     /* Negative probes (M:) inside RUNNER_TEMP are ephemeral random temp names */
     if (dep_kind == TR_DEP_MISS && c->rtemp_len > 0 && tr_path_prefix_eq(p, c->rtemp_canon, c->rtemp_len)) {
@@ -1348,6 +1376,14 @@ static bool tr_check_sockaddr(tr_ctx *c, pid_t tid, uint64_t addr_ptr, uint64_t 
         struct stat ust;
         bool u_pok = false;
         int ur = tr_resolve_at(c, tid, AT_FDCWD, spath, true, false, uabs, &ust, &u_pok);
+        /* On Linux hosts without nscd (e.g. Ubuntu), glibc/JVM/dotnet getpwuid() probes
+         * /var/run/nscd/socket -> /run/nscd (ENOENT on intermediate dir, so u_pok == false).
+         * Record the missing dir dep and allow since connect() is guaranteed to fail with ENOENT. */
+        if (ur == 0 && (strcmp(uabs, "/run/nscd") == 0 || strcmp(uabs, "/var/run/nscd") == 0 ||
+                        tr_path_prefix_eq(uabs, "/run/systemd/resolve", 20))) {
+            tr_record_miss(c, uabs);
+            return true;
+        }
         const char *chk = (ur == 1 || (ur == 0 && u_pok)) ? uabs : NULL;
         if (chk) {
             if (strcmp(chk, "/run/nscd/socket") == 0 || strcmp(chk, "/var/run/nscd/socket") == 0 ||
@@ -1986,6 +2022,26 @@ static bool tr_handle_syscall(tr_ctx *c, pid_t tid, tr_tid_slot *ts) {
         }
         return false;
     }
+#ifdef SYS_inotify_add_watch
+    if (nr == SYS_inotify_add_watch) {
+        if (tr_read_cstr(tid, a1, raw, sizeof(raw))) {
+            int r = tr_resolve_at(c, tid, AT_FDCWD, raw, true, true, abs_p, &st, NULL);
+            if (r == 0) {
+                tr_record_miss(c, abs_p);
+                return false;
+            }
+            if (r == 1) {
+                const char *rel = NULL;
+                if (tr_is_in_ws(c, abs_p, &rel) || tr_is_ignored_path(c, abs_p, TR_DEP_KIND)) {
+                    tr_record_kind(c, abs_p, &st);
+                    return false;
+                }
+            }
+        }
+        tr_set_untraced(c, "INOTIFY_EXT");
+        return false;
+    }
+#endif
     /* Anything else trapped is an explicit fail-closed syscall (open_by_handle_at, mount, unshare, setns, xattr, ptrace, bpf, etc.) */
     {
         char why[64];

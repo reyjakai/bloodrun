@@ -762,7 +762,7 @@ priv fn js_cmd_no_metachars(s: str) -> bool {
     true
 }
 
-priv fn is_pnpm_builtin_subcmd(tok: str) -> bool {
+pub fn is_pnpm_builtin_subcmd(tok: str) -> bool {
     let t = std.text.ascii_lower_str(tok)
     t == "install" || t == "i" || t == "add" || t == "remove" || t == "rm" ||
     t == "update" || t == "up" || t == "run" || t == "exec" || t == "dlx" ||
@@ -827,7 +827,7 @@ priv fn classify_parallel_js_check_cmd(cmd: str, workdir: str) -> i64 needs { st
             }
             ti += 1u64
         }
-        return 1
+        return 3
     }
     if tool == "vitest" {
         if idx + 1u64 < toks.len() && toks[idx + 1u64] == "run" && idx + 2u64 == toks.len() { return 2 }
@@ -1255,15 +1255,49 @@ priv fn dir_has_pure_js_configs_rec(dir: str, depth: i64) -> bool needs { std.sy
                 if st.len > 1048576u64 { return false }
                 let ptxt_opt: Option<str> = try std.sys.Fs.read_text(full)
                 let .Some(ptxt) = ptxt_opt else { return false }
-                let plo = std.text.ascii_lower_str(ptxt)
-                if plo.contains("\"eslintconfig\"") || plo.contains("\"prettier\"") {
-                    return false
+                let pbytes = std.bytes.of_str(ptxt)
+                let pc = std.json.Cursor.new(pbytes.view_of())
+                let rf_e = try pc.get_field("eslintConfig")
+                let .Ok(opt_e) = rf_e else { return false }
+                if opt_e.is_some() { return false }
+                let pc2 = std.json.Cursor.new(pbytes.view_of())
+                let rf_p = try pc2.get_field("prettier")
+                let .Ok(opt_p) = rf_p else { return false }
+                if opt_p is .Some(pv) {
+                    // Reject bare-string shared prettier configs or configs with plugins; allow pure inline formatting objects.
+                    let .Ok(pk) = (try pv.kind()) else { return false }
+                    if pk != .Object { return false }
+                    if (try pv.get_field("plugins")) is .Ok(op_pl) {
+                        if op_pl.is_some() { return false }
+                    } else { return false }
+                    if ptxt.contains("prettier-plugin-") { return false }
                 }
             }
         } else {
             return false
         }
         ei += 1u64
+    }
+    true
+}
+
+priv fn is_pure_biome_check_ws(workdir: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if !file_exists(std.path.join(workdir, "package.json")) { return false }
+    let .Some(b_dirs) = collect_parent_dirs_confined(workdir, workspace) else { return false }
+    let bcfgs: [str; 2] = ["biome.json", "biome.jsonc"]
+    let bi: u64 = 0u64
+    while bi < b_dirs.len() {
+        let ci: u64 = 0u64
+        while ci < 2u64 {
+            let bp = std.path.join(b_dirs[bi], bcfgs[ci])
+            if file_exists(bp) {
+                let .Some(btxt) = read_confined_regular_text(b_dirs[bi], bcfgs[ci], 524288u64) else { return false }
+                let clean = std.text.ascii_lower_str(strip_jsonc_comments(btxt))
+                if clean.contains("\"plugins\"") { return false }
+            }
+            ci += 1u64
+        }
+        bi += 1u64
     }
     true
 }
@@ -2242,6 +2276,12 @@ priv fn cmd_is_trace_eligible(cmd: str) -> bool {
     while ti < toks.len() {
         let t = toks[ti]
         let next = if ti + 1u64 < toks.len() { toks[ti + 1u64] } else { "" }
+        // Never trace commands explicitly invoking wall-clock or RNG sources in the shell script.
+        if t == "date" || t.ends_with("/date") || t == "get-date" || t == "uuidgen" ||
+           t.contains("$$random") || t.contains("$${random") ||
+           t.contains("/dev/urandom") || t.contains("/dev/random") {
+            return false
+        }
         if (t == "npm" || t == "pnpm" || t == "yarn" || t == "bun") &&
            (next == "install" || next == "i" || next == "ci" || next == "add" || next == "update" || next == "upgrade" ||
             next == "config" || next == "set" || next == "--version" || next == "-v" || next == "version") {
@@ -4345,6 +4385,63 @@ priv fn combine_cancel_files(c1: str, c2: str) -> str {
     else { c2.clone() }
 }
 
+priv fn cache_path_may_overlap_workspace(cp: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if cp.trim().is_empty() { return true }
+    let ws_norm = norm_cmp_path(workspace)
+    let ws_real = ffi_realpath(workspace)
+    let ws_rnorm = if !ws_real.is_empty() { norm_cmp_path(ws_real) } else { "" }
+    let home_dir = ffi_home_dir()
+    let lines = cp.lines()
+    let saw_any: bool = false
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let ln = lines[li].trim()
+        if ln.is_empty() { li += 1u64; continue }
+        if ln.starts_with("!") { ln = ln[1u64..ln.len()].trim() }
+        if ln.is_empty() { li += 1u64; continue }
+        saw_any = true
+        if ln.contains("*") || ln.contains("?") || ln.contains("..") { return true }
+        let exp: str = ""
+        if ln == "~" || ln.starts_with("~/") || ln.starts_with("~\\") {
+            if home_dir.is_empty() { return true }
+            exp = if ln.len() <= 2u64 { home_dir.clone() } else { std.path.join(home_dir, str_own(ln[2u64..ln.len()])) }
+        } else if ln.starts_with("/") || (ln.len() >= 3u64 && is_ascii_alpha(ln.byte(0u64)) && ln.byte(1u64) == 58u8 && (ln.byte(2u64) == 47u8 || ln.byte(2u64) == 92u8)) {
+            exp = str_own(ln)
+        } else {
+            return true
+        }
+        let en = norm_cmp_path(exp)
+        if en.is_empty() { return true }
+        if !ws_norm.is_empty() && (en == ws_norm || en.starts_with("${ws_norm}/") || ws_norm.starts_with("${en}/")) { return true }
+        if !ws_rnorm.is_empty() && (en == ws_rnorm || en.starts_with("${ws_rnorm}/") || ws_rnorm.starts_with("${en}/")) { return true }
+        let er = ffi_realpath(exp)
+        if !er.is_empty() {
+            let ern = norm_cmp_path(er)
+            if !ws_norm.is_empty() && (ern == ws_norm || ern.starts_with("${ws_norm}/") || ws_norm.starts_with("${ern}/")) { return true }
+            if !ws_rnorm.is_empty() && (ern == ws_rnorm || ern.starts_with("${ws_rnorm}/") || ws_rnorm.starts_with("${ern}/")) { return true }
+        }
+        li += 1u64
+    }
+    !saw_any
+}
+
+priv fn post_hooks_may_read_workspace(post_nodes: [DeferredNodePost], post_caches: [PostCacheSave], workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    let i: u64 = 0u64
+    while i < post_nodes.len() {
+        let pn = post_nodes[i]
+        if !pn.is_cache_save { return true }
+        let cp = kv_get_ci(pn.inputs, "path") ?? ""
+        if cache_path_may_overlap_workspace(cp, workspace) { return true }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < post_caches.len() {
+        if cache_path_may_overlap_workspace(post_caches[j].path, workspace) { return true }
+        j += 1u64
+    }
+    false
+}
+
 priv fn execute_single_job(
     wf: Workflow,
     opts: RunOpts,
@@ -5878,7 +5975,7 @@ priv fn execute_single_job(
                     johi += 1u64
                 }
                 let is_ext_fx = is_external_api_side_effect_cmd(cmd_str) || is_deploy_named(job.id, eff_job_name, sname) || !job.environment.is_empty()
-                let is_terminal_step = isolate_this_run && !job_outs_use_hashfiles && si + 1u64 == job.steps.len() && job_post_nodes.is_empty() && job_post_caches.is_empty() && started_compose.is_empty() && !has_live_services && !is_ext_fx
+                let is_terminal_step = isolate_this_run && !job_outs_use_hashfiles && si + 1u64 == job.steps.len() && !post_hooks_may_read_workspace(job_post_nodes.view_of(), job_post_caches.view_of(), workspace) && started_compose.is_empty() && !has_live_services && !is_ext_fx
                 let term_ckey: str = ""
                 let wd_check_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
                 let has_def_ws_for_wd = !deferred_arts.is_empty() || !deferred_npm.is_empty() || !deferred_npm_cmd.is_empty() || !deferred_locals.is_empty()
@@ -7231,6 +7328,7 @@ priv fn execute_single_job(
                                 let first_js_kind: i64 = if !batch_is_cargo { classify_parallel_js_check_cmd(cmd_str, workdir) } else { 0 }
                                 if batch_is_cargo || first_js_kind > 0 {
                                 let js_has_vitest: bool = first_js_kind == 2
+                                let js_all_biome: bool = first_js_kind == 3
                                 let max_cg_batch: u64 = if BrCore.cpu_count().to_u64() >= 4u64 { 4u64 } else { BrCore.cpu_count().to_u64() }
                                 let cg_names: Vec<str> = [sname.clone()]
                                 let cg_cmds: Vec<str> = [cmd_str.clone()]
@@ -7264,6 +7362,7 @@ priv fn execute_single_job(
                                         let jk = classify_parallel_js_check_cmd(ccmd, workdir)
                                         if jk == 0 { break }
                                         if jk == 2 { js_has_vitest = true }
+                                        if jk != 3 { js_all_biome = false }
                                     }
                                     let .Ok(cnm) = step_display_name_checked(cst, scan_i, ectx) else { break }
                                     if is_deploy_named(job.id, eff_job_name, cnm) { break }
@@ -7288,7 +7387,7 @@ priv fn execute_single_job(
                                     scan_i += 1u64
                                 }
                                 let cg_k = cg_cmds.len()
-                                let js_ws_ok = batch_is_cargo || (cg_k >= 2u64 && is_pure_js_check_ws(workdir, workspace, js_has_vitest))
+                                let js_ws_ok = batch_is_cargo || (cg_k >= 2u64 && (if js_all_biome { is_pure_biome_check_ws(workdir, workspace) } else { is_pure_js_check_ws(workdir, workspace, js_has_vitest) }))
                                 if cg_k >= 2u64 && js_ws_ok {
                                     did_spec_pair = true
                                     workspace_mutated = true
@@ -7307,6 +7406,25 @@ priv fn execute_single_job(
                                     while cmk_i < masks.len() { cg_mk.push(masks[cmk_i].clone()); cmk_i += 1u64 }
                                     let cg_tr_deps: Vec<str> = []
                                     let cg_tr_henv: str = ""
+                                    let cg_exec_cmds: Vec<str> = []
+                                    let cg_pr_preps: Vec<Option<PrettierPrep>> = []
+                                    let cpi_p: u64 = 0u64
+                                    while cpi_p < cg_k {
+                                        let pr_opt: Option<PrettierPrep> = if !batch_is_cargo && eff_use_cache && opts.smart_cache && !cache_dir.is_empty() {
+                                            accel_prettier_prepare(plat, stable_repo_key, job.instance_id, cg_cmds[cpi_p], cg_shells[cpi_p], workspace, workdir, logical_wd, cache_dir, step_env, cg_ep.view_of(), opts.sandbox_strict)
+                                        } else { .None }
+                                        match pr_opt {
+                                            .Some(pp) => {
+                                                cg_exec_cmds.push(pp.full_cmd.clone())
+                                                cg_pr_preps.push(.Some(pp))
+                                            }
+                                            .None => {
+                                                cg_exec_cmds.push(cg_cmds[cpi_p].clone())
+                                                cg_pr_preps.push(.None)
+                                            }
+                                        }
+                                        cpi_p += 1u64
+                                    }
                                     let cg_trace_ok = !batch_is_cargo && can_traced_cache && !cache_dir.is_empty()
                                     if cg_trace_ok {
                                         let tr_tmp_d = std.path.join(cache_dir, ".trace-tmp")
@@ -7315,7 +7433,7 @@ priv fn execute_single_job(
                                             cg_tr_henv = ffi_trace_host_env_sig(step_env)
                                             let tdi: u64 = 0u64
                                             while tdi < cg_k {
-                                                if cmd_is_trace_eligible(cg_cmds[tdi]) {
+                                                if cg_pr_preps[tdi].is_none() && cmd_is_trace_eligible(cg_cmds[tdi]) {
                                                     cg_tr_deps.push(std.path.join(tr_tmp_d, "tr-b-${ffi_random_hex(8)}.dep"))
                                                 } else {
                                                     cg_tr_deps.push("")
@@ -7324,10 +7442,14 @@ priv fn execute_single_job(
                                             }
                                         }
                                     }
-                                    let cg_res = run_parallel_cargo_batch(cg_cmds.view_of(), cg_shells.view_of(), cg_tms.view_of(), cg_tr_deps.view_of(), workdir, workspace, eff_event_path, cg_env, cg_ep.view_of(), cg_mk.view_of(), log_pfx, step_cancel_file)
+                                    let cg_res = run_parallel_cargo_batch(cg_exec_cmds.view_of(), cg_shells.view_of(), cg_tms.view_of(), cg_tr_deps.view_of(), workdir, workspace, eff_event_path, cg_env, cg_ep.view_of(), cg_mk.view_of(), log_pfx, step_cancel_file)
                                     let bj: u64 = 0u64
                                     while bj < cg_k {
                                         let bj_dep = if bj < cg_tr_deps.len() { cg_tr_deps[bj].clone() } else { "" }
+                                        if cg_pr_preps[bj] is .Some(pp_c) {
+                                            let pp_ok = job_ok && cg_res[bj].ran && cg_res[bj].exit_code == 0
+                                            accel_prettier_commit(pp_c, pp_ok)
+                                        }
                                         if !job_ok {
                                             if !bj_dep.is_empty() { let _ = ffi_rm_rf(bj_dep) }
                                             step_reports.push(StepReport {
@@ -7478,17 +7600,31 @@ priv fn execute_single_job(
                                             let b_shs: Vec<str> = []
                                             let b_tms: Vec<i64> = []
                                             let b_deps: Vec<str> = []
+                                            let b_preps: Vec<Option<PrettierPrep>> = []
                                             let ci: u64 = 0u64
                                             while ci < chunk {
                                                 let idx_m = miss_idxs[mi + ci]
-                                                b_cmds.push(ch_cmds[idx_m].clone())
+                                                let lp_opt: Option<PrettierPrep> = if eff_use_cache && opts.smart_cache && !cache_dir.is_empty() {
+                                                    accel_prettier_prepare(plat, stable_repo_key, "${job.instance_id}::chain[${idx_m}]", ch_cmds[idx_m], shell, workspace, workdir, logical_wd, cache_dir, step_env, ch_ep.view_of(), opts.sandbox_strict)
+                                                } else { .None }
+                                                match lp_opt {
+                                                    .Some(pp) => {
+                                                        b_cmds.push(pp.full_cmd.clone())
+                                                        b_preps.push(.Some(pp))
+                                                        b_deps.push("")
+                                                    }
+                                                    .None => {
+                                                        b_cmds.push(ch_cmds[idx_m].clone())
+                                                        b_preps.push(.None)
+                                                        if ch_tr_dir_ok {
+                                                            b_deps.push(std.path.join(tr_tmp_ch, "tr-c-${ffi_random_hex(8)}.dep"))
+                                                        } else {
+                                                            b_deps.push("")
+                                                        }
+                                                    }
+                                                }
                                                 b_shs.push(shell.clone())
                                                 b_tms.push(tms)
-                                                if ch_tr_dir_ok {
-                                                    b_deps.push(std.path.join(tr_tmp_ch, "tr-c-${ffi_random_hex(8)}.dep"))
-                                                } else {
-                                                    b_deps.push("")
-                                                }
                                                 ci += 1u64
                                             }
                                             let b_res: Vec<ExecOutput> = if chunk == 1u64 {
@@ -7502,6 +7638,9 @@ priv fn execute_single_job(
                                                 let idx_m = miss_idxs[mi + ri2]
                                                 let rr = b_res[ri2]
                                                 let r_ok = rr.ran && rr.exit_code == 0
+                                                if b_preps[ri2] is .Some(pp_l) {
+                                                    accel_prettier_commit(pp_l, r_ok)
+                                                }
                                                 ch_ok[idx_m] = r_ok
                                                 ch_tmo[idx_m] = rr.timed_out
                                                 ch_log[idx_m] = rr.out_log.clone()

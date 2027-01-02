@@ -172,7 +172,12 @@ pub fn compute_blood_accel_key(
 
     let pi: u64 = 0u64
     while pi < extra_path.len() {
-        sha_update_cstr(mut h, "P:${normalize_toolchain_path_for_key(extra_path[pi])}")
+        let ep_it = extra_path[pi]
+        if corepack_shims_dir_sig(ep_it) is .Some(csig) {
+            sha_update_cstr(mut h, "P:${csig}")
+        } else {
+            sha_update_cstr(mut h, "P:${normalize_toolchain_path_for_key(ep_it)}")
+        }
         pi += 1u64
     }
 
@@ -297,6 +302,60 @@ priv fn has_nested_eslintrc(dir: str, depth: i64) -> bool needs { std.sys.Fs, Br
         }
         if entries[i].kind == .Dir {
             if has_nested_eslintrc(std.path.join(dir, nm), depth + 1) { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Returns true if <dir>/node_modules has any symlink that is NOT a standard pnpm-lock.yaml
+// symlink confined strictly inside <dir>/node_modules/.pnpm/ (workspace `link:` or escaping symlinks fail closed!).
+priv fn has_non_pnpm_symlinked_node_modules_pkg(dir: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    let nm = std.path.join(dir, "node_modules")
+    let nm_st_r = try std.sys.Fs.lstat(nm)
+    let .Ok(nm_st) = nm_st_r else { return false }
+    if nm_st.kind == .Symlink { return true }
+    if nm_st.kind != .Dir { return false }
+    let has_plock = file_exists(std.path.join(dir, "pnpm-lock.yaml")) ||
+                    (workspace != dir && file_exists(std.path.join(workspace, "pnpm-lock.yaml")))
+    let pnpm_pfx: str = ""
+    if has_plock {
+        let pdir_real = ffi_realpath(std.path.join(nm, ".pnpm"))
+        if !pdir_real.is_empty() && dir_exists(pdir_real) {
+            pnpm_pfx = "${norm_cmp_path(pdir_real)}/"
+        }
+    }
+    let entries = std.sys.Fs.list(nm) catch { _ => return true }
+    if entries.len() > 2048u64 { return true }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        if name == "." || name == ".." || name == ".bin" || name == ".pnpm" { i += 1u64; continue }
+        let full = std.path.join(nm, name)
+        let st_r = try std.sys.Fs.lstat(full)
+        let .Ok(st) = st_r else { return true }
+        if st.kind == .Symlink {
+            if pnpm_pfx.is_empty() { return true }
+            let tgt = ffi_realpath(full)
+            if tgt.is_empty() || !norm_cmp_path(tgt).starts_with(pnpm_pfx) { return true }
+        } else if st.kind == .Dir && name.starts_with("@") {
+            let subs = std.sys.Fs.list(full) catch { _ => return true }
+            if subs.len() > 256u64 { return true }
+            let si: u64 = 0u64
+            while si < subs.len() {
+                let snm = subs[si].name
+                if snm != "." && snm != ".." {
+                    let sfull = std.path.join(full, snm)
+                    let sst_r = try std.sys.Fs.lstat(sfull)
+                    let .Ok(sst) = sst_r else { return true }
+                    if sst.kind == .Symlink {
+                        if pnpm_pfx.is_empty() { return true }
+                        let stgt = ffi_realpath(sfull)
+                        if stgt.is_empty() || !norm_cmp_path(stgt).starts_with(pnpm_pfx) { return true }
+                    }
+                }
+                si += 1u64
+            }
         }
         i += 1u64
     }
@@ -539,9 +598,18 @@ pub fn accel_try_eslint(
 priv fn extract_prettier_args(cmd: str, workdir: str) -> Option<str> needs { std.sys.Fs, BrCore } {
     if !is_safe_blood_accel_cmd(cmd) { return .None }
     let c = str_own(cmd.trim())
-    if c.starts_with("npm run ") {
-        let sn = str_own(c[8u64..c.len()].trim())
-        if sn.is_empty() || sn.contains(" ") || sn.contains("\t") { return .None }
+    let sn: str = ""
+    if c.starts_with("npm run ") { sn = str_own(c[8u64..c.len()].trim()) }
+    else if c.starts_with("pnpm run ") { sn = str_own(c[9u64..c.len()].trim()) }
+    else if c.starts_with("yarn run ") { sn = str_own(c[9u64..c.len()].trim()) }
+    else if c.starts_with("pnpm ") && !c.starts_with("pnpm exec ") {
+        let cand = str_own(c[5u64..c.len()].trim())
+        if !cand.is_empty() && !cand.contains(" ") && !cand.contains("\t") && !is_pnpm_builtin_subcmd(cand) {
+            sn = cand
+        }
+    }
+    if !sn.is_empty() {
+        if sn.contains(" ") || sn.contains("\t") { return .None }
         let .Some(res) = read_pkg_script_blood(workdir, sn) else { return .None }
         if !is_safe_blood_accel_cmd(res) { return .None }
         c = str_own(res.trim())
@@ -551,6 +619,9 @@ priv fn extract_prettier_args(cmd: str, workdir: str) -> Option<str> needs { std
     if c.starts_with("prettier ") { args = str_own(c[9u64..c.len()].trim()) }
     else if c.starts_with("npx prettier ") { args = str_own(c[13u64..c.len()].trim()) }
     else if c.starts_with("npm exec -- prettier ") { args = str_own(c[21u64..c.len()].trim()) }
+    else if c.starts_with("pnpm exec -- prettier ") { args = str_own(c[22u64..c.len()].trim()) }
+    else if c.starts_with("pnpm exec prettier ") { args = str_own(c[19u64..c.len()].trim()) }
+    else if c.starts_with("yarn prettier ") { args = str_own(c[14u64..c.len()].trim()) }
     else { return .None }
 
     let toks = split_space_tokens(args)
@@ -650,6 +721,134 @@ priv fn has_nested_prettier_cfg(dir: str, depth: i64) -> bool needs { std.sys.Fs
     false
 }
 
+pub struct PrettierPrep {
+    pub full_cmd: str
+    pub local_dir: str
+    pub local_file: str
+    pub cached_file: str
+    pub pdir: str
+    pub rnd: str
+}
+
+pub fn accel_prettier_prepare(
+    plat: str,
+    repo_root: str,
+    job_id: str,
+    cmd: str,
+    shell: str,
+    workspace: str,
+    workdir: str,
+    logical_wd: str,
+    cache_dir: str,
+    env: KvMap,
+    extra_path: [str],
+    sandbox_strict: bool,
+) -> Option<PrettierPrep> needs { std.sys.Fs, BrCore } {
+    if cache_dir.is_empty() || sandbox_strict || !is_accel_shell_compat(shell) { return .None }
+    let .Some(args) = extract_prettier_args(cmd, workdir) else { return .None }
+
+    let bin_rel = if is_windows_target() { "node_modules\\.bin\\prettier.cmd" } else { "node_modules/.bin/prettier" }
+    let bin_abs = std.path.join(workdir, bin_rel)
+    if !file_exists(bin_abs) { return .None }
+
+    // Prettier >= 3 supports --cache-strategy content natively; fail closed if local package.json is absent!
+    let ppkg = std.path.join(workdir, "node_modules/prettier/package.json")
+    if !file_exists(ppkg) { return .None }
+    let .Some((maj, _)) = read_pkg_semver_blood(ppkg) else { return .None }
+    if maj < 3 { return .None }
+
+    let cfgs: Vec<str> = [
+        ".prettierrc", ".prettierrc.json", ".prettierrc.json5", ".prettierrc.toml",
+        ".prettierrc.yml", ".prettierrc.yaml",
+        ".prettierrc.js", ".prettierrc.cjs", ".prettierrc.mjs",
+        ".prettierrc.ts", ".prettierrc.mts", ".prettierrc.cts",
+        "prettier.config.js", "prettier.config.cjs", "prettier.config.mjs",
+        "prettier.config.ts", "prettier.config.mts", "prettier.config.cts",
+        ".prettierignore", ".editorconfig", "node_modules/prettier/package.json",
+    ]
+    // Fail closed when Prettier plugins, non-pnpm workspace/external symlinks in node_modules, or external/local configs are used,
+    // because Prettier's --cache-strategy content does NOT hash plugin code or imported/referenced config files!
+    if args.contains("--plugin") { return .None }
+    let .Some(p_dirs) = collect_parent_dirs_confined(workdir, workspace) else { return .None }
+    let p_sym_i: u64 = 0u64
+    while p_sym_i < p_dirs.len() {
+        if has_non_pnpm_symlinked_node_modules_pkg(p_dirs[p_sym_i], workspace) { return .None }
+        p_sym_i += 1u64
+    }
+    let p_check_files: Vec<str> = ["package.json"]
+    let pfi: u64 = 0u64
+    while pfi < 18u64 { p_check_files.push(cfgs[pfi].clone()); pfi += 1u64 }
+    let pfi2: u64 = 0u64
+    while pfi2 < p_check_files.len() {
+        let pdi: u64 = 0u64
+        while pdi < p_dirs.len() {
+            let pcp = std.path.join(p_dirs[pdi], p_check_files[pfi2])
+            if file_exists(pcp) {
+                let .Some(ptxt) = read_confined_regular_text(p_dirs[pdi], p_check_files[pfi2], 1048576u64) else { return .None }
+                if ptxt.contains("prettier-plugin-") || (pfi2 > 0u64 && prettier_cfg_is_unsafe(p_check_files[pfi2], ptxt)) {
+                    return .None
+                }
+                if pfi2 == 0u64 && pkg_json_has_unsafe_prettier(ptxt) {
+                    return .None
+                }
+            }
+            pdi += 1u64
+        }
+        pfi2 += 1u64
+    }
+    if has_nested_prettier_cfg(workdir, 0) { return .None }
+    let ws_slot = path_basename_any(workspace)
+    let .Some(pkey) = compute_blood_accel_key("prettier-v3", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of()) else { return .None }
+
+    let pdir = std.path.join(cache_dir, "prettier")
+    let cached_file = std.path.join(pdir, "${pkey}.prettiercache")
+    let rnd = ffi_random_hex(8)
+    let local_dir = std.path.join(ffi_temp_dir(), "br-acc-${rnd}")
+    if (try std.sys.Fs.create_dir(local_dir)).is_err() { return .None }
+    let _ = ffi_chmod(local_dir, 0o700u32)
+    let local_file = std.path.join(local_dir, ".bloodrun.${rnd}.prettiercache")
+    if file_exists(cached_file) {
+        let _ = ffi_copy_file_fast(cached_file, local_file, false)
+    }
+
+    let exe_cmd = if is_windows_target() {
+        let win_bash = std.text.eq_ignore_ascii_case(shell, "bash") || std.text.eq_ignore_ascii_case(shell, "sh")
+        if win_bash { "./node_modules/.bin/prettier.cmd" } else { "node_modules\\.bin\\prettier.cmd" }
+    } else {
+        "./node_modules/.bin/prettier"
+    }
+    let .Some(q_loc) = shell_quote_arg_for_shell(local_file, shell) else {
+        let _ = ffi_rm_rf(local_dir)
+        return .None
+    }
+    let full_cmd = "${exe_cmd} --cache --cache-location ${q_loc} --cache-strategy content ${args}"
+    .Some(PrettierPrep {
+        full_cmd: full_cmd,
+        local_dir: local_dir,
+        local_file: local_file,
+        cached_file: cached_file,
+        pdir: pdir,
+        rnd: rnd,
+    })
+}
+
+pub fn accel_prettier_commit(prep: PrettierPrep, ok: bool) needs { std.sys.Fs, BrCore } {
+    if ok && file_exists(prep.local_file) {
+        if (try std.sys.Fs.make_dir_all(prep.pdir)).is_ok() {
+            let tmp = "${prep.cached_file}.${prep.rnd}.tmp"
+            if ffi_copy_file_fast(prep.local_file, tmp, false) {
+                let _ = ffi_chmod(tmp, 0o600u32)
+                if (try std.sys.Fs.rename(tmp, prep.cached_file)).is_err() {
+                    let _ = ffi_rm_rf(tmp)
+                }
+            } else {
+                let _ = ffi_rm_rf(tmp)
+            }
+        }
+    }
+    let _ = ffi_rm_rf(prep.local_dir)
+}
+
 pub fn accel_try_prettier(
     plat: str,
     repo_root: str,
@@ -676,72 +875,7 @@ pub fn accel_try_prettier(
         out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
         out_masks: [], out_summary: "", out_log: "",
     }
-    if cache_dir.is_empty() || sandbox_strict || !is_accel_shell_compat(shell) { return unhandled }
-    let .Some(args) = extract_prettier_args(cmd, workdir) else { return unhandled }
-
-    let bin_rel = if is_windows_target() { "node_modules\\.bin\\prettier.cmd" } else { "node_modules/.bin/prettier" }
-    let bin_abs = std.path.join(workdir, bin_rel)
-    if !file_exists(bin_abs) { return unhandled }
-
-    // Prettier >= 3 supports --cache-strategy content natively; fail closed if local package.json is absent!
-    let ppkg = std.path.join(workdir, "node_modules/prettier/package.json")
-    if !file_exists(ppkg) { return unhandled }
-    let .Some((maj, _)) = read_pkg_semver_blood(ppkg) else { return unhandled }
-    if maj < 3 { return unhandled }
-
-    let cfgs: Vec<str> = [
-        ".prettierrc", ".prettierrc.json", ".prettierrc.json5", ".prettierrc.toml",
-        ".prettierrc.yml", ".prettierrc.yaml",
-        ".prettierrc.js", ".prettierrc.cjs", ".prettierrc.mjs",
-        ".prettierrc.ts", ".prettierrc.mts", ".prettierrc.cts",
-        "prettier.config.js", "prettier.config.cjs", "prettier.config.mjs",
-        "prettier.config.ts", "prettier.config.mts", "prettier.config.cts",
-        ".prettierignore", ".editorconfig", "node_modules/prettier/package.json",
-    ]
-    // Fail closed when Prettier plugins, symlinked node_modules (in workdir/parents/workspace), or external/local configs are used,
-    // because Prettier's --cache-strategy content does NOT hash plugin code or imported/referenced config files!
-    if args.contains("--plugin") { return unhandled }
-    let .Some(p_dirs) = collect_parent_dirs_confined(workdir, workspace) else { return unhandled }
-    let p_sym_i: u64 = 0u64
-    while p_sym_i < p_dirs.len() {
-        if has_symlinked_node_modules_pkg(p_dirs[p_sym_i]) { return unhandled }
-        p_sym_i += 1u64
-    }
-    let p_check_files: Vec<str> = ["package.json"]
-    let pfi: u64 = 0u64
-    while pfi < 18u64 { p_check_files.push(cfgs[pfi].clone()); pfi += 1u64 }
-    let pfi2: u64 = 0u64
-    while pfi2 < p_check_files.len() {
-        let pdi: u64 = 0u64
-        while pdi < p_dirs.len() {
-            let pcp = std.path.join(p_dirs[pdi], p_check_files[pfi2])
-            if file_exists(pcp) {
-                let .Some(ptxt) = read_confined_regular_text(p_dirs[pdi], p_check_files[pfi2], 1048576u64) else { return unhandled }
-                if ptxt.contains("prettier-plugin-") || (pfi2 > 0u64 && prettier_cfg_is_unsafe(p_check_files[pfi2], ptxt)) {
-                    return unhandled
-                }
-                if pfi2 == 0u64 && pkg_json_has_unsafe_prettier(ptxt) {
-                    return unhandled
-                }
-            }
-            pdi += 1u64
-        }
-        pfi2 += 1u64
-    }
-    if has_nested_prettier_cfg(workdir, 0) { return unhandled }
-    let ws_slot = path_basename_any(workspace)
-    let .Some(pkey) = compute_blood_accel_key("prettier-v2", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of()) else { return unhandled }
-
-    let pdir = std.path.join(cache_dir, "prettier")
-    let cached_file = std.path.join(pdir, "${pkey}.prettiercache")
-    let rnd = ffi_random_hex(8)
-    let local_dir = std.path.join(ffi_temp_dir(), "br-acc-${rnd}")
-    if (try std.sys.Fs.create_dir(local_dir)).is_err() { return unhandled }
-    let _ = ffi_chmod(local_dir, 0o700u32)
-    let local_file = std.path.join(local_dir, ".bloodrun.${rnd}.prettiercache")
-    if file_exists(cached_file) {
-        let _ = ffi_copy_file_fast(cached_file, local_file, false)
-    }
+    let .Some(prep) = accel_prettier_prepare(plat, repo_root, job_id, cmd, shell, workspace, workdir, logical_wd, cache_dir, env, extra_path, sandbox_strict) else { return unhandled }
 
     let eff_path: Vec<str> = []
     let pi: u64 = 0u64
@@ -749,34 +883,9 @@ pub fn accel_try_prettier(
     let nm_bin = std.path.join(workdir, if is_windows_target() { "node_modules\\.bin" } else { "node_modules/.bin" })
     if dir_exists(nm_bin) { eff_path.push(nm_bin) }
 
-    let exe_cmd = if is_windows_target() {
-        let win_bash = std.text.eq_ignore_ascii_case(shell, "bash") || std.text.eq_ignore_ascii_case(shell, "sh")
-        if win_bash { "./node_modules/.bin/prettier.cmd" } else { "node_modules\\.bin\\prettier.cmd" }
-    } else {
-        "./node_modules/.bin/prettier"
-    }
-    let .Some(q_loc) = shell_quote_arg_for_shell(local_file, shell) else {
-        let _ = ffi_rm_rf(local_dir)
-        return unhandled
-    }
-    let full_cmd = "${exe_cmd} --cache --cache-location ${q_loc} --cache-strategy content ${args}"
-
-    let er = ffi_exec_run_ws_rw_ev(full_cmd, shell, workdir, workspace, local_dir, event_path, env, eff_path.view_of(), masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
+    let er = ffi_exec_run_ws_rw_ev(prep.full_cmd, shell, workdir, workspace, prep.local_dir, event_path, env, eff_path.view_of(), masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
     let ok = er.ran && er.exit_code == 0
-    if ok && file_exists(local_file) {
-        if (try std.sys.Fs.make_dir_all(pdir)).is_ok() {
-            let tmp = "${cached_file}.${rnd}.tmp"
-            if ffi_copy_file_fast(local_file, tmp, false) {
-                let _ = ffi_chmod(tmp, 0o600u32)
-                if (try std.sys.Fs.rename(tmp, cached_file)).is_err() {
-                    let _ = ffi_rm_rf(tmp)
-                }
-            } else {
-                let _ = ffi_rm_rf(tmp)
-            }
-        }
-    }
-    let _ = ffi_rm_rf(local_dir)
+    accel_prettier_commit(prep, ok)
 
     let err = if ok { "" } else if er.timed_out { "prettier timed out" } else if !er.err.is_empty() { er.err } else { "prettier exited with code ${er.exit_code}" }
     AccelOutput {
