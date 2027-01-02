@@ -19012,3 +19012,283 @@ jobs:
   assert.equal(r6.code, 0, r6.stderr + r6.stdout);
   assert.equal(existsSync(join(cdirWeak, 'tool-caches', 'setup-latest-v1')), false, 'weak ETag must fail closed and never save setup-latest manifest');
 });
+
+test('222. PyPI Simple API ETag-304 warm cache for pip install with editable .pth relocation, live publish invalidation, PR/SC11 guards', async (t) => {
+  const { createServer } = await import('node:http');
+  const pyCmd = isWin ? 'python' : 'python3';
+  const venvDir = await mkWork(t);
+  const mkVenv = spawnSync(pyCmd, ['-m', 'venv', '--without-pip', venvDir], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(mkVenv.status, 0, `venv --without-pip failed: ${mkVenv.stderr}${mkVenv.stdout}`);
+  const venvBin = join(venvDir, isWin ? 'Scripts' : 'bin');
+  const venvPy = join(venvBin, isWin ? 'python.exe' : 'python3');
+  const spProbe = spawnSync(venvPy, ['-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(spProbe.status, 0, spProbe.stderr);
+  const sitePackages = spProbe.stdout.trim();
+
+  let pkgAVer = '1.0.0';
+  let etagA = '"pypi-a-v1"';
+  const etagB = '"pypi-b-v1"';
+  let getCount = 0;
+  let head304Count = 0;
+
+  const srv = createServer((req, res) => {
+    const u = req.url || '/';
+    const servePkg = (name, ver, etag) => {
+      if (req.method === 'HEAD') {
+        if (req.headers['if-none-match'] === etag) { head304Count++; res.writeHead(304, { etag }); return res.end(); }
+        res.writeHead(200, { 'content-type': 'application/vnd.pypi.simple.v1+json', etag, 'cache-control': 'no-store' });
+        return res.end();
+      }
+      getCount++;
+      const body = JSON.stringify({ meta: { 'api-version': '1.1' }, name, versions: [ver], files: [{ filename: `${name}-${ver}-py3-none-any.whl`, 'upload-time': '2025-01-01T00:00:00Z' }] });
+      res.writeHead(200, { 'content-type': 'application/vnd.pypi.simple.v1+json', etag, 'cache-control': 'no-store' });
+      return res.end(body);
+    };
+    if (u === '/simple/pkg-a/' || u === '/simple/pkg-a') return servePkg('pkg-a', pkgAVer, etagA);
+    if (u === '/simple/pkg-b/' || u === '/simple/pkg-b') return servePkg('pkg-b', '2.0.0', etagB);
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => srv.close(() => resolve())));
+  const idxUrl = `http://127.0.0.1:${srv.address().port}/simple`;
+
+  // Real PEP 376 / PEP 660 installer stub inside the isolated venv (outside workspace) so this test runs
+  // offline on both Windows and minimal Linux hosts without ensurepip.
+  const pipImpl = join(venvBin, 'br-fake-pip.mjs');
+  await writeFile(pipImpl, `
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+const sp = ${JSON.stringify(sitePackages)};
+const idx = (process.env.PIP_INDEX_URL || '').replace(/\\/+$/, '');
+const args = process.argv.slice(2);
+if (args[0] !== 'install') process.exit(0);
+
+const fetchJson = (u) => new Promise((resolve, reject) => {
+  http.get(u, { headers: { accept: 'application/vnd.pypi.simple.v1+json' } }, (r) => {
+    let d = '';
+    r.on('data', (c) => d += c);
+    r.on('end', () => r.statusCode === 200 ? resolve(JSON.parse(d)) : reject(new Error('HTTP ' + r.statusCode + ' ' + u)));
+  }).on('error', reject);
+});
+const h376 = (buf) => 'sha256=' + crypto.createHash('sha256').update(buf).digest('base64').replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+const norm = (s) => s.trim().toLowerCase().replace(/[-_.]+/g, '-');
+
+const reqs = [];
+const eds = [];
+let upgrade = false;
+const parseFile = (fp) => {
+  const txt = fs.readFileSync(fp, 'utf8');
+  for (const rl of txt.split(/\\r?\\n/)) {
+    const ln = rl.replace(/#.*$/, '').trim();
+    if (!ln) continue;
+    if (ln.startsWith('-e ')) eds.push(path.resolve(path.dirname(fp), ln.slice(3).trim()));
+    else reqs.push(ln);
+  }
+};
+for (let i = 1; i < args.length; i++) {
+  const a = args[i];
+  if (a === '-U' || a === '--upgrade') upgrade = true;
+  else if (a === '-r' || a === '--requirement') parseFile(path.resolve(args[++i]));
+  else if (a === '-e' || a === '--editable') eds.push(path.resolve(args[++i]));
+  else if (!a.startsWith('-')) reqs.push(a);
+}
+
+for (const r of reqs) {
+  const nm = norm(r.split(/[=<>!~\\[]/)[0]);
+  const modNm = nm.replace(/-/g, '_');
+  // Remove old dist-info for this package if upgrading or reinstalling
+  for (const ent of fs.readdirSync(sp)) {
+    if (ent.toLowerCase().startsWith(modNm + '-') && ent.endsWith('.dist-info')) {
+      fs.rmSync(path.join(sp, ent), { recursive: true, force: true });
+    }
+  }
+  const doc = await fetchJson(idx + '/' + nm + '/');
+  const ver = doc.versions[doc.versions.length - 1];
+  const pyCode = Buffer.from('VER = ' + JSON.stringify(ver) + '\\n', 'utf8');
+  fs.writeFileSync(path.join(sp, modNm + '.py'), pyCode);
+  const di = modNm + '-' + ver + '.dist-info';
+  const dp = path.join(sp, di);
+  fs.mkdirSync(dp, { recursive: true });
+  const meta = Buffer.from('Metadata-Version: 2.1\\nName: ' + nm + '\\nVersion: ' + ver + '\\n', 'utf8');
+  fs.writeFileSync(path.join(dp, 'METADATA'), meta);
+  fs.writeFileSync(path.join(dp, 'INSTALLER'), 'pip\\n');
+  const rec = [
+    modNm + '.py,' + h376(pyCode) + ',' + pyCode.length,
+    di + '/METADATA,' + h376(meta) + ',' + meta.length,
+    di + '/RECORD,,',
+  ].join('\\n') + '\\n';
+  fs.writeFileSync(path.join(dp, 'RECORD'), rec);
+}
+
+for (const edAbs of eds) {
+  const pp = fs.readFileSync(path.join(edAbs, 'pyproject.toml'), 'utf8');
+  const nm = (pp.match(/name\\s*=\\s*"([^"]+)"/) || [, 'myed'])[1];
+  const ver = (pp.match(/version\\s*=\\s*"([^"]+)"/) || [, '0.1.0'])[1];
+  const modNm = nm.replace(/-/g, '_');
+  for (const ent of fs.readdirSync(sp)) {
+    if (ent.toLowerCase().startsWith(modNm + '-') && ent.endsWith('.dist-info')) {
+      fs.rmSync(path.join(sp, ent), { recursive: true, force: true });
+    }
+  }
+  const pthName = '_' + modNm + '.pth';
+  const pthBuf = Buffer.from(edAbs + '\\n', 'utf8');
+  fs.writeFileSync(path.join(sp, pthName), pthBuf);
+  const di = modNm + '-' + ver + '.dist-info';
+  const dp = path.join(sp, di);
+  fs.mkdirSync(dp, { recursive: true });
+  const meta = Buffer.from('Metadata-Version: 2.1\\nName: ' + nm + '\\nVersion: ' + ver + '\\n', 'utf8');
+  const duBuf = Buffer.from(JSON.stringify({ dir_info: { editable: true }, url: pathToFileURL(edAbs).href }), 'utf8');
+  fs.writeFileSync(path.join(dp, 'METADATA'), meta);
+  fs.writeFileSync(path.join(dp, 'direct_url.json'), duBuf);
+  fs.writeFileSync(path.join(dp, 'INSTALLER'), 'pip\\n');
+  const rec = [
+    pthName + ',' + h376(pthBuf) + ',' + pthBuf.length,
+    di + '/METADATA,' + h376(meta) + ',' + meta.length,
+    di + '/direct_url.json,' + h376(duBuf) + ',' + duBuf.length,
+    di + '/RECORD,,',
+  ].join('\\n') + '\\n';
+  fs.writeFileSync(path.join(dp, 'RECORD'), rec);
+}
+`);
+  if (isWin) {
+    await writeFile(join(venvBin, 'pip.cmd'), `@echo off\r\n"${process.execPath}" "${pipImpl}" %*\r\nexit /b %ERRORLEVEL%\r\n`);
+    await writeFile(join(venvBin, 'pip'), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(pipImpl)} "$@"\n`, { mode: 0o755 });
+  } else {
+    await writeFile(join(venvBin, 'pip'), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(pipImpl)} "$@"\n`, { mode: 0o755 });
+  }
+
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, 'myed'), { recursive: true });
+  await writeFile(join(work, 'pyproject.toml'), '[project]\nname = "myed"\nversion = "0.1.0"\n');
+  await writeFile(join(work, 'myed', '__init__.py'), 'TAG = "CODE_V1"\n');
+  await writeFile(join(work, 'requirements.txt'), '-e .\npkg-a>=1.0.0\n');
+  await writeFile(join(work, 'check.py'), [
+    'import os, pkg_a, myed',
+    'b = None',
+    'try:',
+    '    import pkg_b',
+    '    b = pkg_b.VER',
+    'except Exception:',
+    '    pass',
+    'print("PIP_RES:" + pkg_a.VER + ":" + myed.TAG + ":" + str(b) + ":H=" + ("1" if os.environ.get("BR_PIP_HELPER") else "0"))',
+    '',
+  ].join('\n'));
+  const pathSep = isWin ? ';' : ':';
+  await writeFile(join(work, '.github', 'workflows', 'ci.yml'), `name: T221PipEtag
+on: [push, pull_request]
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    env:
+      PIP_INDEX_URL: ${JSON.stringify(idxUrl)}
+      PATH: ${JSON.stringify(venvBin + pathSep + (process.env.PATH || ''))}
+    steps:
+      - name: Install dependencies
+        shell: ${SHELL}
+        run: |
+          pip install -U pkg-a
+          pip install -r requirements.txt
+          ${isWin ? 'python' : 'python3'} check.py
+`);
+  await initGitRepo(work);
+
+  // Run 1 (cold): runs real pip, installs pkg-a 1.0.0 + editable myed, saves pip-etag-v1 manifests
+  const r1 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.ok(r1.stdout.includes('PIP_RES:1.0.0:CODE_V1:None:H=1'), `Run 1 mismatch: ${r1.stdout}`);
+  assert.ok(getCount >= 2, `Run 1 cold must GET from mock PyPI, got ${getCount}`);
+  const pipCacheDir = join(cdir, 'tool-caches', 'pip-etag-v1');
+  const manFiles = await readdir(pipCacheDir);
+  assert.ok(manFiles.filter((f) => f.endsWith('.json')).length >= 2, `Run 1 must save manifests for both pip install calls: ${manFiles}`);
+
+  // Run 2 (warm, edited myed code CODE_V2 in NEW isolated workspace, unchanged pyproject.toml/requirements.txt & PyPI ETags):
+  // MUST hit HEAD 304 with ZERO GETs AND relocate _myed.pth so Python imports CODE_V2!
+  await writeFile(join(work, 'myed', '__init__.py'), 'TAG = "CODE_V2"\n');
+  getCount = 0;
+  head304Count = 0;
+  const r2 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.ok(r2.stdout.includes('PIP_RES:1.0.0:CODE_V2:None:H=1'), `Run 2 must relocate editable .pth and see CODE_V2: ${r2.stdout}`);
+  assert.equal(head304Count, 2, `Run 2 must revalidate both pip installs via HEAD 304, got ${head304Count}`);
+  assert.equal(getCount, 0, `Run 2 304 hit must NOT issue GETs, got ${getCount}`);
+
+  // Run 3 (live PyPI publishes pkg-a 1.1.0 with new ETag): MUST miss 304, upgrade to 1.1.0, and update manifest!
+  pkgAVer = '1.1.0';
+  etagA = '"pypi-a-v2"';
+  getCount = 0;
+  head304Count = 0;
+  const r3 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  assert.ok(r3.stdout.includes('PIP_RES:1.1.0:CODE_V2:None:H=1'), `Run 3 must upgrade to pkg-a 1.1.0: ${r3.stdout}`);
+  assert.ok(getCount >= 2, `Run 3 live publish must run real pip GETs, got ${getCount}`);
+
+  // Run 4 (warm at 1.1.0): MUST hit HEAD 304 with ZERO GETs!
+  getCount = 0;
+  head304Count = 0;
+  const r4 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r4.code, 0, r4.stderr + r4.stdout);
+  assert.ok(r4.stdout.includes('PIP_RES:1.1.0:CODE_V2:None:H=1'), `Run 4 must keep 1.1.0 on 304 hit: ${r4.stdout}`);
+  assert.equal(head304Count, 2);
+  assert.equal(getCount, 0);
+
+  // Run 5 (requirements.txt edited to add pkg-b==2.0.0): MUST rotate pipSig and install pkg-b!
+  await writeFile(join(work, 'requirements.txt'), '-e .\npkg-a>=1.0.0\npkg-b==2.0.0\n');
+  getCount = 0;
+  head304Count = 0;
+  const r5 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r5.code, 0, r5.stderr + r5.stdout);
+  assert.ok(r5.stdout.includes('PIP_RES:1.1.0:CODE_V2:2.0.0:H=1'), `Run 5 must install pkg-b 2.0.0: ${r5.stdout}`);
+  assert.ok(getCount >= 2, `Run 5 requirements.txt edit must run real pip for -r requirements.txt, got ${getCount}`);
+
+  // Run 6 (uninstall pkg-a from site-packages externally): MUST detect missing dist and reinstall!
+  for (const ent of await readdir(sitePackages)) {
+    if (ent.startsWith('pkg_a')) await rm(join(sitePackages, ent), { recursive: true, force: true });
+  }
+  getCount = 0;
+  head304Count = 0;
+  const r6 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r6.code, 0, r6.stderr + r6.stdout);
+  assert.ok(r6.stdout.includes('PIP_RES:1.1.0:CODE_V2:2.0.0:H=1'), `Run 6 must repair missing site-packages dist: ${r6.stdout}`);
+  assert.equal(getCount, 1, `Run 6 line 1 must repair missing pkg-a via real pip (1 GET), got ${getCount}`);
+  assert.equal(head304Count, 2, `Run 6 line 2 must hit 304 for pkg-a + pkg-b once line 1 repairs pkg-a, got ${head304Count}`);
+
+  // Run 7 (pull_request event): MUST NOT inject pip-sub-bin wrapper!
+  getCount = 0;
+  head304Count = 0;
+  const rPr = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--event', 'pull_request', '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(rPr.code, 0, rPr.stderr + rPr.stdout);
+  assert.ok(rPr.stdout.includes(':H=0'), `PR must NOT inject BR_PIP_HELPER: ${rPr.stdout}`);
+  assert.equal(head304Count, 0);
+  assert.ok(getCount >= 2);
+
+  // Run 8 (SC11 guard: repo-local pip wrapper on GITHUB_PATH must NEVER be shadowed!)
+  await mkdir(join(work, 'local-bin'), { recursive: true });
+  if (isWin) {
+    await writeFile(join(work, 'local-bin', 'pip.cmd'), '@echo off\r\necho LOCAL_PIP_SHIM_CALLED\r\n');
+  } else {
+    await writeFile(join(work, 'local-bin', 'pip'), '#!/bin/sh\necho LOCAL_PIP_SHIM_CALLED\n', { mode: 0o755 });
+  }
+  await writeFile(join(work, '.github', 'workflows', 'sc11.yml'), `name: T221SC11
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    env:
+      PATH: ${JSON.stringify(venvBin + pathSep + (process.env.PATH || ''))}
+    steps:
+      - shell: ${SHELL}
+        run: node -e "const fs=require('fs'),p=require('path');fs.appendFileSync(process.env.GITHUB_PATH,p.join(process.env.GITHUB_WORKSPACE,'local-bin')+'\\n')"
+      - shell: ${SHELL}
+        run: pip install -r requirements.txt
+`);
+  const rSc = await runBr(['run', '.github/workflows/sc11.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(rSc.code, 0, rSc.stderr + rSc.stdout);
+  assert.ok(rSc.stdout.includes('LOCAL_PIP_SHIM_CALLED'), `SC11 must never shadow workspace-local pip: ${rSc.stdout}`);
+});

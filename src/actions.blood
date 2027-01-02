@@ -12386,36 +12386,41 @@ pub fn setup_latest_pre_capture(
 }
 
 pub fn setup_latest_post_save(
-    pre: SetupLatestPre,
-    xr: ActionResult,
+    key: str,
+    is_go: bool,
+    urls: [str],
+    etags: [str],
+    out_path: [str],
+    out_env: KvMap,
+    out_outputs: KvMap,
+    out_log: str,
     cache_dir: str,
     host_path: str,
 ) needs { std.sys.Fs, std.sys.Process, BrCore } {
-    if !pre.valid || !xr.handled || !xr.ok || cache_dir.is_empty() { return }
-    if !xr.out_masks.is_empty() || !xr.out_summary.is_empty() { return }
-    if pre.is_go {
-        if str_contains_ci(xr.out_log, "go.dev/dl") ||
-           str_contains_ci(xr.out_log, "falling back") ||
-           str_contains_ci(xr.out_log, "not found in the manifest") ||
-           str_contains_ci(xr.out_log, "unable to find") {
+    if key.is_empty() || urls.is_empty() || urls.len() != etags.len() || cache_dir.is_empty() { return }
+    if is_go {
+        if str_contains_ci(out_log, "go.dev/dl") ||
+           str_contains_ci(out_log, "falling back") ||
+           str_contains_ci(out_log, "not found in the manifest") ||
+           str_contains_ci(out_log, "unable to find") {
             return
         }
     }
 
     let meta = std.bytes.Bytes.new()
-    meta.push_str("V1\t${pre.key}\n")
+    meta.push_str("V1\t${key}\n")
     let ui: u64 = 0u64
-    while ui < pre.urls.len() {
-        if setup_latest_has_ctl(pre.urls[ui]) || setup_latest_has_ctl(pre.etags[ui]) { return }
-        meta.push_str("URL\t${pre.urls[ui]}\t${pre.etags[ui]}\n")
+    while ui < urls.len() {
+        if setup_latest_has_ctl(urls[ui]) || setup_latest_has_ctl(etags[ui]) { return }
+        meta.push_str("URL\t${urls[ui]}\t${etags[ui]}\n")
         ui += 1u64
     }
 
-    let home_go_bin = if pre.is_go {
+    let home_go_bin = if is_go {
         let h = ffi_home_dir()
         if h.is_empty() { "" } else { std.path.join(std.path.join(h, "go"), "bin") }
     } else { "" }
-    let exe_name = if pre.is_go {
+    let exe_name = if is_go {
         if is_windows_target() { "go.exe" } else { "go" }
     } else {
         if is_windows_target() { "node.exe" } else { "node" }
@@ -12425,8 +12430,8 @@ pub fn setup_latest_post_save(
     let probe_rel: str = ""
     let probe_ver: str = ""
     let pi: u64 = 0u64
-    while pi < xr.out_path.len() {
-        let p = xr.out_path[pi]
+    while pi < out_path.len() {
+        let p = out_path[pi]
         if extract_rel_within_dir(cache_dir, p) is .Some(rel) {
             if setup_latest_has_ctl(rel) || !ffi_path_owned_no_symlink(p, true, false) { return }
             meta.push_str("PATH\tTC\t${rel}\n")
@@ -12434,7 +12439,7 @@ pub fn setup_latest_post_save(
             let cand = std.path.join(p, exe_name)
             if probe_rel.is_empty() && file_exists(cand) && ffi_path_owned_no_symlink(cand, false, false) {
                 if extract_rel_within_dir(cache_dir, cand) is .Some(erel) {
-                    let pv = if pre.is_go {
+                    let pv = if is_go {
                         probe_go_exe_version(cand, host_path)
                     } else {
                         probe_node_version(cand)
@@ -12445,7 +12450,7 @@ pub fn setup_latest_post_save(
                     }
                 }
             }
-        } else if pre.is_go && !home_go_bin.is_empty() && p == home_go_bin {
+        } else if is_go && !home_go_bin.is_empty() && p == home_go_bin {
             meta.push_str("PATH\tHOME_GO_BIN\n")
         } else {
             return
@@ -12456,17 +12461,17 @@ pub fn setup_latest_post_save(
     meta.push_str("PROBE\t${probe_rel}\t${probe_ver}\n")
 
     let ei: u64 = 0u64
-    while ei < xr.out_env.items.len() {
-        let k = xr.out_env.items[ei].key
-        let v = xr.out_env.items[ei].val
+    while ei < out_env.items.len() {
+        let k = out_env.items[ei].key
+        let v = out_env.items[ei].val
         if setup_latest_has_ctl(k) || setup_latest_has_ctl(v) { return }
         meta.push_str("ENV\t${k}\t${v}\n")
         ei += 1u64
     }
     let oi: u64 = 0u64
-    while oi < xr.out_outputs.items.len() {
-        let k = xr.out_outputs.items[oi].key
-        let v = xr.out_outputs.items[oi].val
+    while oi < out_outputs.items.len() {
+        let k = out_outputs.items[oi].key
+        let v = out_outputs.items[oi].val
         if setup_latest_has_ctl(k) || setup_latest_has_ctl(v) { return }
         meta.push_str("OUT\t${k}\t${v}\n")
         oi += 1u64
@@ -12474,8 +12479,8 @@ pub fn setup_latest_post_save(
 
     // Post-capture race guard: every upstream manifest must STILL match its pre-captured ETag!
     let ri: u64 = 0u64
-    while ri < pre.urls.len() {
-        let (st, _) = setup_latest_curl_head(pre.urls[ri], pre.etags[ri], host_path)
+    while ri < urls.len() {
+        let (st, _) = setup_latest_curl_head(urls[ri], etags[ri], host_path)
         if st != 304 { return }
         ri += 1u64
     }
@@ -12486,13 +12491,278 @@ pub fn setup_latest_post_save(
     let sl_dir = std.path.join(tc_parent, "setup-latest-v1")
     let _ = try std.sys.Fs.make_dir_all(sl_dir)
     if !ffi_path_owned_no_symlink(sl_dir, true, true) { return }
-    let man_p = setup_latest_manifest_path(cache_dir, pre.key)
+    let man_p = setup_latest_manifest_path(cache_dir, key)
     let tmp_p = "${man_p}.${ffi_random_hex(4)}.tmp"
     let mstr = meta.to_str() ?? ""
     if !mstr.is_empty() && ffi_write_file_private(tmp_p, mstr) {
         let _ = try std.sys.Fs.rename(tmp_p, man_p)
         let _ = ffi_rm_rf(tmp_p)
     }
+}
+
+pub fn pip_etag_helper_script() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("'use strict';\n")
+    b.push_str("const fs=require('fs'),path=require('path'),os=require('os'),crypto=require('crypto'),zlib=require('zlib'),cp=require('child_process'),http=require('http'),https=require('https'),http2=require('http2'),urlMod=require('url');\n")
+    b.push_str("const REAL_PIP=process.env.BR_PIP_REAL||'',WS=process.env.BR_PIP_WORKSPACE||'',CDIR=process.env.BR_PIP_CACHE_DIR||'',SCOPE=process.env.BR_PIP_SCOPE||'';\n")
+    b.push_str("const ARGS=process.argv.slice(2);\n")
+    b.push_str("const PYPI_ACC='application/vnd.pypi.simple.v1+json';\n")
+    b.push_str("function spawnReal(){const env=Object.assign({},process.env,{BR_PIP_ACTIVE:'1'});\n")
+    b.push_str("if(process.platform==='win32'&&/\\.(cmd|bat)$/i.test(REAL_PIP))return cp.spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',REAL_PIP,...ARGS],{stdio:'inherit',env});\n")
+    b.push_str("return cp.spawnSync(REAL_PIP,ARGS,{stdio:'inherit',env});}\n")
+    b.push_str("function runReal(){const r=spawnReal();if(r.signal){try{process.kill(process.pid,r.signal);}catch{}process.exit(128);}process.exit(r.status===null?1:r.status);}\n")
+    b.push_str("function normName(s){return String(s||'').trim().toLowerCase().replace(/[-_.]+/g,'-');}\n")
+    b.push_str("function validPkg(s){return typeof s==='string'&&s.length>0&&s.length<=128&&/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(s);}\n")
+    b.push_str("function parseConfBad(fp){let txt;try{txt=fs.readFileSync(fp,'utf8');}catch{return false;}\n")
+    b.push_str("const bad=/^\\s*(index-url|extra-index-url|find-links|no-index|proxy|trusted-host|cert|client-cert|pre|target|prefix|user|force-reinstall|ignore-installed|no-deps|require-hashes)\\s*[=:]/i;\n")
+    b.push_str("for(const rl of txt.split(/\\r?\\n/)){const ln=rl.trim();if(!ln||ln[0]==='#'||ln[0]===';'||ln[0]==='[')continue;if(bad.test(ln))return true;}return false;}\n")
+    b.push_str("function resolveCfg(){const env=process.env;\n")
+    b.push_str("const bad=['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','PIP_EXTRA_INDEX_URL','PIP_FIND_LINKS','PIP_NO_INDEX','PIP_CONFIG_FILE','PIP_TRUSTED_HOST','PIP_CERT','PIP_CLIENT_CERT','PIP_PROXY','PIP_TARGET','PIP_PREFIX','PIP_USER','PIP_PRE','PIP_FORCE_REINSTALL','PIP_IGNORE_INSTALLED','PIP_NO_DEPS','PIP_REQUIRE_HASHES','REQUESTS_CA_BUNDLE','SSL_CERT_FILE','SSL_CERT_DIR','CURL_CA_BUNDLE','NETRC','PYTHONUSERBASE','PYTHONPATH','PYTHONSTARTUP','LD_PRELOAD','DYLD_INSERT_LIBRARIES'];\n")
+    b.push_str("for(const k of Object.keys(env)){const u=k.toUpperCase();if(bad.includes(u)&&String(env[k]||'').trim()!=='')return null;}\n")
+    b.push_str("const home=os.homedir()||'';const cfs=[];\n")
+    b.push_str("if(process.platform==='win32'){if(env.APPDATA)cfs.push(path.join(env.APPDATA,'pip','pip.ini'));if(env.PROGRAMDATA)cfs.push(path.join(env.PROGRAMDATA,'pip','pip.ini'));}\n")
+    b.push_str("else{cfs.push('/etc/pip.conf');if(home){cfs.push(path.join(home,'.config','pip','pip.conf'),path.join(home,'.pip','pip.conf'));}}\n")
+    b.push_str("if(env.VIRTUAL_ENV)cfs.push(path.join(env.VIRTUAL_ENV,process.platform==='win32'?'pip.ini':'pip.conf'));\n")
+    b.push_str("for(const cf of cfs){if(parseConfBad(cf))return null;}\n")
+    b.push_str("let idx='https://pypi.org/simple';for(const k of Object.keys(env)){if(k.toUpperCase()==='PIP_INDEX_URL'&&String(env[k]||'').trim())idx=String(env[k]).trim();}\n")
+    b.push_str("idx=idx.replace(/\\/+$/,'');let u;try{u=new URL(idx);}catch{return null;}\n")
+    b.push_str("if(u.protocol!=='https:'&&u.protocol!=='http:')return null;if(u.username||u.password||u.search||u.hash)return null;\n")
+    b.push_str("const isLocal=(u.hostname==='127.0.0.1'||u.hostname==='localhost'||u.hostname==='::1'||u.hostname==='[::1]');\n")
+    b.push_str("if(u.protocol==='http:'&&!isLocal)return null;\n")
+    b.push_str("return {indexUrl:idx,url:u,isLocal};}\n")
+    b.push_str("function stripComment(s){let q='';for(let i=0;i<s.length;i++){const c=s[i];if(q){if(c===q)q='';}else if(c==='\"'||c===\"'\")q=c;else if(c==='#'&&(i===0||/\\s/.test(s[i-1])))return s.slice(0,i);}return s;}\n")
+    b.push_str("function parseReqLine(raw){let s=stripComment(String(raw||'')).trim();if(!s)return {empty:true};\n")
+    b.push_str("const sm=s.indexOf(';');const hasMarker=sm>=0;if(sm>=0)s=s.slice(0,sm).trim();\n")
+    b.push_str("if(!s||s.includes('://')||s.includes('@')||s.startsWith('git+')||s.startsWith('hg+')||s.startsWith('svn+')||s.startsWith('bzr+')||s.startsWith('file:')||/\\.(whl|tar\\.gz|tgz|tar\\.bz2|zip)$/i.test(s))return null;\n")
+    b.push_str("const m=s.match(/^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:\\[[^\\]]*\\])?(?:\\s*(?:===|==|~=|!=|<=|>=|<|>).*)?$/);\n")
+    b.push_str("if(!m)return null;const nm=normName(m[1]);if(!validPkg(nm))return null;return {empty:false,name:nm,hasMarker};}\n")
+    b.push_str("function samePath(a,b){return process.platform==='win32'?String(a).toLowerCase()===String(b).toLowerCase():a===b;}\n")
+    b.push_str("function isConfined(root,p){const a=process.platform==='win32'?String(root).toLowerCase():root,b=process.platform==='win32'?String(p).toLowerCase():p;const r=a.endsWith(path.sep)?a:a+path.sep;return b===a||b.startsWith(r);}\n")
+    b.push_str("function hashRegularFile(root,fp,maxSz){try{const st=fs.lstatSync(fp);if(!st.isFile()||st.size>maxSz)return null;const rp=fs.realpathSync(fp);if(root&&!isConfined(root,rp))return null;return crypto.createHash('sha256').update(fs.readFileSync(rp)).digest('hex');}catch{return null;}}\n")
+    b.push_str("function inspectEditableDir(absDir,wsReal,extras){if(!isConfined(wsReal,absDir))return null;\n")
+    b.push_str("if(fs.existsSync(path.join(absDir,'setup.py')))return null;\n")
+    b.push_str("const pp=path.join(absDir,'pyproject.toml'),sc=path.join(absDir,'setup.cfg');\n")
+    b.push_str("const hasPp=fs.existsSync(pp),hasSc=fs.existsSync(sc);if(!hasPp&&!hasSc)return null;\n")
+    b.push_str("const h=crypto.createHash('sha256');h.update('ed-v1\\0'+path.relative(wsReal,absDir).replace(/\\\\/g,'/')+'\\0'+extras+'\\0');\n")
+    b.push_str("const candDeps=new Set();\n")
+    b.push_str("if(hasPp){const ph=hashRegularFile(absDir,pp,524288);if(!ph)return null;h.update('pp:'+ph+'\\0');\n")
+    b.push_str("const txt=fs.readFileSync(pp,'utf8');\n")
+    b.push_str("const refPaths=new Set();\n")
+    b.push_str("for(const m of txt.matchAll(/\\bpath\\s*=\\s*[\"']([^\"'\\r\\n]+)[\"']/g)){refPaths.add(m[1]);}\n")
+    b.push_str("for(const m of txt.matchAll(/\\bpaths\\s*=\\s*\\[([^\\]]+)\\]/g)){for(const m2 of m[1].matchAll(/[\"']([^\"'\\r\\n]+)[\"']/g))refPaths.add(m2[1]);}\n")
+    b.push_str("for(const m of txt.matchAll(/\\breadme\\s*=\\s*[\"']([^\"'\\r\\n]+)[\"']/g)){refPaths.add(m[1]);}\n")
+    b.push_str("for(const rp of Array.from(refPaths).sort()){if(rp.startsWith('/')||rp.includes('..')||rp.includes('://'))continue;const fp=path.resolve(absDir,rp);if(fs.existsSync(fp)){const fh=hashRegularFile(absDir,fp,1048576);if(!fh)return null;h.update('ref:'+rp+':'+fh+'\\0');}}\n")
+    b.push_str("for(const m of txt.matchAll(/[\"']([A-Za-z0-9][A-Za-z0-9._-]*(?:\\[[^\\]]*\\])?(?:\\s*(?:===|==|~=|!=|<=|>=|<|>)[^\"'\\r\\n;]*)?(?:\\s*;[^\"'\\r\\n]*)?)[\"']/g)){const pr=parseReqLine(m[1]);if(pr&&!pr.empty)candDeps.add(pr.name);}}\n")
+    b.push_str("if(hasSc){const sh=hashRegularFile(absDir,sc,524288);if(!sh)return null;h.update('sc:'+sh+'\\0');}\n")
+    b.push_str("return {absDir,relDir:path.relative(wsReal,absDir).replace(/\\\\/g,'/'),extras,metaHash:h.digest('hex'),candDeps:Array.from(candDeps)};}\n")
+    b.push_str("function parseInstall(args,cwd,wsReal){if(!args.length||args[0]!=='install')return null;\n")
+    b.push_str("let upgrade=false;const flags=[],specs=[],reqFiles=[],conFiles=[],editSpecs=[];\n")
+    b.push_str("const boolOk=new Set(['-q','--quiet','-v','--verbose','--no-input','--disable-pip-version-check','--prefer-binary','--break-system-packages','--no-cache-dir']);\n")
+    b.push_str("const valOk=new Set(['--cache-dir','--upgrade-strategy','--only-binary','--no-binary']);\n")
+    b.push_str("for(let i=1;i<args.length;i++){const a=args[i];\n")
+    b.push_str("if(a==='-U'||a==='--upgrade'){upgrade=true;}else if(boolOk.has(a)){flags.push(a);}\n")
+    b.push_str("else if(a==='-r'||a==='--requirement'){if(i+1>=args.length)return null;reqFiles.push(args[++i]);}\n")
+    b.push_str("else if(a.startsWith('--requirement=')){reqFiles.push(a.slice(14));}\n")
+    b.push_str("else if(a==='-c'||a==='--constraint'){if(i+1>=args.length)return null;conFiles.push(args[++i]);}\n")
+    b.push_str("else if(a.startsWith('--constraint=')){conFiles.push(a.slice(13));}\n")
+    b.push_str("else if(a==='-e'||a==='--editable'){if(i+1>=args.length)return null;editSpecs.push({base:cwd,raw:args[++i]});}\n")
+    b.push_str("else if(a.startsWith('--editable=')){editSpecs.push({base:cwd,raw:a.slice(11)});}\n")
+    b.push_str("else if(valOk.has(a)){if(i+1>=args.length)return null;const v=args[++i];if(a!=='--cache-dir')flags.push(a+'='+v);}\n")
+    b.push_str("else if(a.startsWith('--cache-dir=')){/* cache-dir does not change install semantics */}\n")
+    b.push_str("else if(a.startsWith('--upgrade-strategy=')||a.startsWith('--only-binary=')||a.startsWith('--no-binary=')){flags.push(a);}\n")
+    b.push_str("else if(a.startsWith('-')){return null;}else{specs.push(a);}}\n")
+    b.push_str("if(!specs.length&&!reqFiles.length&&!editSpecs.length)return null;\n")
+    b.push_str("const directReqs=[],fh=crypto.createHash('sha256'),seenF=new Set();\n")
+    b.push_str("for(const sp of specs){const pr=parseReqLine(sp);if(!pr||pr.empty)return null;directReqs.push(pr);}\n")
+    b.push_str("function readReqFile(fpRaw,baseDir,isCon){if(seenF.size>=16)return false;const abs=path.resolve(baseDir,fpRaw);\n")
+    b.push_str("let rp;try{const st=fs.lstatSync(abs);if(!st.isFile()||st.size>524288)return false;rp=fs.realpathSync(abs);}catch{return false;}\n")
+    b.push_str("if(seenF.has(rp))return true;seenF.add(rp);const raw=fs.readFileSync(rp,'utf8');\n")
+    b.push_str("fh.update((isCon?'C:':'R:')+crypto.createHash('sha256').update(raw).digest('hex')+'\\0');\n")
+    b.push_str("const joined=[];let cur='';for(const rl of raw.split(/\\r?\\n/)){if(rl.endsWith('\\\\')){cur+=rl.slice(0,-1);}else{joined.push(cur+rl);cur='';}}if(cur)joined.push(cur);\n")
+    b.push_str("const dir=path.dirname(rp);for(const jl of joined){const ln=stripComment(jl).trim();if(!ln)continue;\n")
+    b.push_str("if(ln.startsWith('-r ')||ln.startsWith('--requirement ')||ln.startsWith('--requirement=')){\n")
+    b.push_str("const nf=ln.startsWith('-r ')?ln.slice(3).trim():ln.startsWith('--requirement ')?ln.slice(14).trim():ln.slice(14).trim();if(!readReqFile(nf,dir,isCon))return false;}\n")
+    b.push_str("else if(ln.startsWith('-c ')||ln.startsWith('--constraint ')||ln.startsWith('--constraint=')){\n")
+    b.push_str("const nf=ln.startsWith('-c ')?ln.slice(3).trim():ln.slice(13).trim();if(!readReqFile(nf,dir,true))return false;}\n")
+    b.push_str("else if(!isCon&&(ln.startsWith('-e ')||ln.startsWith('--editable ')||ln.startsWith('--editable='))){\n")
+    b.push_str("const ef=ln.startsWith('-e ')?ln.slice(3).trim():ln.slice(11).trim();editSpecs.push({base:dir,raw:ef});}\n")
+    b.push_str("else if(ln.startsWith('-')){return false;}\n")
+    b.push_str("else{const pr=parseReqLine(ln);if(!pr||pr.empty)return false;if(!isCon)directReqs.push(pr);}}return true;}\n")
+    b.push_str("for(const rf of reqFiles){if(!readReqFile(rf,cwd,false))return null;}\n")
+    b.push_str("for(const cf of conFiles){if(!readReqFile(cf,cwd,true))return null;}\n")
+    b.push_str("const editables=[];for(const es of editSpecs){const raw=es.raw.trim();if(!raw||raw.includes('://')||raw.includes('@')||raw.startsWith('git+'))return null;\n")
+    b.push_str("const em=raw.match(/^(.+?)(\\[[^\\]]+\\])?$/);if(!em)return null;const pPart=em[1].trim(),exPart=em[2]||'';\n")
+    b.push_str("let absDir;try{absDir=fs.realpathSync(path.resolve(es.base,pPart));}catch{return null;}\n")
+    b.push_str("const ed=inspectEditableDir(absDir,wsReal,exPart);if(!ed)return null;editables.push(ed);}\n")
+    b.push_str("return {upgrade,flags:flags.sort(),specs,directReqs,filesHash:fh.digest('hex'),editables};}\n")
+    b.push_str("function findPython(realPip){if(!realPip)return '';const dir=path.dirname(realPip);\n")
+    b.push_str("if(process.platform!=='win32'){try{const fd=fs.openSync(realPip,'r');const buf=Buffer.alloc(256);const n=fs.readSync(fd,buf,0,256,0);fs.closeSync(fd);\n")
+    b.push_str("const ln=buf.slice(0,n).toString('utf8').split(/\\r?\\n/)[0]||'';if(ln.startsWith('#!')){const sb=ln.slice(2).trim().split(/\\s+/);\n")
+    b.push_str("if(sb[0]&&sb[0]!=='/usr/bin/env'&&/python|pypy/i.test(path.basename(sb[0]))&&fs.existsSync(sb[0]))return sb[0];}}catch{}\n")
+    b.push_str("for(const nm of ['python3','python']){const p=path.join(dir,nm);if(fs.existsSync(p))return p;}return '';}\n")
+    b.push_str("for(const cand of [path.join(dir,'python.exe'),path.join(path.dirname(dir),'python.exe')]){if(fs.existsSync(cand))return cand;}return '';}\n")
+    b.push_str("const PY_INSPECT=`import hashlib,importlib.metadata as im,json,os,platform,re,sys,sysconfig\n")
+    b.push_str("def nn(s): return re.sub(r'[-_.]+','-',s.strip().lower())\n")
+    b.push_str("pl=os.path.realpath(sysconfig.get_path('purelib') or '')\n")
+    b.push_str("pt=os.path.realpath(sysconfig.get_path('platlib') or '')\n")
+    b.push_str("dists={}\n")
+    b.push_str("for d in im.distributions():\n")
+    b.push_str("  nm=d.metadata.get('Name') or ''\n")
+    b.push_str("  if not nm: continue\n")
+    b.push_str("  k=nn(nm)\n")
+    b.push_str("  if k in dists: continue\n")
+    b.push_str("  dp=str(getattr(d,'_path',''))\n")
+    b.push_str("  if not dp or not os.path.isdir(dp): continue\n")
+    b.push_str("  sp=os.path.realpath(os.path.dirname(dp))\n")
+    b.push_str("  if sp!=pl and sp!=pt: continue\n")
+    b.push_str("  rec_p=os.path.join(dp,'RECORD')\n")
+    b.push_str("  rec_sha=''; rec_oth=''; pths=[]; has_fpy=False\n")
+    b.push_str("  if os.path.isfile(rec_p):\n")
+    b.push_str("    rb=open(rec_p,'rb').read()\n")
+    b.push_str("    rec_sha=hashlib.sha256(rb).hexdigest()\n")
+    b.push_str("    oh=hashlib.sha256()\n")
+    b.push_str("    for ln in rb.decode('utf-8','replace').splitlines():\n")
+    b.push_str("      f=ln.split(',',1)[0].strip()\n")
+    b.push_str("      if f.endswith('.pth'): pths.append(f); continue\n")
+    b.push_str("      if f.endswith('/direct_url.json') or f=='direct_url.json': continue\n")
+    b.push_str("      if f.startswith('__editable__') and f.endswith('.py'): has_fpy=True\n")
+    b.push_str("      oh.update((ln+chr(10)).encode('utf-8'))\n")
+    b.push_str("    rec_oth=oh.hexdigest()\n")
+    b.push_str("  du=None\n")
+    b.push_str("  dup=os.path.join(dp,'direct_url.json')\n")
+    b.push_str("  if os.path.isfile(dup):\n")
+    b.push_str("    try: du=json.loads(open(dup,'r',encoding='utf-8').read())\n")
+    b.push_str("    except Exception: du=None\n")
+    b.push_str("  reqs=[]\n")
+    b.push_str("  for r in (d.requires or []):\n")
+    b.push_str("    m=re.match(r'^[ \t]*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)',r)\n")
+    b.push_str("    if m: reqs.append(nn(m.group(1)))\n")
+    b.push_str("  dists[k]={'ver':str(d.version or ''),'dir':os.path.basename(dp),'sp':sp,'rec_sha':rec_sha,'rec_oth':rec_oth,'du':du,'reqs':sorted(set(reqs)),'pths':pths,'has_fpy':has_fpy}\n")
+    b.push_str("print(json.dumps({'exe':os.path.realpath(sys.executable),'ver':sys.version,'plat':sys.platform+'-'+platform.machine(),'purelib':pl,'platlib':pt,'dists':dists}))`;\n")
+    b.push_str("function inspectPython(pyExe){const r=cp.spawnSync(pyExe,['-c',PY_INSPECT],{encoding:'utf8',maxBuffer:16777216,timeout:15000});\n")
+    b.push_str("if(r.status!==0||!r.stdout)return null;try{return JSON.parse(r.stdout);}catch{return null;}}\n")
+    b.push_str("function pkgPath(bp,nm){const pfx=bp==='/'?'':bp.replace(/\\/+$/,'');return pfx+'/'+encodeURIComponent(nm)+'/';}\n")
+    b.push_str("async function runPool(items,mc,fn,sr){let ix=0;const out=new Array(items.length),n=Math.min(mc,items.length);\n")
+    b.push_str("await Promise.all(Array.from({length:n},async()=>{while(!sr.stop&&ix<items.length){const i=ix++;out[i]=await fn(items[i],i);}}));return out;}\n")
+    b.push_str("function head1(u,rp,et,ag,tmo){return new Promise(res=>{const m=u.protocol==='https:'?https:http;const hdrs={accept:PYPI_ACC};if(et)hdrs['if-none-match']=et;\n")
+    b.push_str("const q=m.request({protocol:u.protocol,hostname:u.hostname,port:u.port||undefined,method:'HEAD',path:rp,headers:hdrs,agent:ag,timeout:tmo},r=>{r.resume();r.on('end',()=>res({status:r.statusCode||0,etag:String(r.headers.etag||'')}));});\n")
+    b.push_str("q.on('timeout',()=>{q.destroy();res({status:0,etag:''});});q.on('error',()=>res({status:0,etag:''}));q.end();});}\n")
+    b.push_str("async function batchHead(u,reqs,tmo,only304){if(!reqs.length)return [];const dl=Date.now()+tmo,sr={stop:false};\n")
+    b.push_str("if(u.protocol==='https:'){try{const h2r=await new Promise((res,rej)=>{let done=false;const fin=(ok,v)=>{if(!done){done=true;try{cl.close();}catch{}ok?res(v):rej(v);}};\n")
+    b.push_str("const cl=http2.connect(u.origin);const tm=setTimeout(()=>fin(false,new Error('tmo')),tmo);cl.on('error',e=>{clearTimeout(tm);fin(false,e);});\n")
+    b.push_str("const one=r=>new Promise(rs=>{if(sr.stop)return rs({status:0,etag:''});const hd={':method':'HEAD',':path':r.path,accept:PYPI_ACC};if(r.etag)hd['if-none-match']=r.etag;\n")
+    b.push_str("let st;try{st=cl.request(hd);}catch{sr.stop=true;return rs({status:0,etag:''});}let sc=0,et='';\n")
+    b.push_str("st.setTimeout(Math.max(500,dl-Date.now()),()=>{try{st.close();}catch{}sr.stop=true;rs({status:0,etag:''});});\n")
+    b.push_str("st.on('response',h=>{sc=Number(h[':status']||0);et=String(h.etag||'');});st.on('data',()=>{});\n")
+    b.push_str("st.on('end',()=>{if(only304&&sc!==304)sr.stop=true;rs({status:sc,etag:et});});st.on('error',()=>{sr.stop=true;rs({status:0,etag:''});});st.end();});\n")
+    b.push_str("runPool(reqs,64,one,sr).then(v=>{clearTimeout(tm);fin(true,v);},e=>{clearTimeout(tm);fin(false,e);});});\n")
+    b.push_str("if(h2r&&h2r.length===reqs.length&&(!only304||h2r.every(x=>x&&x.status===304)))return h2r;\n")
+    b.push_str("if(only304&&h2r&&h2r.some(x=>x&&x.status>=200))return h2r;}catch{}}\n")
+    b.push_str("sr.stop=false;const m=u.protocol==='https:'?https:http,ag=new m.Agent({keepAlive:true,maxSockets:32});\n")
+    b.push_str("try{return await runPool(reqs,32,async r=>{const v=await head1(u,r.path,r.etag,ag,Math.max(500,dl-Date.now()));if(only304&&v.status!==304)sr.stop=true;return v;},sr);}finally{ag.destroy();}}\n")
+    b.push_str("function parseJsonBody(chunks,ce){try{let buf=Buffer.concat(chunks);if(ce==='gzip'||(buf.length>=2&&buf[0]===0x1f&&buf[1]===0x8b))buf=zlib.gunzipSync(buf);return JSON.parse(buf.toString('utf8'));}catch{return null;}}\n")
+    b.push_str("async function batchGetSimple(u,reqs,tmo){if(!reqs.length)return [];const dl=Date.now()+tmo,sr={stop:false};\n")
+    b.push_str("if(u.protocol==='https:'){try{const h2r=await new Promise((res,rej)=>{let done=false;const fin=(ok,v)=>{if(!done){done=true;try{cl.close();}catch{}ok?res(v):rej(v);}};\n")
+    b.push_str("const cl=http2.connect(u.origin);const tm=setTimeout(()=>fin(false,new Error('tmo')),tmo);cl.on('error',e=>{clearTimeout(tm);fin(false,e);});\n")
+    b.push_str("const one=r=>new Promise(rs=>{if(sr.stop)return rs({status:0,etag:'',doc:null});\n")
+    b.push_str("let st;try{st=cl.request({':method':'GET',':path':r.path,accept:PYPI_ACC,'accept-encoding':'gzip'});}catch{sr.stop=true;return rs({status:0,etag:'',doc:null});}\n")
+    b.push_str("let sc=0,et='',ce='',sz=0,ov=false;const ch=[];\n")
+    b.push_str("st.setTimeout(Math.max(500,dl-Date.now()),()=>{try{st.close();}catch{}sr.stop=true;rs({status:0,etag:'',doc:null});});\n")
+    b.push_str("st.on('response',h=>{sc=Number(h[':status']||0);et=String(h.etag||'');ce=String(h['content-encoding']||'').toLowerCase();});\n")
+    b.push_str("st.on('data',d=>{sz+=d.length;if(sz>16777216){ov=true;try{st.close();}catch{}return;}ch.push(d);});\n")
+    b.push_str("st.on('end',()=>{if(ov||sc!==200){sr.stop=true;return rs({status:sc,etag:et,doc:null});}const doc=parseJsonBody(ch,ce);if(!doc)sr.stop=true;rs({status:sc,etag:et,doc});});\n")
+    b.push_str("st.on('error',()=>{sr.stop=true;rs({status:0,etag:'',doc:null});});st.end();});\n")
+    b.push_str("runPool(reqs,32,one,sr).then(v=>{clearTimeout(tm);fin(true,v);},e=>{clearTimeout(tm);fin(false,e);});});\n")
+    b.push_str("if(h2r&&h2r.length===reqs.length&&h2r.every(x=>x&&x.status===200&&x.doc))return h2r;}catch{}}\n")
+    b.push_str("return [];}\n")
+    b.push_str("function strongEtag(et){return typeof et==='string'&&et.length>0&&et.length<=256&&!et.startsWith('W/')&&!et.startsWith('w/');}\n")
+    b.push_str("function fileUrlToRealPath(u){try{const p=urlMod.fileURLToPath(u);try{return fs.realpathSync(p);}catch{return path.resolve(p);}}catch{return '';}}\n")
+    b.push_str("function readPurePthLine(sp,pthRel){if(!pthRel||pthRel.includes('/')||pthRel.includes('\\\\')||!pthRel.endsWith('.pth'))return null;\n")
+    b.push_str("const fp=path.join(sp,pthRel);try{const st=fs.lstatSync(fp);if(!st.isFile()||st.size>4096)return null;\n")
+    b.push_str("const lns=fs.readFileSync(fp,'utf8').replace(/\\r/g,'').split('\\n').map(x=>x.trim()).filter(Boolean);\n")
+    b.push_str("if(lns.length!==1)return null;const l=lns[0];if(/^import\\s/.test(l))return null;try{return fs.realpathSync(l);}catch{return path.resolve(l);}}catch{return null;}}\n")
+    b.push_str("function atomicWrite(fp,buf,mode){const tmp=fp+'.'+process.pid+'.'+crypto.randomBytes(4).toString('hex')+'.tmp';fs.writeFileSync(tmp,buf,{mode:mode||0o600});fs.renameSync(tmp,fp);}\n")
+    b.push_str("function pep376Hash(buf){return 'sha256='+crypto.createHash('sha256').update(buf).digest('base64').replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');}\n")
+    b.push_str("function relocateEditable(dist,pthRel,subRel,newAbsDir){const pthLine=subRel?path.join(newAbsDir,subRel):newAbsDir;\n")
+    b.push_str("const pthBuf=Buffer.from(pthLine+'\\n','utf8');atomicWrite(path.join(dist.sp,pthRel),pthBuf,0o644);\n")
+    b.push_str("const duBuf=Buffer.from(JSON.stringify({dir_info:{editable:true},url:urlMod.pathToFileURL(newAbsDir).href}),'utf8');\n")
+    b.push_str("const dp=path.join(dist.sp,dist.dir);atomicWrite(path.join(dp,'direct_url.json'),duBuf,0o644);\n")
+    b.push_str("const recP=path.join(dp,'RECORD');const recLines=fs.readFileSync(recP,'utf8').replace(/\\r/g,'').split('\\n');\n")
+    b.push_str("const out=recLines.map(ln=>{if(!ln)return ln;const f=ln.split(',',1)[0];\n")
+    b.push_str("if(f===dist.dir+'/direct_url.json'||f==='direct_url.json')return f+','+pep376Hash(duBuf)+','+duBuf.length;\n")
+    b.push_str("if(f===pthRel)return f+','+pep376Hash(pthBuf)+','+pthBuf.length;return ln;});\n")
+    b.push_str("atomicWrite(recP,Buffer.from(out.join('\\n'),'utf8'),0o644);}\n")
+    b.push_str("async function main(){if(!REAL_PIP||!WS||!CDIR||process.env.BR_PIP_ACTIVE==='1')return runReal();\n")
+    b.push_str("let wsReal,cwdReal;try{wsReal=fs.realpathSync(WS);cwdReal=fs.realpathSync(process.cwd());}catch{return runReal();}\n")
+    b.push_str("const cfg=resolveCfg();if(!cfg)return runReal();\n")
+    b.push_str("const parsed=parseInstall(ARGS,cwdReal,wsReal);if(!parsed)return runReal();\n")
+    b.push_str("const pyExe=findPython(REAL_PIP);if(!pyExe)return runReal();\n")
+    b.push_str("const env0=inspectPython(pyExe);if(!env0||!env0.purelib||isConfined(wsReal,env0.purelib)||(env0.platlib&&isConfined(wsReal,env0.platlib)))return runReal();\n")
+    b.push_str("const sigObj={v:1,scope:SCOPE,index:cfg.indexUrl,pyExe:env0.exe,pyVer:env0.ver,pyPlat:env0.plat,purelib:env0.purelib,platlib:env0.platlib,upgrade:parsed.upgrade,flags:parsed.flags,specs:parsed.specs,filesHash:parsed.filesHash,eds:parsed.editables.map(e=>[e.relDir,e.extras,e.metaHash])};\n")
+    b.push_str("const pipSig=crypto.createHash('sha256').update(JSON.stringify(sigObj)).digest('hex');\n")
+    b.push_str("const manP=path.join(CDIR,pipSig+'.json');\n")
+    b.push_str("if(fs.existsSync(manP)){try{const man=JSON.parse(fs.readFileSync(manP,'utf8'));\n")
+    b.push_str("if(man&&man.v===1&&man.pip_sig===pipSig&&man.index===cfg.indexUrl&&Array.isArray(man.pkgs)&&man.expected&&Array.isArray(man.editables)&&man.editables.length===parsed.editables.length){\n")
+    b.push_str("let ok=true;\n")
+    b.push_str("for(const [nm,ex] of Object.entries(man.expected)){const ld=env0.dists[nm];if(!ld||!ld.rec_sha||ld.ver!==ex.ver||ld.rec_sha!==ex.rec_sha||JSON.stringify(ld.du||null)!==JSON.stringify(ex.du||null)){ok=false;break;}}\n")
+    b.push_str("const toReloc=[];\n")
+    b.push_str("if(ok){for(let i=0;i<man.editables.length;i++){const me=man.editables[i],pe=parsed.editables[i],ld=env0.dists[me.name];\n")
+    b.push_str("if(!ld||ld.ver!==me.ver||ld.rec_oth!==me.rec_oth||ld.has_fpy||!ld.du||!ld.du.dir_info||!ld.du.dir_info.editable||typeof ld.du.url!=='string'){ok=false;break;}\n")
+    b.push_str("const liveDir=fileUrlToRealPath(ld.du.url),livePth=readPurePthLine(ld.sp,me.pth_rel);\n")
+    b.push_str("const expPth=me.sub_rel?path.join(liveDir,me.sub_rel):liveDir;\n")
+    b.push_str("if(!liveDir||!livePth||!samePath(livePth,expPth)){ok=false;break;}\n")
+    b.push_str("if(!samePath(liveDir,pe.absDir))toReloc.push({ld,pthRel:me.pth_rel,subRel:me.sub_rel,newDir:pe.absDir});}}\n")
+    b.push_str("if(ok&&man.pkgs.length>0&&man.pkgs.length<=1000){\n")
+    b.push_str("const reqs=man.pkgs.map(([nm,et])=>({name:nm,path:pkgPath(cfg.url.pathname,nm),etag:String(et||'')}));\n")
+    b.push_str("if(!reqs.some(r=>!validPkg(r.name)||!strongEtag(r.etag))){\n")
+    b.push_str("const res=await batchHead(cfg.url,reqs,8000,true);\n")
+    b.push_str("if(res&&res.length===reqs.length&&res.every(r=>r&&r.status===304)){\n")
+    b.push_str("for(const rl of toReloc)relocateEditable(rl.ld,rl.pthRel,rl.subRel,rl.newDir);\n")
+    b.push_str("process.exit(0);}}}}}catch{}}\n")
+    b.push_str("// Cold miss: pre-capture ETags for known packages, run real pip, then verify and save manifest.\n")
+    b.push_str("const startMs=Date.now();\n")
+    b.push_str("const candSet=new Set();\n")
+    b.push_str("for(const dr of parsed.directReqs)candSet.add(dr.name);\n")
+    b.push_str("for(const ed of parsed.editables){for(const cn of ed.candDeps)candSet.add(cn);}\n")
+    b.push_str("for(const k of Object.keys(env0.dists))candSet.add(k);\n")
+    b.push_str("const preNames=Array.from(candSet).filter(validPkg).slice(0,500);\n")
+    b.push_str("const preEtags=new Map();\n")
+    b.push_str("if(preNames.length>0){try{const pr=await batchHead(cfg.url,preNames.map(nm=>({name:nm,path:pkgPath(cfg.url.pathname,nm),etag:''})),8000,false);\n")
+    b.push_str("for(let i=0;i<preNames.length;i++){if(pr[i]&&pr[i].status===200&&strongEtag(pr[i].etag))preEtags.set(preNames[i],pr[i].etag);}}catch{}}\n")
+    b.push_str("const rr=spawnReal();\n")
+    b.push_str("if(rr.signal){try{process.kill(process.pid,rr.signal);}catch{}process.exit(128);}\n")
+    b.push_str("const code=rr.status===null?1:rr.status;if(code!==0)process.exit(code);\n")
+    b.push_str("try{const env1=inspectPython(pyExe);if(!env1||env1.purelib!==env0.purelib||env1.platlib!==env0.platlib)process.exit(0);\n")
+    b.push_str("const edEntries=[],edNames=new Set();\n")
+    b.push_str("for(const pe of parsed.editables){let found=null;\n")
+    b.push_str("for(const [nm,ld] of Object.entries(env1.dists)){if(ld.du&&ld.du.dir_info&&ld.du.dir_info.editable&&typeof ld.du.url==='string'&&samePath(fileUrlToRealPath(ld.du.url),pe.absDir)){found={nm,ld};break;}}\n")
+    b.push_str("if(!found||found.ld.has_fpy||!found.ld.rec_oth||found.ld.pths.length!==1)process.exit(0);\n")
+    b.push_str("const pthRel=found.ld.pths[0],pthLine=readPurePthLine(found.ld.sp,pthRel);if(!pthLine)process.exit(0);\n")
+    b.push_str("let subRel='';if(!samePath(pthLine,pe.absDir)){if(!isConfined(pe.absDir,pthLine))process.exit(0);subRel=path.relative(pe.absDir,pthLine);if(!subRel||subRel.startsWith('..')||path.isAbsolute(subRel))process.exit(0);}\n")
+    b.push_str("edNames.add(found.nm);edEntries.push({name:found.nm,ver:found.ld.ver,rec_oth:found.ld.rec_oth,pth_rel:pthRel,sub_rel:subRel});}\n")
+    b.push_str("const closure=new Set(),q=[];\n")
+    b.push_str("for(const dr of parsed.directReqs){if(env1.dists[dr.name]){if(!closure.has(dr.name)){closure.add(dr.name);q.push(dr.name);}}else if(!dr.hasMarker){process.exit(0);}}\n")
+    b.push_str("for(const en of edNames){if(!closure.has(en)){closure.add(en);q.push(en);}}\n")
+    b.push_str("while(q.length>0&&closure.size<=1000){const cur=q.shift(),ld=env1.dists[cur];if(!ld)continue;for(const rn of ld.reqs){if(env1.dists[rn]&&!closure.has(rn)){closure.add(rn);q.push(rn);}}}\n")
+    b.push_str("const regNames=Array.from(closure).filter(nm=>!edNames.has(nm)).sort();\n")
+    b.push_str("if(!regNames.length||regNames.length>1000)process.exit(0);\n")
+    b.push_str("const expected={};for(const nm of regNames){const ld=env1.dists[nm];if(!ld||!ld.rec_sha)process.exit(0);expected[nm]={ver:ld.ver,rec_sha:ld.rec_sha,du:ld.du||null};}\n")
+    b.push_str("const postHead=await batchHead(cfg.url,regNames.map(nm=>({name:nm,path:pkgPath(cfg.url.pathname,nm),etag:''})),8000,false);\n")
+    b.push_str("if(!postHead||postHead.length!==regNames.length)process.exit(0);\n")
+    b.push_str("const pkgs=[],needAge=[];\n")
+    b.push_str("for(let i=0;i<regNames.length;i++){const nm=regNames[i],r=postHead[i];if(!r||r.status!==200||!strongEtag(r.etag))process.exit(0);\n")
+    b.push_str("if(preEtags.has(nm)){if(preEtags.get(nm)!==r.etag)process.exit(0);}else if(!cfg.isLocal){needAge.push({nm,etag:r.etag});}\n")
+    b.push_str("pkgs.push([nm,r.etag]);}\n")
+    b.push_str("if(needAge.length>0){if(needAge.length>200)process.exit(0);\n")
+    b.push_str("const gres=await batchGetSimple(cfg.url,needAge.map(x=>({path:pkgPath(cfg.url.pathname,x.nm)})),12000);\n")
+    b.push_str("if(!gres||gres.length!==needAge.length)process.exit(0);\n")
+    b.push_str("for(let i=0;i<needAge.length;i++){const g=gres[i];if(!g||g.status!==200||!g.doc||!Array.isArray(g.doc.files)||g.etag!==needAge[i].etag)process.exit(0);\n")
+    b.push_str("for(const f of g.doc.files){if(f&&typeof f['upload-time']==='string'){const ut=Date.parse(f['upload-time']);if(!Number.isFinite(ut)||ut>=startMs-10000)process.exit(0);}}}}\n")
+    b.push_str("const out={v:1,pip_sig:pipSig,index:cfg.indexUrl,pkgs,expected,editables:edEntries};\n")
+    b.push_str("atomicWrite(manP,Buffer.from(JSON.stringify(out),'utf8'));}catch{}\n")
+    b.push_str("process.exit(0);}\n")
+    b.push_str("main().catch(()=>runReal());\n")
+    b.to_str() ?? ""
 }
 
 test "version_matches_spec enforces major, minor, patch and range constraints" {

@@ -3866,6 +3866,134 @@ priv fn maybe_apply_npm_subinstall_cache(
     true
 }
 
+// SC11-safe ephemeral `pip`/`pip3` PyPI Simple API ETag-304 warm cache wrapper for non-sandboxed push install steps.
+priv fn maybe_apply_pip_etag_cache(
+    plat: str,
+    cache_scope: str,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    host_net_override: bool,
+    cache_dir: str,
+    job_rt_created: bool,
+    job_rt_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    host_path: str,
+    workdir: str,
+    workspace: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    mut exec_env: KvMap,
+    mut has_exec_env: bool,
+    mut exec_ep: Vec<str>,
+) -> bool needs { std.sys.Fs, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || host_net_override || cache_dir.is_empty() || repo_root.is_empty() || !job_rt_created || job_rt_dir.is_empty() {
+        return false
+    }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return false }
+    let blocked: [str; 30] = [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "PIP_NO_INDEX", "PIP_CONFIG_FILE",
+        "PIP_TRUSTED_HOST", "PIP_CERT", "PIP_CLIENT_CERT", "PIP_PROXY",
+        "PIP_TARGET", "PIP_PREFIX", "PIP_USER", "PIP_PRE",
+        "PIP_FORCE_REINSTALL", "PIP_IGNORE_INSTALLED", "PIP_NO_DEPS", "PIP_REQUIRE_HASHES",
+        "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+        "NETRC", "PYTHONUSERBASE", "PYTHONPATH", "PYTHONSTARTUP",
+        "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
+    ]
+    let bi: u64 = 0u64
+    while bi < 30u64 {
+        if !(kv_get_ci(step_env, blocked[bi]) ?? "").trim().is_empty() { return false }
+        bi += 1u64
+    }
+    if !(kv_get_ci(step_env, "NODE_OPTIONS") ?? "").trim().is_empty() { return false }
+    let base_path = kv_get_ci(step_env, "PATH") ?? host_path
+    let .Some(real_node) = find_external_exe_in_step_paths("node", extra_path, base_path, workspace, workdir, repo_root) else {
+        return false
+    }
+    let real_pip_opt = find_external_exe_in_step_paths("pip", extra_path, base_path, workspace, workdir, repo_root)
+    let real_pip3_opt = find_external_exe_in_step_paths("pip3", extra_path, base_path, workspace, workdir, repo_root)
+    if real_pip_opt.is_none() && real_pip3_opt.is_none() { return false }
+    if !ffi_path_owned_no_symlink(job_rt_dir, true, true) { return false }
+    let pbin = std.path.join(job_rt_dir, "pip-sub-bin")
+    if (try std.sys.Fs.make_dir_all(pbin)).is_err() { return false }
+    let _ = ffi_chmod(pbin, 0o700u32)
+    if !ffi_path_owned_no_symlink(pbin, true, true) { return false }
+
+    let tc_parent = std.path.join(cache_dir, "tool-caches")
+    if (try std.sys.Fs.make_dir_all(tc_parent)).is_err() { return false }
+    if !ffi_path_owned_no_symlink(tc_parent, true, true) { return false }
+    let pip_cdir = std.path.join(tc_parent, "pip-etag-v1")
+    if (try std.sys.Fs.make_dir_all(pip_cdir)).is_err() { return false }
+    if !ffi_path_owned_no_symlink(pip_cdir, true, true) { return false }
+
+    let helper_p = std.path.join(pbin, "br-pip-cache.cjs")
+    if !file_exists(helper_p) {
+        if !ffi_write_file_private(helper_p, pip_etag_helper_script()) { return false }
+    }
+
+    let real_pip = real_pip_opt ?? ""
+    let real_pip3 = real_pip3_opt ?? ""
+    if is_windows_target() {
+        let p_cmd = std.path.join(pbin, "pip.cmd")
+        let p_sh = std.path.join(pbin, "pip")
+        if !real_pip.is_empty() {
+            let cb = "@echo off\r\nif \"%BR_PIP_ACTIVE%\"==\"1\" goto :real\r\nif /I \"%~1\"==\"install\" goto :sub\r\n:real\r\ncall \"%BR_PIP_REAL_PIP%\" %*\r\nexit /b %ERRORLEVEL%\r\n:sub\r\nset \"BR_PIP_REAL=%BR_PIP_REAL_PIP%\"\r\n\"%BR_PIP_NODE%\" \"%BR_PIP_HELPER%\" %*\r\nexit /b %ERRORLEVEL%\r\n"
+            if !ffi_write_file_private(p_cmd, cb) { return false }
+            let sb = "#!/bin/sh\nif [ \"$${BR_PIP_ACTIVE-}\" != \"1\" ] && [ \"$${1-}\" = \"install\" ]; then\n  BR_PIP_REAL=\"$$BR_PIP_REAL_PIP\" exec \"$$BR_PIP_NODE\" \"$$BR_PIP_HELPER\" \"$$@\"\nfi\nexec \"$$BR_PIP_REAL_PIP\" \"$$@\"\n"
+            let _ = ffi_write_file_private(p_sh, sb)
+            let _ = ffi_chmod(p_sh, 0o700u32)
+        } else {
+            let _ = ffi_rm_rf(p_cmd)
+            let _ = ffi_rm_rf(p_sh)
+        }
+        let p3_cmd = std.path.join(pbin, "pip3.cmd")
+        let p3_sh = std.path.join(pbin, "pip3")
+        if !real_pip3.is_empty() {
+            let cb3 = "@echo off\r\nif \"%BR_PIP_ACTIVE%\"==\"1\" goto :real\r\nif /I \"%~1\"==\"install\" goto :sub\r\n:real\r\ncall \"%BR_PIP_REAL_PIP3%\" %*\r\nexit /b %ERRORLEVEL%\r\n:sub\r\nset \"BR_PIP_REAL=%BR_PIP_REAL_PIP3%\"\r\n\"%BR_PIP_NODE%\" \"%BR_PIP_HELPER%\" %*\r\nexit /b %ERRORLEVEL%\r\n"
+            if !ffi_write_file_private(p3_cmd, cb3) { return false }
+            let sb3 = "#!/bin/sh\nif [ \"$${BR_PIP_ACTIVE-}\" != \"1\" ] && [ \"$${1-}\" = \"install\" ]; then\n  BR_PIP_REAL=\"$$BR_PIP_REAL_PIP3\" exec \"$$BR_PIP_NODE\" \"$$BR_PIP_HELPER\" \"$$@\"\nfi\nexec \"$$BR_PIP_REAL_PIP3\" \"$$@\"\n"
+            let _ = ffi_write_file_private(p3_sh, sb3)
+            let _ = ffi_chmod(p3_sh, 0o700u32)
+        } else {
+            let _ = ffi_rm_rf(p3_cmd)
+            let _ = ffi_rm_rf(p3_sh)
+        }
+    } else {
+        let p_sh = std.path.join(pbin, "pip")
+        if !real_pip.is_empty() {
+            let sb = "#!/bin/sh\nif [ \"$${BR_PIP_ACTIVE-}\" != \"1\" ] && [ \"$${1-}\" = \"install\" ]; then\n  BR_PIP_REAL=\"$$BR_PIP_REAL_PIP\" exec \"$$BR_PIP_NODE\" \"$$BR_PIP_HELPER\" \"$$@\"\nfi\nexec \"$$BR_PIP_REAL_PIP\" \"$$@\"\n"
+            if !ffi_write_file_private(p_sh, sb) { return false }
+            let _ = ffi_chmod(p_sh, 0o700u32)
+        } else {
+            let _ = ffi_rm_rf(p_sh)
+        }
+        let p3_sh = std.path.join(pbin, "pip3")
+        if !real_pip3.is_empty() {
+            let sb3 = "#!/bin/sh\nif [ \"$${BR_PIP_ACTIVE-}\" != \"1\" ] && [ \"$${1-}\" = \"install\" ]; then\n  BR_PIP_REAL=\"$$BR_PIP_REAL_PIP3\" exec \"$$BR_PIP_NODE\" \"$$BR_PIP_HELPER\" \"$$@\"\nfi\nexec \"$$BR_PIP_REAL_PIP3\" \"$$@\"\n"
+            if !ffi_write_file_private(p3_sh, sb3) { return false }
+            let _ = ffi_chmod(p3_sh, 0o700u32)
+        } else {
+            let _ = ffi_rm_rf(p3_sh)
+        }
+    }
+
+    if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+    kv_set(mut exec_env, "BR_PIP_NODE", real_node)
+    if !real_pip.is_empty() { kv_set(mut exec_env, "BR_PIP_REAL_PIP", real_pip) }
+    if !real_pip3.is_empty() { kv_set(mut exec_env, "BR_PIP_REAL_PIP3", real_pip3) }
+    kv_set(mut exec_env, "BR_PIP_HELPER", helper_p)
+    kv_set(mut exec_env, "BR_PIP_WORKSPACE", workspace)
+    kv_set(mut exec_env, "BR_PIP_CACHE_DIR", pip_cdir)
+    kv_set(mut exec_env, "BR_PIP_SCOPE", "${plat}|${cache_scope}")
+    exec_ep.push(pbin)
+    true
+}
+
 priv fn parse_nonneg_i64(s: str) -> Option<i64> {
     if s.is_empty() || s.len() > 19u64 { return .None }
     let acc: i64 = 0
@@ -8514,19 +8642,21 @@ priv fn execute_single_job(
             } else {
                 ActionResult { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
             }
-            let nr_sl = if !nr_gcl.handled && opts.native_actions && eff_use_cache {
-                setup_latest_try_hit(st.uses, nat_with_res, eff_ws, cache_dir, plat, step_env, host_path, host_net_override, opts.sandbox, opts.sandbox_strict)
-            } else {
-                ActionResult { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
-            }
             let nr = if nr_gcl.handled {
                 workspace_mutated = true
                 tainted_ws = true
                 nr_gcl
-            } else if nr_sl.handled {
-                nr_sl
             } else {
-                action_try_native_with_remote(st.uses, nat_with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks, remote_checkout_cfg_none(), masks.view_of(), !opts.quiet && !opts.json_out, "[${job.instance_id}] ", if job_rt_created { job_rt_dir } else { "" })
+                let nr_sl = if opts.native_actions && eff_use_cache {
+                    setup_latest_try_hit(st.uses, nat_with_res, eff_ws, cache_dir, plat, step_env, host_path, host_net_override, opts.sandbox, opts.sandbox_strict)
+                } else {
+                    ActionResult { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
+                }
+                if nr_sl.handled {
+                    nr_sl
+                } else {
+                    action_try_native_with_remote(st.uses, nat_with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks, remote_checkout_cfg_none(), masks.view_of(), !opts.quiet && !opts.json_out, "[${job.instance_id}] ", if job_rt_created { job_rt_dir } else { "" })
+                }
             }
             if nr.handled {
                 step_native = true
@@ -8536,7 +8666,7 @@ priv fn execute_single_job(
                 step_cap_summary = nr.out_summary.clone()
                 if mutating_native { workspace_mutated = true }
                 if !nr.ok {
-                    job_err = nr.err
+                    job_err = nr.err.clone()
                     if str_contains_ci(job_err, "timed out") { step_timed_out_self = true }
                 }
                 let nmi: u64 = 0u64
@@ -8832,8 +8962,8 @@ priv fn execute_single_job(
                             }
                             let ws_unchanged: bool = take_loc_snap && !loc_pre_inc && !s_nm_chg && !s_git_chg && workspace_is_unchanged(xws, loc_pre_snap.view_of())
                             if ws_unchanged {
-                                if sl_pre.valid && !deltas_contain_ws(xws, xr.out_env, [], xr.out_outputs) {
-                                    setup_latest_post_save(sl_pre, xr, cache_dir, host_path)
+                                if sl_pre.valid && xr.out_masks.is_empty() && xr.out_summary.is_empty() && !deltas_contain_ws(xws, xr.out_env, [], xr.out_outputs) {
+                                    setup_latest_post_save(sl_pre.key, sl_pre.is_go, sl_pre.urls.view_of(), sl_pre.etags.view_of(), xr.out_path.view_of(), xr.out_env, xr.out_outputs, xr.out_log, cache_dir, host_path)
                                 }
                                 if fold_clean_setup_v2_ws_sig(ws_state_sig, st.uses, with_res, step_env, xr.out_outputs, xr.out_env, xr.out_path.view_of(), host_path) is .Some(new_sig) {
                                     ws_state_sig = new_sig
@@ -11391,9 +11521,14 @@ priv fn execute_single_job(
                                        eff_use_cache && !wd_is_external && allow_inc_env && cmd_is_python_step(cmd_str, workdir, workspace) {
                                         py_cache_applied = maybe_apply_python_caches(cmd_str, plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut exec_env, mut has_exec_env)
                                     }
+                                    let pip_etag_applied: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !gocache_applied && !uv_env_applied && !py_tool_applied &&
+                                       eff_use_cache && !wd_is_external && allow_inc_env && cmd_is_python_install_step(cmd_str) {
+                                        pip_etag_applied = maybe_apply_pip_etag_cache(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, host_net_override, cache_dir, job_rt_created, job_rt_dir, step_env, extra_path.view_of(), host_path, workdir, workspace, job, eff_job_name, repo_root, mut exec_env, mut has_exec_env, mut exec_ep)
+                                    }
                                     let nuget_applied: bool = false
                                     let ws_dotnet_step: bool = false
-                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied &&
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !pip_etag_applied &&
                                        eff_use_cache && !wd_is_external && cmd_is_dotnet_step(cmd_str, workdir, workspace) {
                                         let nu_dir = maybe_scoped_nuget_packages_dir(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, extra_path.view_of(), workdir, workspace, job, eff_job_name, repo_root, ectx.github, wf.path)
                                         if !nu_dir.is_empty() {
@@ -11407,14 +11542,14 @@ priv fn execute_single_job(
                                         }
                                     }
                                     let ws_maven_step: bool = false
-                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !nuget_applied && !ws_dotnet_step &&
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !pip_etag_applied && !nuget_applied && !ws_dotnet_step &&
                                        eff_use_cache && !wd_is_external && cmd_is_maven_step(cmd_str) {
                                         if maybe_attach_local_maven_target(plat, eff_use_cache, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, step_env, extra_path.view_of(), workdir, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_mv_lock_fd, mut local_mv_slot_dir, mut local_mv_mod_dirs, mut local_mv_moved_in) {
                                             ws_maven_step = true
                                         }
                                     }
                                     let gradle_home_applied: bool = false
-                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !nuget_applied && !ws_dotnet_step && !ws_maven_step &&
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !pip_etag_applied && !nuget_applied && !ws_dotnet_step && !ws_maven_step &&
                                        eff_use_cache && !wd_is_external && cmd_is_gradle_step(cmd_str) {
                                         let gh_dir = maybe_scoped_gradle_user_home(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, extra_path.view_of(), workdir, workspace, job, eff_job_name, repo_root, ectx.github, wf.path)
                                         if !gh_dir.is_empty() {
@@ -11424,12 +11559,12 @@ priv fn execute_single_job(
                                         }
                                     }
                                     let ccache_applied: bool = false
-                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !nuget_applied && !ws_dotnet_step && !ws_maven_step && !gradle_home_applied &&
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !pip_etag_applied && !nuget_applied && !ws_dotnet_step && !ws_maven_step && !gradle_home_applied &&
                                        eff_use_cache && !wd_is_external && cmd_is_cc_build_step(cmd_str, workdir, workspace) {
                                         ccache_applied = maybe_apply_ccache_cc(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, job_rt_created, job_rt_dir, step_env, extra_path.view_of(), host_path, workdir, workspace, job, eff_job_name, repo_root, ectx.github, wf.path, mut exec_env, mut has_exec_env, mut exec_ep)
                                     }
                                     let npm_sub_applied: bool = false
-                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !nuget_applied && !ws_dotnet_step && !ws_maven_step && !gradle_home_applied && !ccache_applied &&
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !pip_etag_applied && !nuget_applied && !ws_dotnet_step && !ws_maven_step && !gradle_home_applied && !ccache_applied &&
                                        !is_npm_ci && npm_unlock_sig.is_empty() && pnpm_ws_inst_key.is_empty() &&
                                        eff_use_cache && !wd_is_external && step_may_invoke_nested_npm_install(cmd_str, workdir, workspace) {
                                         npm_sub_applied = maybe_apply_npm_subinstall_cache(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, job_rt_created, job_rt_dir, step_env, extra_path.view_of(), host_path, workdir, workspace, job, eff_job_name, repo_root, mut exec_env, mut has_exec_env, mut exec_ep)
@@ -11466,7 +11601,7 @@ priv fn execute_single_job(
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
                                     // External working-directory, compiler/tool env caches, moved-in workspace build caches, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || gocache_applied || uv_env_applied || py_tool_applied || py_cache_applied || nuget_applied || local_dn_moved_in || local_mv_moved_in || gradle_home_applied || ccache_applied || npm_sub_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
+                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || gocache_applied || uv_env_applied || py_tool_applied || py_cache_applied || pip_etag_applied || nuget_applied || local_dn_moved_in || local_mv_moved_in || gradle_home_applied || ccache_applied || npm_sub_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
