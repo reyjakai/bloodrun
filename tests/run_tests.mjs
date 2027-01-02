@@ -13212,7 +13212,7 @@ jobs:
   const runCi = (wantLine) => runBr([
     'run', '.github/workflows/t194.yml', '-C', work, '--cache', '--cache-dir', cdir,
     '--var', `WANT_LINE=${wantLine}`, '--json',
-  ], isWin ? {} : { env: { ...process.env, BR_TRACE_DEBUG: '1' } });
+  ], isWin ? {} : { env: { ...process.env, BLOODRUN_TRACE_DEBUG: '1' } });
 
   // Run 1 (cold): executes build-80 and verify-80 even after prep-taint mutates node_modules.
   const r1 = await runCi('VAL_V1|NONE|a.txt|T1|EXT_V1|79');
@@ -13280,9 +13280,10 @@ jobs:
   assert.equal(JSON.parse(rs2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'script reading GITHUB_SHA must invalidate on new commit');
 
   // 7) Script opening GITHUB_EVENT_PATH (without mentioning GITHUB_SHA) -> MUST flag needs_event_sha:true,
-  // hit when event payload is unchanged across unrelated commits, and invalidate when event_sha differs!
+  // hit when event payload is unchanged across unrelated commits, and invalidate on a real GITHUB_EVENT_PATH
+  // payload change on both Linux (br_trace) and Windows (step cache)!
   const cdirEv = await mkWork(t);
-  const evOpts = isWin ? {} : { env: { ...process.env, BR_TRACE_DEBUG: '1' } };
+  const evOpts = isWin ? {} : { env: { ...process.env, BLOODRUN_TRACE_DEBUG: '1' } };
   const re1 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdirEv, '--json'], evOpts);
   assert.equal(re1.code, 0, re1.stderr + re1.stdout);
   await writeFile(join(work, 'docs', 'unrelated.md'), 'doc v4\n');
@@ -13297,19 +13298,79 @@ jobs:
     assert.ok(trFiles.length >= 1, 'expected traced-steps manifest for evcheck');
     let sawNeedsEv = false;
     for (const f of trFiles) {
-      const p = join(trDir, f);
-      const raw = await readFile(p, 'utf8');
-      if (raw.includes('"needs_event_sha":true')) {
-        sawNeedsEv = true;
-        // Simulate a changed GITHUB_EVENT_PATH payload by flipping the stored event_sha digest.
-        await writeFile(p, raw.replace(/"event_sha":"[0-9a-f]{64}"/, '"event_sha":"' + '0'.repeat(64) + '"'));
-      }
+      const raw = await readFile(join(trDir, f), 'utf8');
+      if (raw.includes('"needs_event_sha":true')) sawNeedsEv = true;
     }
     assert.equal(sawNeedsEv, true, 'kernel tracer must record needs_event_sha:true when script opens GITHUB_EVENT_PATH');
-    const re2 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdirEv, '--json']);
-    assert.equal(re2.code, 0, re2.stderr + re2.stdout);
-    assert.equal(JSON.parse(re2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'script opening GITHUB_EVENT_PATH must invalidate on event_sha change');
   }
+
+  // Real GITHUB_EVENT_PATH payload bytes change via local bloodrun server webhook (Linux br_trace AND Windows step cache).
+  const evGitBase = await mkWork(t);
+  const evSrvCache = await mkWork(t);
+  const evSrvState = await mkWork(t);
+  const evStepIdx = isWin ? 0 : 1;
+  const evTaintStep = isWin ? '' : `      - name: prep-taint
+        shell: bash
+        run: mkdir -p node_modules/dummy && echo 1 > node_modules/dummy/x.txt
+`;
+  const { bareDir: evBare, sha: evSha } = await initDemoBareRepo(evGitBase, 'acme', 'ev194', {
+    'package.json': JSON.stringify({ name: 't194-ev-srv', version: '1.0.0', scripts: { evcheck: 'node scripts/evcheck.mjs' } }),
+    'scripts/evcheck.mjs': `import fs from 'node:fs';
+const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+console.log('EV_MSG=' + ((ev.head_commit && ev.head_commit.message) || ''));
+`,
+    '.bloodrun/workflows/ev.yml': `name: EvSrv194
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    steps:
+${evTaintStep}      - name: check-ev
+        shell: ${SHELL}
+        run: npm run evcheck
+`,
+  });
+  const { port: evPort } = await startServerAndWait(t, [
+    'server', '--bind', '127.0.0.1:0', '--repo', 'acme/ev194',
+    '--git-base', evGitBase, '--ui-token', 'UI_194', '--webhook-secret', 'wh194',
+    '--state-dir', evSrvState, '--cache-dir', evSrvCache, '--cache',
+  ]);
+  const sendEvPush = async (deliveryId, msg) => {
+    const body = JSON.stringify({
+      ref: 'refs/heads/main',
+      before: '0'.repeat(40),
+      after: evSha,
+      deleted: false,
+      pusher: { name: 'dev' },
+      head_commit: { id: evSha, message: msg },
+      repository: { full_name: 'acme/ev194', clone_url: evBare },
+    });
+    const sig = 'sha256=' + createHmac('sha256', 'wh194').update(body).digest('hex');
+    const res = await fetch(`http://127.0.0.1:${evPort}/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-GitHub-Event': 'push', 'X-GitHub-Delivery': deliveryId, 'X-Hub-Signature-256': sig },
+      body,
+    });
+    const resTxt = await res.text();
+    assert.equal(res.status, 202, resTxt);
+    const rid = JSON.parse(resTxt).run_id;
+    let detail = null;
+    for (let i = 0; i < 120; i++) {
+      const d = await (await fetch(`http://127.0.0.1:${evPort}/api/runs/${rid}`, { headers: { Authorization: 'Bearer UI_194' } })).json();
+      if (d.status && d.status !== 'queued' && d.status !== 'running') { detail = d; break; }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(detail?.status, 'success', JSON.stringify(detail));
+    return detail.workflows[0].jobs[0].steps[evStepIdx];
+  };
+  const evS1 = await sendEvPush('ev194-d1', 'payload-v1');
+  assert.equal(evS1.cached, false, `initial webhook run must execute: ${JSON.stringify(evS1)}`);
+  assert.match(evS1.log || '', /EV_MSG=payload-v1/);
+  const evS2 = await sendEvPush('ev194-d2', 'payload-v1');
+  assert.equal(evS2.cached, true, `identical GITHUB_EVENT_PATH payload should hit cache: ${JSON.stringify(evS2)}`);
+  const evS3 = await sendEvPush('ev194-d3', 'payload-v2');
+  assert.equal(evS3.cached, false, `changed GITHUB_EVENT_PATH payload bytes must invalidate cache: ${JSON.stringify(evS3)}`);
+  assert.match(evS3.log || '', /EV_MSG=payload-v2/);
 });
 
 test('197. Native pnpm/action-setup and lockfile-keyed pnpm install cache hit on unrelated edits and invalidate on version/lockfile/workspace/package changes', async (t) => {

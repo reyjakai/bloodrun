@@ -2800,6 +2800,27 @@ static bool tr_blob_has_secret(const uint8_t *raw, size_t len, const br_strlist 
             while (ll > 0 && (p[ll - 1] == ' ' || p[ll - 1] == '\t')) ll--;
             if (ll >= 3) {
                 if (memmem(raw, len, p, ll) != NULL) return true;
+                if (ll <= 2048) {
+                    /* Also match JSON-escaped forms (e.g. JSON.stringify(secret) in $GITHUB_OUTPUT or JSON blobs). */
+                    char jesc[4096];
+                    size_t ji = 0;
+                    bool has_esc = false;
+                    for (size_t k = 0; k < ll && ji + 2 < sizeof(jesc); k++) {
+                        unsigned char ch = (unsigned char)p[k];
+                        if (ch == '"' || ch == '\\') {
+                            jesc[ji++] = '\\'; jesc[ji++] = (char)ch; has_esc = true;
+                        } else if (ch == '\t') {
+                            jesc[ji++] = '\\'; jesc[ji++] = 't'; has_esc = true;
+                        } else if (ch == '\b') {
+                            jesc[ji++] = '\\'; jesc[ji++] = 'b'; has_esc = true;
+                        } else if (ch == '\f') {
+                            jesc[ji++] = '\\'; jesc[ji++] = 'f'; has_esc = true;
+                        } else {
+                            jesc[ji++] = (char)ch;
+                        }
+                    }
+                    if (has_esc && ji >= 3 && memmem(raw, len, jesc, ji) != NULL) return true;
+                }
                 if (ll >= 6 && ll <= 4096) {
                     char b64[6000];
                     size_t bl = br_base64_encode((const uint8_t *)p, ll, b64, sizeof(b64));
@@ -3114,6 +3135,9 @@ static bool tr_verify_manifest_deps(const char *key, const br_jval *deps, const 
             struct stat st;
             if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) { tr_debug_miss(key, "F_STAT", p); return false; }
             uint32_t want_m = (uint32_t)br_json_num(d, "m", 0) & 0777U;
+            /* Check owner rwx, group rx, other rwx (0757U): ignores only the group-write bit (0020)
+             * that differs between umask 0002 (UPG) and umask 0022 isolated workspace copies, while
+             * still invalidating executable or confidentiality mode changes (e.g. 0600 -> 0644). */
             if (((uint32_t)st.st_mode & 0757U) != (want_m & 0757U)) { tr_debug_miss(key, "F_MODE", p); return false; }
             const char *want_h = br_json_str(d, "h", "");
             char cur_h[65];
@@ -3136,7 +3160,10 @@ static bool tr_verify_manifest_deps(const char *key, const br_jval *deps, const 
             const char *want_k = br_json_str(d, "k", "");
             char cur_k = S_ISDIR(st.st_mode) ? 'D' : (S_ISREG(st.st_mode) ? 'F' : 'O');
             uint32_t want_m = (uint32_t)br_json_num(d, "m", 0) & 0777U;
-            if (cur_k != want_k[0] || ((uint32_t)st.st_mode & 0757U) != (want_m & 0757U)) {
+            /* Directories compare owner rwx (0700U) because mkdtemp() repo roots are 0700 while
+             * isolated workspace copies are created with 0755/0775; non-directories use 0757U. */
+            uint32_t mode_mask = (cur_k == 'D') ? 0700U : 0757U;
+            if (cur_k != want_k[0] || ((uint32_t)st.st_mode & mode_mask) != (want_m & mode_mask)) {
                 tr_debug_miss(key, "K_MISMATCH", p);
                 return false;
             }
