@@ -3153,6 +3153,17 @@ priv fn cmd_is_trace_eligible(cmd: str) -> bool {
            (t.starts_with("./") && (t.ends_with(".sh") || t.ends_with(".ps1"))) {
             saw_build_tool = true
         }
+        if t.starts_with("scripts/") || t.starts_with("./scripts/") ||
+           t.starts_with("script/") || t.starts_with("./script/") ||
+           t.starts_with("tools/") || t.starts_with("./tools/") {
+            let leaf = if (try t.rfind("/")) is .Ok(sl) { str_own(t[sl + 1u64..t.len()]) } else { t.clone() }
+            if !leaf.is_empty() &&
+               !leaf.contains("install") && !leaf.contains("setup") &&
+               !leaf.contains("deploy") && !leaf.contains("publish") &&
+               !leaf.contains("release") && !leaf.contains("upload") {
+                saw_build_tool = true
+            }
+        }
         if (t == "uv" && next == "run") ||
            ((t == "python" || t == "python3") && next == "-m") ||
            (t == "bundle" && next == "exec") || (t == "poetry" && next == "run") || (t == "hatch" && next == "run") {

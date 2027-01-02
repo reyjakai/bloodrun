@@ -150,10 +150,10 @@ extern char **environ;
  *    only when !sandbox && !sandbox_strict; untrusted code MUST use --sandbox.
  * ============================================================================ */
 
-#define TR_ARENA_BYTES      (48U * 1024U * 1024U)
+#define TR_ARENA_BYTES      (64U * 1024U * 1024U)
 #define TR_TID_CAP          8192U
-#define TR_DEP_CAP          32768U
-#define TR_DEP_HT_CAP       131072U
+#define TR_DEP_CAP          65536U
+#define TR_DEP_HT_CAP       262144U
 #define TR_PATHSET_CAP      32768U
 #define TR_PATHSET_HT_CAP   131072U
 #define TR_DIR_MAX_ENTRIES  16384U
@@ -548,7 +548,7 @@ static void tr_heapsort_dirents(tr_dirent_item *arr, size_t n) {
     }
 }
 
-static bool br_hash_dir_listing_ex(const char *dir_path, const tr_pathset *exclude_created, char out_hex[65]) {
+static bool br_hash_dir_listing_ex(const char *dir_path, const tr_pathset *exclude_created, bool ignore_pycache, char out_hex[65]) {
     int fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return false;
 
@@ -577,6 +577,7 @@ static bool br_hash_dir_listing_ex(const char *dir_path, const tr_pathset *exclu
             bpos += d->d_reclen;
             const char *nm = d->d_name;
             if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+            if (ignore_pycache && strcmp(nm, "__pycache__") == 0) continue;
             size_t nmlen = strlen(nm);
             if (exclude_created && exclude_created->len > 0 && dlen + 1 + nmlen + 1 < sizeof(full_tmp)) {
                 memcpy(full_tmp, dir_path, dlen);
@@ -703,16 +704,18 @@ static bool tr_is_proc_safe_stat(const char *p) {
     if (strcmp(p, "/proc/self/stat") == 0 || strcmp(p, "/proc/self/status") == 0 ||
         strcmp(p, "/proc/self/statm") == 0 || strcmp(p, "/proc/self/maps") == 0 ||
         strcmp(p, "/proc/self/cgroup") == 0 || strcmp(p, "/proc/self/mountinfo") == 0 ||
-        strcmp(p, "/proc/self/auxv") == 0 ||
+        strcmp(p, "/proc/self/mounts") == 0 || strcmp(p, "/proc/self/auxv") == 0 ||
         strcmp(p, "/proc/self/limits") == 0 || strcmp(p, "/proc/self/oom_score_adj") == 0 ||
         strcmp(p, "/proc/self/schedstat") == 0 || strcmp(p, "/proc/self/comm") == 0 ||
         strcmp(p, "/proc/thread-self/stat") == 0 || strcmp(p, "/proc/thread-self/status") == 0 ||
         strcmp(p, "/proc/thread-self/statm") == 0 || strcmp(p, "/proc/thread-self/maps") == 0 ||
-        strcmp(p, "/proc/thread-self/cgroup") == 0 || strcmp(p, "/proc/thread-self/mountinfo") == 0) {
+        strcmp(p, "/proc/thread-self/cgroup") == 0 || strcmp(p, "/proc/thread-self/mountinfo") == 0 ||
+        strcmp(p, "/proc/thread-self/mounts") == 0) {
         return true;
     }
-    /* Also allow numeric /proc/<pid>/<safe-stat> (e.g. Node/vitest/JVM reading /proc/<pid>/cgroup);
-     * never includes sensitive entries (environ/cmdline/mem/maps/mounts/fdinfo/root/cwd). */
+    /* Also allow numeric /proc/<pid>/<safe-stat> and /proc/<pid>/task/<tid>/<safe-stat>
+     * (e.g. Node 26/V8/vitest/JVM/Python reading cgroup, thread status, or mount table);
+     * never includes sensitive entries (environ/cmdline/mem/maps/smaps/fdinfo/root/cwd/map_files). */
     if (strncmp(p, "/proc/", 6) == 0 && p[6] >= '0' && p[6] <= '9') {
         const char *q = p + 6;
         while (*q >= '0' && *q <= '9') q++;
@@ -721,8 +724,22 @@ static bool tr_is_proc_safe_stat(const char *p) {
             if (strcmp(leaf, "cgroup") == 0 || strcmp(leaf, "stat") == 0 ||
                 strcmp(leaf, "status") == 0 || strcmp(leaf, "statm") == 0 ||
                 strcmp(leaf, "limits") == 0 || strcmp(leaf, "oom_score_adj") == 0 ||
-                strcmp(leaf, "schedstat") == 0 || strcmp(leaf, "comm") == 0) {
+                strcmp(leaf, "schedstat") == 0 || strcmp(leaf, "comm") == 0 ||
+                strcmp(leaf, "mounts") == 0 || strcmp(leaf, "mountinfo") == 0) {
                 return true;
+            }
+            if (strncmp(leaf, "task/", 5) == 0 && leaf[5] >= '0' && leaf[5] <= '9') {
+                const char *tq = leaf + 5;
+                while (*tq >= '0' && *tq <= '9') tq++;
+                if (*tq == '/') {
+                    const char *tl = tq + 1;
+                    if (strcmp(tl, "cgroup") == 0 || strcmp(tl, "stat") == 0 ||
+                        strcmp(tl, "status") == 0 || strcmp(tl, "statm") == 0 ||
+                        strcmp(tl, "limits") == 0 || strcmp(tl, "oom_score_adj") == 0 ||
+                        strcmp(tl, "schedstat") == 0 || strcmp(tl, "comm") == 0) {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -773,13 +790,39 @@ static bool tr_is_step_cmd_file(const tr_ctx *c, const char *p) {
            strncmp(f, "run.", 4) == 0;
 }
 
+static bool tr_is_own_proc_cmdline(const tr_ctx *c, const char *p) {
+    if (!c || !p) return false;
+    if (strcmp(p, "/proc/self/cmdline") == 0 || strcmp(p, "/proc/thread-self/cmdline") == 0 ||
+        strcmp(p, "/proc/self/fd") == 0 || strcmp(p, "/proc/thread-self/fd") == 0) return true;
+    if (strncmp(p, "/proc/", 6) == 0 && p[6] >= '1' && p[6] <= '9') {
+        const char *q = p + 6;
+        uint64_t val = 0;
+        while (*q >= '0' && *q <= '9') {
+            if (val > 4194304ULL) return false;
+            val = val * 10ULL + (uint64_t)(*q - '0');
+            q++;
+        }
+        /* Match only exact /cmdline or /fd directory (never /fd/<N>, which resolves to its real target). */
+        if ((strcmp(q, "/cmdline") == 0 || strcmp(q, "/fd") == 0) && val > 0) {
+            pid_t pid = (pid_t)val;
+            uint32_t h = ((uint32_t)pid * 2654435761U) & (TR_TID_CAP - 1);
+            for (uint32_t i = 0; i < TR_TID_CAP; i++) {
+                const tr_tid_slot *s = &c->tids[(h + i) & (TR_TID_CAP - 1)];
+                if (s->state == 0) return false;
+                if (s->state != 3 && s->tid == pid) return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* ---- Classify paths: ignored virtual/ephemeral/tool-cache vs workspace vs external ---- */
 static bool tr_is_ignored_path(const tr_ctx *c, const char *p, uint8_t dep_kind) {
     if (!p || p[0] != '/') return true;
     if (tr_is_step_cmd_file(c, p)) return true;
     if (c->ev_len > 0 && strcmp(p, c->ev_canon) == 0) return true;
     /* Virtual kernel & device filesystems (never ignore /dev/shm or /proc magic links/environ!) */
-    if (tr_is_proc_safe_stat(p)) return true;
+    if (tr_is_proc_safe_stat(p) || tr_is_own_proc_cmdline(c, p)) return true;
     if (tr_path_prefix_eq(p, "/sys", 4)) return true;
     if (tr_path_prefix_eq(p, "/dev", 4) && !tr_path_prefix_eq(p, "/dev/shm", 8)) return true;
     /* Standard immutable OS runtime & resolver configs */
@@ -806,7 +849,8 @@ static bool tr_is_ignored_path(const tr_ctx *c, const char *p, uint8_t dep_kind)
      * directory listings/stats (specific file probes like /tmp/br-u1000/package.json are NOT ignored!). */
     if (dep_kind == TR_DEP_DIR || dep_kind == TR_DEP_KIND) {
         if (strcmp(p, "/tmp") == 0 || strcmp(p, "/var/tmp") == 0) return true;
-        if (c->rtemp_len > 0 && strcmp(p, c->rtemp_canon) == 0) return true;
+        if (c->rtemp_len > 0 && (strcmp(p, c->rtemp_canon) == 0 ||
+            (strncmp(p, c->rtemp_canon, c->rtemp_len) == 0 && strcmp(p + c->rtemp_len, "/py-fallback") == 0))) return true;
         size_t plen = strlen(p);
         if (c->ws_len > plen + 1 && strncmp(c->ws_canon, p, plen) == 0 && c->ws_canon[plen] == '/' &&
             strchr(c->ws_canon + plen + 1, '/') == NULL) {
@@ -818,9 +862,34 @@ static bool tr_is_ignored_path(const tr_ctx *c, const char *p, uint8_t dep_kind)
             }
         }
     }
+    /* Bloodrun's own per-job py-fallback/python symlink resolves to the host python3 binary, which is tracked as E:. */
+    if (dep_kind == TR_DEP_LINK && c->rtemp_len > 0 && strncmp(p, c->rtemp_canon, c->rtemp_len) == 0 &&
+        strcmp(p + c->rtemp_len, "/py-fallback/python") == 0) {
+        return true;
+    }
     /* Negative probes (M:) inside RUNNER_TEMP are ephemeral random temp names */
     if (dep_kind == TR_DEP_MISS && c->rtemp_len > 0 && tr_path_prefix_eq(p, c->rtemp_canon, c->rtemp_len)) {
         return true;
+    }
+    /* Volatile external Python stdlib/toolchain bytecode cache (__pycache__ and __pycache__/<name>.pyc) outside workspace:
+     * Python always reads and tracks the corresponding .py source file as E: (content-hashed for site-packages). */
+    if (dep_kind != TR_DEP_LINK && strstr(p, "/lib/python") != NULL) {
+        const char *pc = strstr(p, "/__pycache__");
+        if (pc != NULL) {
+            bool in_ws = (c->ws_len > 0 && (strcmp(p, c->ws_canon) == 0 ||
+                          (strncmp(p, c->ws_canon, c->ws_len) == 0 && p[c->ws_len] == '/')));
+            if (!in_ws) {
+                const char *after = pc + 12;
+                if (*after == '\0') {
+                    if (dep_kind == TR_DEP_DIR || dep_kind == TR_DEP_KIND || dep_kind == TR_DEP_MISS) return true;
+                } else if (*after == '/') {
+                    size_t al = strlen(after);
+                    if ((al >= 4 && strcmp(after + al - 4, ".pyc") == 0) || strstr(after, ".pyc.") != NULL) {
+                        return true;
+                    }
+                }
+            }
+        }
     }
     return false;
 }
@@ -916,8 +985,13 @@ static void tr_record_file(tr_ctx *c, const char *abs_p, const struct stat *st) 
     if (c->ev_len > 0 && strcmp(abs_p, c->ev_canon) == 0) { c->needs_event_sha = true; return; }
     if (tr_is_ignored_path(c, abs_p, TR_DEP_FILE)) return;
     if (tr_ps_has(&c->all_written, abs_p, 1U) || tr_is_created_or_under(&c->all_created, abs_p)) return;
-    /* Reading a pre-existing file inside RUNNER_TEMP that this step did not create -> fail closed */
+    /* Reading a pre-existing file inside RUNNER_TEMP that this step did not create -> fail closed.
+     * Opening the RUNNER_TEMP directory itself or bloodrun's own static py-fallback shim dir is not a file read. */
     if (c->rtemp_len > 0 && tr_path_prefix_eq(abs_p, c->rtemp_canon, c->rtemp_len)) {
+        if (S_ISDIR(st->st_mode) &&
+            (strcmp(abs_p, c->rtemp_canon) == 0 || strcmp(abs_p + c->rtemp_len, "/py-fallback") == 0)) {
+            return;
+        }
         tr_set_untraced(c, "RUNNER_TEMP_READ");
         return;
     }
@@ -936,6 +1010,12 @@ static void tr_record_file(tr_ctx *c, const char *abs_p, const struct stat *st) 
             e->extra = NULL;
         }
     } else {
+        /* If an external regular file is unreadable by our UID (e.g. /etc/shadow- probed with EACCES),
+         * the tracee could not read its bytes; record K: (kind+mode) so permission changes still invalidate. */
+        if (access(abs_p, R_OK) != 0) {
+            tr_record_kind(c, abs_p, st);
+            return;
+        }
         tr_dep_entry *e = tr_dep_insert(c, TR_DEP_EXT, 'E', abs_p);
         if (e) {
             e->dev = (uint64_t)st->st_dev;
@@ -965,7 +1045,7 @@ static void tr_record_dir_listing(tr_ctx *c, const char *abs_p) {
     if (tr_is_in_ws(c, abs_p, &rel)) { scope = 'W'; key = rel; }
     if (tr_dep_exists(c, TR_DEP_DIR, scope, key)) return;
     char hex[65];
-    if (!br_hash_dir_listing_ex(abs_p, &c->all_created, hex)) {
+    if (!br_hash_dir_listing_ex(abs_p, &c->all_created, scope == 'E' && strstr(abs_p, "/lib/python") != NULL, hex)) {
         tr_set_untraced(c, "DIR_HASH_FAIL");
         return;
     }
@@ -1090,7 +1170,7 @@ static int tr_resolve_at(
     /* Fast path for clean absolute paths (no "..", no "//", no "/.") */
     if (raw_path[0] == '/' && strstr(raw_path, "..") == NULL && strstr(raw_path, "//") == NULL) {
         /* Instant bypass for safe self/kernel /proc stats (must run before walking /proc/self -> /proc/<tid>) */
-        if (tr_is_proc_safe_stat(raw_path)) {
+        if (tr_is_proc_safe_stat(raw_path) || tr_is_own_proc_cmdline(c, raw_path)) {
             return -1;
         }
         /* Fail closed on sensitive /proc entries (environ, cmdline, mem, maps, mounts, fdinfo, root, cwd) */
@@ -1224,7 +1304,7 @@ static int tr_resolve_at(
             return -1;
         }
 
-        if (tr_is_proc_sensitive(cur)) {
+        if (!tr_is_own_proc_cmdline(c, cur) && tr_is_proc_sensitive(cur)) {
             tr_set_untraced(c, "PROC_SENSITIVE");
             return -1;
         }
@@ -1286,6 +1366,7 @@ static int tr_resolve_at(
             tr_ps_set(c, &c->nosym_dirs, cur, 1U);
         }
         if (is_last) {
+            if (tr_is_own_proc_cmdline(c, cur)) return -1;
             if (tr_is_proc_sensitive(cur)) {
                 tr_set_untraced(c, "PROC_SENSITIVE");
                 return -1;
@@ -1371,6 +1452,12 @@ static bool tr_check_sockaddr(tr_ctx *c, pid_t tid, uint64_t addr_ptr, uint64_t 
         size_t n = 0;
         while (n < plen && n + 1 < sizeof(spath) && up[n] != '\0') { spath[n] = up[n]; n++; }
         spath[n] = '\0';
+        /* Allow standard write-only OS syslog socket /dev/log (root-owned socket or missing -> ENOENT). */
+        if (strcmp(spath, "/dev/log") == 0) {
+            struct stat dst;
+            if (stat("/dev/log", &dst) == 0 && S_ISSOCK(dst.st_mode) && dst.st_uid == 0) return true;
+            if (errno == ENOENT) { tr_record_miss(c, "/dev/log"); return true; }
+        }
         /* Always canonicalize AF_UNIX paths (resolves ".." and symlinks) before checking allowlists! */
         char uabs[4096];
         struct stat ust;
@@ -2042,6 +2129,32 @@ static bool tr_handle_syscall(tr_ctx *c, pid_t tid, tr_tid_slot *ts) {
         return false;
     }
 #endif
+    if (nr == SYS_mknodat
+#ifdef SYS_mknod
+        || nr == SYS_mknod
+#endif
+    ) {
+        int dfd = (nr == SYS_mknodat) ? (int)a0 : AT_FDCWD;
+        uint64_t p_addr = (nr == SYS_mknodat) ? a1 : a0;
+        mode_t mmode = (mode_t)((nr == SYS_mknodat) ? a2 : a1);
+        /* Only allow freshly created temporary IPC named pipes (S_IFIFO, e.g. .NET/pwsh CoreFxPipe_*)
+         * strictly under /tmp, /var/tmp, or RUNNER_TEMP (never inside workspace, never pre-existing,
+         * and never block/char device nodes!). */
+        if ((mmode & S_IFMT) == S_IFIFO && tr_read_cstr(tid, p_addr, raw, sizeof(raw))) {
+            int r = tr_resolve_at(c, tid, dfd, raw, false, true, abs_p, &st, &parent_ok);
+            const char *rel = NULL;
+            if (r == 0 && parent_ok && !tr_is_in_ws(c, abs_p, &rel) &&
+                (tr_path_prefix_eq(abs_p, "/tmp", 4) ||
+                 tr_path_prefix_eq(abs_p, "/var/tmp", 8) ||
+                 (c->rtemp_len > 0 && tr_path_prefix_eq(abs_p, c->rtemp_canon, c->rtemp_len)))) {
+                tr_record_miss(c, abs_p);
+                tr_mark_written(c, abs_p, true, false);
+                return false;
+            }
+        }
+        tr_set_untraced(c, "MKNOD_UNSAFE");
+        return false;
+    }
     /* Anything else trapped is an explicit fail-closed syscall (open_by_handle_at, mount, unshare, setns, xattr, ptrace, bpf, etc.) */
     {
         char why[64];
@@ -3213,7 +3326,7 @@ static bool tr_verify_manifest_deps(const char *key, const br_jval *deps, const 
             if (lstat(full, &st) != 0 || !S_ISDIR(st.st_mode)) { tr_debug_miss(key, "D_STAT", p); return false; }
             const char *want_h = br_json_str(d, "h", "");
             char cur_h[65];
-            if (!br_hash_dir_listing_ex(full, NULL, cur_h) || strcmp(cur_h, want_h) != 0) {
+            if (!br_hash_dir_listing_ex(full, NULL, sc[0] == 'E' && strstr(full, "/lib/python") != NULL, cur_h) || strcmp(cur_h, want_h) != 0) {
                 tr_debug_miss(key, "D_HASH", p);
                 return false;
             }
@@ -3464,6 +3577,12 @@ bool br_trace_restore_manifest(const char *cache_dir, const char *key, const cha
 
 static bool tr_is_immutable_ext_path(const char *p, const char *cache_dir) {
     if (!p || p[0] != '/') return false;
+    /* Mutable Python site-packages/dist-packages and toolchain bin/ entry-point scripts (modified in-place by
+     * `pip install` inside toolchains) must always be content-hashed (SHA-256) rather than using mtime/ino metadata. */
+    if (strstr(p, "/site-packages/") != NULL || strstr(p, "/dist-packages/") != NULL ||
+        (strstr(p, "/toolchains/python") != NULL && strstr(p, "/bin/") != NULL)) {
+        return false;
+    }
     if (tr_path_prefix_eq(p, "/usr", 4) || tr_path_prefix_eq(p, "/lib", 4) ||
         tr_path_prefix_eq(p, "/lib64", 6) || tr_path_prefix_eq(p, "/bin", 4) ||
         tr_path_prefix_eq(p, "/sbin", 5) || tr_path_prefix_eq(p, "/opt", 4)) {

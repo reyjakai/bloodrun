@@ -9445,8 +9445,17 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
                     return .None
                 }
             }
-            let pkg_bytes = std.bytes.of_str(ptxt)
-            pkg_hash_str = std.enc.hex_32(std.crypto.sha256(pkg_bytes.view_of()))
+            if !env_or_path_uses_volta(env, extra_path) {
+                if pkg_json_hash_sans_volta(ptxt) is .Some(svh) {
+                    pkg_hash_str = "SV:${svh}"
+                } else {
+                    let pkg_bytes = std.bytes.of_str(ptxt)
+                    pkg_hash_str = std.enc.hex_32(std.crypto.sha256(pkg_bytes.view_of()))
+                }
+            } else {
+                let pkg_bytes = std.bytes.of_str(ptxt)
+                pkg_hash_str = std.enc.hex_32(std.crypto.sha256(pkg_bytes.view_of()))
+            }
         }
     } else if file_exists(std.path.join(tgt.pkg_dir, "package.json")) {
         return .None
@@ -9767,6 +9776,58 @@ pub fn npm_ci_save(cmd: str, workdir: str, cache_dir: str, key: str, locks: std.
     }
 }
 
+priv fn env_or_path_uses_volta(env: KvMap, extra_path: [str]) -> bool needs { std.sys.Fs, BrCore } {
+    if (kv_get_ci(env, "VOLTA_HOME") ?? "").trim().len() > 0u64 { return true }
+    let npm_name = if is_windows_target() { "npm.cmd" } else { "npm" }
+    let found_extra_npm: bool = false
+    let i: u64 = 0u64
+    while i < extra_path.len() {
+        let ep = extra_path[i]
+        let lo = std.text.ascii_lower_str(ep)
+        if lo.contains("volta") { return true }
+        if !ep.is_empty() && file_exists(std.path.join(ep, npm_name)) {
+            found_extra_npm = true
+        }
+        i += 1u64
+    }
+    if !found_extra_npm {
+        let home = ffi_home_dir()
+        if !home.is_empty() && file_exists(std.path.join(std.path.join(std.path.join(home, ".volta"), "bin"), npm_name)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pkg_json_hash_sans_volta(ptxt: str) -> Option<str> {
+    if ptxt.contains("\\u") { return .None }
+    let trimmed = ptxt.trim()
+    let raw = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(raw.view_of())
+    let .Ok(k) = (try c.kind()) else { return .None }
+    if k != .Object { return .None }
+    let .Ok(root_raw) = (try c.raw()) else { return .None }
+    if root_raw.len() != raw.len() { return .None }
+    let h = std.crypto.Sha256.new()
+    let hdr = std.bytes.of_str("pkg-sans-volta-v1\n")
+    h.update(hdr.view_of())
+    let cm = c
+    while true {
+        let .Ok(opt_f) = (try cm.next_field()) else { return .None }
+        let .Some(f) = opt_f else { break }
+        let .Ok(ks) = (try f.key_str()) else { return .None }
+        if ks == "volta" { continue }
+        let .Ok(vr) = (try f.value.raw()) else { return .None }
+        sha_update_cstr(mut h, ks)
+        let lhdr = std.bytes.of_str(":${vr.len()}:")
+        h.update(lhdr.view_of())
+        h.update(vr)
+        let nl: [u8; 1] = [10u8]
+        h.update(nl)
+    }
+    .Some(std.enc.hex_32(h.finish()))
+}
+
 priv fn extract_npm_workspace_dirs(pkg_dir: str, ptxt: str) -> Option<Vec<str>> needs { std.sys.Fs, BrCore } {
     if ptxt.contains("\\u") || !ptxt.contains("\"workspaces\"") { return .None }
     let raw = std.bytes.of_str(ptxt)
@@ -9870,7 +9931,7 @@ priv fn resolve_rel_symlink_within_pkg(link_rel: str, lt: str) -> Option<str> {
     let lnorm = normalize_slashes(link_rel)
     if !lnorm.starts_with("node_modules/") || lnorm.contains("..") { return .None }
     let lsegs = lnorm.split("/")
-    if lsegs.len() != 2u64 && !(lsegs.len() == 3u64 && lsegs[1u64].starts_with("@")) { return .None }
+    if lsegs.len() != 2u64 && !(lsegs.len() == 3u64 && (lsegs[1u64].starts_with("@") || lsegs[1u64] == ".bin")) { return .None }
     let stack: Vec<str> = []
     let li: u64 = 0u64
     while li + 1u64 < lsegs.len() {
@@ -9896,19 +9957,75 @@ priv fn resolve_rel_symlink_within_pkg(link_rel: str, lt: str) -> Option<str> {
     .Some(std.text.join(stack, "/"))
 }
 
-priv fn collect_verified_workspace_symlinks(pkg_dir: str, ws_dirs: [str]) -> Option<Vec<str>> needs { std.sys.Fs } {
+priv fn collect_verified_workspace_symlinks(pkg_dir: str, ws_dirs: [str]) -> Option<Vec<str>> needs { std.sys.Fs, BrCore } {
     let nm = std.path.join(pkg_dir, "node_modules")
     let .Ok(nm_st) = (try std.sys.Fs.lstat(nm)) else { return .None }
     if nm_st.kind != .Dir { return .None }
+    let pkg_real = ffi_realpath(pkg_dir)
+    if pkg_real.is_empty() { return .None }
+    let pkg_norm = normalize_slashes(pkg_real)
+    let nm_real = ffi_realpath(nm)
+    if nm_real.is_empty() { return .None }
+    let nm_norm = normalize_slashes(nm_real)
     let entries = std.sys.Fs.list(nm) catch { _ => return .None }
     if entries.len() > 4096u64 { return .None }
     let links: Vec<str> = []
     let i: u64 = 0u64
     while i < entries.len() {
         let name = entries[i].name
-        if name == "." || name == ".." || name == ".bin" { i += 1u64; continue }
+        if name == "." || name == ".." { i += 1u64; continue }
         let full = std.path.join(nm, name)
         let .Ok(st) = (try std.sys.Fs.lstat(full)) else { return .None }
+        if name == ".bin" {
+            if st.kind == .Dir {
+                let bins = std.sys.Fs.list(full) catch { _ => return .None }
+                if bins.len() > 2048u64 { return .None }
+                let bi: u64 = 0u64
+                while bi < bins.len() {
+                    let bnm = bins[bi].name
+                    if bnm != "." && bnm != ".." {
+                        let bfull = std.path.join(full, bnm)
+                        let .Ok(bst) = (try std.sys.Fs.lstat(bfull)) else { return .None }
+                        if bst.kind == .Symlink {
+                            let .Ok(lt) = (try std.sys.Fs.read_link(bfull)) else { return .None }
+                            let lrel = "node_modules/.bin/${bnm}"
+                            let .Some(lex_rel) = resolve_rel_symlink_within_pkg(lrel, lt) else { return .None }
+                            if (try std.sys.Fs.resolve(bfull)) is .Ok(rt) {
+                                let rt_norm = normalize_slashes(rt)
+                                if rt_norm != pkg_norm && !rt_norm.starts_with("${pkg_norm}/") { return .None }
+                                // Only record .bin symlinks whose target escapes node_modules/ into a workspace dir
+                                // (normal intra-node_modules .bin symlinks are preserved by br_copy_tree_fast).
+                                if rt_norm != nm_norm && !rt_norm.starts_with("${nm_norm}/") {
+                                    links.push("${lrel}\t${lt}")
+                                }
+                            } else {
+                                // Dangling workspace .bin symlink (e.g. `../lerna/dist/cli.js` before build):
+                                // verify its deepest existing ancestor resolves strictly inside pkg_norm!
+                                let anc = "${pkg_norm}/${lex_rel}"
+                                let anc_ok: bool = false
+                                let steps: i64 = 0
+                                while steps < 32 && anc.len() >= pkg_norm.len() {
+                                    if (try std.sys.Fs.resolve(anc)) is .Ok(ar) {
+                                        let ar_norm = normalize_slashes(ar)
+                                        anc_ok = (ar_norm == pkg_norm || ar_norm.starts_with("${pkg_norm}/"))
+                                        break
+                                    }
+                                    let .Ok(sl) = (try anc.rfind("/")) else { break }
+                                    if sl == 0u64 { break }
+                                    anc = str_own(anc[0u64..sl])
+                                    steps += 1
+                                }
+                                if !anc_ok { return .None }
+                                links.push("${lrel}\t${lt}")
+                            }
+                        }
+                    }
+                    bi += 1u64
+                }
+            }
+            i += 1u64
+            continue
+        }
         if st.kind == .Symlink {
             let .Ok(lt) = (try std.sys.Fs.read_link(full)) else { return .None }
             let lrel = "node_modules/${name}"
@@ -9951,7 +10068,12 @@ priv fn npm_host_cpu_tag() -> str needs { BrCore } {
 
 priv fn npm_host_libc_tag() -> str needs { std.sys.Fs } {
     if !(std.os.target() is .Linux) { return "" }
-    if file_exists("/lib/ld-musl-x86_64.so.1") || file_exists("/lib/ld-musl-aarch64.so.1") {
+    // Check glibc dynamic linker/libc BEFORE ld-musl so Debian/Ubuntu hosts with `musl-tools` installed
+    // are not misclassified as musl/Alpine!
+    if file_exists("/lib64/ld-linux-x86-64.so.2") || file_exists("/lib/ld-linux-aarch64.so.1") ||
+       file_exists("/lib/x86_64-linux-gnu/libc.so.6") || file_exists("/lib/aarch64-linux-gnu/libc.so.6") {
+        "glibc"
+    } else if file_exists("/lib/ld-musl-x86_64.so.1") || file_exists("/lib/ld-musl-aarch64.so.1") {
         "musl"
     } else {
         "glibc"
@@ -10018,7 +10140,7 @@ pub fn npm_lockfile_host_digest(lock_path: str) -> Option<str> needs { std.sys.F
             let pkn = decode_json_key_raw(pf.key_raw)
             if pkn == "link" {
                 if (try pf.value.as_bool()) is .Ok(b) && b { is_link = true }
-            } else if pkn == "optional" {
+            } else if pkn == "optional" || pkn == "devOptional" {
                 if (try pf.value.as_bool()) is .Ok(b) && b { is_opt = true }
             } else if pkn == "os" {
                 os_ok = npm_cond_array_cursor_matches(pf.value, host_os)

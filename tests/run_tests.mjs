@@ -16244,3 +16244,268 @@ jobs:
     assert.equal((netAfter.stdout || '').trim(), '', `cap.mjs left network behind: ${netAfter.stdout}`);
   }
 });
+
+test('211. Lever 3d: br_trace task-status/mounts/own-fd/tmp-FIFO/python-sha/pycache-dir/scripts + volta-free npm ci & workspace .bin links invalidate cleanly', async (t) => {
+  // Part A (Linux): br_trace caches scripts/check even when reading /proc/<pid>/task/<tid>/status,
+  // /proc/<pid>/mounts, /proc/<pid>/fd, creating a temp FIFO in /tmp, listing an external /lib/python*
+  // directory whose __pycache__ appears later, and reading rewritten mutable site-packages/.pth +
+  // toolchains/python*/bin/* scripts; invalidates when bytes or permissions change; refuses workspace FIFO!
+  if (!isWin) {
+    const workA = await mkWork(t);
+    const cdirA = await mkWork(t);
+    const spDir = join(cdirA, 'toolchains', 'python-3.13', 'lib', 'python3.13', 'site-packages');
+    const modDir = join(cdirA, 'toolchains', 'python-3.13', 'lib', 'python3.13', 'demo_mod');
+    const pyBinDir = join(cdirA, 'toolchains', 'python-3.13', 'bin');
+    const pycDir = join(spDir, '__pycache__');
+    await mkdir(join(workA, '.github', 'workflows'), { recursive: true });
+    await mkdir(join(workA, 'scripts'), { recursive: true });
+    await mkdir(pycDir, { recursive: true });
+    await mkdir(modDir, { recursive: true });
+    await mkdir(pyBinDir, { recursive: true });
+    const pthFile = join(spDir, '_editable_demo.pth');
+    const pycFile = join(pycDir, 'demo.cpython-313.pyc');
+    const pyToolFile = join(pyBinDir, 'demo-cli');
+    const noReadFile = join(cdirA, 'unreadable-ext.dat');
+    await writeFile(pthFile, 'PKG_V1\n');
+    await writeFile(join(modDir, 'a.py'), 'X = 1\n');
+    await writeFile(pyToolFile, '#!/bin/sh\necho CLI_V1\n', { mode: 0o755 });
+    await writeFile(noReadFile, 'SECRET_UNREADABLE\n', { mode: 0o000 });
+    await writeFile(join(workA, 'src.txt'), 'SRC_V1\n');
+    await writeFile(join(workA, 'README.md'), 'DOC_V1\n');
+    await writeFile(join(workA, 'scripts', 'check'), `#!/usr/bin/env node
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+const pid = process.pid;
+fs.readFileSync('/proc/' + pid + '/task/' + pid + '/status', 'utf8');
+fs.readFileSync('/proc/' + pid + '/mounts', 'utf8');
+fs.readFileSync('/proc/self/cmdline');
+fs.readdirSync('/proc/' + pid + '/fd');
+fs.readdirSync(${JSON.stringify(modDir)});
+try { fs.readFileSync(${JSON.stringify(noReadFile)}); } catch {}
+try { fs.readFileSync(${JSON.stringify(pycFile)}); } catch {}
+const fifo = path.join(os.tmpdir(), 'br-t211-fifo-' + pid + '-' + Date.now());
+execFileSync('mkfifo', [fifo]);
+fs.unlinkSync(fifo);
+const pth = fs.readFileSync(${JSON.stringify(pthFile)}, 'utf8').trim();
+const cli = fs.readFileSync(${JSON.stringify(pyToolFile)}, 'utf8').trim();
+const src = fs.readFileSync('src.txt', 'utf8').trim();
+console.log('CHECK:' + src + ':' + pth + ':' + cli.length);
+`, { mode: 0o755 });
+    await writeFile(join(workA, 'scripts', 'badfifo'), `#!/usr/bin/env node
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+fs.readFileSync('src.txt', 'utf8');
+execFileSync('mkfifo', ['ws-fifo']);
+fs.unlinkSync('ws-fifo');
+console.log('BADFIFO_OK');
+`, { mode: 0o755 });
+    await writeFile(join(workA, 'scripts', 'extcmd'), `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.readFileSync('src.txt', 'utf8');
+try { fs.readFileSync('/proc/1/cmdline'); } catch {}
+console.log('EXTCMD_OK');
+`, { mode: 0o755 });
+    await writeFile(join(workA, '.github', 'workflows', 't210a.yml'), `name: T210A
+on: push
+jobs:
+  ok:
+    runs-on: ubuntu-latest
+    steps:
+      - name: prep-taint
+        run: mkdir -p node_modules/t && echo 1 > node_modules/t/x
+      - name: check
+        run: scripts/check
+  bad:
+    runs-on: ubuntu-latest
+    steps:
+      - name: prep-taint
+        run: mkdir -p node_modules/t && echo 1 > node_modules/t/x
+      - name: badfifo
+        run: scripts/badfifo
+  extcmd:
+    runs-on: ubuntu-latest
+    steps:
+      - name: prep-taint
+        run: mkdir -p node_modules/t && echo 1 > node_modules/t/x
+      - name: extcmd
+        run: scripts/extcmd
+`);
+    await initGitRepo(workA);
+
+    const ra1 = await runBr(['run', '.github/workflows/t210a.yml', '-C', workA, '-j', 'ok', '--cache', '--cache-dir', cdirA, '--isolate-jobs', '--json']);
+    assert.equal(ra1.code, 0, ra1.stderr + ra1.stdout);
+    assert.equal(JSON.parse(ra1.stdout).workflows[0].jobs[0].steps[1].cached, false);
+
+    // Rewrite site-packages/.pth + toolchains/python-3.13/bin/demo-cli with IDENTICAL bytes (new inode/mtime!),
+    // create external /lib/python*/demo_mod/__pycache__ + __pycache__/<name>.pyc, and edit unreferenced README.md -> MUST HIT!
+    await rm(pthFile);
+    await writeFile(pthFile, 'PKG_V1\n');
+    await rm(pyToolFile);
+    await writeFile(pyToolFile, '#!/bin/sh\necho CLI_V1\n', { mode: 0o755 });
+    await mkdir(join(modDir, '__pycache__'), { recursive: true });
+    await writeFile(pycFile, 'fake-bytecode');
+    await writeFile(join(workA, 'README.md'), 'DOC_V2\n');
+    const ra2 = await runBr(['run', '.github/workflows/t210a.yml', '-C', workA, '-j', 'ok', '--cache', '--cache-dir', cdirA, '--isolate-jobs', '--json']);
+    assert.equal(ra2.code, 0, ra2.stderr + ra2.stdout);
+    assert.equal(JSON.parse(ra2.stdout).workflows[0].jobs[0].steps[1].cached, true, 'rewritten identical site-packages/bin + external __pycache__ + own-fd/cmdline/mounts/tmp-FIFO/EACCES must hit br_trace');
+
+    // Mutating toolchains/python-3.13/bin/demo-cli bytes MUST invalidate (SHA-256 changed)!
+    await writeFile(pyToolFile, '#!/bin/sh\necho CLI_V2\n', { mode: 0o755 });
+    const raCli = await runBr(['run', '.github/workflows/t210a.yml', '-C', workA, '-j', 'ok', '--cache', '--cache-dir', cdirA, '--isolate-jobs', '--json']);
+    assert.equal(raCli.code, 0, raCli.stderr + raCli.stdout);
+    assert.equal(JSON.parse(raCli.stdout).workflows[0].jobs[0].steps[1].cached, false, 'mutated toolchains/python bin script must invalidate br_trace');
+    await writeFile(pyToolFile, '#!/bin/sh\necho CLI_V1\n', { mode: 0o755 });
+
+    // Making the previously unreadable external file readable (0000 -> 0644) MUST invalidate (K_MODE)!
+    await execFileAsync('chmod', ['0644', noReadFile]);
+    const raPerm = await runBr(['run', '.github/workflows/t210a.yml', '-C', workA, '-j', 'ok', '--cache', '--cache-dir', cdirA, '--isolate-jobs', '--json']);
+    assert.equal(raPerm.code, 0, raPerm.stderr + raPerm.stdout);
+    assert.equal(JSON.parse(raPerm.stdout).workflows[0].jobs[0].steps[1].cached, false, 'making unreadable external file readable must invalidate br_trace');
+    await execFileAsync('chmod', ['0000', noReadFile]);
+
+    // Mutate site-packages/.pth bytes -> MUST INVALIDATE (content SHA-256 changed)!
+    await writeFile(pthFile, 'PKG_V2\n');
+    const ra3 = await runBr(['run', '.github/workflows/t210a.yml', '-C', workA, '-j', 'ok', '--cache', '--cache-dir', cdirA, '--isolate-jobs', '--json']);
+    assert.equal(ra3.code, 0, ra3.stderr + ra3.stdout);
+    assert.equal(JSON.parse(ra3.stdout).workflows[0].jobs[0].steps[1].cached, false, 'mutated site-packages/.pth content must invalidate br_trace');
+    await execFileAsync('chmod', ['0644', noReadFile]);
+
+    // Creating a FIFO inside the workspace MUST fail closed (never cached)!
+    const rb1 = await runBr(['run', '.github/workflows/t210a.yml', '-C', workA, '-j', 'bad', '--cache', '--cache-dir', cdirA, '--isolate-jobs', '--json']);
+    assert.equal(rb1.code, 0, rb1.stderr + rb1.stdout);
+    const rb2 = await runBr(['run', '.github/workflows/t210a.yml', '-C', workA, '-j', 'bad', '--cache', '--cache-dir', cdirA, '--isolate-jobs', '--json']);
+    assert.equal(rb2.code, 0, rb2.stderr + rb2.stdout);
+    assert.equal(JSON.parse(rb2.stdout).workflows[0].jobs[0].steps[1].cached, false, 'workspace mkfifo must fail closed and never cache');
+
+    // Reading an external PID's /proc/1/cmdline MUST still fail closed (PROC_SENSITIVE)!
+    const re1 = await runBr(['run', '.github/workflows/t210a.yml', '-C', workA, '-j', 'extcmd', '--cache', '--cache-dir', cdirA, '--isolate-jobs', '--json']);
+    assert.equal(re1.code, 0, re1.stderr + re1.stdout);
+    const re2 = await runBr(['run', '.github/workflows/t210a.yml', '-C', workA, '-j', 'extcmd', '--cache', '--cache-dir', cdirA, '--isolate-jobs', '--json']);
+    assert.equal(re2.code, 0, re2.stderr + re2.stdout);
+    assert.equal(JSON.parse(re2.stdout).workflows[0].jobs[0].steps[1].cached, false, 'external /proc/1/cmdline must still fail closed');
+  }
+
+  // Part B (Linux & Windows): volta-only package.json edit reuses npm ci cache (when not using Volta),
+  // non-volta edit invalidates, and VOLTA_HOME forces inclusion of volta; on POSIX, workspace .bin
+  // symlinks (including dangling workspace .bin symlinks) are preserved across cache restore!
+  const workV = await mkWork(t);
+  const cdirV = await mkWork(t);
+  const binV = await mkWork(t);
+  const logV = join(workV, 'npm-runs.log');
+  await mkdir(join(workV, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(workV, 'package.json'), JSON.stringify({
+    name: 't210-volta', version: '1.0.0',
+    volta: { node: '26.13.1' },
+    dependencies: { depa: '1.0.0' },
+  }, null, 2));
+  await writeFile(join(workV, 'package-lock.json'), JSON.stringify({
+    name: 't210-volta', version: '1.0.0', lockfileVersion: 3,
+    packages: {
+      '': { name: 't210-volta', version: '1.0.0', dependencies: { depa: '1.0.0' } },
+      'node_modules/depa': { version: '1.0.0' },
+    },
+  }, null, 2));
+  await writeFile(join(binV, 'npm-stub.mjs'), `
+import fs from 'node:fs';
+import path from 'node:path';
+fs.appendFileSync(${JSON.stringify(logV)}, 'RUN\\n');
+fs.mkdirSync(path.join('node_modules', 'depa'), { recursive: true });
+fs.writeFileSync(path.join('node_modules', 'depa', 'index.js'), 'module.exports = "depa-ok";\\n');
+`);
+  if (isWin) {
+    await writeFile(join(binV, 'npm.cmd'), `@echo off\r\nnode "%~dp0npm-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(binV, 'npm'), `#!/bin/sh\nexec node "$(dirname "$0")/npm-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(workV, '.github', 'workflows', 't210v.yml'), `name: T210V
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm ci
+      - shell: ${SHELL}
+        run: node -e "if (require('./node_modules/depa') !== 'depa-ok') process.exit(1)"
+`);
+  await initGitRepo(workV);
+  const vEnv = { ...process.env, PATH: `${binV}${isWin ? ';' : ':'}${process.env.PATH || ''}`, VOLTA_HOME: '' };
+  const rv1 = await runBr(['run', '.github/workflows/t210v.yml', '-C', workV, '--cache', '--cache-dir', cdirV, '--isolate-jobs', '--json'], { env: vEnv });
+  assert.equal(rv1.code, 0, rv1.stderr + rv1.stdout);
+  assert.equal((await readFile(logV, 'utf8')).trim().split('\n').length, 1);
+
+  await writeFile(join(workV, 'package.json'), JSON.stringify({
+    name: 't210-volta', version: '1.0.0',
+    volta: { node: '26.14.0' },
+    dependencies: { depa: '1.0.0' },
+  }, null, 2));
+  const rv2 = await runBr(['run', '.github/workflows/t210v.yml', '-C', workV, '--cache', '--cache-dir', cdirV, '--isolate-jobs', '--json'], { env: vEnv });
+  assert.equal(rv2.code, 0, rv2.stderr + rv2.stdout);
+  assert.equal((await readFile(logV, 'utf8')).trim().split('\n').length, 1, 'volta-only package.json edit must reuse npm ci cache');
+
+  await writeFile(join(workV, 'package.json'), JSON.stringify({
+    name: 't210-volta', version: '1.0.0',
+    volta: { node: '26.14.0' },
+    dependencies: { depa: '1.0.1' },
+  }, null, 2));
+  const rv3 = await runBr(['run', '.github/workflows/t210v.yml', '-C', workV, '--cache', '--cache-dir', cdirV, '--isolate-jobs', '--json'], { env: vEnv });
+  assert.equal(rv3.code, 0, rv3.stderr + rv3.stdout);
+  assert.equal((await readFile(logV, 'utf8')).trim().split('\n').length, 2, 'non-volta package.json edit must invalidate npm ci cache');
+
+  if (!isWin) {
+    const workW = await mkWork(t);
+    const cdirW = await mkWork(t);
+    const binW = await mkWork(t);
+    const logW = join(workW, 'ws-runs.log');
+    await mkdir(join(workW, '.github', 'workflows'), { recursive: true });
+    await mkdir(join(workW, 'packages', 'app'), { recursive: true });
+    await writeFile(join(workW, 'packages', 'app', 'index.js'), 'exports.v = 1;\n');
+    await writeFile(join(workW, 'packages', 'app', 'cli.js'), '#!/usr/bin/env node\n', { mode: 0o755 });
+    await writeFile(join(workW, 'packages', 'app', 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0', bin: { app: 'dist/cli.js' } }));
+    await writeFile(join(workW, 'package.json'), JSON.stringify({ name: 'ws', private: true, workspaces: ['packages/app'], volta: { node: '26.13.1' } }));
+    await writeFile(join(workW, 'package-lock.json'), JSON.stringify({
+      name: 'ws', lockfileVersion: 3,
+      packages: {
+        '': { name: 'ws', workspaces: ['packages/app'] },
+        'packages/app': { name: 'app', version: '1.0.0' },
+        'node_modules/app': { resolved: 'packages/app', link: true },
+      },
+    }));
+    await writeFile(join(binW, 'ws-npm.mjs'), `
+import fs from 'node:fs';
+import path from 'node:path';
+fs.appendFileSync(${JSON.stringify(logW)}, 'RUN\\n');
+fs.rmSync('node_modules', { recursive: true, force: true });
+fs.mkdirSync(path.join('node_modules', '.bin'), { recursive: true });
+fs.symlinkSync('../packages/app', path.join('node_modules', 'app'));
+fs.symlinkSync('../app/cli.js', path.join('node_modules', '.bin', 'app'));
+fs.symlinkSync('../app/dist/cli.js', path.join('node_modules', '.bin', 'app-future'));
+`);
+    await writeFile(join(binW, 'npm'), `#!/bin/sh\nexec node "$(dirname "$0")/ws-npm.mjs" "$@"\n`, { mode: 0o755 });
+    await writeFile(join(workW, '.github', 'workflows', 't210w.yml'), `name: T210W
+on: push
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm ci
+      - run: |
+          node -e "
+            const fs = require('fs');
+            if (fs.readlinkSync('node_modules/app') !== '../packages/app') process.exit(10);
+            if (fs.readlinkSync('node_modules/.bin/app') !== '../app/cli.js') process.exit(11);
+            if (fs.readlinkSync('node_modules/.bin/app-future') !== '../app/dist/cli.js') process.exit(12);
+          "
+`);
+    await initGitRepo(workW);
+    const wEnv = { ...process.env, PATH: `${binW}:${process.env.PATH || ''}`, VOLTA_HOME: '' };
+    const rw1 = await runBr(['run', '.github/workflows/t210w.yml', '-C', workW, '--cache', '--cache-dir', cdirW, '--isolate-jobs', '--json'], { env: wEnv });
+    assert.equal(rw1.code, 0, rw1.stderr + rw1.stdout);
+    await writeFile(join(workW, 'package.json'), JSON.stringify({ name: 'ws', private: true, workspaces: ['packages/app'], volta: { node: '26.14.0' } }));
+    const rw2 = await runBr(['run', '.github/workflows/t210w.yml', '-C', workW, '--cache', '--cache-dir', cdirW, '--isolate-jobs', '--json'], { env: wEnv });
+    assert.equal(rw2.code, 0, rw2.stderr + rw2.stdout);
+    assert.equal((await readFile(logW, 'utf8')).trim().split('\n').length, 1, 'workspace volta-only edit must hit cache and preserve .bin symlinks (including dangling)');
+  }
+});
