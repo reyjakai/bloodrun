@@ -38,7 +38,7 @@ priv fn split_space_tokens(s: str) -> Vec<str> {
     out
 }
 
-priv fn read_pkg_script_blood(workdir: str, script_name: str) -> Option<str> needs { std.sys.Fs, BrCore } {
+pub fn read_pkg_script_blood(workdir: str, script_name: str) -> Option<str> needs { std.sys.Fs, BrCore } {
     let .Some(ptxt) = read_confined_regular_text(workdir, "package.json", 1048576u64) else { return .None }
     let raw = std.bytes.of_str(ptxt)
     let c = std.json.Cursor.new(raw.view_of())

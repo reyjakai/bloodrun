@@ -12947,3 +12947,78 @@ jobs:
     assert.notEqual(rC.code, 0, 'intermediate symlink under fixtures/node_modules must fail closed');
   }
 });
+
+test('192. Consecutive pure JS/TS read-only check scripts overlap concurrently preserving order and fail-fast skipped outcomes', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await mkdir(join(work, 'node_modules', '.bin'), { recursive: true });
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  // Plant tiny fake prettier / eslint / tsc scripts that sleep 2000ms each.
+  const mkStub = async (name, failExit) => {
+    const js = join(work, 'node_modules', `${name}-stub.js`);
+    await writeFile(js, `setTimeout(() => process.exit(${failExit}), 2000);\n`);
+    if (isWin) {
+      await writeFile(join(work, 'node_modules', '.bin', `${name}.cmd`), `@node "%~dp0\\..\\${name}-stub.js" %*\r\n`);
+    } else {
+      await writeFile(join(work, 'node_modules', '.bin', name), `#!/bin/sh\nexec node "$(dirname "$0")/../${name}-stub.js" "$@"\n`, { mode: 0o755 });
+    }
+  };
+  await mkStub('prettier', 0);
+  await mkStub('tsc', 0);
+  await mkStub('eslint', 0);
+  await writeFile(join(work, 'package.json'), JSON.stringify({
+    name: 'par-js-192',
+    version: '1.0.0',
+    scripts: {
+      'test:format': 'prettier --check .',
+      'test:types': 'tsc --noEmit',
+      'test:lint': 'eslint .',
+      'test:write': 'prettier --write .',
+    },
+  }));
+  await writeFile(join(work, '.github', 'workflows', 't192.yml'), `name: T192
+on: push
+jobs:
+  ok_par:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: fmt
+        shell: ${SHELL}
+        run: npm run test:format
+      - name: types
+        shell: ${SHELL}
+        run: npm run test:types
+      - name: lint
+        shell: ${SHELL}
+        run: npm run test:lint
+  fail_mid:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: fmt
+        shell: ${SHELL}
+        run: npm run test:format
+      - name: types
+        shell: ${SHELL}
+        run: npm run test:types
+      - name: lint
+        shell: ${SHELL}
+        run: npm run test:lint
+`);
+  await initGitRepo(work);
+
+  const rOk = await runBr(['run', '.github/workflows/t192.yml', '-C', work, '-j', 'ok_par', '--cache-dir', cdir, '--json']);
+  assert.equal(rOk.code, 0, rOk.stderr + rOk.stdout);
+  const jOk = JSON.parse(rOk.stdout).workflows[0].jobs[0];
+  assert.deepEqual(jOk.steps.map((s) => s.name), ['fmt', 'types', 'lint']);
+  assert.deepEqual(jOk.steps.map((s) => s.outcome), ['success', 'success', 'success']);
+  // 3 * 2000ms sequential = 6000ms; overlapped = ~2200-3500ms!
+  assert.ok(jOk.ms < 4800, `expected overlapped JS checks < 4800ms, got ${jOk.ms}ms`);
+
+  // Make tsc fail -> fmt=success, types=failure, lint=skipped!
+  await writeFile(join(work, 'node_modules', 'tsc-stub.js'), 'setTimeout(() => process.exit(1), 500);\n');
+  const rFail = await runBr(['run', '.github/workflows/t192.yml', '-C', work, '-j', 'fail_mid', '--cache-dir', cdir, '--json']);
+  assert.notEqual(rFail.code, 0);
+  const jFail = JSON.parse(rFail.stdout).workflows[0].jobs[0];
+  assert.deepEqual(jFail.steps.map((s) => s.name), ['fmt', 'types', 'lint']);
+  assert.deepEqual(jFail.steps.map((s) => s.outcome), ['success', 'failure', 'skipped']);
+});

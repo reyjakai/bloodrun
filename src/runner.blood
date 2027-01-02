@@ -709,6 +709,190 @@ priv fn run_parallel_cargo_batch(
     out
 }
 
+priv fn has_js_mutating_api(lo: str, strict_fs: bool) -> bool {
+    if lo.contains("writefile") || lo.contains("appendfile") || lo.contains("rmsync") || lo.contains("unlink") ||
+       lo.contains("rmdir") || lo.contains("mkdir") || lo.contains("copyfile") || lo.contains("renamesync") ||
+       lo.contains("fs.rename") || lo.contains("createwritestream") || lo.contains("execsync") ||
+       lo.contains("execfile") || lo.contains("spawnsync") || lo.contains("spawn(") || lo.contains("child_process") ||
+       lo.contains("process.chdir") || lo.contains("listen(") || lo.contains("createserver") ||
+       lo.contains("github_env") || lo.contains("github_output") || lo.contains("github_path") ||
+       lo.contains("github_step_summary") {
+        return true
+    }
+    if strict_fs && (lo.contains("require('fs')") || lo.contains("require(\"fs\")") || lo.contains("from 'node:fs'") || lo.contains("from \"node:fs\"") || lo.contains("from 'fs'") || lo.contains("from \"fs\"")) {
+        return true
+    }
+    false
+}
+
+priv fn js_cmd_no_metachars(s: str) -> bool {
+    if s.is_empty() || s.len() > 512u64 || s.contains("..") { return false }
+    let lo = std.text.ascii_lower_str(s)
+    if lo.contains("github_env") || lo.contains("github_path") || lo.contains("github_output") || lo.contains("github_step_summary") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 32u8 || c == 127u8 || c == 38u8 || c == 59u8 || c == 124u8 || c == 62u8 || c == 60u8 ||
+           c == 96u8 || c == 36u8 || c == 37u8 || c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 ||
+           c == 34u8 || c == 39u8 || c == 92u8 || c == 35u8 || c == 33u8 || c == 126u8 || c == 42u8 ||
+           c == 63u8 || c == 91u8 || c == 93u8 || c == 61u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Returns 0 = ineligible, 1 = pure static check (prettier/tsc/eslint), 2 = pure vitest run.
+priv fn classify_parallel_js_check_cmd(cmd: str, workdir: str) -> i64 needs { std.sys.Fs, BrCore } {
+    let s = cmd.trim()
+    if !js_cmd_no_metachars(s) { return 0 }
+    let resolved = str_own(s)
+    let sn: str = ""
+    if s.starts_with("npm run ") { sn = str_own(s[8u64..s.len()].trim()) }
+    else if s.starts_with("pnpm run ") { sn = str_own(s[9u64..s.len()].trim()) }
+    else if s.starts_with("yarn run ") { sn = str_own(s[9u64..s.len()].trim()) }
+    else if s == "npm test" || s == "pnpm test" || s == "yarn test" { sn = "test" }
+    if !sn.is_empty() {
+        if !is_cg_safe_ident(sn, false, true) { return 0 }
+        let .Some(sc) = read_pkg_script_blood(workdir, sn) else { return 0 }
+        let sc_t = sc.trim()
+        if !js_cmd_no_metachars(sc_t) { return 0 }
+        resolved = str_own(sc_t)
+    }
+    let norm = resolved.replace("\t", " ")
+    let raw = norm.split(" ")
+    let toks: Vec<str> = []
+    let ri: u64 = 0u64
+    while ri < raw.len() {
+        let tk = raw[ri].trim()
+        if !tk.is_empty() { toks.push(str_own(tk)) }
+        ri += 1u64
+    }
+    if toks.is_empty() { return 0 }
+    let idx: u64 = 0u64
+    if toks[0u64] == "npx" { idx = 1u64 }
+    if idx >= toks.len() { return 0 }
+    let tool = toks[idx]
+    if tool == "vitest" {
+        if idx + 1u64 < toks.len() && toks[idx + 1u64] == "run" && idx + 2u64 == toks.len() { return 2 }
+        return 0
+    }
+    if tool == "prettier" {
+        let has_chk: bool = false
+        let ti = idx + 1u64
+        while ti < toks.len() {
+            let t = toks[ti]
+            if t == "--check" || t == "-c" || t == "--list-different" || t == "-l" { has_chk = true }
+            else if t == "--write" || t == "-w" || t == "--cache" || t == "--cache-location" || t == "--cache-strategy" ||
+                    t == "--config" || t == "--stdin-filepath" || t == "-o" || t == "--output" {
+                return 0
+            }
+            ti += 1u64
+        }
+        return if has_chk { 1 } else { 0 }
+    }
+    if tool == "tsc" {
+        let has_noemit: bool = false
+        let ti = idx + 1u64
+        while ti < toks.len() {
+            let t = toks[ti]
+            if t == "--noEmit" { has_noemit = true }
+            else if t == "--watch" || t == "-w" || t == "--build" || t == "-b" ||
+                    t == "--emitDeclarationOnly" || t == "--declaration" || t == "--outDir" ||
+                    t == "--outFile" || t == "--tsBuildInfoFile" || t == "--incremental" ||
+                    t == "-i" || t == "--generateTrace" {
+                return 0
+            }
+            ti += 1u64
+        }
+        return if has_noemit { 1 } else { 0 }
+    }
+    if tool == "eslint" {
+        let ti = idx + 1u64
+        while ti < toks.len() {
+            let t = toks[ti]
+            if t == "--fix" || t == "--fix-dry-run" || t == "--cache" || t == "--cache-location" ||
+               t == "--cache-file" || t == "--cache-strategy" || t == "-o" || t == "--output-file" ||
+               t == "--stdin" || t == "--init" || t == "--print-config" {
+                return 0
+            }
+            ti += 1u64
+        }
+        return 1
+    }
+    0
+}
+
+priv fn dir_has_pure_js_sources_rec(dir: str, depth: i64, mut count: u64) -> bool needs { std.sys.Fs } {
+    if depth > 8 || count > 512u64 { return false }
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if nm == "." || nm == ".." || nm == ".git" || nm == "node_modules" || nm == "dist" || nm == "build" {
+            i += 1u64; continue
+        }
+        let full = std.path.join(dir, nm)
+        let st_r = try std.sys.Fs.lstat(full)
+        let .Ok(st) = st_r else { return false }
+        if st.kind == .Dir {
+            if !dir_has_pure_js_sources_rec(full, depth + 1, mut count) { return false }
+        } else if st.kind == .File {
+            let lo_nm = std.text.ascii_lower_str(nm)
+            if lo_nm.ends_with(".js") || lo_nm.ends_with(".ts") || lo_nm.ends_with(".jsx") || lo_nm.ends_with(".tsx") ||
+               lo_nm.ends_with(".mjs") || lo_nm.ends_with(".cjs") || lo_nm.ends_with(".mts") || lo_nm.ends_with(".cts") {
+                count += 1u64
+                if count > 512u64 || st.len > 262144u64 { return false }
+                let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
+                let .Some(txt) = txt_opt else { return false }
+                if has_js_mutating_api(std.text.ascii_lower_str(txt), true) { return false }
+            }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_pure_js_check_ws(workdir: str, workspace: str, need_full_scan: bool) -> bool needs { std.sys.Fs } {
+    if !file_exists(std.path.join(workdir, "package.json")) { return false }
+    let check_dirs: Vec<str> = [workdir.clone()]
+    if workspace != workdir { check_dirs.push(workspace.clone()) }
+    let di: u64 = 0u64
+    while di < check_dirs.len() {
+        let d = check_dirs[di]
+        let entries = std.sys.Fs.list(d) catch { _ => return false }
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let nm = entries[ei].name
+            let lo_nm = std.text.ascii_lower_str(nm)
+            let is_cfg = lo_nm.starts_with("eslint.config.") || lo_nm.starts_with(".eslintrc") ||
+                         lo_nm.starts_with("prettier.config.") || lo_nm.starts_with(".prettierrc") ||
+                         lo_nm.starts_with("vitest.config.") || lo_nm.starts_with("vite.config.")
+            if is_cfg {
+                let full = std.path.join(d, nm)
+                let st_r = try std.sys.Fs.lstat(full)
+                let .Ok(st) = st_r else { return false }
+                if st.kind != .File || st.len > 262144u64 { return false }
+                let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
+                let .Some(txt) = txt_opt else { return false }
+                if has_js_mutating_api(std.text.ascii_lower_str(txt), false) { return false }
+            }
+            ei += 1u64
+        }
+        di += 1u64
+    }
+    if need_full_scan {
+        let cnt: u64 = 0u64
+        if !dir_has_pure_js_sources_rec(workdir, 0, mut cnt) { return false }
+    }
+    true
+}
+
 priv fn is_pure_cargo_test_batch_ws(workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
     let ct = std.path.join(workdir, "Cargo.toml")
     if !file_exists(ct) { return false }
@@ -6370,8 +6554,8 @@ priv fn execute_single_job(
                                 }
                             }
 
-                            // Parallel batch of up to 4 consecutive pure read-only `cargo test` steps sharing target/
-                            // (Cargo synchronizes compilation via .cargo-lock, then runs test binaries concurrently).
+                            // Parallel batch of up to 4 consecutive pure read-only `cargo test` steps OR JS/TS static checks
+                            // (`prettier --check|--list-different`, `tsc --noEmit`, `eslint`, and pure `vitest run`).
                             if !did_spec_pair && job_ok && !job_cancelled && !job_timed_out && !is_npm_ci && !npm_sf_leader &&
                                !step_coe && !(opts.sandbox || opts.sandbox_strict) && !has_live_services &&
                                !is_deploy_named(job.id, eff_job_name, sname) && job.environment.is_empty() &&
@@ -6379,9 +6563,11 @@ priv fn execute_single_job(
                                st.continue_on_error_expr.is_empty() && st.timeout_minutes_expr.is_empty() &&
                                !step_refs_steps_ctx(st, job, wf) && !step_may_read_ws_in_expr(st, job, wf) &&
                                BrCore.cpu_count().to_u64() >= 2u64 &&
-                               is_safe_parallel_cargo_test_cmd(cmd_str) &&
-                               si + 1u64 < job.steps.len() &&
-                               is_pure_cargo_test_batch_ws(workdir, workspace) {
+                               si + 1u64 < job.steps.len() {
+                                let batch_is_cargo = is_safe_parallel_cargo_test_cmd(cmd_str) && is_pure_cargo_test_batch_ws(workdir, workspace)
+                                let first_js_kind: i64 = if !batch_is_cargo { classify_parallel_js_check_cmd(cmd_str, workdir) } else { 0 }
+                                if batch_is_cargo || first_js_kind > 0 {
+                                let js_has_vitest: bool = first_js_kind == 2
                                 let max_cg_batch: u64 = if BrCore.cpu_count().to_u64() >= 4u64 { 4u64 } else { BrCore.cpu_count().to_u64() }
                                 let cg_names: Vec<str> = [sname.clone()]
                                 let cg_cmds: Vec<str> = [cmd_str.clone()]
@@ -6404,7 +6590,14 @@ priv fn execute_single_job(
                                     if cwd_rel_c != logical_wd { break }
                                     let .Ok(ccmd) = (try expr_interpolate(cst.run, ectx)) else { break }
                                     let .Ok(csh) = (try expr_interpolate(resolve_effective_shell(cst, job, wf), ectx)) else { break }
-                                    if csh != shell || !is_safe_parallel_cargo_test_cmd(ccmd) { break }
+                                    if csh != shell { break }
+                                    if batch_is_cargo {
+                                        if !is_safe_parallel_cargo_test_cmd(ccmd) { break }
+                                    } else {
+                                        let jk = classify_parallel_js_check_cmd(ccmd, workdir)
+                                        if jk == 0 { break }
+                                        if jk == 2 { js_has_vitest = true }
+                                    }
                                     let .Ok(cnm) = step_display_name_checked(cst, scan_i, ectx) else { break }
                                     if is_deploy_named(job.id, eff_job_name, cnm) { break }
                                     let ctms = clamp_timeout_to_deadline(effective_step_timeout_ms(cst.timeout_minutes, job_tmo_min, opts.default_timeout_min), job_deadline_ms, job_cancelled || job_timed_out)
@@ -6415,14 +6608,17 @@ priv fn execute_single_job(
                                     scan_i += 1u64
                                 }
                                 let cg_k = cg_cmds.len()
-                                if cg_k >= 2u64 {
+                                let js_ws_ok = batch_is_cargo || (cg_k >= 2u64 && is_pure_js_check_ws(workdir, workspace, js_has_vitest))
+                                if cg_k >= 2u64 && js_ws_ok {
                                     did_spec_pair = true
                                     workspace_mutated = true
                                     tainted_ws = true
-                                    let cg_ref_b = kv_get(ectx.github, "ref") ?? ""
-                                    let cg_td = maybe_scoped_cargo_target_dir(event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, workdir, workspace, job, repo_root, ectx.github, wf.path)
                                     let cg_env = kv_clone(step_env)
-                                    if !cg_td.is_empty() { kv_set(mut cg_env, "CARGO_TARGET_DIR", cg_td) }
+                                    if batch_is_cargo {
+                                        let cg_ref_b = kv_get(ectx.github, "ref") ?? ""
+                                        let cg_td = maybe_scoped_cargo_target_dir(event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, workdir, workspace, job, repo_root, ectx.github, wf.path)
+                                        if !cg_td.is_empty() { kv_set(mut cg_env, "CARGO_TARGET_DIR", cg_td) }
+                                    }
                                     let cg_ep: Vec<str> = []
                                     let cep_i: u64 = 0u64
                                     while cep_i < extra_path.len() { cg_ep.push(extra_path[cep_i].clone()); cep_i += 1u64 }
@@ -6475,6 +6671,7 @@ priv fn execute_single_job(
                                     }
                                     si += cg_k
                                     continue
+                                }
                                 }
                             }
 
