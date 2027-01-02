@@ -4909,6 +4909,8 @@ priv fn resolve_action_dir(
                 let _ = try std.sys.Fs.make_dir_all(stage)
                 let url = "https://github.com/${owner}/${repo}.git"
                 let g_env = kv_new()
+                kv_set(mut g_env, "GIT_TERMINAL_PROMPT", "0")
+                kv_set(mut g_env, "GCM_INTERACTIVE", "never")
                 let g_masks: Vec<str> = []
                 if !sandbox_strict && !gh_token.is_empty() {
                     let auth_b = std.bytes.of_str("x-access-token:${gh_token}")
