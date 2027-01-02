@@ -8042,6 +8042,56 @@ pub struct NpmCiKey {
     pub key: str
 }
 
+priv fn pkg_json_has_active_lifecycle_scripts(ptxt: str, env: KvMap) -> bool {
+    let raw = std.bytes.of_str(ptxt)
+    let c = std.json.Cursor.new(raw.view_of())
+    let sc_r = try c.get_field("scripts")
+    let .Ok(sc_opt) = sc_r else { return true }
+    let .Some(sc) = sc_opt else { return false }
+    let rk = try sc.kind()
+    let .Ok(k) = rk else { return true }
+    if k != .Object { return true }
+    let bad_keys: Vec<str> = ["preinstall", "install", "postinstall", "prepublish", "preprepare", "postprepare"]
+    let bi: u64 = 0u64
+    while bi < bad_keys.len() {
+        let sc_i = sc
+        match try sc_i.get_field(bad_keys[bi]) {
+            .Ok(.Some(vc)) => {
+                let sv_r = try vc.as_str()
+                let .Ok(sv) = sv_r else { return true }
+                if !sv.trim().is_empty() { return true }
+            }
+            .Ok(.None) => {}
+            .Err(_) => { return true }
+        }
+        bi += 1u64
+    }
+    let sc_p = sc
+    match try sc_p.get_field("prepare") {
+        .Ok(.Some(vc)) => {
+            let prep_r = try vc.as_str()
+            let .Ok(prep) = prep_r else { return true }
+            let pt = prep.trim()
+            if pt.is_empty() { return false }
+            let lh_off = (kv_get_ci(env, "LEFTHOOK") ?? "").trim() == "0"
+            if lh_off && (pt == "lefthook install" || pt == "npx lefthook install" ||
+                          pt == "if [ -d .git ]; then npx lefthook install; fi" ||
+                          pt == "if [ -d .git ]; then lefthook install; fi") {
+                return false
+            }
+            let hu_off = (kv_get_ci(env, "HUSKY") ?? "").trim() == "0"
+            if hu_off && (pt == "husky" || pt == "husky install" || pt == "npx husky install" ||
+                          pt == "if [ -d .git ]; then husky; fi" ||
+                          pt == "if [ -d .git ]; then npx husky install; fi") {
+                return false
+            }
+            return true
+        }
+        .Ok(.None) => { return false }
+        .Err(_) => { return true }
+    }
+}
+
 pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str], host_node_env: str) -> Option<NpmCiKey> needs { std.sys.Fs, BrCore } {
     // Reject custom npmrc / prefix / workspace env overrides (affect which lockfile or directory install writes!)
     if (kv_get_ci(env, "NPM_CONFIG_USERCONFIG") ?? "").trim().len() > 0u64 ||
@@ -8114,9 +8164,7 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
                 let .Some(ptxt) = read_safe_regular_text_capped(pkg_path, 4194304u64) else { return .None }
                 if ptxt.contains("\"workspaces\"") || ptxt.contains("\\u") { return .None }
                 if !cmd_ignores_scripts_strict(cmd) {
-                    if ptxt.contains("\"postinstall\"") || ptxt.contains("\"preinstall\"") ||
-                       ptxt.contains("\"install\"") || ptxt.contains("\"prepare\"") ||
-                       ptxt.contains("\"preprepare\"") || ptxt.contains("\"postprepare\"") {
+                    if pkg_json_has_active_lifecycle_scripts(ptxt, env) {
                         return .None
                     }
                 }
@@ -8203,6 +8251,7 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
                     return .None
                 }
                 if ku == "NODE_ENV" || ku == "CI" || ku == "PATH" || ku == "GITHUB_REPOSITORY" || ku == "GITHUB_REF" ||
+                   ku == "LEFTHOOK" || ku == "HUSKY" ||
                    starts_with_ascii_ci(k, "NPM_CONFIG_") || starts_with_ascii_ci(k, "PNPM_") {
                     let eb = std.bytes.of_str("E:")
                     h.update(eb.view_of())
@@ -8257,9 +8306,7 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
             // If `npm ci` runs lifecycle scripts (strict flag check!) and package.json defines preinstall/install/postinstall/prepare,
             // refuse to cache because those scripts can read arbitrary workspace files (e.g. prisma/schema.prisma, patches/*.patch)!
             if !cmd_ignores_scripts_strict(cmd) {
-                if ptxt.contains("\"postinstall\"") || ptxt.contains("\"preinstall\"") ||
-                   ptxt.contains("\"install\"") || ptxt.contains("\"prepare\"") ||
-                   ptxt.contains("\"preprepare\"") || ptxt.contains("\"postprepare\"") {
+                if pkg_json_has_active_lifecycle_scripts(ptxt, env) {
                     return .None
                 }
             }
@@ -8316,6 +8363,7 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
                 return .None
             }
             if ku == "NODE_ENV" || ku == "GITHUB_REPOSITORY" || ku == "GITHUB_REF" ||
+               ku == "LEFTHOOK" || ku == "HUSKY" ||
                starts_with_ascii_ci(k, "NPM_CONFIG_") {
                 let eb = std.bytes.of_str("E:")
                 h.update(eb.view_of())

@@ -14233,3 +14233,194 @@ jobs:
   assert.equal(rs2.code, 0, rs2.stderr + rs2.stdout);
   assert.equal(JSON.parse(rs2.stdout).workflows[0].jobs[0].steps[1].cached, false, 'secret in step outputs must not hit trace cache');
 });
+
+test('200. LEFTHOOK/HUSKY-disabled npm ci cache and pure JS/TS &&-chain parallel/per-leaf traced decomposition invalidate cleanly', async (t) => {
+  // Part A: `npm ci` with lefthook prepare script caches ONLY when LEFTHOOK=0, and invalidates on env/prepare/lockfile change.
+  const workA = await mkWork(t);
+  const cdirA = await mkWork(t);
+  const fakeBinA = await mkWork(t);
+  const npmRunsFile = join(cdirA, 'npm-ci-runs.txt');
+  await mkdir(join(workA, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(workA, '.gitignore'), 'node_modules/\n');
+  await writeFile(join(fakeBinA, 'npm-stub.mjs'), `
+import fs from 'node:fs';
+import path from 'node:path';
+fs.appendFileSync(${JSON.stringify(npmRunsFile)}, 'run\\n');
+fs.mkdirSync(path.join('node_modules', 'demo'), { recursive: true });
+fs.writeFileSync(path.join('node_modules', 'demo', 'v.txt'), JSON.parse(fs.readFileSync('package-lock.json', 'utf8')).version || '0');
+`);
+  if (isWin) {
+    await writeFile(join(fakeBinA, 'npm.cmd'), `@echo off\r\nnode "%~dp0npm-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(fakeBinA, 'npm'), `#!/bin/sh\nexec node "$(dirname "$0")/npm-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  const writePkgA = (prep, lockVer = '1.0.0') => Promise.all([
+    writeFile(join(workA, 'package.json'), JSON.stringify({
+      name: 't198-lh', version: '1.0.0', scripts: { prepare: prep },
+    }, null, 2)),
+    writeFile(join(workA, 'package-lock.json'), JSON.stringify({
+      name: 't198-lh', version: lockVer, lockfileVersion: 3, packages: {},
+    }, null, 2)),
+  ]);
+  await writePkgA('if [ -d .git ]; then npx lefthook install; fi', '1.0.0');
+  const writeWfA = (lhVal) => writeFile(join(workA, '.github', 'workflows', 't198a.yml'), `name: T198A
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    env:
+${lhVal !== null ? `      LEFTHOOK: "${lhVal}"\n` : ''}      PATH: ${JSON.stringify(fakeBinA + (isWin ? ';' : ':') + (process.env.PATH || ''))}
+    steps:
+      - uses: actions/checkout@v4
+      - name: install
+        shell: ${SHELL}
+        run: npm ci
+`);
+  await writeWfA('0');
+  await initGitRepo(workA);
+  const countNpm = async () => existsSync(npmRunsFile) ? (await readFile(npmRunsFile, 'utf8')).trim().split('\n').filter(Boolean).length : 0;
+  const runA = () => runBr(['run', '.github/workflows/t198a.yml', '-C', workA, '--isolate-jobs', '--cache', '--cache-dir', cdirA, '--json']);
+
+  const ra1 = await runA();
+  assert.equal(ra1.code, 0, ra1.stderr + ra1.stdout);
+  assert.equal(await countNpm(), 1);
+
+  // Run 2 with LEFTHOOK=0 and unchanged lockfile: hits npm-ci-v2 cache!
+  const ra2 = await runA();
+  assert.equal(ra2.code, 0, ra2.stderr + ra2.stdout);
+  assert.equal(JSON.parse(ra2.stdout).workflows[0].jobs[0].steps[1].cached, true, `LEFTHOOK=0 npm ci should hit cache: ${ra2.stdout}`);
+  assert.equal(await countNpm(), 1);
+
+  // Run 3 with LEFTHOOK=1: active prepare script MUST NOT hit cache!
+  await writeWfA('1');
+  const ra3 = await runA();
+  assert.equal(ra3.code, 0, ra3.stderr + ra3.stdout);
+  assert.equal(JSON.parse(ra3.stdout).workflows[0].jobs[0].steps[1].cached, false, 'LEFTHOOK=1 must disable npm ci cache');
+  assert.equal(await countNpm(), 2);
+
+  // Run 4 with LEFTHOOK=0 but arbitrary prepare script: MUST NOT hit cache!
+  await writeWfA('0');
+  await writePkgA('node -e "process.exit(0)"', '1.0.0');
+  const ra4 = await runA();
+  assert.equal(ra4.code, 0, ra4.stderr + ra4.stdout);
+  assert.equal(JSON.parse(ra4.stdout).workflows[0].jobs[0].steps[1].cached, false, 'non-lefthook prepare script must not cache');
+  assert.equal(await countNpm(), 3);
+
+  // Run 5 back to lefthook prepare with changed lockfile version: MUST invalidate!
+  await writePkgA('if [ -d .git ]; then npx lefthook install; fi', '1.0.1');
+  const ra5 = await runA();
+  assert.equal(ra5.code, 0, ra5.stderr + ra5.stdout);
+  assert.equal(JSON.parse(ra5.stdout).workflows[0].jobs[0].steps[1].cached, false, 'lockfile change must invalidate LEFTHOOK=0 npm ci cache');
+  assert.equal(await countNpm(), 4);
+
+  // Part B: Pure JS/TS `&&`-chain decomposition runs leaves in parallel, preserves fail-fast order,
+  // and on Linux caches leaves individually via seccomp/ptrace so editing one leaf's input invalidates ONLY that leaf!
+  const workB = await mkWork(t);
+  const cdirB = await mkWork(t);
+  const binB = join(workB, 'node_modules', '.bin');
+  await mkdir(join(workB, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(workB, 'src'), { recursive: true });
+  await mkdir(binB, { recursive: true });
+  await writeFile(join(workB, 'src', 'a.ts'), 'export const A = 1;\n');
+  await writeFile(join(workB, 'src', 'b.js'), 'export const B = 1;\n');
+  await writeFile(join(workB, 'src', 'c.js'), 'export const C = 1;\n');
+  await writeFile(join(workB, 'tsconfig.json'), '// base config\n{ "compilerOptions": { "noEmit": true } }\n');
+  await writeFile(join(workB, 'tsconfig.ts.json'), '{ "extends": "./tsconfig.json", "include": ["src/a.ts"] }\n');
+
+  const mkToolShim = async (name, fileToRead, tag, sleepMs = 450) => {
+    const jsPath = join(binB, `${name}-impl.mjs`);
+    await writeFile(jsPath, `
+import fs from 'node:fs';
+const content = fs.readFileSync(${JSON.stringify(fileToRead)}, 'utf8').trim();
+const sleep = ${sleepMs};
+const t0 = Date.now();
+while (Date.now() - t0 < sleep) {}
+const tok = Math.random().toString(36).slice(2, 10);
+console.log(${JSON.stringify(tag)} + ':' + content + ':TOK=' + tok);
+if (content.includes('FAIL')) process.exit(1);
+`);
+    if (isWin) {
+      await writeFile(join(binB, `${name}.cmd`), `@echo off\r\nnode "%~dp0${name}-impl.mjs" %*\r\n`);
+    } else {
+      await writeFile(join(binB, name), `#!/bin/sh\nexec node "$(dirname "$0")/${name}-impl.mjs" "$@"\n`, { mode: 0o755 });
+    }
+  };
+  await mkToolShim('tsc', 'src/a.ts', 'LEAF_TSC', 1200);
+  await mkToolShim('eslint', 'src/b.js', 'LEAF_ESLINT', 1200);
+  await mkToolShim('prettier', 'src/c.js', 'LEAF_PRETTIER', 1200);
+
+  await writeFile(join(workB, 'package.json'), JSON.stringify({
+    name: 't198-chain',
+    version: '1.0.0',
+    scripts: {
+      'check:ts:leaf': 'tsc -p tsconfig.ts.json',
+      'check:ts': 'npm run check:ts:leaf',
+      'check:lint': 'eslint .',
+      'check:fmt': 'prettier --check .',
+      'check:sub': 'npm run check:ts && npm run check:lint',
+      check: 'npm run check:sub && npm run check:fmt',
+    },
+  }, null, 2));
+  await writeFile(join(workB, '.github', 'workflows', 't198b.yml'), `name: T198B
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: check all
+        shell: ${SHELL}
+        run: npm run check
+`);
+  await initGitRepo(workB);
+
+  const runBText = () => runBr(['run', '.github/workflows/t198b.yml', '-C', workB, '--cache', '--cache-dir', cdirB]);
+  const runBJson = () => runBr(['run', '.github/workflows/t198b.yml', '-C', workB, '--cache', '--cache-dir', cdirB, '--json']);
+
+  // Run 1: all 3 leaves (1200ms each = 3600ms sequential) run concurrently and emit logs in original order.
+  const tB1 = performance.now();
+  const rb1 = await runBText();
+  const msB1 = performance.now() - tB1;
+  assert.equal(rb1.code, 0, rb1.stderr + rb1.stdout);
+  const iTsc1 = rb1.stdout.indexOf('LEAF_TSC:');
+  const iEs1 = rb1.stdout.indexOf('LEAF_ESLINT:');
+  const iPr1 = rb1.stdout.indexOf('LEAF_PRETTIER:');
+  assert.ok(iTsc1 >= 0 && iEs1 > iTsc1 && iPr1 > iEs1, `leaf logs must be in sequential order: ${rb1.stdout}`);
+  const nCpus = (await import('node:os')).cpus().length;
+  if (nCpus >= 3) {
+    assert.ok(msB1 < 3200, `expected parallel leaf execution (<3200ms vs 3600ms sequential), got ${msB1.toFixed(0)}ms`);
+  }
+
+  // On Linux, Run 2 after editing ONLY src/b.js MUST replay cached LEAF_TSC & LEAF_PRETTIER tokens and re-run ONLY LEAF_ESLINT!
+  if (!isWin) {
+    const tokOf = (log, tag) => {
+      const m = log.match(new RegExp(`${tag}:[^\\n]*:TOK=([a-z0-9]+)`));
+      return m ? m[1] : null;
+    };
+    const t1 = tokOf(rb1.stdout, 'LEAF_TSC');
+    const e1 = tokOf(rb1.stdout, 'LEAF_ESLINT');
+    const p1 = tokOf(rb1.stdout, 'LEAF_PRETTIER');
+    assert.ok(t1 && e1 && p1, `missing leaf tokens: ${rb1.stdout}`);
+
+    await writeFile(join(workB, 'src', 'b.js'), 'export const B = 2;\n');
+    const rb2 = await runBText();
+    assert.equal(rb2.code, 0, rb2.stderr + rb2.stdout);
+    assert.equal(tokOf(rb2.stdout, 'LEAF_TSC'), t1, 'untouched tsc leaf must hit traced cache');
+    assert.notEqual(tokOf(rb2.stdout, 'LEAF_ESLINT'), e1, 'edited eslint leaf must invalidate and re-run');
+    assert.ok(rb2.stdout.includes('export const B = 2;'), `re-run eslint leaf must reflect edited input: ${rb2.stdout}`);
+    assert.equal(tokOf(rb2.stdout, 'LEAF_PRETTIER'), p1, 'untouched prettier leaf must hit traced cache');
+
+    // Run 3 with no changes: ALL 3 leaves hit traced cache!
+    const rb3 = await runBJson();
+    assert.equal(rb3.code, 0, rb3.stderr + rb3.stdout);
+    const st3 = JSON.parse(rb3.stdout).workflows[0].jobs[0].steps[0];
+    assert.equal(st3.cached, true, `all-cached chain should report cached=true: ${JSON.stringify(st3)}`);
+  }
+
+  // Fail-fast semantics: breaking src/b.js MUST fail step and omit LEAF_PRETTIER output after LEAF_ESLINT failure!
+  await writeFile(join(workB, 'src', 'b.js'), 'export const B = "FAIL";\n');
+  const rbFail = await runBText();
+  assert.notEqual(rbFail.code, 0, 'failing leaf must fail the chained step');
+  assert.ok(rbFail.stdout.includes('LEAF_TSC:'), `earlier passing leaf log should be present: ${rbFail.stdout}`);
+  assert.ok(rbFail.stdout.includes('LEAF_ESLINT:'), `failing leaf log should be present: ${rbFail.stdout}`);
+  assert.ok(!rbFail.stdout.includes('LEAF_PRETTIER:'), `fail-fast must suppress logs after failing leaf: ${rbFail.stdout}`);
+});
