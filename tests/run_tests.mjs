@@ -16008,9 +16008,25 @@ jobs:
 });
 
 test('210. Managed resource labels, action TMPDIR pinning, dead-owner reaping, and mid-service SIGTERM cleanup', { timeout: 300000 }, async (t) => {
-  const tagBase = `t209-${process.pid}-${randomBytes(4).toString('hex')}`;
+  const tagBase = `t210-${process.pid}-${randomBytes(4).toString('hex')}`;
   const work = await mkWork(t);
   const cdir = await mkWork(t);
+
+  const spawnDummyOwner = async () => {
+    if (process.platform !== 'linux') return { owner: '999999999-1', killAndWait: async () => {} };
+    const proc = spawn('sleep', ['300'], { stdio: 'ignore' });
+    t.after(() => { try { proc.kill('SIGKILL'); } catch {} });
+    const st = await readFile(`/proc/${proc.pid}/stat`, 'utf8');
+    const fields = st.slice(st.lastIndexOf(')') + 1).trim().split(/\s+/);
+    const owner = `${proc.pid}-${fields[19]}`;
+    const killAndWait = async () => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return;
+      const done = new Promise((resolve) => proc.once('close', resolve));
+      proc.kill('SIGKILL');
+      await done;
+    };
+    return { owner, killAndWait };
+  };
 
   // (a) Cross-OS: every action step (composite AND node) gets TMPDIR/TEMP/TMP pointed at br-step-rt-*
   //     and br-step-rt-* carries .bloodrun-meta with bloodrun.managed=1, bloodrun.owner, bloodrun.run-tag.
@@ -16062,13 +16078,16 @@ jobs:
 `);
   await initGitRepo(work);
 
-  // Create dead-owner labeled br-step-rt-* dir + unlabeled dir (+ live-owner dir on Linux) to verify startup reaping
-  const deadRt = join(tmpdir(), `br-step-rt-dead209-${randomBytes(4).toString('hex')}`);
-  const unlabRt = join(tmpdir(), `br-step-rt-unlab209-${randomBytes(4).toString('hex')}`);
+  // Create dead-owner labeled br-step-rt-* dir + unlabeled dir (+ live-owner dir on Linux) to verify startup reaping.
+  // Use a real live dummy process on Linux while populating deadRt so a concurrent bloodrun on a shared host
+  // cannot reap deadRt before setup finishes, then kill & wait for it right before calling runBr.
+  const deadRt = join(tmpdir(), `br-step-rt-dead210-${process.pid}-${randomBytes(4).toString('hex')}`);
+  const unlabRt = join(tmpdir(), `br-step-rt-unlab210-${process.pid}-${randomBytes(4).toString('hex')}`);
   let liveRt = '';
+  const dummyA = await spawnDummyOwner();
   await mkdir(deadRt, { recursive: true });
-  await writeFile(join(deadRt, '.bloodrun-meta'), `bloodrun.managed=1\nbloodrun.owner=999999999-1\nbloodrun.run-tag=${tagBase}-dead\n`);
   await writeFile(join(deadRt, 'stale.txt'), 'reap-me');
+  await writeFile(join(deadRt, '.bloodrun-meta'), `bloodrun.managed=1\nbloodrun.owner=${dummyA.owner}\nbloodrun.run-tag=${tagBase}-dead\n`);
   await mkdir(unlabRt, { recursive: true });
   await writeFile(join(unlabRt, 'keep.txt'), 'keep-me');
   t.after(() => rm(deadRt, { recursive: true, force: true }).catch(() => {}));
@@ -16077,11 +16096,12 @@ jobs:
     const st = await readFile('/proc/self/stat', 'utf8');
     const afterParen = st.slice(st.lastIndexOf(')') + 1).trim().split(/\s+/);
     const selfOwner = `${process.pid}-${afterParen[19]}`;
-    liveRt = join(tmpdir(), `br-step-rt-live209-${randomBytes(4).toString('hex')}`);
+    liveRt = join(tmpdir(), `br-step-rt-live210-${process.pid}-${randomBytes(4).toString('hex')}`);
     await mkdir(liveRt, { recursive: true });
     await writeFile(join(liveRt, '.bloodrun-meta'), `bloodrun.managed=1\nbloodrun.owner=${selfOwner}\nbloodrun.run-tag=${tagBase}-live\n`);
     t.after(() => rm(liveRt, { recursive: true, force: true }).catch(() => {}));
   }
+  await dummyA.killAndWait();
 
   const tagA = `${tagBase}-a`;
   const rA = await runBr(['run', '.github/workflows/t209-tmp.yml', '-C', work, '--no-cache', '--cache-dir', cdir, '--json'], {
@@ -16280,40 +16300,39 @@ jobs:
     assert.equal(existsSync(rtC), false, `leaked br-step-rt-* after SIGTERM: ${rtC}`);
   }
 
-  // (c2) Startup reaping of dead-owner Docker container (with anonymous volume) and network
+  // (c2) Startup reaping of dead-owner Docker container (with anonymous volume) and network,
+  //      PLUS proving live-owner Docker resources are NEVER reaped while their owner pid+starttime is alive.
   const reapTag = `${tagBase}-reap`;
   t.after(() => cleanupDockerTag(reapTag));
   {
-    // On Linux, use a real live dummy process as `bloodrun.owner` while creating the network and container so a
-    // concurrent `bloodrun` on the same Docker host cannot reap the network before `docker run` attaches to it;
-    // then kill & wait for the dummy process so its owner ID becomes genuinely dead right before calling `runBr`.
-    let deadOwner = '999999999-1';
-    let dummyProc = null;
-    if (process.platform === 'linux') {
-      dummyProc = spawn('sleep', ['60'], { stdio: 'ignore' });
-      t.after(() => { try { dummyProc.kill('SIGKILL'); } catch {} });
-      const dst = await readFile(`/proc/${dummyProc.pid}/stat`, 'utf8');
-      const dFields = dst.slice(dst.lastIndexOf(')') + 1).trim().split(/\s+/);
-      deadOwner = `${dummyProc.pid}-${dFields[19]}`;
-    }
-    const netName = `br-net-dead-${randomBytes(4).toString('hex')}`;
-    const ctrName = `br-svc-dead-${randomBytes(4).toString('hex')}`;
-    const nr = spawnSync('docker', ['network', 'create', '--label', 'bloodrun.managed=1', '--label', `bloodrun.owner=${deadOwner}`, '--label', `bloodrun.run-tag=${reapTag}`, netName], { encoding: 'utf8', timeout: 30000 });
+    const dummyC = await spawnDummyOwner();
+    const netName = `br-net-dead-${process.pid}-${randomBytes(4).toString('hex')}`;
+    const ctrName = `br-svc-dead-${process.pid}-${randomBytes(4).toString('hex')}`;
+    const nr = spawnSync('docker', ['network', 'create', '--label', 'bloodrun.managed=1', '--label', `bloodrun.owner=${dummyC.owner}`, '--label', `bloodrun.run-tag=${reapTag}`, netName], { encoding: 'utf8', timeout: 30000 });
     assert.equal(nr.status, 0, `docker network create failed (status=${nr.status}, signal=${nr.signal}): ${nr.stderr}`);
-    const cr = spawnSync('docker', ['run', '-d', '--name', ctrName, '--network', netName, '--label', 'bloodrun.managed=1', '--label', `bloodrun.owner=${deadOwner}`, '--label', `bloodrun.run-tag=${reapTag}`, testImg], { encoding: 'utf8', timeout: 90000 });
+    const cr = spawnSync('docker', ['run', '-d', '--name', ctrName, '--network', netName, '--label', 'bloodrun.managed=1', '--label', `bloodrun.owner=${dummyC.owner}`, '--label', `bloodrun.run-tag=${reapTag}`, testImg], { encoding: 'utf8', timeout: 90000 });
     assert.equal(cr.status, 0, `docker run failed (status=${cr.status}, signal=${cr.signal}): ${cr.stderr}`);
     const cid = cr.stdout.trim();
     const volsR = spawnSync('docker', ['inspect', '--format', '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\\n"}}{{end}}{{end}}', cid], { encoding: 'utf8', timeout: 20000 });
     const deadVols = (volsR.stdout || '').trim().split(/\r?\n/).filter(Boolean);
-    if (dummyProc) {
-      const dummyDone = new Promise((resolve) => dummyProc.once('close', resolve));
-      dummyProc.kill('SIGKILL');
-      await dummyDone;
-    }
 
     const dirD = await mkWork(t);
     const wfD = join(dirD, 'noop.yml');
     await writeFile(wfD, `name: ReapTrigger\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - shell: bash\n        run: echo ok\n`);
+
+    // While dummyC is alive on Linux, a bloodrun startup MUST NOT reap dummyC's labeled container or network.
+    if (process.platform === 'linux') {
+      const rLive = await runBr(['run', wfD, '-C', dirD, '--no-cache', '--cache-dir', cdir, '--json'], { timeout: 90_000 });
+      assert.equal(rLive.code, 0, `live-owner non-reap runBr failed (code=${rLive.code}): ${rLive.stderr}${rLive.stdout}`);
+      const psLive = spawnSync('docker', ['ps', '-aq', '--filter', `label=bloodrun.run-tag=${reapTag}`], { encoding: 'utf8', timeout: 20000 });
+      assert.ok((psLive.stdout || '').trim(), `live-owner container was wrongly reaped at startup!`);
+      const netLive = spawnSync('docker', ['network', 'ls', '-q', '--filter', `label=bloodrun.run-tag=${reapTag}`], { encoding: 'utf8', timeout: 20000 });
+      assert.ok((netLive.stdout || '').trim(), `live-owner network was wrongly reaped at startup!`);
+    }
+
+    // Now kill & wait for dummyC so its pid+starttime is provably dead, then verify startup reaping removes everything.
+    await dummyC.killAndWait();
+
     const rD = await runBr(['run', wfD, '-C', dirD, '--no-cache', '--cache-dir', cdir, '--json'], { timeout: 90_000 });
     assert.equal(rD.code, 0, `reap runBr failed (code=${rD.code}): ${rD.stderr}${rD.stdout}`);
 

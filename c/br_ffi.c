@@ -1513,6 +1513,10 @@ bool br_owner_is_alive(const char *owner) {
     br_ensure_identity();
     uint64_t pid = 0, start = 0;
     if (!br_parse_owner_id(owner, &pid, &start)) return true;
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    /* Never reap uninitialized/sentinel starttime=0 owners. */
+    if (start == 0) return true;
+#endif
 #ifdef _WIN32
     if ((DWORD)pid == GetCurrentProcessId() && start == g_br_self_start) return true;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);

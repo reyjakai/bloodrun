@@ -85,27 +85,36 @@ function hasLocalDocker(env, isWin) {
 export function cleanupRunTag(runTag, env, isWin) {
   if (!runTag) return;
   if (hasLocalDocker(env, isWin)) {
-    const psRes = spawnSync('docker', [
-      'ps', '-aq',
-      '--filter', 'label=bloodrun.managed=1',
-      '--filter', 'label=bloodrun.run-tag=' + runTag,
-    ], { encoding: 'utf8', timeout: 15000, env });
-    if (psRes.status === 0 && psRes.stdout) {
-      const cids = psRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      if (cids.length > 0) {
-        spawnSync('docker', ['rm', '-f', '-v', ...cids], { encoding: 'utf8', timeout: 60000, env });
+    // Retry briefly if an interrupted teardown already has a container removal in progress
+    // ("removal of container ... is already in progress" or network endpoint still detaching).
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let needRetry = false;
+      const psRes = spawnSync('docker', [
+        'ps', '-aq',
+        '--filter', 'label=bloodrun.managed=1',
+        '--filter', 'label=bloodrun.run-tag=' + runTag,
+      ], { encoding: 'utf8', timeout: 15000, env });
+      if (psRes.status === 0 && psRes.stdout) {
+        const cids = psRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        if (cids.length > 0) {
+          const rmR = spawnSync('docker', ['rm', '-f', '-v', ...cids], { encoding: 'utf8', timeout: 60000, env });
+          if (rmR.status !== 0) needRetry = true;
+        }
       }
-    }
-    const netRes = spawnSync('docker', [
-      'network', 'ls', '-q',
-      '--filter', 'label=bloodrun.managed=1',
-      '--filter', 'label=bloodrun.run-tag=' + runTag,
-    ], { encoding: 'utf8', timeout: 15000, env });
-    if (netRes.status === 0 && netRes.stdout) {
-      const nids = netRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      if (nids.length > 0) {
-        spawnSync('docker', ['network', 'rm', ...nids], { encoding: 'utf8', timeout: 60000, env });
+      const netRes = spawnSync('docker', [
+        'network', 'ls', '-q',
+        '--filter', 'label=bloodrun.managed=1',
+        '--filter', 'label=bloodrun.run-tag=' + runTag,
+      ], { encoding: 'utf8', timeout: 15000, env });
+      if (netRes.status === 0 && netRes.stdout) {
+        const nids = netRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        if (nids.length > 0) {
+          const nrmR = spawnSync('docker', ['network', 'rm', ...nids], { encoding: 'utf8', timeout: 60000, env });
+          if (nrmR.status !== 0) needRetry = true;
+        }
       }
+      if (!needRetry) break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
     }
   }
   const roots = new Set([os.tmpdir()]);
