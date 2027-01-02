@@ -2557,6 +2557,59 @@ static void tr_debug_miss(const char *key, const char *why, const char *detail) 
 }
 
 /* ---- Verify all deps in manifest against live check_ws ---- */
+/* Linux-only safe relative path join inside canonical workspace root `check_ws_canon`.
+ * Unlike Windows-safe br_resolve_confined_path, permits ':' in Linux path components
+ * (e.g. Vite/Vitest probing `node_modules/node:vm`), while strictly rejecting absolute paths,
+ * backslashes, control chars, `..` traversal, and escaping ancestor symlinks. */
+static bool tr_join_ws_rel_linux(const char *ws_canon, const char *rel, char *out, size_t cap) {
+    if (!ws_canon || ws_canon[0] != '/' || !rel || !rel[0] || !out || cap < 2) return false;
+    if (strcmp(rel, ".") == 0) {
+        size_t wl = strlen(ws_canon);
+        if (wl >= cap) return false;
+        memcpy(out, ws_canon, wl + 1);
+        return true;
+    }
+    if (rel[0] == '/') return false;
+    size_t wl = strlen(ws_canon);
+    while (wl > 1 && ws_canon[wl - 1] == '/') wl--;
+    if (wl + 1 >= cap) return false;
+    memcpy(out, ws_canon, wl);
+    size_t pos = wl;
+    const char *p = rel;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != '/') {
+            unsigned char ch = (unsigned char)*p;
+            if (ch < 0x20 || ch == 0x7f || ch == '\\') return false;
+            p++;
+        }
+        size_t n = (size_t)(p - s);
+        if (n == 1 && s[0] == '.') continue;
+        if (n == 2 && s[0] == '.' && s[1] == '.') return false;
+        if (pos + 1 + n >= cap) return false;
+        if (pos > 1 || out[0] != '/') out[pos++] = '/';
+        memcpy(out + pos, s, n);
+        pos += n;
+        out[pos] = '\0';
+        /* Check intermediate ancestors (not final leaf, which may be a symlink dep itself). */
+        if (*p == '/') {
+            struct stat ast;
+            if (lstat(out, &ast) == 0 && S_ISLNK(ast.st_mode)) {
+                char resolved[4096];
+                if (!realpath(out, resolved)) return false;
+                if (strncmp(resolved, ws_canon, wl) != 0 ||
+                    (resolved[wl] != '\0' && resolved[wl] != '/')) {
+                    return false;
+                }
+            }
+        }
+    }
+    out[pos] = '\0';
+    return pos > 0;
+}
+
 static bool tr_verify_manifest_deps(const char *key, const br_jval *deps, const char *check_ws_canon) {
     if (!deps || deps->type != BR_J_ARR) return false;
     for (size_t i = 0; i < deps->len; i++) {
@@ -2569,9 +2622,7 @@ static bool tr_verify_manifest_deps(const char *key, const br_jval *deps, const 
 
         char full[4096];
         if (sc[0] == 'W') {
-            if (strcmp(p, ".") == 0) {
-                snprintf(full, sizeof(full), "%s", check_ws_canon);
-            } else if (!br_resolve_confined_path(check_ws_canon, p, full, sizeof(full))) {
+            if (!tr_join_ws_rel_linux(check_ws_canon, p, full, sizeof(full))) {
                 tr_debug_miss(key, "CONFINED", p);
                 return false;
             }
@@ -2584,7 +2635,7 @@ static bool tr_verify_manifest_deps(const char *key, const br_jval *deps, const 
             struct stat st;
             if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) { tr_debug_miss(key, "F_STAT", p); return false; }
             uint32_t want_m = (uint32_t)br_json_num(d, "m", 0) & 0777U;
-            if (((uint32_t)st.st_mode & 0777U) != want_m) { tr_debug_miss(key, "F_MODE", p); return false; }
+            if (((uint32_t)st.st_mode & 0711U) != (want_m & 0711U)) { tr_debug_miss(key, "F_MODE", p); return false; }
             const char *want_h = br_json_str(d, "h", "");
             char cur_h[65];
             if (!br_sha256_file(full, cur_h) || strcmp(cur_h, want_h) != 0) {
@@ -2606,7 +2657,8 @@ static bool tr_verify_manifest_deps(const char *key, const br_jval *deps, const 
             const char *want_k = br_json_str(d, "k", "");
             char cur_k = S_ISDIR(st.st_mode) ? 'D' : (S_ISREG(st.st_mode) ? 'F' : 'O');
             uint32_t want_m = (uint32_t)br_json_num(d, "m", 0) & 0777U;
-            if (cur_k != want_k[0] || ((uint32_t)st.st_mode & 0777U) != want_m) {
+            uint32_t mode_mask = (cur_k == 'D') ? 0700U : 0711U;
+            if (cur_k != want_k[0] || ((uint32_t)st.st_mode & mode_mask) != (want_m & mode_mask)) {
                 tr_debug_miss(key, "K_MISMATCH", p);
                 return false;
             }

@@ -13279,15 +13279,174 @@ jobs:
   assert.equal(rs2.code, 0, rs2.stderr + rs2.stdout);
   assert.equal(JSON.parse(rs2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'script reading GITHUB_SHA must invalidate on new commit');
 
-  // 7) Script opening GITHUB_EVENT_PATH (without mentioning GITHUB_SHA) -> MUST invalidate when event payload changes!
-  const re1 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  // 7) Script opening GITHUB_EVENT_PATH (without mentioning GITHUB_SHA) -> MUST flag needs_event_sha:true,
+  // hit when event payload is unchanged across unrelated commits, and invalidate when event_sha differs!
+  const cdirEv = await mkWork(t);
+  const re1 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdirEv, '--json']);
   assert.equal(re1.code, 0, re1.stderr + re1.stdout);
   await writeFile(join(work, 'docs', 'unrelated.md'), 'doc v4\n');
   await execFileAsync('git', ['add', '-A'], { cwd: work });
-  await execFileAsync('git', ['commit', '-m', 'advance event payload'], { cwd: work });
-  const re2 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
-  assert.equal(re2.code, 0, re2.stderr + re2.stdout);
-  assert.equal(JSON.parse(re2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'script opening GITHUB_EVENT_PATH must invalidate on event payload change');
+  await execFileAsync('git', ['commit', '-m', 'advance unrelated commit'], { cwd: work });
+  const re1b = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdirEv, '--json']);
+  assert.equal(re1b.code, 0, re1b.stderr + re1b.stdout);
+  if (!isWin) {
+    assert.equal(JSON.parse(re1b.stdout).workflows[0].jobs[0].steps[0].cached, true, 'unchanged event payload + unrelated doc commit should hit traced cache');
+    const trDir = join(cdirEv, 'traced-steps');
+    const trFiles = (await readdir(trDir)).filter((f) => f.endsWith('.json'));
+    assert.ok(trFiles.length >= 1, 'expected traced-steps manifest for evcheck');
+    let sawNeedsEv = false;
+    for (const f of trFiles) {
+      const p = join(trDir, f);
+      const raw = await readFile(p, 'utf8');
+      if (raw.includes('"needs_event_sha":true')) {
+        sawNeedsEv = true;
+        // Simulate a changed GITHUB_EVENT_PATH payload by flipping the stored event_sha digest.
+        await writeFile(p, raw.replace(/"event_sha":"[0-9a-f]{64}"/, '"event_sha":"' + '0'.repeat(64) + '"'));
+      }
+    }
+    assert.equal(sawNeedsEv, true, 'kernel tracer must record needs_event_sha:true when script opens GITHUB_EVENT_PATH');
+    const re2 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdirEv, '--json']);
+    assert.equal(re2.code, 0, re2.stderr + re2.stdout);
+    assert.equal(JSON.parse(re2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'script opening GITHUB_EVENT_PATH must invalidate on event_sha change');
+  }
+});
+
+test('197. Native pnpm/action-setup and lockfile-keyed pnpm install cache hit on unrelated edits and invalidate on version/lockfile/workspace/package changes', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const counterFile = join(cdir, 'pnpm-runs.txt');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, 'src'), { recursive: true });
+  await writeFile(join(work, 'src', 'app.js'), 'console.log("v1");\n');
+  await writeFile(join(work, '.gitignore'), 'node_modules/\n');
+
+  // Seed two fake hermetic pnpm toolchains (9.15.0 and 9.16.0) under cache_dir/toolchains/ so test runs offline on Linux and Windows.
+  const seedPnpm = async (ver) => {
+    const dest = join(cdir, 'toolchains', `pnpm-${ver}`);
+    const binDir = join(dest, 'br-bin');
+    await mkdir(binDir, { recursive: true });
+    await writeFile(join(dest, 'stub.mjs'), `
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log(${JSON.stringify(ver)}); process.exit(0); }
+if (args[0] === 'install' || args[0] === 'i') {
+  fs.appendFileSync(${JSON.stringify(counterFile)}, ${JSON.stringify(ver)} + '\\n');
+  const lock = fs.readFileSync('pnpm-lock.yaml', 'utf8').trim();
+  const ws = fs.existsSync('pnpm-workspace.yaml') ? fs.readFileSync('pnpm-workspace.yaml', 'utf8').trim() : '';
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')).version || '0';
+  const target = path.join('node_modules', '.pnpm', 'demo@1.0.0', 'node_modules', 'demo');
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, 'val.txt'), ${JSON.stringify(ver)} + '|' + pkg + '|' + lock.split('\\n').pop() + '|' + ws.replace(/\\s+/g, ' '));
+  if (process.platform !== 'win32') {
+    fs.symlinkSync('.pnpm/demo@1.0.0/node_modules/demo', path.join('node_modules', 'demo'));
+    fs.mkdirSync(path.join('node_modules', '@s'), { recursive: true });
+    fs.symlinkSync('../.pnpm/demo@1.0.0/node_modules/demo', path.join('node_modules', '@s', 'pkg'));
+  }
+  process.exit(0);
+}
+process.exit(0);
+`);
+    if (isWin) {
+      await writeFile(join(binDir, 'pnpm.cmd'), `@echo off\r\nnode "%~dp0..\\stub.mjs" %*\r\n`);
+    } else {
+      await writeFile(join(binDir, 'pnpm'), `#!/bin/sh\nexec node "$(dirname "$0")/../stub.mjs" "$@"\n`, { mode: 0o755 });
+    }
+    await writeFile(join(dest, '.bloodrun-tc-ready'), '1');
+  };
+  await seedPnpm('9.15.0');
+  await seedPnpm('9.16.0');
+
+  await writeFile(join(work, 'package.json'), JSON.stringify({
+    name: 't197-pnpm',
+    version: '1.0.0',
+    packageManager: 'pnpm@9.15.0',
+  }, null, 2));
+  await writeFile(join(work, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      demo: 1.0.0\n");
+  await writeFile(join(work, 'pnpm-workspace.yaml'), 'allowBuilds:\n  esbuild: false\n');
+  await writeFile(join(work, '.github', 'workflows', 't197.yml'), `name: T197
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    outputs:
+      ver: \${{ steps.ps.outputs.version }}
+      dest: \${{ steps.ps.outputs.dest }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ps
+        uses: pnpm/action-setup@v4
+      - name: install
+        shell: ${SHELL}
+        run: pnpm install --frozen-lockfile
+      - name: check
+        shell: ${SHELL}
+        run: ${isWin ? `node -e "const fs=require('fs'); console.log('VAL=' + fs.readFileSync('node_modules/.pnpm/demo@1.0.0/node_modules/demo/val.txt','utf8'))"` : `node -e "const fs=require('fs'); console.log('VAL=' + fs.readFileSync('node_modules/demo/val.txt','utf8') + '|SC=' + fs.readFileSync('node_modules/@s/pkg/val.txt','utf8'))"`}
+`);
+  await initGitRepo(work);
+
+  const runIt = () => runBr(['run', '.github/workflows/t197.yml', '-C', work, '--isolate-jobs', '--cache', '--cache-dir', cdir, '--json']);
+  const countRuns = async () => existsSync(counterFile) ? (await readFile(counterFile, 'utf8')).trim().split('\n').filter(Boolean).length : 0;
+
+  // Run 1: native pnpm/action-setup resolves 9.15.0 and runs pnpm install cold.
+  const r1 = await runIt();
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const j1 = JSON.parse(r1.stdout).workflows[0].jobs[0];
+  assert.equal(j1.steps[1].native, true, `pnpm/action-setup should run natively: ${JSON.stringify(j1.steps[1])}`);
+  assert.equal(j1.outputs.ver, '9.15.0');
+  assert.ok(j1.outputs.dest.includes('pnpm-9.15.0'), `unexpected dest: ${j1.outputs.dest}`);
+  assert.equal(j1.steps[2].cached, false);
+  assert.equal(await countRuns(), 1);
+
+  // Run 2: edit unrelated src/app.js -> pnpm/action-setup stays native; on POSIX pnpm install HITS lockfile cache with relative symlinks intact!
+  await writeFile(join(work, 'src', 'app.js'), 'console.log("v2");\n');
+  const r2 = await runIt();
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.steps[1].native, true);
+  if (!isWin) {
+    assert.equal(j2.steps[2].cached, true, `pnpm install should hit lockfile cache on unrelated edit: ${JSON.stringify(j2.steps)}`);
+    assert.equal(await countRuns(), 1, 'cached pnpm install must not invoke pnpm binary');
+  }
+
+  // Run 3: changing pnpm-lock.yaml MUST invalidate pnpm install cache!
+  await writeFile(join(work, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      demo: 1.0.1\n");
+  const r3 = await runIt();
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  assert.equal(JSON.parse(r3.stdout).workflows[0].jobs[0].steps[2].cached, false, 'editing pnpm-lock.yaml must invalidate pnpm install cache');
+  if (!isWin) assert.equal(await countRuns(), 2);
+
+  // Run 4: changing pnpm-workspace.yaml MUST invalidate pnpm install cache!
+  await writeFile(join(work, 'pnpm-workspace.yaml'), 'allowBuilds:\n  esbuild: true\n');
+  const r4 = await runIt();
+  assert.equal(r4.code, 0, r4.stderr + r4.stdout);
+  assert.equal(JSON.parse(r4.stdout).workflows[0].jobs[0].steps[2].cached, false, 'editing pnpm-workspace.yaml must invalidate pnpm install cache');
+  if (!isWin) assert.equal(await countRuns(), 3);
+
+  // Run 5: changing package.json (version field) MUST invalidate pnpm install cache!
+  await writeFile(join(work, 'package.json'), JSON.stringify({
+    name: 't197-pnpm',
+    version: '1.0.1',
+    packageManager: 'pnpm@9.15.0',
+  }, null, 2));
+  const r5 = await runIt();
+  assert.equal(r5.code, 0, r5.stderr + r5.stdout);
+  assert.equal(JSON.parse(r5.stdout).workflows[0].jobs[0].steps[2].cached, false, 'editing package.json must invalidate pnpm install cache');
+  if (!isWin) assert.equal(await countRuns(), 4);
+
+  // Run 6: changing packageManager version to pnpm@9.16.0 switches native toolchain AND invalidates pnpm install cache!
+  await writeFile(join(work, 'package.json'), JSON.stringify({
+    name: 't197-pnpm',
+    version: '1.0.1',
+    packageManager: 'pnpm@9.16.0',
+  }, null, 2));
+  const r6 = await runIt();
+  assert.equal(r6.code, 0, r6.stderr + r6.stdout);
+  const j6 = JSON.parse(r6.stdout).workflows[0].jobs[0];
+  assert.equal(j6.outputs.ver, '9.16.0');
+  assert.ok(j6.outputs.dest.includes('pnpm-9.16.0'));
+  assert.equal(j6.steps[2].cached, false, 'changing pnpm version must invalidate pnpm install cache');
+  if (!isWin) assert.equal(await countRuns(), 5);
 });
 
 test('195. Step and composite working-directory allows clean temp subdirs (uncached, confined) and POSIX python fallback shim', async (t) => {

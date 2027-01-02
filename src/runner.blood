@@ -624,6 +624,7 @@ priv fn run_one_cargo_cmd(
     wd: str,
     ws: str,
     ev: str,
+    tr_dep: str,
     env: KvMap,
     ep: Vec<str>,
     mk: Vec<str>,
@@ -631,13 +632,18 @@ priv fn run_one_cargo_cmd(
     lp: str,
     cf: str,
 ) -> ExecOutput needs { std.sys.Fs, BrCore } {
-    ffi_exec_run_ws_ev(cmd, sh, wd, ws, ev, env, ep.view_of(), mk.view_of(), tms, false, false, false, lp, cf)
+    if !tr_dep.is_empty() {
+        ffi_exec_run_ws_rw_ev_tr(cmd, sh, wd, ws, "", ev, tr_dep, env, ep.view_of(), mk.view_of(), tms, false, false, false, lp, cf)
+    } else {
+        ffi_exec_run_ws_ev(cmd, sh, wd, ws, ev, env, ep.view_of(), mk.view_of(), tms, false, false, false, lp, cf)
+    }
 }
 
 priv fn run_parallel_cargo_batch(
     cmds: [str],
     shells: [str],
     tms: [i64],
+    tr_deps: [str],
     workdir: str,
     workspace: str,
     ev_path: str,
@@ -649,6 +655,10 @@ priv fn run_parallel_cargo_batch(
 ) -> Vec<ExecOutput> needs { std.sys.Fs, std.tasks.Tasks, BrCore } {
     let out: Vec<ExecOutput> = []
     let k = cmds.len()
+    let td0 = if tr_deps.len() > 0u64 { tr_deps[0u64].clone() } else { "" }
+    let td1 = if tr_deps.len() > 1u64 { tr_deps[1u64].clone() } else { "" }
+    let td2 = if tr_deps.len() > 2u64 { tr_deps[2u64].clone() } else { "" }
+    let td3 = if tr_deps.len() > 3u64 { tr_deps[3u64].clone() } else { "" }
     if k == 2u64 {
         let c0 = cmds[0u64].clone(); let s0 = shells[0u64].clone(); let t0 = tms[0u64]
         let wd0 = workdir.clone(); let ws0 = workspace.clone(); let ev0 = ev_path.clone(); let lp0 = log_pfx.clone(); let cf0 = cancel_file.clone()
@@ -657,8 +667,8 @@ priv fn run_parallel_cargo_batch(
         let wd1 = workdir.clone(); let ws1 = workspace.clone(); let ev1 = ev_path.clone(); let lp1 = log_pfx.clone(); let cf1 = cancel_file.clone()
         let e1 = kv_clone(cg_env); let p1 = clone_str_vec(cg_ep); let m1 = clone_str_vec(cg_mk)
         scope {
-            let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, e0, p0, m0, t0, lp0, cf0) }
-            let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, e1, p1, m1, t1, lp1, cf1) }
+            let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, td0, e0, p0, m0, t0, lp0, cf0) }
+            let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, td1, e1, p1, m1, t1, lp1, cf1) }
             out.push(std.tasks.Task.join_ok(move tk0))
             out.push(std.tasks.Task.join_ok(move tk1))
         }
@@ -675,9 +685,9 @@ priv fn run_parallel_cargo_batch(
         let wd2 = workdir.clone(); let ws2 = workspace.clone(); let ev2 = ev_path.clone(); let lp2 = log_pfx.clone(); let cf2 = cancel_file.clone()
         let e2 = kv_clone(cg_env); let p2 = clone_str_vec(cg_ep); let m2 = clone_str_vec(cg_mk)
         scope {
-            let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, e0, p0, m0, t0, lp0, cf0) }
-            let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, e1, p1, m1, t1, lp1, cf1) }
-            let tk2 = fork { run_one_cargo_cmd(c2, s2, wd2, ws2, ev2, e2, p2, m2, t2, lp2, cf2) }
+            let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, td0, e0, p0, m0, t0, lp0, cf0) }
+            let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, td1, e1, p1, m1, t1, lp1, cf1) }
+            let tk2 = fork { run_one_cargo_cmd(c2, s2, wd2, ws2, ev2, td2, e2, p2, m2, t2, lp2, cf2) }
             out.push(std.tasks.Task.join_ok(move tk0))
             out.push(std.tasks.Task.join_ok(move tk1))
             out.push(std.tasks.Task.join_ok(move tk2))
@@ -697,10 +707,10 @@ priv fn run_parallel_cargo_batch(
     let wd3 = workdir.clone(); let ws3 = workspace.clone(); let ev3 = ev_path.clone(); let lp3 = log_pfx.clone(); let cf3 = cancel_file.clone()
     let e3 = kv_clone(cg_env); let p3 = clone_str_vec(cg_ep); let m3 = clone_str_vec(cg_mk)
     scope {
-        let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, e0, p0, m0, t0, lp0, cf0) }
-        let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, e1, p1, m1, t1, lp1, cf1) }
-        let tk2 = fork { run_one_cargo_cmd(c2, s2, wd2, ws2, ev2, e2, p2, m2, t2, lp2, cf2) }
-        let tk3 = fork { run_one_cargo_cmd(c3, s3, wd3, ws3, ev3, e3, p3, m3, t3, lp3, cf3) }
+        let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, td0, e0, p0, m0, t0, lp0, cf0) }
+        let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, td1, e1, p1, m1, t1, lp1, cf1) }
+        let tk2 = fork { run_one_cargo_cmd(c2, s2, wd2, ws2, ev2, td2, e2, p2, m2, t2, lp2, cf2) }
+        let tk3 = fork { run_one_cargo_cmd(c3, s3, wd3, ws3, ev3, td3, e3, p3, m3, t3, lp3, cf3) }
         out.push(std.tasks.Task.join_ok(move tk0))
         out.push(std.tasks.Task.join_ok(move tk1))
         out.push(std.tasks.Task.join_ok(move tk2))
@@ -2434,6 +2444,7 @@ priv fn is_pure_setup_local_composite(uses: str, workspace: str) -> bool needs {
         let sr = yaml_str(doc, sn, "run", "").trim()
         if !su.is_empty() {
             let ok_u = uses_matches(su, "actions/setup-node") || uses_matches(su, "actions/setup-python") ||
+                       uses_matches(su, "pnpm/action-setup") ||
                        uses_matches(su, "actions/cache") || uses_matches(su, "actions/cache/restore")
             if !ok_u { return false }
         } else if !sr.is_empty() {
@@ -3326,10 +3337,11 @@ priv fn peek_downstream_all_cached(
                 (co_path.is_empty() || co_path == ".") &&
                 co_repo.is_empty() && co_ref.is_empty() && !co_sub_en &&
                 sim_ws_sig.is_empty()
-            let is_ro_setup = uses_matches(dst.uses, "actions/setup-node") || uses_matches(dst.uses, "actions/setup-python")
+            let is_ro_setup = uses_matches(dst.uses, "actions/setup-node") || uses_matches(dst.uses, "actions/setup-python") || uses_matches(dst.uses, "pnpm/action-setup")
             if is_ro_setup && !sim_ws_sig.is_empty() &&
                (!(kv_get_ci(with_res, "node-version-file") ?? "").trim().is_empty() ||
-                !(kv_get_ci(with_res, "python-version-file") ?? "").trim().is_empty()) {
+                !(kv_get_ci(with_res, "python-version-file") ?? "").trim().is_empty() ||
+                (uses_matches(dst.uses, "pnpm/action-setup") && (kv_get_ci(with_res, "version") ?? "").trim().is_empty())) {
                 return false
             }
             if opts.native_actions && is_ro_checkout {
@@ -3343,7 +3355,7 @@ priv fn peek_downstream_all_cached(
                 let nw_i: u64 = 0u64
                 while nw_i < norm_with.items.len() {
                     let nk = norm_with.items[nw_i].key
-                    if std.text.eq_ignore_ascii_case(nk, "node-version-file") || std.text.eq_ignore_ascii_case(nk, "python-version-file") {
+                    if std.text.eq_ignore_ascii_case(nk, "node-version-file") || std.text.eq_ignore_ascii_case(nk, "python-version-file") || std.text.eq_ignore_ascii_case(nk, "package_json_file") {
                         if extract_rel_within_dir(workspace, norm_with.items[nw_i].val) is .Some(rel_vf) {
                             norm_with.items[nw_i].val = rel_vf
                         }
@@ -3820,7 +3832,7 @@ priv fn local_action_has_side_effect_rec(uses: str, repo_root: str, depth: i64) 
                         let su = yaml_str(doc, sn, "uses", "").trim()
                         if !su.is_empty() {
                             let is_loc = su.len() >= 2u64 && (su.byte(0u64) == 46u8 || su.byte(0u64) == 36u8) && (su.byte(1u64) == 47u8 || su.byte(1u64) == 92u8)
-                            let is_safe_nat = uses_matches(su, "actions/setup-node") || uses_matches(su, "actions/setup-python")
+                            let is_safe_nat = uses_matches(su, "actions/setup-node") || uses_matches(su, "actions/setup-python") || uses_matches(su, "pnpm/action-setup")
                             if is_loc {
                                 if local_action_has_side_effect_rec(str_own(su), repo_root, depth + 1) { return true }
                             } else if !is_safe_nat {
@@ -4942,7 +4954,8 @@ priv fn execute_single_job(
             }
             let setup_reads_ws_file =
                 (uses_matches(st.uses, "actions/setup-node") && !(kv_get_ci(with_res, "node-version-file") ?? "").trim().is_empty()) ||
-                (uses_matches(st.uses, "actions/setup-python") && !(kv_get_ci(with_res, "python-version-file") ?? "").trim().is_empty())
+                (uses_matches(st.uses, "actions/setup-python") && !(kv_get_ci(with_res, "python-version-file") ?? "").trim().is_empty()) ||
+                (uses_matches(st.uses, "pnpm/action-setup") && (kv_get_ci(with_res, "version") ?? "").trim().is_empty())
             let is_plain_checkout = uses_matches(st.uses, "actions/checkout") && (co_path.is_empty() || co_path == ".") && !co_sub_en && !co_hist_mut && !checkout_after_mut
             let mutating_mat_ok: bool = true
             if !isolated_ws.is_empty() && !isolated_materialized && ((!eff_use_cache && !is_plain_checkout) || mutating_native || (setup_reads_ws_file && has_deferred_ws_files)) {
@@ -4960,7 +4973,7 @@ priv fn execute_single_job(
                 let swi: u64 = 0u64
                 while swi < with_res.items.len() {
                     let swk = with_res.items[swi].key
-                    if std.text.eq_ignore_ascii_case(swk, "node-version-file") || std.text.eq_ignore_ascii_case(swk, "python-version-file") {
+                    if std.text.eq_ignore_ascii_case(swk, "node-version-file") || std.text.eq_ignore_ascii_case(swk, "python-version-file") || std.text.eq_ignore_ascii_case(swk, "package_json_file") {
                         if extract_rel_within_dir(workspace, with_res.items[swi].val) is .Some(rel_vf) {
                             with_res.items[swi].val = rel_vf
                         }
@@ -6817,6 +6830,10 @@ priv fn execute_single_job(
                                 let cg_cmds: Vec<str> = [cmd_str.clone()]
                                 let cg_shells: Vec<str> = [shell.clone()]
                                 let cg_tms: Vec<i64> = [tms]
+                                let scan_tr_henv: str = if !batch_is_cargo && can_traced_cache && !cache_dir.is_empty() {
+                                    ffi_trace_host_env_sig(step_env)
+                                } else { "" }
+                                let scan_tr_sha = kv_get(step_env, "GITHUB_SHA") ?? ""
                                 let scan_i = si + 1u64
                                 while scan_i < job.steps.len() && cg_cmds.len() < max_cg_batch {
                                     let cst = job.steps[scan_i]
@@ -6844,6 +6861,19 @@ priv fn execute_single_job(
                                     }
                                     let .Ok(cnm) = step_display_name_checked(cst, scan_i, ectx) else { break }
                                     if is_deploy_named(job.id, eff_job_name, cnm) { break }
+                                    // Never pull a step that already hits the traced step cache into a parallel re-execution batch!
+                                    if !scan_tr_henv.is_empty() && cmd_is_trace_eligible(ccmd) {
+                                        let sc_key = compute_traced_step_key(plat, stable_repo_key, job.instance_id, cnm, ccmd, csh, logical_wd, step_env, extra_path.view_of(), scan_tr_henv, true, true, false)
+                                        if ffi_trace_lookup(cache_dir, sc_key, workspace, "", scan_tr_sha, eff_event_sha).hit {
+                                            break
+                                        }
+                                        if scan_i + 1u64 == job.steps.len() {
+                                            let sc_tkey = compute_traced_step_key(plat, stable_repo_key, job.instance_id, cnm, ccmd, csh, logical_wd, step_env, extra_path.view_of(), scan_tr_henv, true, true, true)
+                                            if ffi_trace_lookup(cache_dir, sc_tkey, workspace, "", scan_tr_sha, eff_event_sha).hit {
+                                                break
+                                            }
+                                        }
+                                    }
                                     let ctms = clamp_timeout_to_deadline(effective_step_timeout_ms(cst.timeout_minutes, job_tmo_min, opts.default_timeout_min), job_deadline_ms, job_cancelled || job_timed_out)
                                     cg_names.push(str_own(cnm))
                                     cg_cmds.push(str_own(ccmd))
@@ -6869,10 +6899,31 @@ priv fn execute_single_job(
                                     let cg_mk: Vec<str> = []
                                     let cmk_i: u64 = 0u64
                                     while cmk_i < masks.len() { cg_mk.push(masks[cmk_i].clone()); cmk_i += 1u64 }
-                                    let cg_res = run_parallel_cargo_batch(cg_cmds.view_of(), cg_shells.view_of(), cg_tms.view_of(), workdir, workspace, eff_event_path, cg_env, cg_ep.view_of(), cg_mk.view_of(), log_pfx, step_cancel_file)
+                                    let cg_tr_deps: Vec<str> = []
+                                    let cg_tr_henv: str = ""
+                                    let cg_trace_ok = !batch_is_cargo && can_traced_cache && !cache_dir.is_empty()
+                                    if cg_trace_ok {
+                                        let tr_tmp_d = std.path.join(cache_dir, ".trace-tmp")
+                                        let _ = try std.sys.Fs.make_dir_all(tr_tmp_d)
+                                        if ffi_path_owned_no_symlink(tr_tmp_d, true, true) {
+                                            cg_tr_henv = ffi_trace_host_env_sig(step_env)
+                                            let tdi: u64 = 0u64
+                                            while tdi < cg_k {
+                                                if cmd_is_trace_eligible(cg_cmds[tdi]) {
+                                                    cg_tr_deps.push(std.path.join(tr_tmp_d, "tr-b-${ffi_random_hex(8)}.dep"))
+                                                } else {
+                                                    cg_tr_deps.push("")
+                                                }
+                                                tdi += 1u64
+                                            }
+                                        }
+                                    }
+                                    let cg_res = run_parallel_cargo_batch(cg_cmds.view_of(), cg_shells.view_of(), cg_tms.view_of(), cg_tr_deps.view_of(), workdir, workspace, eff_event_path, cg_env, cg_ep.view_of(), cg_mk.view_of(), log_pfx, step_cancel_file)
                                     let bj: u64 = 0u64
                                     while bj < cg_k {
+                                        let bj_dep = if bj < cg_tr_deps.len() { cg_tr_deps[bj].clone() } else { "" }
                                         if !job_ok {
+                                            if !bj_dep.is_empty() { let _ = ffi_rm_rf(bj_dep) }
                                             step_reports.push(StepReport {
                                                 name: mask_text_with(cg_names[bj], masks.view_of()),
                                                 outcome: "skipped", ms: 0.0, cached: false, native_action: false, log: "", summary: "",
@@ -6884,8 +6935,10 @@ priv fn execute_single_job(
                                             let rpi: u64 = 0u64
                                             while rpi < rj.out_path.len() { extra_path_push(mut extra_path, rj.out_path[rpi], opts.server_bin_dir); rpi += 1u64 }
                                             kv_copy(mut ectx.env, rj.out_env)
-                                            if stream_live && !rj.out_log.is_empty() { write_stdout_str(mask_text_with(rj.out_log, masks.view_of())) }
-                                            if !rj.out_summary.is_empty() { job_summary.push_str(mask_text_with(rj.out_summary, masks.view_of())); job_summary.push_byte(10u8) }
+                                            let bj_masked_log = mask_text_with(rj.out_log, masks.view_of())
+                                            let bj_masked_sum = mask_text_with(rj.out_summary, masks.view_of())
+                                            if stream_live && !rj.out_log.is_empty() { write_stdout_str(bj_masked_log) }
+                                            if !rj.out_summary.is_empty() { job_summary.push_str(bj_masked_sum); job_summary.push_byte(10u8) }
                                             let ok_j = rj.ran && rj.exit_code == 0
                                             let ext_c_j = any_cancel_path_hit(step_cancel_file)
                                             let tmo_j = !ok_j && rj.timed_out && (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms)
@@ -6903,12 +6956,21 @@ priv fn execute_single_job(
                                                     kv_set(mut ectx.job, "status", "failure")
                                                     job_err = if !rj.err.is_empty() { rj.err } else { "step '${cg_names[bj]}' exited with code ${rj.exit_code}" }
                                                 }
+                                            } else if !bj_dep.is_empty() && rj.out_masks.is_empty() && rj.out_env.items.is_empty() && rj.out_path.is_empty() {
+                                                let bj_key = compute_traced_step_key(plat, stable_repo_key, job.instance_id, cg_names[bj], cg_cmds[bj], cg_shells[bj], logical_wd, step_env, cg_ep.view_of(), cg_tr_henv, true, true, false)
+                                                let bj_is_term = (si + bj + 1u64 == job.steps.len())
+                                                let bj_term_k = if bj_is_term {
+                                                    compute_traced_step_key(plat, stable_repo_key, job.instance_id, cg_names[bj], cg_cmds[bj], cg_shells[bj], logical_wd, step_env, cg_ep.view_of(), cg_tr_henv, true, true, true)
+                                                } else { "" }
+                                                let bj_gh_sha = kv_get(step_env, "GITHUB_SHA") ?? ""
+                                                let _ = ffi_trace_save(cache_dir, bj_key, bj_term_k, bj_is_term, bj_dep, workspace, bj_gh_sha, eff_event_sha, false, rj.out_env, [], rj.out_outputs, bj_masked_sum, bj_masked_log, masks.view_of())
                                             }
+                                            if !bj_dep.is_empty() { let _ = ffi_rm_rf(bj_dep) }
                                             step_reports.push(StepReport {
                                                 name: mask_text_with(cg_names[bj], masks.view_of()),
                                                 outcome: oc_j, ms: rj.elapsed_ms, cached: false, native_action: false,
                                                 log: cap_masked_log(rj.out_log, masks.view_of(), opts.capture_logs),
-                                                summary: mask_text_with(rj.out_summary, masks.view_of()),
+                                                summary: bj_masked_sum,
                                             })
                                         }
                                         bj += 1u64
@@ -7127,8 +7189,53 @@ priv fn execute_single_job(
                                             }
                                         }
                                     }
+                                    let pnpm_store_applied: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && eff_use_cache && event_name == "push" && !cg_is_pr &&
+                                       !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() && !repo_root.is_empty() &&
+                                       is_pnpm_install_cmd(cmd_str) &&
+                                       kv_get_ci(step_env, "PNPM_STORE_DIR").is_none() &&
+                                       kv_get_ci(step_env, "NPM_CONFIG_STORE_DIR").is_none() &&
+                                       kv_get_ci(step_env, "PNPM_HOME").is_none() {
+                                        let job_refs_pstore: bool = false
+                                        let pti: u64 = 0u64
+                                        while pti < job.steps.len() {
+                                            let plo = std.text.ascii_lower_str(job.steps[pti].run)
+                                            if plo.contains("pnpm_store_dir") || plo.contains("store-dir") || plo.contains("pnpm store") {
+                                                job_refs_pstore = true
+                                                break
+                                            }
+                                            pti += 1u64
+                                        }
+                                        if !job_refs_pstore {
+                                            let raw_p_repo = std.text.ascii_lower_str((kv_get(ectx.github, "repository") ?? "").trim())
+                                            let ph = std.crypto.Sha256.new()
+                                            sha_update_len(mut ph, "pnpm-store-v1")
+                                            sha_update_len(mut ph, opts.cache_scope)
+                                            sha_update_len(mut ph, repo_root)
+                                            sha_update_len(mut ph, raw_p_repo)
+                                            sha_update_len(mut ph, wf.path)
+                                            sha_update_len(mut ph, cg_ref)
+                                            sha_update_len(mut ph, job.instance_id)
+                                            let ps_scope32 = str_own(std.enc.hex_32(ph.finish())[0u64..32u64])
+                                            let tc_parent_p = std.path.join(cache_dir, "tool-caches")
+                                            let _ = try std.sys.Fs.make_dir_all(tc_parent_p)
+                                            if ffi_path_owned_no_symlink(tc_parent_p, true, true) {
+                                                let ps_root = std.path.join(tc_parent_p, "pnpm-store")
+                                                let _ = try std.sys.Fs.make_dir_all(ps_root)
+                                                if ffi_path_owned_no_symlink(ps_root, true, true) {
+                                                    let ps_dir = std.path.join(ps_root, ps_scope32)
+                                                    let _ = try std.sys.Fs.make_dir_all(ps_dir)
+                                                    if ffi_path_owned_no_symlink(ps_dir, true, true) {
+                                                        kv_copy(mut exec_env, step_env)
+                                                        kv_set(mut exec_env, "PNPM_STORE_DIR", ps_dir)
+                                                        pnpm_store_applied = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     let trace_dep_file: str = ""
-                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied
+                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied
                                     if run_with_trace {
                                         let tr_tmp_dir = std.path.join(cache_dir, ".trace-tmp")
                                         let _ = try std.sys.Fs.make_dir_all(tr_tmp_dir)
@@ -7138,7 +7245,7 @@ priv fn execute_single_job(
                                     }
                                     let py_fb_applied: bool = false
                                     if job_rt_created {
-                                        let py_fb_env = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied { exec_env } else { step_env }
+                                        let py_fb_env = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied { exec_env } else { step_env }
                                         if ensure_job_python_fallback_dir(job_rt_dir, py_fb_env, exec_ep.view_of(), host_path, opts.sandbox, opts.sandbox_strict) is .Some(py_fb) {
                                             let fb_ep: Vec<str> = [py_fb]
                                             let fbi: u64 = 0u64
@@ -7147,7 +7254,7 @@ priv fn execute_single_job(
                                             py_fb_applied = true
                                         }
                                     }
-                                    let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied {
+                                    let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied {
                                         ffi_exec_run_ws_ev(exec_cmd, shell, workdir, workspace, eff_event_path, exec_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     } else if !trace_dep_file.is_empty() {
                                         let tr_ep = if py_fb_applied { exec_ep.view_of() } else { extra_path.view_of() }
@@ -7159,7 +7266,7 @@ priv fn execute_single_job(
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
                                     // External working-directory, CARGO_TARGET_DIR, GOMODCACHE, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if wd_is_external || cargo_env_applied || npmg_applied || gomod_applied { tainted_ws = true }
+                                    if wd_is_external || cargo_env_applied || npmg_applied || gomod_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
