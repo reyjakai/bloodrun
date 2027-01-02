@@ -10092,8 +10092,9 @@ priv fn execute_single_job(
                                         }
                                         let per_slot = if job_cpus >= cg_k { job_cpus / cg_k } else { 1u64 }
                                         let per_slot_s = "${per_slot}"
+                                        let job_cpus_s = "${job_cpus}"
                                         if kv_get_ci(cg_env, "RUST_TEST_THREADS").is_none() {
-                                            kv_set(mut cg_env, "RUST_TEST_THREADS", per_slot_s)
+                                            kv_set(mut cg_env, "RUST_TEST_THREADS", job_cpus_s)
                                         }
                                         if kv_get_ci(cg_env, "CARGO_BUILD_JOBS").is_none() {
                                             kv_set(mut cg_env, "CARGO_BUILD_JOBS", per_slot_s)
@@ -10109,6 +10110,8 @@ priv fn execute_single_job(
                                     let cg_tr_henv: str = ""
                                     let cg_exec_cmds: Vec<str> = []
                                     let cg_pr_preps: Vec<Option<PrettierPrep>> = []
+                                    let cg_es_preps: Vec<Option<EslintPrep>> = []
+                                    let cg_es_nw: u64 = if wf.jobs.len() <= 1u64 { cg_k } else { nworkers * cg_k }
                                     let cpi_p: u64 = 0u64
                                     while cpi_p < cg_k {
                                         let pr_opt: Option<PrettierPrep> = if !batch_is_cargo && eff_use_cache && opts.smart_cache && !cache_dir.is_empty() {
@@ -10118,10 +10121,24 @@ priv fn execute_single_job(
                                             .Some(pp) => {
                                                 cg_exec_cmds.push(pp.full_cmd.clone())
                                                 cg_pr_preps.push(.Some(pp))
+                                                cg_es_preps.push(.None)
                                             }
                                             .None => {
-                                                cg_exec_cmds.push(cg_cmds[cpi_p].clone())
-                                                cg_pr_preps.push(.None)
+                                                let es_opt: Option<EslintPrep> = if !batch_is_cargo && eff_use_cache && opts.smart_cache && !cache_dir.is_empty() {
+                                                    accel_eslint_prepare(plat, stable_repo_key, job.instance_id, cg_cmds[cpi_p], cg_shells[cpi_p], workspace, workdir, logical_wd, cache_dir, step_env, cg_ep.view_of(), opts.sandbox_strict, cg_es_nw)
+                                                } else { .None }
+                                                match es_opt {
+                                                    .Some(ep) => {
+                                                        cg_exec_cmds.push(ep.full_cmd.clone())
+                                                        cg_pr_preps.push(.None)
+                                                        cg_es_preps.push(.Some(ep))
+                                                    }
+                                                    .None => {
+                                                        cg_exec_cmds.push(cg_cmds[cpi_p].clone())
+                                                        cg_pr_preps.push(.None)
+                                                        cg_es_preps.push(.None)
+                                                    }
+                                                }
                                             }
                                         }
                                         cpi_p += 1u64
@@ -10134,7 +10151,8 @@ priv fn execute_single_job(
                                             cg_tr_henv = ffi_trace_host_env_sig(step_env)
                                             let tdi: u64 = 0u64
                                             while tdi < cg_k {
-                                                if cg_pr_preps[tdi].is_none() && cmd_is_trace_eligible(cg_cmds[tdi]) {
+                                                let es_skip_tr = match cg_es_preps[tdi] { .Some(epc) => epc.use_cache || epc.unwrapped_script, .None => false }
+                                                if cg_pr_preps[tdi].is_none() && !es_skip_tr && cmd_is_trace_eligible(cg_cmds[tdi]) {
                                                     cg_tr_deps.push(std.path.join(tr_tmp_d, "tr-b-${ffi_random_hex(8)}.dep"))
                                                 } else {
                                                     cg_tr_deps.push("")
@@ -10147,9 +10165,12 @@ priv fn execute_single_job(
                                     let bj: u64 = 0u64
                                     while bj < cg_k {
                                         let bj_dep = if bj < cg_tr_deps.len() { cg_tr_deps[bj].clone() } else { "" }
+                                        let bj_acc_ok = job_ok && cg_res[bj].ran && cg_res[bj].exit_code == 0
                                         if cg_pr_preps[bj] is .Some(pp_c) {
-                                            let pp_ok = job_ok && cg_res[bj].ran && cg_res[bj].exit_code == 0
-                                            accel_prettier_commit(pp_c, pp_ok)
+                                            accel_prettier_commit(pp_c, bj_acc_ok)
+                                        }
+                                        if cg_es_preps[bj] is .Some(ep_c) {
+                                            accel_eslint_commit(ep_c, bj_acc_ok)
                                         }
                                         if !job_ok {
                                             if !bj_dep.is_empty() { let _ = ffi_rm_rf(bj_dep) }
@@ -10302,25 +10323,48 @@ priv fn execute_single_job(
                                             let b_tms: Vec<i64> = []
                                             let b_deps: Vec<str> = []
                                             let b_preps: Vec<Option<PrettierPrep>> = []
+                                            let b_es_preps: Vec<Option<EslintPrep>> = []
+                                            let ch_es_nw: u64 = if wf.jobs.len() <= 1u64 { chunk } else { nworkers * chunk }
                                             let ci: u64 = 0u64
                                             while ci < chunk {
                                                 let idx_m = miss_idxs[mi + ci]
+                                                let leaf_jid_c = "${job.instance_id}::chain[${idx_m}]"
                                                 let lp_opt: Option<PrettierPrep> = if eff_use_cache && opts.smart_cache && !cache_dir.is_empty() {
-                                                    accel_prettier_prepare(plat, stable_repo_key, "${job.instance_id}::chain[${idx_m}]", ch_cmds[idx_m], shell, workspace, workdir, logical_wd, cache_dir, step_env, ch_ep.view_of(), opts.sandbox_strict)
+                                                    accel_prettier_prepare(plat, stable_repo_key, leaf_jid_c, ch_cmds[idx_m], shell, workspace, workdir, logical_wd, cache_dir, step_env, ch_ep.view_of(), opts.sandbox_strict)
                                                 } else { .None }
                                                 match lp_opt {
                                                     .Some(pp) => {
                                                         b_cmds.push(pp.full_cmd.clone())
                                                         b_preps.push(.Some(pp))
+                                                        b_es_preps.push(.None)
                                                         b_deps.push("")
                                                     }
                                                     .None => {
-                                                        b_cmds.push(ch_cmds[idx_m].clone())
-                                                        b_preps.push(.None)
-                                                        if ch_tr_dir_ok {
-                                                            b_deps.push(std.path.join(tr_tmp_ch, "tr-c-${ffi_random_hex(8)}.dep"))
-                                                        } else {
-                                                            b_deps.push("")
+                                                        let es_opt_c: Option<EslintPrep> = if eff_use_cache && opts.smart_cache && !cache_dir.is_empty() {
+                                                            accel_eslint_prepare(plat, stable_repo_key, leaf_jid_c, ch_cmds[idx_m], shell, workspace, workdir, logical_wd, cache_dir, step_env, ch_ep.view_of(), opts.sandbox_strict, ch_es_nw)
+                                                        } else { .None }
+                                                        match es_opt_c {
+                                                            .Some(ep) => {
+                                                                b_cmds.push(ep.full_cmd.clone())
+                                                                b_preps.push(.None)
+                                                                let ep_skip_tr = ep.use_cache || ep.unwrapped_script
+                                                                b_es_preps.push(.Some(ep))
+                                                                if !ep_skip_tr && ch_tr_dir_ok {
+                                                                    b_deps.push(std.path.join(tr_tmp_ch, "tr-c-${ffi_random_hex(8)}.dep"))
+                                                                } else {
+                                                                    b_deps.push("")
+                                                                }
+                                                            }
+                                                            .None => {
+                                                                b_cmds.push(ch_cmds[idx_m].clone())
+                                                                b_preps.push(.None)
+                                                                b_es_preps.push(.None)
+                                                                if ch_tr_dir_ok {
+                                                                    b_deps.push(std.path.join(tr_tmp_ch, "tr-c-${ffi_random_hex(8)}.dep"))
+                                                                } else {
+                                                                    b_deps.push("")
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -10331,13 +10375,9 @@ priv fn execute_single_job(
                                             let ch_skip_trace0: bool = false
                                             let b_res: Vec<ExecOutput> = if chunk == 1u64 {
                                                 let ch_acc = AccelOutput { handled: false, ok: false, timed_out: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
-                                                if b_preps[0u64].is_none() && eff_use_cache && opts.smart_cache && !cache_dir.is_empty() {
+                                                if b_preps[0u64].is_none() && b_es_preps[0u64].is_none() && eff_use_cache && opts.smart_cache && !cache_dir.is_empty() {
                                                     let leaf_jid = "${job.instance_id}::chain[${miss_idxs[mi]}]"
                                                     ch_acc = ffi_accel_tsc(leaf_jid, b_cmds[0u64], b_shs[0u64], workspace, workdir, logical_wd, cache_dir, step_env, ch_ep.view_of(), ch_mk.view_of(), b_tms[0u64], true, opts.shard_tests, opts.no_subshard, opts.sandbox, opts.sandbox_strict, false, log_pfx, step_cancel_file, eff_event_path)
-                                                    if !ch_acc.handled {
-                                                        let es_nw_ch: u64 = if wf.jobs.len() <= 1u64 { 1u64 } else { nworkers }
-                                                        ch_acc = accel_try_eslint(plat, stable_repo_key, leaf_jid, b_cmds[0u64], b_shs[0u64], workspace, workdir, logical_wd, cache_dir, step_env, ch_ep.view_of(), ch_mk.view_of(), b_tms[0u64], opts.sandbox, opts.sandbox_strict, step_cancel_file, eff_event_path, false, log_pfx, es_nw_ch)
-                                                    }
                                                 }
                                                 if ch_acc.handled {
                                                     ch_skip_trace0 = true
@@ -10363,6 +10403,9 @@ priv fn execute_single_job(
                                                 let r_ok = rr.ran && rr.exit_code == 0
                                                 if b_preps[ri2] is .Some(pp_l) {
                                                     accel_prettier_commit(pp_l, r_ok)
+                                                }
+                                                if b_es_preps[ri2] is .Some(ep_l) {
+                                                    accel_eslint_commit(ep_l, r_ok)
                                                 }
                                                 ch_ok[idx_m] = r_ok
                                                 ch_tmo[idx_m] = rr.timed_out

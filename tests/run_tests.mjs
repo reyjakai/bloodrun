@@ -17685,3 +17685,172 @@ jobs:
     assert.equal(s3[0].cached, false, 'editing src.txt must invalidate traced nub run check');
   }
 });
+
+test('216. ESLint pnpm/yarn + .pnpm symlink + multi-miss chain/spec-pair cache & concurrency, and cargo batch RUST_TEST_THREADS', async (t) => {
+  const { availableParallelism } = await import('node:os');
+  const hostCpus = availableParallelism();
+
+  // --- Part A: pnpm lint multi-miss chain + standalone pnpm <script> + .pnpm symlink acceptance + SC11 escape rejection ---
+  const wEs = await mkWork(t);
+  const cEs = await mkWork(t);
+  const outsidePkg = await mkWork(t);
+  await mkdir(join(wEs, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wEs, 'src'), { recursive: true });
+  await mkdir(join(wEs, 'node_modules', '.bin'), { recursive: true });
+  await mkdir(join(wEs, 'node_modules', '.pnpm', 'eslint@9.35.0', 'node_modules', 'eslint'), { recursive: true });
+  await mkdir(join(wEs, 'node_modules', '.pnpm', 'prettier@3.4.0', 'node_modules', 'prettier'), { recursive: true });
+  await writeFile(join(wEs, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+  await writeFile(join(wEs, 'node_modules', '.pnpm', 'eslint@9.35.0', 'node_modules', 'eslint', 'package.json'), JSON.stringify({ name: 'eslint', version: '9.35.0' }));
+  await writeFile(join(wEs, 'node_modules', '.pnpm', 'prettier@3.4.0', 'node_modules', 'prettier', 'package.json'), JSON.stringify({ name: 'prettier', version: '3.4.0' }));
+  const linkType = isWin ? 'junction' : 'dir';
+  await symlink(join(wEs, 'node_modules', '.pnpm', 'eslint@9.35.0', 'node_modules', 'eslint'), join(wEs, 'node_modules', 'eslint'), linkType);
+  await symlink(join(wEs, 'node_modules', '.pnpm', 'prettier@3.4.0', 'node_modules', 'prettier'), join(wEs, 'node_modules', 'prettier'), linkType);
+
+  const eslintJs = join(wEs, 'eslint-stub.mjs');
+  await writeFile(eslintJs, `
+import { existsSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const ci = args.indexOf('--cache-location');
+const cl = ci >= 0 ? args[ci + 1] : '';
+const reused = cl && existsSync(cl) ? 'REUSED' : 'COLD';
+if (cl) writeFileSync(cl, 'eslint-cache-v1');
+console.log('ESLINT:' + reused + '|ARGS=' + args.join(' '));
+`);
+  const prettierJs = join(wEs, 'prettier-stub.mjs');
+  await writeFile(prettierJs, `
+import { existsSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const ci = args.indexOf('--cache-location');
+const cl = ci >= 0 ? args[ci + 1] : '';
+const reused = cl && existsSync(cl) ? 'REUSED' : 'COLD';
+if (cl) writeFileSync(cl, 'prettier-cache-v1');
+console.log('PRETTIER:' + reused + '|ARGS=' + args.join(' '));
+`);
+  if (isWin) {
+    await writeFile(join(wEs, 'node_modules', '.bin', 'eslint.cmd'), `@echo off\r\n"${process.execPath}" "${eslintJs}" %*\r\n`);
+    await writeFile(join(wEs, 'node_modules', '.bin', 'prettier.cmd'), `@echo off\r\n"${process.execPath}" "${prettierJs}" %*\r\n`);
+  } else {
+    await writeFile(join(wEs, 'node_modules', '.bin', 'eslint'), `#!/bin/sh\nexec "${process.execPath}" "${eslintJs}" "$@"\n`, { mode: 0o755 });
+    await writeFile(join(wEs, 'node_modules', '.bin', 'prettier'), `#!/bin/sh\nexec "${process.execPath}" "${prettierJs}" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(wEs, 'package.json'), JSON.stringify({
+    name: 't216-es',
+    version: '1.0.0',
+    scripts: {
+      lint: 'eslint . && prettier -c .',
+      'lint:only': 'eslint .',
+      'fmt:only': 'prettier -c .',
+    },
+  }));
+  await writeFile(join(wEs, 'eslint.config.mjs'), 'export default [{ rules: {} }];\n');
+  await writeFile(join(wEs, 'src', 'a.js'), 'export const a = 1;\n');
+  await writeFile(join(wEs, '.gitignore'), 'node_modules/\n');
+  await initGitRepo(wEs);
+
+  await writeFile(join(wEs, '.github', 'workflows', 'es.yml'), `name: T216Es
+on: push
+jobs:
+  lint:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: pnpm lint
+      - shell: ${SHELL}
+        run: pnpm lint:only
+`);
+  const e1 = await runBr(['run', '.github/workflows/es.yml', '-C', wEs, '--cache', '--cache-dir', cEs]);
+  assert.equal(e1.code, 0, e1.stderr + e1.stdout);
+  const coldEs = e1.stdout.match(/ESLINT:COLD\|ARGS=--cache --cache-location \S+ --cache-strategy content/g) || [];
+  assert.equal(coldEs.length, 2, `both multi-miss chain and pnpm <script> must accelerate eslint across .pnpm symlinks: ${e1.stdout}`);
+  if (hostCpus >= 2) {
+    assert.match(e1.stdout, /--concurrency=(auto|\d+)/, `flat ESLint 9.35+ must receive --concurrency: ${e1.stdout}`);
+  }
+
+  // Mutate src/a.js -> BOTH chain leaves miss step/trace cache (chunk == 2); BOTH eslint and prettier must REUSE content caches!
+  await writeFile(join(wEs, 'src', 'a.js'), 'export const a = 2;\n');
+  const e2 = await runBr(['run', '.github/workflows/es.yml', '-C', wEs, '--cache', '--cache-dir', cEs]);
+  assert.equal(e2.code, 0, e2.stderr + e2.stdout);
+  const reusedEs = e2.stdout.match(/ESLINT:REUSED\|ARGS=--cache --cache-location \S+ --cache-strategy content/g) || [];
+  assert.equal(reusedEs.length, 2, `both multi-miss chain and pnpm <script> must reuse eslint cache after source edit: ${e2.stdout}`);
+  assert.match(e2.stdout, /PRETTIER:REUSED\|ARGS=--cache/, `prettier leaf must also reuse content cache: ${e2.stdout}`);
+
+  // Parallel spec-pair (consecutive pnpm lint:only + pnpm fmt:only) must also reuse eslint cache!
+  await writeFile(join(wEs, '.github', 'workflows', 'pair.yml'), `name: T216Pair
+on: push
+jobs:
+  pair:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: pnpm lint:only
+      - shell: ${SHELL}
+        run: pnpm fmt:only
+`);
+  const p1 = await runBr(['run', '.github/workflows/pair.yml', '-C', wEs, '--cache', '--cache-dir', cEs]);
+  assert.equal(p1.code, 0, p1.stderr + p1.stdout);
+  assert.match(p1.stdout, /ESLINT:COLD\|ARGS=--cache --cache-location \S+ --cache-strategy content/, `spec-pair must accelerate eslint: ${p1.stdout}`);
+  await writeFile(join(wEs, 'src', 'a.js'), 'export const a = 3;\n');
+  const p2 = await runBr(['run', '.github/workflows/pair.yml', '-C', wEs, '--cache', '--cache-dir', cEs]);
+  assert.equal(p2.code, 0, p2.stderr + p2.stdout);
+  assert.match(p2.stdout, /ESLINT:REUSED\|ARGS=--cache --cache-location \S+ --cache-strategy content/, `spec-pair must reuse eslint cache: ${p2.stdout}`);
+
+  // Cross-file typed eslint config (`project:`): NO `--cache`; standalone `pnpm lint:only` gets `--concurrency=auto`,
+  // while multi-miss parallel chain `pnpm lint` skips `--concurrency` to avoid duplicating ts.Program across workers.
+  if (hostCpus >= 2) {
+    await writeFile(join(wEs, 'eslint.config.mjs'), "export default [{ languageOptions: { parserOptions: { project: './tsconfig.json' } } }];\n");
+    const eTyped = await runBr(['run', '.github/workflows/es.yml', '-C', wEs, '--cache', '--cache-dir', cEs]);
+    assert.equal(eTyped.code, 0, eTyped.stderr + eTyped.stdout);
+    assert.ok(!/ESLINT:\w+\|ARGS=.*--cache/.test(eTyped.stdout), `typed eslint config must NOT use --cache: ${eTyped.stdout}`);
+    const concMatches = eTyped.stdout.match(/ESLINT:COLD\|ARGS=--concurrency=auto \./g) || [];
+    assert.equal(concMatches.length, 1, `typed flat eslint config must receive --concurrency=auto standalone but not in parallel chain: ${eTyped.stdout}`);
+  }
+
+  // SC11: non-.pnpm workspace/external symlink inside node_modules MUST disable eslint --cache!
+  await writeFile(join(wEs, 'eslint.config.mjs'), 'export default [{ rules: {} }];\n');
+  await writeFile(join(outsidePkg, 'package.json'), JSON.stringify({ name: 'local-plugin', version: '1.0.0' }));
+  await symlink(outsidePkg, join(wEs, 'node_modules', 'local-plugin'), linkType);
+  const eEsc = await runBr(['run', '.github/workflows/es.yml', '-C', wEs, '--cache', '--cache-dir', cEs]);
+  assert.equal(eEsc.code, 0, eEsc.stderr + eEsc.stdout);
+  assert.ok(!/ESLINT:\w+\|ARGS=.*--cache/.test(eEsc.stdout), `SC11: non-.pnpm symlink in node_modules must disable eslint --cache: ${eEsc.stdout}`);
+
+  // --- Part B: Parallel cargo test batch does NOT strangle RUST_TEST_THREADS down to 1 on multi-core hosts ---
+  if (hostCpus >= 2) {
+    const wCg = await mkWork(t);
+    const cCg = await mkWork(t);
+    const fakeBin = await mkWork(t);
+    await mkdir(join(wCg, '.github', 'workflows'), { recursive: true });
+    await mkdir(join(wCg, 'src'), { recursive: true });
+    await writeFile(join(wCg, 'Cargo.toml'), '[package]\nname = "t216-demo"\nversion = "0.1.0"\nedition = "2021"\n');
+    await writeFile(join(wCg, 'src', 'lib.rs'), 'pub fn add(a: i32, b: i32) -> i32 { a + b }\n');
+    const cargoStub = join(fakeBin, 'cargo-stub.mjs');
+    await writeFile(cargoStub, `console.log('CARGO_SLOT|RTT=' + (process.env.RUST_TEST_THREADS || '') + '|CBJ=' + (process.env.CARGO_BUILD_JOBS || '') + '|ARGS=' + process.argv.slice(2).join(' '));\n`);
+    if (isWin) {
+      await writeFile(join(fakeBin, 'cargo.cmd'), `@echo off\r\n"${process.execPath}" "${cargoStub}" %*\r\n`);
+    } else {
+      await writeFile(join(fakeBin, 'cargo'), `#!/bin/sh\nexec "${process.execPath}" "${cargoStub}" "$@"\n`, { mode: 0o755 });
+    }
+    await initGitRepo(wCg);
+    await writeFile(join(wCg, '.github', 'workflows', 'cg.yml'), `name: T216Cargo
+on: push
+jobs:
+  test:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: cargo test --verbose
+      - shell: ${SHELL}
+        run: cargo test --no-default-features
+`);
+    const pathKey = Object.keys(process.env).find(k => k.toLowerCase() === 'path') || 'PATH';
+    const sep = isWin ? ';' : ':';
+    const rCg = await runBr(['run', '.github/workflows/cg.yml', '-C', wCg, '--cache', '--cache-dir', cCg], {
+      env: { ...process.env, [pathKey]: `${fakeBin}${sep}${process.env[pathKey] || ''}` },
+    });
+    assert.equal(rCg.code, 0, rCg.stderr + rCg.stdout);
+    const rtts = [...rCg.stdout.matchAll(/CARGO_SLOT\|RTT=(\d+)\|CBJ=(\d+)\|/g)];
+    assert.equal(rtts.length, 2, `both cargo test batch slots must run: ${rCg.stdout}`);
+    for (const m of rtts) {
+      assert.ok(Number(m[1]) >= 2, `RUST_TEST_THREADS must not be clamped to 1 on multi-core host: ${m[0]}`);
+    }
+  }
+});

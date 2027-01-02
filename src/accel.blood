@@ -218,15 +218,26 @@ priv fn is_unsafe_accel_target_tok(t: str) -> bool {
     (norm.len() >= 2u64 && is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == 58u8)
 }
 
-priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.sys.Fs, BrCore } {
+priv fn extract_eslint_args_ex(cmd: str, workdir: str) -> Option<(str, bool)> needs { std.sys.Fs, BrCore } {
     if !is_safe_blood_accel_cmd(cmd) { return .None }
     let c = str_own(cmd.trim())
-    if c.starts_with("npm run ") {
-        let sn = str_own(c[8u64..c.len()].trim())
-        if sn.is_empty() || sn.contains(" ") || sn.contains("\t") { return .None }
+    let unwrapped: bool = false
+    let sn: str = ""
+    if c.starts_with("npm run ") { sn = str_own(c[8u64..c.len()].trim()) }
+    else if c.starts_with("pnpm run ") { sn = str_own(c[9u64..c.len()].trim()) }
+    else if c.starts_with("yarn run ") { sn = str_own(c[9u64..c.len()].trim()) }
+    else if c.starts_with("pnpm ") && !c.starts_with("pnpm exec ") {
+        let cand = str_own(c[5u64..c.len()].trim())
+        if !cand.is_empty() && !cand.contains(" ") && !cand.contains("\t") && !is_pnpm_builtin_subcmd(cand) {
+            sn = cand
+        }
+    }
+    if !sn.is_empty() {
+        if sn.contains(" ") || sn.contains("\t") { return .None }
         let .Some(res) = read_pkg_script_blood(workdir, sn) else { return .None }
         if !is_safe_blood_accel_cmd(res) { return .None }
         c = str_own(res.trim())
+        unwrapped = true
     }
 
     let args: str = ""
@@ -234,8 +245,16 @@ priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.s
     else if c.starts_with("eslint ") { args = str_own(c[7u64..c.len()].trim()) }
     else if c == "npx eslint" { args = "" }
     else if c.starts_with("npx eslint ") { args = str_own(c[11u64..c.len()].trim()) }
+    else if c == "npx --no-install eslint" { args = "" }
+    else if c.starts_with("npx --no-install eslint ") { args = str_own(c[24u64..c.len()].trim()) }
     else if c == "npm exec -- eslint" { args = "" }
     else if c.starts_with("npm exec -- eslint ") { args = str_own(c[19u64..c.len()].trim()) }
+    else if c == "pnpm exec -- eslint" { args = "" }
+    else if c.starts_with("pnpm exec -- eslint ") { args = str_own(c[20u64..c.len()].trim()) }
+    else if c == "pnpm exec eslint" { args = "" }
+    else if c.starts_with("pnpm exec eslint ") { args = str_own(c[17u64..c.len()].trim()) }
+    else if c == "yarn eslint" { args = "" }
+    else if c.starts_with("yarn eslint ") { args = str_own(c[12u64..c.len()].trim()) }
     else { return .None }
 
     let toks = split_space_tokens(args)
@@ -255,6 +274,11 @@ priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.s
         }
         i += 1u64
     }
+    .Some((args, unwrapped))
+}
+
+priv fn extract_eslint_args(cmd: str, workdir: str) -> Option<str> needs { std.sys.Fs, BrCore } {
+    let .Some((args, _)) = extract_eslint_args_ex(cmd, workdir) else { return .None }
     .Some(args)
 }
 
@@ -404,7 +428,7 @@ priv fn eslint_config_uses_cross_file_rules(workdir: str, workspace: str) -> boo
     // Check symlinked node_modules & package.json "eslintConfig" in EVERY directory from workdir up to workspace!
     let cdi: u64 = 0u64
     while cdi < check_dirs.len() {
-        if has_symlinked_node_modules_pkg(check_dirs[cdi]) { return true }
+        if has_non_pnpm_symlinked_node_modules_pkg(check_dirs[cdi], workspace) { return true }
         let pj = std.path.join(check_dirs[cdi], "package.json")
         if file_exists(pj) {
             let .Some(ptxt) = read_confined_regular_text(check_dirs[cdi], "package.json", 1048576u64) else { return true }
@@ -454,6 +478,148 @@ pub fn accel_is_eslint_cmd(cmd: str, workdir: str) -> bool needs { std.sys.Fs, B
     file_exists(std.path.join(workdir, bin_rel))
 }
 
+pub struct EslintPrep {
+    pub full_cmd: str
+    pub use_cache: bool
+    pub unwrapped_script: bool
+    pub local_dir: str
+    pub local_file: str
+    pub cached_file: str
+    pub edir: str
+    pub rnd: str
+}
+
+pub fn accel_eslint_prepare(
+    plat: str,
+    repo_root: str,
+    job_id: str,
+    cmd: str,
+    shell: str,
+    workspace: str,
+    workdir: str,
+    logical_wd: str,
+    cache_dir: str,
+    env: KvMap,
+    extra_path: [str],
+    sandbox_strict: bool,
+    nworkers: u64,
+) -> Option<EslintPrep> needs { std.sys.Fs, BrCore } {
+    if cache_dir.is_empty() || sandbox_strict || !is_accel_shell_compat(shell) { return .None }
+    let .Some((args, unwrapped_script)) = extract_eslint_args_ex(cmd, workdir) else { return .None }
+
+    let bin_rel = if is_windows_target() { "node_modules\\.bin\\eslint.cmd" } else { "node_modules/.bin/eslint" }
+    let bin_abs = std.path.join(workdir, bin_rel)
+    if !file_exists(bin_abs) { return .None }
+
+    // Ensure ESLint >= 8.15.0 for `--cache-strategy content`; fail closed if local package.json is absent!
+    let epkg = std.path.join(workdir, "node_modules/eslint/package.json")
+    if !file_exists(epkg) { return .None }
+    let supports_conc: bool = false
+    let .Some((maj, min_v)) = read_pkg_semver_blood(epkg) else { return .None }
+    if maj < 8 || (maj == 8 && min_v < 15) { return .None }
+    let flat_disabled = (kv_get(env, "ESLINT_USE_FLAT_CONFIG") ?? "") == "false"
+    if !flat_disabled && has_flat_eslint_config(workdir, workspace) && (maj >= 10 || (maj == 9 && min_v >= 33)) {
+        supports_conc = true
+    }
+    let use_eslint_cache = !eslint_config_uses_cross_file_rules(workdir, workspace)
+    let has_conc_arg = args.contains("--concurrency")
+    let conc_flag: str = ""
+    if supports_conc && !has_conc_arg {
+        if nworkers <= 1u64 {
+            conc_flag = "--concurrency=auto"
+        } else if use_eslint_cache {
+            // Only inject worker_threads concurrency inside parallel chains/spec-pairs when caching is active;
+            // typed cross-file configs (`project:`) running alongside sibling checks duplicate ts.Program and ptrace overhead.
+            let cpus = BrCore.cpu_count().to_u64()
+            let budget = if cpus >= nworkers { cpus / nworkers } else { 1u64 }
+            if budget >= 2u64 {
+                conc_flag = "--concurrency=${budget}"
+            }
+        }
+    }
+    if !use_eslint_cache && conc_flag.is_empty() { return .None }
+
+    let edir: str = ""
+    let cached_file: str = ""
+    let rnd: str = ""
+    let local_dir: str = ""
+    let local_file: str = ""
+    if use_eslint_cache {
+        let cfgs: Vec<str> = [
+            "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs",
+            "eslint.config.ts", "eslint.config.mts", "eslint.config.cts",
+            ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
+            ".eslintignore", ".gitignore", "tsconfig.json", "node_modules/eslint/package.json",
+        ]
+        let ws_slot = path_basename_any(workspace)
+        let .Some(ekey) = compute_blood_accel_key("eslint-v2", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of()) else { return .None }
+
+        edir = std.path.join(cache_dir, "eslint")
+        cached_file = std.path.join(edir, "${ekey}.eslintcache")
+        rnd = ffi_random_hex(8)
+        local_dir = std.path.join(ffi_temp_dir(), "br-acc-${rnd}")
+        if (try std.sys.Fs.create_dir(local_dir)).is_err() { return .None }
+        let _ = ffi_chmod(local_dir, 0o700u32)
+        local_file = std.path.join(local_dir, ".bloodrun.${rnd}.eslintcache")
+        if file_exists(cached_file) {
+            let _ = ffi_copy_file_fast(cached_file, local_file, false)
+        }
+    }
+
+    let exe_cmd = if is_windows_target() {
+        let win_bash = std.text.eq_ignore_ascii_case(shell, "bash") || std.text.eq_ignore_ascii_case(shell, "sh")
+        if win_bash { "./node_modules/.bin/eslint.cmd" } else { "node_modules\\.bin\\eslint.cmd" }
+    } else {
+        "./node_modules/.bin/eslint"
+    }
+    let sb_cmd = std.bytes.Bytes.new()
+    sb_cmd.push_str(exe_cmd)
+    if use_eslint_cache {
+        let .Some(q_loc) = shell_quote_arg_for_shell(local_file, shell) else {
+            let _ = ffi_rm_rf(local_dir)
+            return .None
+        }
+        sb_cmd.push_str(" --cache --cache-location ${q_loc} --cache-strategy content")
+    }
+    if !conc_flag.is_empty() {
+        sb_cmd.push_byte(32u8)
+        sb_cmd.push_str(conc_flag)
+    }
+    if !args.is_empty() {
+        sb_cmd.push_byte(32u8)
+        sb_cmd.push_str(args)
+    }
+    let full_cmd = sb_cmd.to_str() ?? exe_cmd
+    .Some(EslintPrep {
+        full_cmd: full_cmd,
+        use_cache: use_eslint_cache,
+        unwrapped_script: unwrapped_script,
+        local_dir: local_dir,
+        local_file: local_file,
+        cached_file: cached_file,
+        edir: edir,
+        rnd: rnd,
+    })
+}
+
+pub fn accel_eslint_commit(prep: EslintPrep, ok: bool) needs { std.sys.Fs, BrCore } {
+    if !prep.use_cache { return }
+    if ok && file_exists(prep.local_file) {
+        if (try std.sys.Fs.make_dir_all(prep.edir)).is_ok() {
+            let tmp = "${prep.cached_file}.${prep.rnd}.tmp"
+            if ffi_copy_file_fast(prep.local_file, tmp, false) {
+                let _ = ffi_chmod(tmp, 0o600u32)
+                if (try std.sys.Fs.rename(tmp, prep.cached_file)).is_err() {
+                    let _ = ffi_rm_rf(tmp)
+                }
+            } else {
+                let _ = ffi_rm_rf(tmp)
+            }
+        }
+    }
+    let _ = ffi_rm_rf(prep.local_dir)
+}
+
 pub fn accel_try_eslint(
     plat: str,
     repo_root: str,
@@ -481,50 +647,7 @@ pub fn accel_try_eslint(
         out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(),
         out_masks: [], out_summary: "", out_log: "",
     }
-    if cache_dir.is_empty() || sandbox_strict || !is_accel_shell_compat(shell) { return unhandled }
-    let .Some(args) = extract_eslint_args(cmd, workdir) else { return unhandled }
-
-    let bin_rel = if is_windows_target() { "node_modules\\.bin\\eslint.cmd" } else { "node_modules/.bin/eslint" }
-    let bin_abs = std.path.join(workdir, bin_rel)
-    if !file_exists(bin_abs) { return unhandled }
-
-    // Ensure ESLint >= 8.15.0 for `--cache-strategy content`; fail closed if local package.json is absent!
-    let epkg = std.path.join(workdir, "node_modules/eslint/package.json")
-    if !file_exists(epkg) { return unhandled }
-    let supports_conc: bool = false
-    let .Some((maj, min_v)) = read_pkg_semver_blood(epkg) else { return unhandled }
-    if maj < 8 || (maj == 8 && min_v < 15) { return unhandled }
-    let flat_disabled = (kv_get(env, "ESLINT_USE_FLAT_CONFIG") ?? "") == "false"
-    if !flat_disabled && has_flat_eslint_config(workdir, workspace) && (maj >= 10 || (maj == 9 && min_v >= 33)) {
-        supports_conc = true
-    }
-    let has_conc_arg = args.contains("--concurrency")
-    let use_eslint_cache = !eslint_config_uses_cross_file_rules(workdir, workspace)
-    if !use_eslint_cache && (!supports_conc || has_conc_arg) { return unhandled }
-
-    let cfgs: Vec<str> = [
-        "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs",
-        "eslint.config.ts", "eslint.config.mts", "eslint.config.cts",
-        ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml",
-        ".eslintignore", ".gitignore", "tsconfig.json", "node_modules/eslint/package.json",
-    ]
-    let ws_slot = path_basename_any(workspace)
-    let .Some(ekey) = compute_blood_accel_key("eslint-v2", plat, repo_root, job_id, logical_wd, "${ws_slot}::${args}", workspace, workdir, env, extra_path, cfgs.view_of()) else { return unhandled }
-
-    let edir = std.path.join(cache_dir, "eslint")
-    let cached_file = std.path.join(edir, "${ekey}.eslintcache")
-    let rnd = ffi_random_hex(8)
-    let local_dir: str = ""
-    let local_file: str = ""
-    if use_eslint_cache {
-        local_dir = std.path.join(ffi_temp_dir(), "br-acc-${rnd}")
-        if (try std.sys.Fs.create_dir(local_dir)).is_err() { return unhandled }
-        let _ = ffi_chmod(local_dir, 0o700u32)
-        local_file = std.path.join(local_dir, ".bloodrun.${rnd}.eslintcache")
-        if file_exists(cached_file) {
-            let _ = ffi_copy_file_fast(cached_file, local_file, false)
-        }
-    }
+    let .Some(prep) = accel_eslint_prepare(plat, repo_root, job_id, cmd, shell, workspace, workdir, logical_wd, cache_dir, env, extra_path, sandbox_strict, nworkers) else { return unhandled }
 
     let eff_path: Vec<str> = []
     let pi: u64 = 0u64
@@ -532,56 +655,9 @@ pub fn accel_try_eslint(
     let nm_bin = std.path.join(workdir, if is_windows_target() { "node_modules\\.bin" } else { "node_modules/.bin" })
     if dir_exists(nm_bin) { eff_path.push(nm_bin) }
 
-    let exe_cmd = if is_windows_target() {
-        let win_bash = std.text.eq_ignore_ascii_case(shell, "bash") || std.text.eq_ignore_ascii_case(shell, "sh")
-        if win_bash { "./node_modules/.bin/eslint.cmd" } else { "node_modules\\.bin\\eslint.cmd" }
-    } else {
-        "./node_modules/.bin/eslint"
-    }
-    let sb_cmd = std.bytes.Bytes.new()
-    sb_cmd.push_str(exe_cmd)
-    if use_eslint_cache {
-        let .Some(q_loc) = shell_quote_arg_for_shell(local_file, shell) else {
-            let _ = ffi_rm_rf(local_dir)
-            return unhandled
-        }
-        sb_cmd.push_str(" --cache --cache-location ${q_loc} --cache-strategy content")
-    }
-    if supports_conc && !has_conc_arg {
-        if nworkers <= 1u64 {
-            sb_cmd.push_str(" --concurrency=auto")
-        } else {
-            let cpus = BrCore.cpu_count().to_u64()
-            let budget = if cpus > (nworkers + 1u64) { cpus / (nworkers + 1u64) } else { 1u64 }
-            if budget >= 2u64 {
-                sb_cmd.push_str(" --concurrency=${budget}")
-            }
-        }
-    }
-    if !args.is_empty() {
-        sb_cmd.push_byte(32u8)
-        sb_cmd.push_str(args)
-    }
-    let full_cmd = sb_cmd.to_str() ?? exe_cmd
-
-    let er = ffi_exec_run_ws_rw_ev(full_cmd, shell, workdir, workspace, local_dir, event_path, env, eff_path.view_of(), masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
+    let er = ffi_exec_run_ws_rw_ev(prep.full_cmd, shell, workdir, workspace, prep.local_dir, event_path, env, eff_path.view_of(), masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
     let ok = er.ran && er.exit_code == 0
-    if use_eslint_cache {
-        if ok && file_exists(local_file) {
-            if (try std.sys.Fs.make_dir_all(edir)).is_ok() {
-                let tmp = "${cached_file}.${rnd}.tmp"
-                if ffi_copy_file_fast(local_file, tmp, false) {
-                    let _ = ffi_chmod(tmp, 0o600u32)
-                    if (try std.sys.Fs.rename(tmp, cached_file)).is_err() {
-                        let _ = ffi_rm_rf(tmp)
-                    }
-                } else {
-                    let _ = ffi_rm_rf(tmp)
-                }
-            }
-        }
-        let _ = ffi_rm_rf(local_dir)
-    }
+    accel_eslint_commit(prep, ok)
 
     let err = if ok { "" } else if er.timed_out { "eslint timed out" } else if !er.err.is_empty() { er.err } else { "eslint exited with code ${er.exit_code}" }
     AccelOutput {
