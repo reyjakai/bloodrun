@@ -24,6 +24,7 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -1535,8 +1536,32 @@ static bool br_copy_file_at(int src_dfd, int dst_dfd, const char *name, bool try
     return ok;
 }
 
-static bool br_copy_tree_dfd(int src_dfd, int dst_dfd, const char *src_path, bool try_hardlink,
-                             bool skip_git_and_cache, bool skip_ws_meta, int depth, const char *root_real) {
+#define BR_COPY_POOL_WORKERS 3
+#define BR_COPY_POOL_MAX_Q 24
+
+typedef struct {
+    int sfd;
+    int dfd;
+    char *src_path;
+    int depth;
+} BrCopyDirTask;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    BrCopyDirTask q[BR_COPY_POOL_MAX_Q];
+    int q_len;
+    int active;
+    bool ok;
+    bool try_hardlink;
+    bool skip_git_and_cache;
+    bool skip_ws_meta;
+    const char *root_real;
+} BrCopyPool;
+
+static bool br_copy_dir_one(BrCopyPool *pool, int src_dfd, int dst_dfd, const char *src_path,
+                            bool try_hardlink, bool skip_git_and_cache, bool skip_ws_meta,
+                            int depth, const char *root_real) {
     if (depth > 128) return false;
     struct stat sst, dst_st;
     if (fstat(src_dfd, &sst) != 0 || fstat(dst_dfd, &dst_st) != 0) return false;
@@ -1569,10 +1594,26 @@ static bool br_copy_tree_dfd(int src_dfd, int dst_dfd, const char *src_path, boo
             char *cs = (char *)malloc(slen + fn + 2);
             if (!cs) { close(c_sfd); close(c_dfd); ok = false; continue; }
             snprintf(cs, slen + fn + 2, "%s/%s", src_path, de->d_name);
-            if (!br_copy_tree_dfd(c_sfd, c_dfd, cs, try_hardlink, skip_git_and_cache, skip_ws_meta, depth + 1, root_real)) ok = false;
-            free(cs);
-            close(c_sfd);
-            close(c_dfd);
+            bool queued = false;
+            if (pool != NULL && depth + 1 <= 128) {
+                pthread_mutex_lock(&pool->mu);
+                if (pool->q_len < BR_COPY_POOL_MAX_Q) {
+                    pool->q[pool->q_len].sfd = c_sfd;
+                    pool->q[pool->q_len].dfd = c_dfd;
+                    pool->q[pool->q_len].src_path = cs;
+                    pool->q[pool->q_len].depth = depth + 1;
+                    pool->q_len++;
+                    pthread_cond_signal(&pool->cv);
+                    queued = true;
+                }
+                pthread_mutex_unlock(&pool->mu);
+            }
+            if (!queued) {
+                if (!br_copy_dir_one(pool, c_sfd, c_dfd, cs, try_hardlink, skip_git_and_cache, skip_ws_meta, depth + 1, root_real)) ok = false;
+                free(cs);
+                close(c_sfd);
+                close(c_dfd);
+            }
         } else if (S_ISLNK(st.st_mode)) {
             char target[4096];
             ssize_t ln = readlinkat(src_dfd, de->d_name, target, sizeof(target) - 1);
@@ -1595,6 +1636,179 @@ static bool br_copy_tree_dfd(int src_dfd, int dst_dfd, const char *src_path, boo
     }
     closedir(dir);
     return ok;
+}
+
+static void *br_copy_pool_worker(void *arg) {
+    BrCopyPool *p = (BrCopyPool *)arg;
+    for (;;) {
+        BrCopyDirTask task;
+        pthread_mutex_lock(&p->mu);
+        while (p->q_len == 0 && p->active > 0) {
+            pthread_cond_wait(&p->cv, &p->mu);
+        }
+        if (p->q_len == 0) {
+            pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        task = p->q[--p->q_len];
+        p->active++;
+        pthread_mutex_unlock(&p->mu);
+
+        bool tok = br_copy_dir_one(p, task.sfd, task.dfd, task.src_path,
+                                   p->try_hardlink, p->skip_git_and_cache, p->skip_ws_meta,
+                                   task.depth, p->root_real);
+        free(task.src_path);
+        close(task.sfd);
+        close(task.dfd);
+
+        pthread_mutex_lock(&p->mu);
+        if (!tok) p->ok = false;
+        p->active--;
+        if (p->q_len == 0 && p->active == 0) {
+            pthread_cond_broadcast(&p->cv);
+        }
+        pthread_mutex_unlock(&p->mu);
+    }
+    return NULL;
+}
+
+static bool br_copy_tree_dfd(int src_dfd, int dst_dfd, const char *src_path, bool try_hardlink,
+                             bool skip_git_and_cache, bool skip_ws_meta, int depth, const char *root_real) {
+    if (depth != 0) {
+        return br_copy_dir_one(NULL, src_dfd, dst_dfd, src_path, try_hardlink, skip_git_and_cache, skip_ws_meta, depth, root_real);
+    }
+    struct stat sst, dst_st;
+    if (fstat(src_dfd, &sst) != 0 || fstat(dst_dfd, &dst_st) != 0) return false;
+    if (sst.st_dev == dst_st.st_dev && sst.st_ino == dst_st.st_ino) return true;
+    int dup_s = dup(src_dfd);
+    if (dup_s < 0) return false;
+    DIR *dir = fdopendir(dup_s);
+    if (!dir) { close(dup_s); return false; }
+
+    size_t slen = strlen(src_path);
+    struct dirent *de;
+    bool root_ok = true;
+    bool has_first = false;
+    BrCopyDirTask first = { -1, -1, NULL, 0 };
+    bool pool_started = false;
+    BrCopyPool pool;
+    pthread_t ths[BR_COPY_POOL_WORKERS];
+    int n_spawned = 0;
+
+    while ((de = readdir(dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (skip_ws_meta && (strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, "node_modules") == 0)) continue;
+        if (skip_git_and_cache && strcmp(de->d_name, "node_modules") == 0) continue;
+        struct stat st;
+        if (fstatat(src_dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            int c_sfd = openat(src_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (c_sfd < 0) { root_ok = false; continue; }
+            if (mkdirat(dst_dfd, de->d_name, 0755) != 0 && errno != EEXIST) {
+                close(c_sfd); root_ok = false; continue;
+            }
+            int c_dfd = openat(dst_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (c_dfd < 0) { close(c_sfd); root_ok = false; continue; }
+            size_t fn = strlen(de->d_name);
+            char *cs = (char *)malloc(slen + fn + 2);
+            if (!cs) { close(c_sfd); close(c_dfd); root_ok = false; continue; }
+            snprintf(cs, slen + fn + 2, "%s/%s", src_path, de->d_name);
+
+            if (!has_first && !pool_started) {
+                first.sfd = c_sfd;
+                first.dfd = c_dfd;
+                first.src_path = cs;
+                first.depth = 1;
+                has_first = true;
+            } else if (!pool_started) {
+                memset(&pool, 0, sizeof(pool));
+                pthread_mutex_init(&pool.mu, NULL);
+                pthread_cond_init(&pool.cv, NULL);
+                pool.active = 1; /* main thread still scanning root */
+                pool.ok = true;
+                pool.try_hardlink = try_hardlink;
+                pool.skip_git_and_cache = skip_git_and_cache;
+                pool.skip_ws_meta = skip_ws_meta;
+                pool.root_real = root_real;
+                pool.q[0] = first;
+                pool.q[1].sfd = c_sfd;
+                pool.q[1].dfd = c_dfd;
+                pool.q[1].src_path = cs;
+                pool.q[1].depth = 1;
+                pool.q_len = 2;
+                has_first = false;
+                pool_started = true;
+                for (int w = 0; w < BR_COPY_POOL_WORKERS; w++) {
+                    if (pthread_create(&ths[n_spawned], NULL, br_copy_pool_worker, &pool) == 0) {
+                        n_spawned++;
+                    }
+                }
+            } else {
+                bool queued = false;
+                pthread_mutex_lock(&pool.mu);
+                if (pool.q_len < BR_COPY_POOL_MAX_Q) {
+                    pool.q[pool.q_len].sfd = c_sfd;
+                    pool.q[pool.q_len].dfd = c_dfd;
+                    pool.q[pool.q_len].src_path = cs;
+                    pool.q[pool.q_len].depth = 1;
+                    pool.q_len++;
+                    pthread_cond_signal(&pool.cv);
+                    queued = true;
+                }
+                pthread_mutex_unlock(&pool.mu);
+                if (!queued) {
+                    if (!br_copy_dir_one(&pool, c_sfd, c_dfd, cs, try_hardlink, skip_git_and_cache, skip_ws_meta, 1, root_real)) root_ok = false;
+                    free(cs);
+                    close(c_sfd);
+                    close(c_dfd);
+                }
+            }
+        } else if (S_ISLNK(st.st_mode)) {
+            char target[4096];
+            ssize_t ln = readlinkat(src_dfd, de->d_name, target, sizeof(target) - 1);
+            if (ln > 0) {
+                target[ln] = '\0';
+                size_t fn = strlen(de->d_name);
+                char *cs = (char *)malloc(slen + fn + 2);
+                if (cs) {
+                    snprintf(cs, slen + fn + 2, "%s/%s", src_path, de->d_name);
+                    if (is_safe_rel_symlink(target, 0) && symlink_target_confined(cs, root_real)) {
+                        (void)unlinkat(dst_dfd, de->d_name, 0);
+                        if (symlinkat(target, dst_dfd, de->d_name) != 0) root_ok = false;
+                    }
+                    free(cs);
+                }
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            if (!br_copy_file_at(src_dfd, dst_dfd, de->d_name, try_hardlink)) root_ok = false;
+        }
+    }
+    closedir(dir);
+
+    if (pool_started) {
+        pthread_mutex_lock(&pool.mu);
+        if (!root_ok) pool.ok = false;
+        pool.active--;
+        if (pool.q_len == 0 && pool.active == 0) {
+            pthread_cond_broadcast(&pool.cv);
+        }
+        pthread_mutex_unlock(&pool.mu);
+        br_copy_pool_worker(&pool);
+        for (int w = 0; w < n_spawned; w++) {
+            pthread_join(ths[w], NULL);
+        }
+        bool final_ok = pool.ok;
+        pthread_cond_destroy(&pool.cv);
+        pthread_mutex_destroy(&pool.mu);
+        return final_ok;
+    }
+    if (has_first) {
+        if (!br_copy_dir_one(NULL, first.sfd, first.dfd, first.src_path, try_hardlink, skip_git_and_cache, skip_ws_meta, 1, root_real)) root_ok = false;
+        free(first.src_path);
+        close(first.sfd);
+        close(first.dfd);
+    }
+    return root_ok;
 }
 #endif
 
