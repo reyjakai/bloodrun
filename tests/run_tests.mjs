@@ -18823,3 +18823,192 @@ jobs:
   assert.equal(m3.code, 0, m3.stderr + m3.stdout);
   assert.ok(m3.stdout.includes('MVN_T219:WARM_TARGET'), `Java source edit must miss step cache and reuse cached Maven target/: ${m3.stdout}`);
 });
+
+test('221. Native check-latest strong-ETag 304 fast-path and cold->warm clean-setup parity for setup-node', async (t) => {
+  const { createServer } = await import('node:http');
+  const { copyFileSync } = await import('node:fs');
+
+  let curVer = '20.19.1';
+  let curEtag = '"node-idx-v1"';
+  let getCount = 0;
+  let head304Count = 0;
+  let head200Count = 0;
+
+  const srv = createServer((req, res) => {
+    const u = req.url || '/';
+    if (u === '/dist/index.json') {
+      if (req.method === 'HEAD') {
+        if (req.headers['if-none-match'] === curEtag && !curEtag.startsWith('W/')) {
+          head304Count++;
+          res.writeHead(304, { etag: curEtag });
+          return res.end();
+        }
+        head200Count++;
+        res.writeHead(200, { 'content-type': 'application/json', etag: curEtag, 'cache-control': 'no-store' });
+        return res.end();
+      }
+      getCount++;
+      const body = JSON.stringify([{ version: `v${curVer}`, lts: 'Iron' }]);
+      res.writeHead(200, { 'content-type': 'application/json', etag: curEtag, 'cache-control': 'no-store' });
+      return res.end(body);
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => srv.close(() => resolve())));
+  const mirrorUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const snRef = 'v7';
+  const snKey = createHash('sha256').update(`actions/setup-node@${snRef}`).digest('hex');
+  const snGen = join(cdir, 'actions', snKey, 'gen1');
+  await mkdir(snGen, { recursive: true });
+  await writeFile(join(cdir, 'actions', snKey, 'CURRENT'), 'gen1');
+  await writeFile(join(snGen, '.bloodrun-ready'), '1');
+
+  await writeFile(join(snGen, 'action.yml'), `name: FakeSetupNodeV7
+inputs:
+  node-version:
+    required: false
+  check-latest:
+    required: false
+  mirror:
+    required: false
+  force-mirror:
+    required: false
+runs:
+  using: node20
+  main: index.js
+  post: post.js
+`);
+  await writeFile(join(snGen, 'index.js'), `
+const fs = require('fs'), path = require('path'), http = require('http');
+const mirror = (process.env.INPUT_MIRROR || '').replace(/\\/+$/, '');
+const tc = process.env.RUNNER_TOOL_CACHE;
+const arch = ${JSON.stringify(arch)};
+const isWin = process.platform === 'win32';
+const realNode = ${JSON.stringify(process.execPath)};
+http.get(mirror + '/dist/index.json', (res) => {
+  let raw = '';
+  res.on('data', (d) => raw += d);
+  res.on('end', () => {
+    const arr = JSON.parse(raw);
+    const v = String(arr[0].version).replace(/^v/, '');
+    const binDir = isWin ? path.join(tc, 'node', v, arch) : path.join(tc, 'node', v, arch, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    if (isWin) {
+      const dst = path.join(binDir, 'node.exe');
+      if (!fs.existsSync(dst)) fs.copyFileSync(realNode, dst);
+    } else {
+      const dst = path.join(binDir, 'node');
+      fs.writeFileSync(dst, '#!/bin/sh\\nif [ "$1" = "-v" ] || [ "$1" = "--version" ]; then echo "v' + v + '"; exit 0; fi\\nexec ' + JSON.stringify(realNode) + ' "$@"\\n', { mode: 0o755 });
+    }
+    fs.appendFileSync(process.env.GITHUB_PATH, binDir + '\\n');
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, 'node-version=v' + v + '\\n');
+    console.log('EXT_MAIN_RAN:v' + v);
+  });
+}).on('error', (e) => { console.error(e); process.exit(1); });
+`);
+  await writeFile(join(snGen, 'post.js'), `console.log('EXT_POST_RAN');\n`);
+
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(work, 'app.txt'), 'hello\n');
+  const mkWf = (extraEnv = '') => `name: T220SetupLatest
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    outputs:
+      nv: \${{ steps.sn.outputs.node-version }}
+      down: \${{ steps.chk.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: sn
+        uses: actions/setup-node@${snRef}${extraEnv}
+        with:
+          node-version: "20"
+          check-latest: true
+          mirror: ${JSON.stringify(mirrorUrl)}
+          force-mirror: true
+      - id: chk
+        shell: ${SHELL}
+        run: ${isWin
+          ? `$v = (node -v).Trim(); Add-Content -Path $env:GITHUB_OUTPUT -Value ("v=" + $v + ":" + "${'${{ steps.sn.outputs.node-version }}'}")`
+          : `echo "v=$(node -v):\${{ steps.sn.outputs.node-version }}" >> "$GITHUB_OUTPUT"`}
+`;
+  await writeFile(join(work, '.github', 'workflows', 'ci.yml'), mkWf());
+  await initGitRepo(work);
+
+  // Run 1 (cold): external setup-node runs, pre/post captures strong ETag, downstream step saves cleanly!
+  const r1 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const j1 = JSON.parse(r1.stdout).workflows[0].jobs[0];
+  assert.equal(j1.outputs.nv, 'v20.19.1');
+  assert.equal(j1.steps[2].cached, false);
+  assert.equal(getCount, 1, `Run 1 cold must GET index.json once, got ${getCount}`);
+  const slDir = join(cdir, 'tool-caches', 'setup-latest-v1');
+  const slFiles = await readdir(slDir);
+  assert.ok(slFiles.some((f) => f.endsWith('.txt')), `Run 1 must save setup-latest-v1 manifest: ${slFiles}`);
+
+  // Run 2 (warm, unchanged ETag): MUST hit 304 fast-path natively (0 GETs, skips post hook!) AND downstream step MUST hit step-cache!
+  getCount = 0;
+  head304Count = 0;
+  head200Count = 0;
+  const r2 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const j2 = JSON.parse(r2.stdout).workflows[0].jobs[0];
+  assert.equal(j2.outputs.nv, 'v20.19.1');
+  assert.equal(head304Count, 1, `Run 2 must revalidate manifest via HEAD 304, got ${head304Count}`);
+  assert.equal(getCount, 0, `Run 2 304 hit must NOT issue GET, got ${getCount}`);
+  assert.equal(j2.steps.some((s) => String(s.name || '').startsWith('Post ')), false, `Run 2 304 hit must skip external post hook: ${JSON.stringify(j2.steps)}`);
+  assert.equal(j2.steps[2].cached, true, `Run 2 downstream step must hit step-cache across cold external -> warm native setup-node: ${JSON.stringify(j2.steps)}`);
+
+  // Run 3 (upstream releases 20.19.2 with new ETag): HEAD returns 200 -> MUST miss fast-path and install 20.19.2!
+  curVer = '20.19.2';
+  curEtag = '"node-idx-v2"';
+  getCount = 0;
+  head304Count = 0;
+  head200Count = 0;
+  const r3 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  const j3 = JSON.parse(r3.stdout).workflows[0].jobs[0];
+  assert.equal(j3.outputs.nv, 'v20.19.2', `Run 3 must pick up newly released v20.19.2: ${JSON.stringify(j3)}`);
+  assert.equal(getCount, 1, `Run 3 ETag change must re-run external action GET, got ${getCount}`);
+
+  // Run 4 (warm at 20.19.2): MUST hit 304 with 0 GETs and return v20.19.2!
+  getCount = 0;
+  head304Count = 0;
+  const r4 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r4.code, 0, r4.stderr + r4.stdout);
+  const j4 = JSON.parse(r4.stdout).workflows[0].jobs[0];
+  assert.equal(j4.outputs.nv, 'v20.19.2');
+  assert.equal(head304Count, 1);
+  assert.equal(getCount, 0);
+
+  // Run 5 (fail-closed on HTTP_PROXY in step env): MUST bypass setup-latest 304 hit!
+  await writeFile(join(work, '.github', 'workflows', 'proxy.yml'), mkWf('\n        env:\n          HTTP_PROXY: http://127.0.0.1:9'));
+  getCount = 0;
+  head304Count = 0;
+  const r5 = await runBr(['run', '.github/workflows/proxy.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir, '--json']);
+  assert.equal(r5.code, 0, r5.stderr + r5.stdout);
+  assert.equal(head304Count, 0, 'HTTP_PROXY must fail closed and bypass setup-latest fast-path');
+  assert.equal(getCount, 1);
+
+  // Run 6 (fail-closed on weak ETag W/"..."): MUST NOT save manifest!
+  const cdirWeak = await mkWork(t);
+  await mkdir(join(cdirWeak, 'actions', snKey, 'gen1'), { recursive: true });
+  await writeFile(join(cdirWeak, 'actions', snKey, 'CURRENT'), 'gen1');
+  await writeFile(join(cdirWeak, 'actions', snKey, 'gen1', '.bloodrun-ready'), '1');
+  copyFileSync(join(snGen, 'action.yml'), join(cdirWeak, 'actions', snKey, 'gen1', 'action.yml'));
+  copyFileSync(join(snGen, 'index.js'), join(cdirWeak, 'actions', snKey, 'gen1', 'index.js'));
+  copyFileSync(join(snGen, 'post.js'), join(cdirWeak, 'actions', snKey, 'gen1', 'post.js'));
+  curEtag = 'W/"weak-v1"';
+  getCount = 0;
+  head304Count = 0;
+  const r6 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdirWeak, '--json']);
+  assert.equal(r6.code, 0, r6.stderr + r6.stdout);
+  assert.equal(existsSync(join(cdirWeak, 'tool-caches', 'setup-latest-v1')), false, 'weak ETag must fail closed and never save setup-latest manifest');
+});

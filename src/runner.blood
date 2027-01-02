@@ -137,6 +137,7 @@ priv struct SnapFile {
 }
 
 priv fn is_known_clean_setup_action(uses: str) -> bool {
+    uses_matches(uses, "actions/setup-node") ||
     uses_matches(uses, "actions/setup-go") ||
     uses_matches(uses, "dtolnay/rust-toolchain") ||
     uses_matches(uses, "actions/setup-java") ||
@@ -159,7 +160,17 @@ priv fn is_clean_setup_with_ok(uses: str, with_map: KvMap) -> bool {
         let k = std.text.ascii_lower_str(with_map.items[i].key.trim())
         let v = std.text.ascii_lower_str(with_map.items[i].val.trim())
         if k.is_empty() { return false }
-        if uses_matches(uses, "actions/setup-go") {
+        if uses_matches(uses, "actions/setup-node") {
+            let cl_on = std.text.eq_ignore_ascii_case((kv_get_ci(with_map, "check-latest") ?? "").trim(), "true")
+            if !cl_on { return false }
+            if k == "cache" {
+                if !v.is_empty() && v != "false" { return false }
+            } else if k != "node-version" && k != "node-version-file" && k != "architecture" && k != "check-latest" &&
+                      k != "mirror" && k != "force-mirror" && k != "token" &&
+                      k != "cache-dependency-path" && k != "package-manager-cache" {
+                return false
+            }
+        } else if uses_matches(uses, "actions/setup-go") {
             if k == "cache" {
                 if !v.is_empty() && v != "false" { return false }
             } else if k != "go-version" && k != "go-version-file" && k != "architecture" && k != "check-latest" &&
@@ -7428,6 +7439,7 @@ priv fn execute_single_job(
     nworkers: u64,
     host_path: str,
     host_node_env: str,
+    host_net_override: bool,
     dep_states: KvMap,
     dep_outputs: KvMap,
     dep_failed: bool,
@@ -8502,10 +8514,17 @@ priv fn execute_single_job(
             } else {
                 ActionResult { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
             }
+            let nr_sl = if !nr_gcl.handled && opts.native_actions && eff_use_cache {
+                setup_latest_try_hit(st.uses, nat_with_res, eff_ws, cache_dir, plat, step_env, host_path, host_net_override, opts.sandbox, opts.sandbox_strict)
+            } else {
+                ActionResult { handled: false, ok: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
+            }
             let nr = if nr_gcl.handled {
                 workspace_mutated = true
                 tainted_ws = true
                 nr_gcl
+            } else if nr_sl.handled {
+                nr_sl
             } else {
                 action_try_native_with_remote(st.uses, nat_with_res, ectx.github, repo_root, eff_ws, cache_dir, artifact_dir, opts.native_actions, skip_node_dl, opts.sandbox, opts.sandbox_strict, nat_tmo, step_cancel_file, host_path, locks, remote_checkout_cfg_none(), masks.view_of(), !opts.quiet && !opts.json_out, "[${job.instance_id}] ", if job_rt_created { job_rt_dir } else { "" })
             }
@@ -8546,7 +8565,7 @@ priv fn execute_single_job(
                     }
                 }
                 if step_ok && eff_use_cache && !tainted_ws && !opts.sandbox && !opts.sandbox_strict &&
-                   (uses_matches(st.uses, "actions/setup-go") || uses_matches(st.uses, "actions/setup-java") || uses_matches(st.uses, "actions/setup-dotnet") || uses_matches(st.uses, "dtolnay/rust-toolchain")) &&
+                   (uses_matches(st.uses, "actions/setup-node") || uses_matches(st.uses, "actions/setup-go") || uses_matches(st.uses, "actions/setup-java") || uses_matches(st.uses, "actions/setup-dotnet") || uses_matches(st.uses, "dtolnay/rust-toolchain")) &&
                    is_clean_setup_with_ok(st.uses, with_res) && eval_step_own_env(st, ectx).items.is_empty() {
                     if fold_clean_setup_v2_ws_sig(ws_state_sig, st.uses, with_res, step_env, nr.out_outputs, eff_nr_env, nr.out_path.view_of(), host_path) is .Some(new_sig) {
                         ws_state_sig = new_sig
@@ -8734,6 +8753,7 @@ priv fn execute_single_job(
                     let pnpm_setup_pre_hash: str = ""
                     let pnpm_setup_pre_nm: str = ""
                     let pnpm_setup_hit: bool = false
+                    let sl_pre = setup_latest_pre_none()
                     let xr = if st_pre_mode == 2 && !st_pre_ok {
                         ActionResult {
                             handled: true, ok: false, ms: 0.0, err: "skipped because pre hook failed",
@@ -8750,6 +8770,9 @@ priv fn execute_single_job(
                                 pnpm_setup_pre_nm = pre_nms
                                 pnpm_setup_pre_hash = ffi_ws_non_nm_hash(xws, "", false)
                             }
+                        }
+                        if !is_local_act && is_clean_setup_cand && opts.native_actions && eff_use_cache && st_pre_mode == 0 {
+                            sl_pre = setup_latest_pre_capture(st.uses, nat_with_res, xws, cache_dir, plat, step_env, host_path, host_net_override, opts.sandbox, opts.sandbox_strict)
                         }
                         action_run_external_with_pre(
                             st.uses, with_res, step_env, st_own_env, step_ectx, extra_path.view_of(), masks.view_of(),
@@ -8809,6 +8832,9 @@ priv fn execute_single_job(
                             }
                             let ws_unchanged: bool = take_loc_snap && !loc_pre_inc && !s_nm_chg && !s_git_chg && workspace_is_unchanged(xws, loc_pre_snap.view_of())
                             if ws_unchanged {
+                                if sl_pre.valid && !deltas_contain_ws(xws, xr.out_env, [], xr.out_outputs) {
+                                    setup_latest_post_save(sl_pre, xr, cache_dir, host_path)
+                                }
                                 if fold_clean_setup_v2_ws_sig(ws_state_sig, st.uses, with_res, step_env, xr.out_outputs, xr.out_env, xr.out_path.view_of(), host_path) is .Some(new_sig) {
                                     ws_state_sig = new_sig
                                     workspace_mutated = prev_ws_mut
@@ -12211,12 +12237,29 @@ priv fn detect_local_git_ref(repo_root: str) -> (str, str) needs { std.sys.Fs } 
     ("HEAD", str_own(ln))
 }
 
+pub fn detect_host_net_override() -> bool needs { std.sys.Env } {
+    let vars: [str; 18] = [
+        "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+        "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+        "NODE_EXTRA_CA_CERTS", "node_extra_ca_certs",
+        "SSL_CERT_FILE", "ssl_cert_file", "SSL_CERT_DIR", "ssl_cert_dir",
+        "CURL_CA_BUNDLE", "curl_ca_bundle", "CURL_HOME", "curl_home",
+    ]
+    let i: u64 = 0u64
+    while i < 18u64 {
+        if !(std.sys.Env.var(vars[i]) ?? "").trim().is_empty() { return true }
+        i += 1u64
+    }
+    false
+}
+
 pub fn run_workflow_loaded(
     wf: Workflow,
     opts_in: RunOpts,
     status_cfg: LiveStatusConfig,
     host_path: str,
     host_node_env: str,
+    host_net_override: bool,
 ) -> WorkflowExecReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, BrCore } {
     let t0 = now_ms_f64()
     let opts = clone_run_opts(opts_in)
@@ -12488,7 +12531,7 @@ pub fn run_workflow_loaded(
                         let ff_cancel_p = std.path.join(artifact_dir, "ff-${sha256_hex_str(wf.jobs[jidx].id)[0u64..16u64]}")
                         let jres = execute_single_job(
                             wf, opts, jidx, repo_root, cache_dir, artifact_dir, eff_event_path, ff_cancel_p, repo_idx,
-                            isolate_this_run, nworkers, host_path, host_node_env, dst, dout, df, ds, dc, w_locks,
+                            isolate_this_run, nworkers, host_path, host_node_env, host_net_override, dst, dout, df, ds, dc, w_locks,
                         )
                         // Report live per-job Check Run (GitHub App) or Commit Status (PAT) the instant this job finishes!
                         if status_cfg.enabled {
@@ -12901,6 +12944,7 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     let host_path = std.sys.Env.var("PATH") ?? ""
     let host_node_env = std.sys.Env.var("NODE_ENV") ?? ""
+    let host_net_override = detect_host_net_override()
     if opts_eff.cache_dir.is_empty() { opts_eff.cache_dir = default_cache_dir() }
     if opts_eff.remote_token.is_empty() && !opts_eff.remote_cache.is_empty() {
         opts_eff.remote_token = std.sys.Env.var("BLOODRUN_REMOTE_TOKEN") ?? ""
@@ -12943,7 +12987,7 @@ pub fn cmd_run(opts_in: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             continue
         }
 
-        let rep = run_workflow_loaded(wf, opts_eff, live_status_disabled(), host_path, host_node_env)
+        let rep = run_workflow_loaded(wf, opts_eff, live_status_disabled(), host_path, host_node_env, host_net_override)
         let any_sel: bool = false
         let si: u64 = 0u64
         while si < rep.selected.len() { if rep.selected[si] { any_sel = true; break }; si += 1u64 }

@@ -1439,6 +1439,17 @@ pub fn probe_setup_toolchain_sig(uses: str, with_map: KvMap, out_path: [str], ho
     }
     let search_p = if ep_v.is_empty() { host_path.clone() } else { "${std.text.join(ep_v, sep)}${sep}${host_path}" }
     let exe_ext = if is_windows_target() { ".exe" } else { "" }
+    if uses_matches(uses, "actions/setup-node") {
+        let nn = "node${exe_ext}"
+        let .Some(nd) = find_exe_on_path(nn, search_p) else { return "" }
+        let nv = probe_cmd_line_minimal(std.path.join(nd, nn), "--version", search_p, false)
+        if nv.is_empty() { return "" }
+        let nm = if is_windows_target() { "npm.cmd" } else { "npm" }
+        let npmv = if find_exe_on_path(nm, search_p) is .Some(npmd) {
+            probe_cmd_line_minimal(std.path.join(npmd, nm), "--version", search_p, false)
+        } else { "" }
+        return "NODE:${nv}|NPM:${npmv}"
+    }
     if uses_matches(uses, "actions/setup-go") {
         let nm = "go${exe_ext}"
         let .Some(d) = find_exe_on_path(nm, search_p) else { return "" }
@@ -11959,6 +11970,527 @@ pub fn pnpm_setup_save_warm(
     let mstr = meta.to_str() ?? ""
     if !mstr.is_empty() && ffi_write_file_private(tmp_p, mstr) {
         let _ = try std.sys.Fs.rename(tmp_p, meta_p)
+        let _ = ffi_rm_rf(tmp_p)
+    }
+}
+
+// ============================================================================
+// Native `check-latest: true` strong-ETag 304 fast-path for `actions/setup-node`
+// and `actions/setup-go`:
+// - Race-free pre/post capture of upstream release manifest strong ETags via `curl -I`
+// - Strict toolcache confinement + live executable version probe on warm hits
+// - Fail-closed on proxies, custom CA certs, auth/mirror-token/registry-url,
+//   go.dev/dl fallback, workspace mutation, or any non-304 response
+// ============================================================================
+
+pub struct SetupLatestPre {
+    pub valid: bool
+    pub key: str
+    pub is_go: bool
+    pub urls: Vec<str>
+    pub etags: Vec<str>
+}
+
+pub fn setup_latest_pre_none() -> SetupLatestPre {
+    SetupLatestPre { valid: false, key: "", is_go: false, urls: [], etags: [] }
+}
+
+priv fn setup_latest_has_step_net_override(step_env: KvMap) -> bool {
+    let blocked: [str; 12] = [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE", "CURL_HOME",
+        "NODE_OPTIONS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if !(kv_get_ci(step_env, blocked[i]) ?? "").trim().is_empty() { return true }
+        i += 1u64
+    }
+    let api_u = (kv_get_ci(step_env, "GITHUB_API_URL") ?? "").trim()
+    if !api_u.is_empty() && !std.text.eq_ignore_ascii_case(api_u, "https://api.github.com") {
+        return true
+    }
+    let srv_u = (kv_get_ci(step_env, "GITHUB_SERVER_URL") ?? "").trim()
+    if !srv_u.is_empty() && !std.text.eq_ignore_ascii_case(srv_u, "https://github.com") {
+        return true
+    }
+    false
+}
+
+priv fn setup_latest_safe_base_url(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 512u64 { return .None }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c <= 32u8 || c == 63u8 || c == 35u8 || c == 64u8 || c == 92u8 || c == 34u8 || c == 39u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    let lo = std.text.ascii_lower_str(s)
+    let ok_proto = lo.starts_with("https://") ||
+        lo.starts_with("http://127.0.0.1:") || lo.starts_with("http://127.0.0.1/") ||
+        lo.starts_with("http://localhost:") || lo.starts_with("http://localhost/") ||
+        lo.starts_with("http://[::1]:") || lo.starts_with("http://[::1]/")
+    if !ok_proto { return .None }
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    if end <= 8u64 { return .None }
+    .Some(str_own(s[0u64..end]))
+}
+
+priv fn setup_latest_is_strong_etag(et: str) -> bool {
+    let s = et.trim()
+    if s.is_empty() || s.len() > 256u64 { return false }
+    if s.starts_with("W/") || s.starts_with("w/") { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 32u8 || c == 127u8 || c == 9u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn setup_latest_has_ctl(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 9u8 || c == 10u8 || c == 13u8 || c == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn setup_latest_spec(
+    uses: str,
+    with_map: KvMap,
+    workspace: str,
+    plat: str,
+) -> Option<(str, Vec<str>, bool)> needs { std.sys.Fs, BrCore } {
+    let is_node = uses_matches(uses, "actions/setup-node")
+    let is_go = uses_matches(uses, "actions/setup-go")
+    if !is_node && !is_go { return .None }
+    let cl = std.text.ascii_lower_str((kv_get_ci(with_map, "check-latest") ?? "").trim())
+    if cl != "true" { return .None }
+
+    let arch = host_tc_arch_tag()
+    let urls: Vec<str> = []
+    let vf_rel: str = ""
+    if is_node {
+        let node_ver: str = ""
+        let mirror_raw: str = ""
+        let force_mirror: bool = false
+        let i: u64 = 0u64
+        while i < with_map.items.len() {
+            let k = std.text.ascii_lower_str(with_map.items[i].key.trim())
+            let v = with_map.items[i].val.trim()
+            let vlo = std.text.ascii_lower_str(v)
+            if k == "node-version" {
+                node_ver = str_own(v)
+            } else if k == "node-version-file" {
+                vf_rel = str_own(v)
+            } else if k == "check-latest" || k == "token" || k == "cache-dependency-path" || k == "package-manager-cache" {
+                // allowed
+            } else if k == "cache" {
+                if !vlo.is_empty() && vlo != "false" { return .None }
+            } else if k == "architecture" {
+                if !vlo.is_empty() && !arch_spec_matches_host(vlo, arch) { return .None }
+            } else if k == "mirror" {
+                mirror_raw = str_own(v)
+            } else if k == "force-mirror" {
+                if vlo == "true" { force_mirror = true }
+                else if !vlo.is_empty() && vlo != "false" { return .None }
+            } else {
+                return .None
+            }
+            i += 1u64
+        }
+        if node_ver.is_empty() && vf_rel.is_empty() { return .None }
+        if !mirror_raw.is_empty() {
+            if !force_mirror { return .None }
+            let .Some(base) = setup_latest_safe_base_url(mirror_raw) else { return .None }
+            urls.push("${base}/dist/index.json")
+        } else {
+            if force_mirror { return .None }
+            urls.push("https://nodejs.org/dist/index.json")
+            urls.push("https://raw.githubusercontent.com/actions/node-versions/main/versions-manifest.json")
+        }
+    } else {
+        let go_ver: str = ""
+        let cache_false: bool = false
+        let i: u64 = 0u64
+        while i < with_map.items.len() {
+            let k = std.text.ascii_lower_str(with_map.items[i].key.trim())
+            let v = with_map.items[i].val.trim()
+            let vlo = std.text.ascii_lower_str(v)
+            if k == "go-version" {
+                go_ver = str_own(v)
+            } else if k == "go-version-file" {
+                vf_rel = str_own(v)
+            } else if k == "cache" {
+                if vlo == "false" { cache_false = true }
+                else { return .None }
+            } else if k == "architecture" {
+                if !vlo.is_empty() && !arch_spec_matches_host(vlo, arch) { return .None }
+            } else if k == "check-latest" || k == "token" || k == "stable" || k == "cache-dependency-path" {
+                // allowed
+            } else {
+                return .None
+            }
+            i += 1u64
+        }
+        if !cache_false || (go_ver.is_empty() && vf_rel.is_empty()) { return .None }
+        let req_go = if !go_ver.is_empty() { go_ver.clone() } else { read_go_version_file(workspace, vf_rel) }
+        let req_lo = std.text.ascii_lower_str(req_go.trim())
+        if req_lo.is_empty() || req_lo == "stable" || req_lo == "oldstable" ||
+           req_lo.contains("rc") || req_lo.contains("beta") || req_lo.contains("alpha") || req_lo.contains("gotip") {
+            return .None
+        }
+        urls.push("https://raw.githubusercontent.com/actions/go-versions/main/versions-manifest.json")
+    }
+
+    let vf_hash: str = ""
+    if !vf_rel.is_empty() {
+        let .Some(vft) = read_confined_regular_text(workspace, vf_rel, 262144u64) else { return .None }
+        let vfb = std.bytes.of_str(vft)
+        vf_hash = std.enc.hex_32(std.crypto.sha256(vfb.view_of()))
+    }
+
+    let kvs: Vec<str> = []
+    let wi: u64 = 0u64
+    while wi < with_map.items.len() {
+        let kl = std.text.ascii_lower_str(with_map.items[wi].key.trim())
+        if kl != "token" {
+            kvs.push("${kl}=${with_map.items[wi].val.trim()}")
+        }
+        wi += 1u64
+    }
+    kvs.sort()
+
+    let h = std.crypto.Sha256.new()
+    sha_update_cstr(mut h, "setup-latest-v1")
+    sha_update_cstr(mut h, plat)
+    sha_update_cstr(mut h, arch)
+    sha_update_cstr(mut h, uses)
+    sha_update_cstr(mut h, vf_hash)
+    let ki: u64 = 0u64
+    while ki < kvs.len() { sha_update_cstr(mut h, kvs[ki]); ki += 1u64 }
+    let ui: u64 = 0u64
+    while ui < urls.len() { sha_update_cstr(mut h, urls[ui]); ui += 1u64 }
+    .Some((std.enc.hex_32(h.finish()), urls, is_go))
+}
+
+priv fn parse_curl_status_code(line: str) -> i64 {
+    let t = line.trim()
+    let sp = try t.find(" ")
+    let .Ok(idx) = sp else { return 0 }
+    let rest = t[idx + 1u64..t.len()].trim()
+    if rest.len() < 3u64 { return 0 }
+    let code_s = rest[0u64..3u64]
+    let p: Option<i64> = try std.num.parse_i64(code_s)
+    p ?? 0
+}
+
+priv fn setup_latest_curl_head(url: str, if_none_match: str, host_path: str) -> (i64, str) needs { std.sys.Fs, std.sys.Process, BrCore } {
+    let curl_name = if is_windows_target() { "curl.exe" } else { "curl" }
+    let curl_exe = if find_exe_on_path(curl_name, host_path) is .Some(cd) {
+        std.path.join(cd, curl_name)
+    } else {
+        curl_name.clone()
+    }
+    let cmd = std.sys.command(curl_exe.clone())
+    cmd.args.push("-sS")
+    cmd.args.push("-I")
+    cmd.args.push("-L")
+    cmd.args.push("--max-redirs")
+    cmd.args.push("3")
+    cmd.args.push("--connect-timeout")
+    cmd.args.push("3")
+    cmd.args.push("--max-time")
+    cmd.args.push("5")
+    if std.text.ascii_lower_str(url).starts_with("https://") {
+        cmd.args.push("--proto")
+        cmd.args.push("=https")
+        cmd.args.push("--proto-redir")
+        cmd.args.push("=https")
+    } else {
+        cmd.args.push("--proto")
+        cmd.args.push("=http")
+        cmd.args.push("--proto-redir")
+        cmd.args.push("=http")
+    }
+    if !if_none_match.is_empty() {
+        cmd.args.push("-H")
+        cmd.args.push("If-None-Match: ${if_none_match}")
+    }
+    cmd.args.push(url.clone())
+    cmd.env = .Some(minimal_probe_env(curl_exe, host_path))
+    cmd.timeout_ns = 7000000000u64
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return (0, "") }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) { return (0, "") }
+    let status: i64 = 0
+    let etag: str = ""
+    let lines = out.stdout.replace("\r", "").lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        let lo = std.text.ascii_lower_str(ln)
+        if lo.starts_with("http/") {
+            status = parse_curl_status_code(ln)
+            etag = ""
+        } else if lo.starts_with("etag:") {
+            let v = ln[5u64..ln.len()].trim()
+            if setup_latest_is_strong_etag(v) {
+                etag = str_own(v)
+            } else {
+                etag = ""
+            }
+        }
+        i += 1u64
+    }
+    (status, etag)
+}
+
+priv fn setup_latest_manifest_path(cache_dir: str, key: str) -> str {
+    std.path.join(std.path.join(std.path.join(cache_dir, "tool-caches"), "setup-latest-v1"), "${key[0u64..32u64]}.txt")
+}
+
+pub fn setup_latest_try_hit(
+    uses: str,
+    with_map: KvMap,
+    workspace: str,
+    cache_dir: str,
+    plat: str,
+    step_env: KvMap,
+    host_path: str,
+    host_net_override: bool,
+    sandbox: bool,
+    sandbox_strict: bool,
+) -> ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, BrCore } {
+    let t0 = now_ms_f64()
+    let unhandled = ActionResult {
+        handled: false, ok: false, ms: 0.0, err: "",
+        out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "",
+    }
+    if sandbox || sandbox_strict || host_net_override || cache_dir.is_empty() { return unhandled }
+    if setup_latest_has_step_net_override(step_env) { return unhandled }
+    let .Some((key, want_urls, is_go)) = setup_latest_spec(uses, with_map, workspace, plat) else { return unhandled }
+    let man_p = setup_latest_manifest_path(cache_dir, key)
+    if !ffi_path_owned_no_symlink(man_p, false, false) { return unhandled }
+    let .Some(txt) = read_safe_regular_text_capped(man_p, 65536u64) else { return unhandled }
+
+    let lines = txt.replace("\r", "").lines()
+    if lines.is_empty() || lines[0u64] != "V1\t${key}" { return unhandled }
+
+    let urls: Vec<str> = []
+    let etags: Vec<str> = []
+    let out_path: Vec<str> = []
+    let out_env = kv_new()
+    let out_outputs = kv_new()
+    let probe_rel: str = ""
+    let probe_ver: str = ""
+    let tc_paths: u64 = 0u64
+
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let ln = lines[li]
+        li += 1u64
+        if ln.is_empty() { continue }
+        let parts = ln.split("\t")
+        let tag = parts[0u64]
+        if tag == "URL" && parts.len() == 3u64 {
+            if !setup_latest_is_strong_etag(parts[2u64]) { return unhandled }
+            urls.push(str_own(parts[1u64]))
+            etags.push(str_own(parts[2u64]))
+        } else if tag == "PROBE" && parts.len() == 3u64 {
+            probe_rel = str_own(parts[1u64])
+            probe_ver = str_own(parts[2u64])
+        } else if tag == "PATH" && parts.len() == 3u64 && parts[1u64] == "TC" {
+            let .Some(abs_p) = ffi_resolve_confined(cache_dir, parts[2u64]) else { return unhandled }
+            if !ffi_path_owned_no_symlink(abs_p, true, false) { return unhandled }
+            out_path.push(abs_p)
+            tc_paths += 1u64
+        } else if tag == "PATH" && parts.len() == 2u64 && parts[1u64] == "HOME_GO_BIN" && is_go {
+            let home = ffi_home_dir()
+            if home.is_empty() { return unhandled }
+            out_path.push(std.path.join(std.path.join(home, "go"), "bin"))
+        } else if tag == "ENV" && parts.len() == 3u64 {
+            kv_set(mut out_env, parts[1u64], parts[2u64])
+        } else if tag == "OUT" && parts.len() == 3u64 {
+            kv_set(mut out_outputs, parts[1u64], parts[2u64])
+        } else {
+            return unhandled
+        }
+    }
+
+    if tc_paths == 0u64 || probe_rel.is_empty() || probe_ver.is_empty() { return unhandled }
+    if urls.len() != want_urls.len() || urls.is_empty() { return unhandled }
+    let ui: u64 = 0u64
+    while ui < urls.len() {
+        if urls[ui] != want_urls[ui] { return unhandled }
+        ui += 1u64
+    }
+
+    let .Some(exe_abs) = ffi_resolve_confined(cache_dir, probe_rel) else { return unhandled }
+    if !ffi_path_owned_no_symlink(exe_abs, false, false) || !file_exists(exe_abs) { return unhandled }
+    let actual_ver = if is_go {
+        probe_go_exe_version(exe_abs, host_path)
+    } else {
+        probe_node_version(exe_abs)
+    }
+    if actual_ver.is_empty() || actual_ver != probe_ver { return unhandled }
+
+    // Live conditional HEAD If-None-Match revalidation against every upstream release manifest!
+    let ri: u64 = 0u64
+    while ri < urls.len() {
+        let (st, _) = setup_latest_curl_head(urls[ri], etags[ri], host_path)
+        if st != 304 { return unhandled }
+        ri += 1u64
+    }
+
+    let log = "[bloodrun/setup-latest] 304 hit ${probe_ver} at ${exe_abs}\n"
+    ActionResult {
+        handled: true, ok: true, ms: now_ms_f64() - t0, err: "",
+        out_env: out_env, out_path: out_path, out_outputs: out_outputs,
+        out_state: kv_new(), out_masks: [], out_summary: "", out_log: log,
+    }
+}
+
+pub fn setup_latest_pre_capture(
+    uses: str,
+    with_map: KvMap,
+    workspace: str,
+    cache_dir: str,
+    plat: str,
+    step_env: KvMap,
+    host_path: str,
+    host_net_override: bool,
+    sandbox: bool,
+    sandbox_strict: bool,
+) -> SetupLatestPre needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if sandbox || sandbox_strict || host_net_override || cache_dir.is_empty() { return setup_latest_pre_none() }
+    if setup_latest_has_step_net_override(step_env) { return setup_latest_pre_none() }
+    let .Some((key, urls, is_go)) = setup_latest_spec(uses, with_map, workspace, plat) else { return setup_latest_pre_none() }
+    let etags: Vec<str> = []
+    let i: u64 = 0u64
+    while i < urls.len() {
+        let (st, et) = setup_latest_curl_head(urls[i], "", host_path)
+        if st != 200 || !setup_latest_is_strong_etag(et) { return setup_latest_pre_none() }
+        etags.push(et)
+        i += 1u64
+    }
+    SetupLatestPre { valid: true, key: key, is_go: is_go, urls: urls, etags: etags }
+}
+
+pub fn setup_latest_post_save(
+    pre: SetupLatestPre,
+    xr: ActionResult,
+    cache_dir: str,
+    host_path: str,
+) needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if !pre.valid || !xr.handled || !xr.ok || cache_dir.is_empty() { return }
+    if !xr.out_masks.is_empty() || !xr.out_summary.is_empty() { return }
+    if pre.is_go {
+        if str_contains_ci(xr.out_log, "go.dev/dl") ||
+           str_contains_ci(xr.out_log, "falling back") ||
+           str_contains_ci(xr.out_log, "not found in the manifest") ||
+           str_contains_ci(xr.out_log, "unable to find") {
+            return
+        }
+    }
+
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("V1\t${pre.key}\n")
+    let ui: u64 = 0u64
+    while ui < pre.urls.len() {
+        if setup_latest_has_ctl(pre.urls[ui]) || setup_latest_has_ctl(pre.etags[ui]) { return }
+        meta.push_str("URL\t${pre.urls[ui]}\t${pre.etags[ui]}\n")
+        ui += 1u64
+    }
+
+    let home_go_bin = if pre.is_go {
+        let h = ffi_home_dir()
+        if h.is_empty() { "" } else { std.path.join(std.path.join(h, "go"), "bin") }
+    } else { "" }
+    let exe_name = if pre.is_go {
+        if is_windows_target() { "go.exe" } else { "go" }
+    } else {
+        if is_windows_target() { "node.exe" } else { "node" }
+    }
+
+    let tc_count: u64 = 0u64
+    let probe_rel: str = ""
+    let probe_ver: str = ""
+    let pi: u64 = 0u64
+    while pi < xr.out_path.len() {
+        let p = xr.out_path[pi]
+        if extract_rel_within_dir(cache_dir, p) is .Some(rel) {
+            if setup_latest_has_ctl(rel) || !ffi_path_owned_no_symlink(p, true, false) { return }
+            meta.push_str("PATH\tTC\t${rel}\n")
+            tc_count += 1u64
+            let cand = std.path.join(p, exe_name)
+            if probe_rel.is_empty() && file_exists(cand) && ffi_path_owned_no_symlink(cand, false, false) {
+                if extract_rel_within_dir(cache_dir, cand) is .Some(erel) {
+                    let pv = if pre.is_go {
+                        probe_go_exe_version(cand, host_path)
+                    } else {
+                        probe_node_version(cand)
+                    }
+                    if !pv.is_empty() && !setup_latest_has_ctl(erel) && !setup_latest_has_ctl(pv) {
+                        probe_rel = erel
+                        probe_ver = pv
+                    }
+                }
+            }
+        } else if pre.is_go && !home_go_bin.is_empty() && p == home_go_bin {
+            meta.push_str("PATH\tHOME_GO_BIN\n")
+        } else {
+            return
+        }
+        pi += 1u64
+    }
+    if tc_count == 0u64 || probe_rel.is_empty() || probe_ver.is_empty() { return }
+    meta.push_str("PROBE\t${probe_rel}\t${probe_ver}\n")
+
+    let ei: u64 = 0u64
+    while ei < xr.out_env.items.len() {
+        let k = xr.out_env.items[ei].key
+        let v = xr.out_env.items[ei].val
+        if setup_latest_has_ctl(k) || setup_latest_has_ctl(v) { return }
+        meta.push_str("ENV\t${k}\t${v}\n")
+        ei += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < xr.out_outputs.items.len() {
+        let k = xr.out_outputs.items[oi].key
+        let v = xr.out_outputs.items[oi].val
+        if setup_latest_has_ctl(k) || setup_latest_has_ctl(v) { return }
+        meta.push_str("OUT\t${k}\t${v}\n")
+        oi += 1u64
+    }
+
+    // Post-capture race guard: every upstream manifest must STILL match its pre-captured ETag!
+    let ri: u64 = 0u64
+    while ri < pre.urls.len() {
+        let (st, _) = setup_latest_curl_head(pre.urls[ri], pre.etags[ri], host_path)
+        if st != 304 { return }
+        ri += 1u64
+    }
+
+    let tc_parent = std.path.join(cache_dir, "tool-caches")
+    let _ = try std.sys.Fs.make_dir_all(tc_parent)
+    if !ffi_path_owned_no_symlink(tc_parent, true, true) { return }
+    let sl_dir = std.path.join(tc_parent, "setup-latest-v1")
+    let _ = try std.sys.Fs.make_dir_all(sl_dir)
+    if !ffi_path_owned_no_symlink(sl_dir, true, true) { return }
+    let man_p = setup_latest_manifest_path(cache_dir, pre.key)
+    let tmp_p = "${man_p}.${ffi_random_hex(4)}.tmp"
+    let mstr = meta.to_str() ?? ""
+    if !mstr.is_empty() && ffi_write_file_private(tmp_p, mstr) {
+        let _ = try std.sys.Fs.rename(tmp_p, man_p)
         let _ = ffi_rm_rf(tmp_p)
     }
 }

@@ -2002,6 +2002,7 @@ priv fn execute_server_trigger(
     app_cache: std.sync.Shared<std.sync.Mutex<GhAppTokenCache>>,
     host_path: str,
     host_node_env: str,
+    host_net_override: bool,
     server_bin_dir: str,
     server_self_exe: str,
     server_real_gh: str,
@@ -2738,7 +2739,7 @@ priv fn execute_server_trigger(
                 target_url: target_url.clone(),
                 masks: masks_c,
             }
-            let rep = run_workflow_loaded(wf, ro, st_cfg, host_path, host_node_env)
+            let rep = run_workflow_loaded(wf, ro, st_cfg, host_path, host_node_env, host_net_override)
             let any_job_cancelled_wf: bool = false
             let cji: u64 = 0u64
             while cji < rep.results.len() {
@@ -7262,6 +7263,7 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
 
     let host_path = std.sys.Env.var("PATH") ?? ""
     let host_node_env = std.sys.Env.var("NODE_ENV") ?? ""
+    let host_net_override = detect_host_net_override()
     let base_git_env = snapshot_base_git_env()
     let (server_bin_dir, server_self_exe, server_real_gh) = install_server_gh_shim(opts.state_dir, host_path)
 
@@ -7346,7 +7348,7 @@ pub fn cmd_server(move opts_in: ServerOpts) -> u8
                 while true {
                     let rr = try std.sync.Channel.recv(ch_exec)
                     let .Ok(trig) = rr else { break }
-                    execute_server_trigger(move trig, opts, app_cfg, w_ac, host_path, host_node_env, server_bin_dir, server_self_exe, server_real_gh, internal_notify_token, base_git_env.view_of(), w_st)
+                    execute_server_trigger(move trig, opts, app_cfg, w_ac, host_path, host_node_env, host_net_override, server_bin_dir, server_self_exe, server_real_gh, internal_notify_token, base_git_env.view_of(), w_st)
                 }
                 std.sync.Shared.release_mutex(move w_ac)
                 std.sync.Shared.release_mutex(move w_st)
