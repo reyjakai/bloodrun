@@ -8180,12 +8180,14 @@ pub fn corepack_shims_dir_sig(ep_item: str) -> Option<str> needs { std.sys.Fs, B
         let .Ok(sst) = st_r else { return .None }
         sha_update_cstr(mut ch, nm)
         if sst.kind == .Symlink {
-            let .Ok(ltgt) = (try std.sys.Fs.read_link(sp)) else { return .None }
-            sha_update_cstr(mut ch, "L:${ltgt}")
+            let real_t = ffi_realpath(sp)
+            if real_t.is_empty() { return .None }
+            sha_update_cstr(mut ch, "L:${real_t}")
         } else if sst.kind == .File {
             let .Some(stxt) = read_safe_regular_text_capped(sp, 65536u64) else { return .None }
             let sb = std.bytes.of_str(stxt)
-            sha_update_cstr(mut ch, "F:${std.enc.hex_32(std.crypto.sha256(sb.view_of()))}")
+            let xbit = if (sst.mode & 0x49u16) != 0u16 { "X" } else { "F" }
+            sha_update_cstr(mut ch, "${xbit}:${std.enc.hex_32(std.crypto.sha256(sb.view_of()))}")
         } else {
             return .None
         }
@@ -8225,13 +8227,13 @@ priv fn pkg_json_has_active_lifecycle_scripts(ptxt: str, env: KvMap) -> bool {
             let .Ok(prep) = prep_r else { return true }
             let pt = prep.trim()
             if pt.is_empty() { return false }
-            let lh_off = (kv_get_ci(env, "LEFTHOOK") ?? "").trim() == "0"
+            let lh_off = (kv_get(env, "LEFTHOOK") ?? "") == "0"
             if lh_off && (pt == "lefthook install" || pt == "npx lefthook install" ||
                           pt == "if [ -d .git ]; then npx lefthook install; fi" ||
                           pt == "if [ -d .git ]; then lefthook install; fi") {
                 return false
             }
-            let hu_off = (kv_get_ci(env, "HUSKY") ?? "").trim() == "0"
+            let hu_off = (kv_get(env, "HUSKY") ?? "") == "0"
             if hu_off && (pt == "husky" || pt == "husky install" || pt == "npx husky install" ||
                           pt == "if [ -d .git ]; then husky; fi" ||
                           pt == "if [ -d .git ]; then npx husky install; fi") {
@@ -8430,7 +8432,7 @@ pub fn npm_ci_compute_key(cmd: str, workdir: str, env: KvMap, extra_path: [str],
         if file_exists(pkg_path) {
             let .Some(ptxt) = read_safe_regular_text_capped(pkg_path, 4194304u64) else { return .None }
             // Never cache npm workspaces (node_modules symlinks + member packages/*/package.json lifecycle scripts)!
-            if ptxt.contains("\"workspaces\"") {
+            if ptxt.contains("\"workspaces\"") || ptxt.contains("\\u") {
                 return .None
             }
             // If `npm ci` runs lifecycle scripts (strict flag check!) and package.json defines preinstall/install/postinstall/prepare,

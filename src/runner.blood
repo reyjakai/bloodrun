@@ -852,11 +852,18 @@ priv fn classify_parallel_js_check_cmd(cmd: str, workdir: str) -> i64 needs { st
         let ti = idx + 1u64
         while ti < toks.len() {
             let t = toks[ti]
-            if t == "--noEmit" { has_noemit = true }
-            else if t == "--watch" || t == "-w" || t == "--build" || t == "-b" ||
-                    t == "--emitDeclarationOnly" || t == "--declaration" || t == "--outDir" ||
-                    t == "--outFile" || t == "--tsBuildInfoFile" || t == "--incremental" ||
-                    t == "-i" || t == "--generateTrace" {
+            if t == "--noEmit" {
+                if ti + 1u64 < toks.len() && toks[ti + 1u64] == "false" { return 0 }
+                if ti + 1u64 < toks.len() && toks[ti + 1u64] == "true" { ti += 1u64 }
+                has_noemit = true
+            } else if t == "--noEmit=false" {
+                return 0
+            } else if t == "--noEmit=true" {
+                has_noemit = true
+            } else if t == "--watch" || t == "-w" || t == "--build" || t == "-b" ||
+                      t == "--emitDeclarationOnly" || t == "--declaration" || t == "-d" || t == "--outDir" ||
+                      t == "--outFile" || t == "--tsBuildInfoFile" || t == "--incremental" ||
+                      t == "-i" || t == "--generateTrace" {
                 return 0
             }
             ti += 1u64
@@ -925,22 +932,59 @@ priv fn strip_jsonc_comments(txt: str) -> str {
 }
 
 priv fn jsonc_key_bool_val(clean: str, key_quoted: str) -> i64 {
-    // Returns 1 if `"key": true`, -1 if `"key": false`, 0 if absent/other.
-    let pos: u64 = 0u64
+    // Structure-aware scan for `compilerOptions.<key>` (depth 2 inside top-level `compilerOptions`).
+    // Returns 1 if `true`, -1 if `false`, 0 if absent/ambiguous.
     let n = clean.len()
     let klen = key_quoted.len()
+    let i: u64 = 0u64
+    let depth: i64 = 0
+    let in_co: bool = false
+    let co_depth: i64 = 0
     let found: i64 = 0
-    while pos + klen <= n {
-        let .Ok(idx) = (try clean.find_from(key_quoted, pos)) else { break }
-        let p = idx + klen
-        while p < n && (clean.byte(p) == 32u8 || clean.byte(p) == 9u8 || clean.byte(p) == 10u8 || clean.byte(p) == 13u8) { p += 1u64 }
-        if p < n && clean.byte(p) == 58u8 {
-            p += 1u64
-            while p < n && (clean.byte(p) == 32u8 || clean.byte(p) == 9u8 || clean.byte(p) == 10u8 || clean.byte(p) == 13u8) { p += 1u64 }
-            if p + 4u64 <= n && clean[p..p + 4u64] == "true" { found = 1 }
-            else if p + 5u64 <= n && clean[p..p + 5u64] == "false" { found = -1 }
+    while i < n {
+        let b = clean.byte(i)
+        if b == 123u8 { depth += 1; i += 1u64; continue }
+        if b == 125u8 {
+            if in_co && depth == co_depth { in_co = false }
+            depth -= 1
+            if depth < 0 { return 0 }
+            i += 1u64
+            continue
         }
-        pos = idx + klen
+        if b == 34u8 {
+            let st = i
+            i += 1u64
+            let esc: bool = false
+            while i < n {
+                let c = clean.byte(i)
+                i += 1u64
+                if esc { esc = false }
+                else if c == 92u8 { esc = true }
+                else if c == 34u8 { break }
+            }
+            let tok_len = i - st
+            let p = i
+            while p < n && (clean.byte(p) == 32u8 || clean.byte(p) == 9u8 || clean.byte(p) == 10u8 || clean.byte(p) == 13u8) { p += 1u64 }
+            if p < n && clean.byte(p) == 58u8 {
+                p += 1u64
+                while p < n && (clean.byte(p) == 32u8 || clean.byte(p) == 9u8 || clean.byte(p) == 10u8 || clean.byte(p) == 13u8) { p += 1u64 }
+                if depth == 1 && tok_len == 17u64 && clean[st..i] == "\"compilerOptions\"" {
+                    if p < n && clean.byte(p) == 123u8 {
+                        in_co = true
+                        co_depth = depth + 1
+                        depth += 1
+                        i = p + 1u64
+                        continue
+                    }
+                } else if in_co && depth == co_depth && tok_len == klen && clean[st..i] == key_quoted {
+                    if p + 4u64 <= n && clean[p..p + 4u64] == "true" { found = 1 }
+                    else if p + 5u64 <= n && clean[p..p + 5u64] == "false" { found = -1 }
+                    else { found = 0 }
+                }
+            }
+            continue
+        }
+        i += 1u64
     }
     found
 }
@@ -1043,13 +1087,20 @@ priv fn classify_pure_js_chain_leaf(leaf: str, workdir: str) -> i64 needs { std.
         let ti = idx + 1u64
         while ti < toks.len() {
             let t = toks[ti]
-            if t == "--noEmit" { has_noemit = true }
-            else if t == "-p" || t == "--project" {
+            if t == "--noEmit" {
+                if ti + 1u64 < toks.len() && toks[ti + 1u64] == "false" { return 0 }
+                if ti + 1u64 < toks.len() && toks[ti + 1u64] == "true" { ti += 1u64 }
+                has_noemit = true
+            } else if t == "--noEmit=false" {
+                return 0
+            } else if t == "--noEmit=true" {
+                has_noemit = true
+            } else if t == "-p" || t == "--project" {
                 if ti + 1u64 >= toks.len() { return 0 }
                 ti += 1u64
                 cfg_rel = toks[ti].clone()
             } else if t == "--watch" || t == "-w" || t == "--build" || t == "-b" ||
-                      t == "--emitDeclarationOnly" || t == "--declaration" || t == "--outDir" ||
+                      t == "--emitDeclarationOnly" || t == "--declaration" || t == "-d" || t == "--outDir" ||
                       t == "--outFile" || t == "--tsBuildInfoFile" || t == "--incremental" ||
                       t == "-i" || t == "--generateTrace" {
                 return 0
@@ -2055,19 +2106,23 @@ priv fn deltas_contain_secret(masks: [str], env_d: KvMap, path_d: [str], outs: K
             while li < lines.len() {
                 let ln = lines[li].trim()
                 if ln.len() >= 3u64 {
+                    let jln = ln.replace("\\", "\\\\").replace("\"", "\\\"").replace("\t", "\\t")
+                    let chk_j = (jln != ln)
                     let i: u64 = 0u64
                     while i < env_d.items.len() {
-                        if env_d.items[i].val.contains(ln) { return true }
+                        if env_d.items[i].key.contains(ln) || env_d.items[i].val.contains(ln) ||
+                           (chk_j && (env_d.items[i].key.contains(jln) || env_d.items[i].val.contains(jln))) { return true }
                         i += 1u64
                     }
                     let j: u64 = 0u64
                     while j < path_d.len() {
-                        if path_d[j].contains(ln) { return true }
+                        if path_d[j].contains(ln) || (chk_j && path_d[j].contains(jln)) { return true }
                         j += 1u64
                     }
                     let k: u64 = 0u64
                     while k < outs.items.len() {
-                        if outs.items[k].val.contains(ln) { return true }
+                        if outs.items[k].key.contains(ln) || outs.items[k].val.contains(ln) ||
+                           (chk_j && (outs.items[k].key.contains(jln) || outs.items[k].val.contains(jln))) { return true }
                         k += 1u64
                     }
                 }
@@ -7768,9 +7823,35 @@ priv fn execute_single_job(
                                     }
                                     let uv_env_applied: bool = false
                                     let cmd_tr_lo = std.text.ascii_lower_str(cmd_str.trim())
-                                    let is_uv_locked_cmd = (cmd_tr_lo.starts_with("uv run ") || cmd_tr_lo.starts_with("uv sync ")) &&
-                                                           cmd_tr_lo.contains("--locked") && !cmd_tr_lo.contains("\n") &&
-                                                           file_exists(std.path.join(workdir, "uv.lock"))
+                                    let uv_raw_toks = cmd_tr_lo.replace("\t", " ").split(" ")
+                                    let uv_toks: Vec<str> = []
+                                    let uti: u64 = 0u64
+                                    while uti < uv_raw_toks.len() {
+                                        let ut = uv_raw_toks[uti].trim()
+                                        if !ut.is_empty() { uv_toks.push(str_own(ut)) }
+                                        uti += 1u64
+                                    }
+                                    let uv_has_locked: bool = false
+                                    let uv_is_tox: bool = false
+                                    if !cmd_tr_lo.contains("\n") && !cmd_tr_lo.contains(";") && !cmd_tr_lo.contains("&&") && !cmd_tr_lo.contains("||") && !cmd_tr_lo.contains("|") &&
+                                       uv_toks.len() >= 3u64 && uv_toks[0u64] == "uv" && (uv_toks[1u64] == "run" || uv_toks[1u64] == "sync") {
+                                        let ui: u64 = 2u64
+                                        while ui < uv_toks.len() {
+                                            let tk = uv_toks[ui]
+                                            if tk == "--locked" { uv_has_locked = true; ui += 1u64; continue }
+                                            if tk == "--group" || tk == "--extra" || tk == "--python" || tk == "--directory" || tk == "--project" || tk == "--with" {
+                                                ui += 2u64; continue
+                                            }
+                                            if tk == "--" {
+                                                if ui + 1u64 < uv_toks.len() && uv_toks[ui + 1u64] == "tox" { uv_is_tox = true }
+                                                break
+                                            }
+                                            if tk.starts_with("-") { ui += 1u64; continue }
+                                            if uv_toks[1u64] == "run" && tk == "tox" { uv_is_tox = true }
+                                            break
+                                        }
+                                    }
+                                    let is_uv_locked_cmd = uv_has_locked && file_exists(std.path.join(workdir, "uv.lock"))
                                     if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied &&
                                        eff_use_cache && event_name == "push" && !cg_is_pr &&
                                        !(opts.sandbox || opts.sandbox_strict) && !cache_dir.is_empty() && !repo_root.is_empty() &&
@@ -7798,7 +7879,7 @@ priv fn execute_single_job(
                                         if !job_refs_uvenv {
                                             let raw_u_repo = std.text.ascii_lower_str((kv_get(ectx.github, "repository") ?? "").trim())
                                             let uh = std.crypto.Sha256.new()
-                                            sha_update_len(mut uh, "uv-env-v1")
+                                            sha_update_len(mut uh, "uv-env-v2")
                                             sha_update_len(mut uh, opts.cache_scope)
                                             sha_update_len(mut uh, repo_root)
                                             sha_update_len(mut uh, raw_u_repo)
@@ -7806,6 +7887,12 @@ priv fn execute_single_job(
                                             sha_update_len(mut uh, cg_ref)
                                             sha_update_len(mut uh, job.instance_id)
                                             sha_update_len(mut uh, logical_wd)
+                                            let u_lock_p = std.path.join(workdir, "uv.lock")
+                                            if (try std.sys.Fs.read(u_lock_p)) is .Ok(ulb) { sha_update_len(mut uh, "LOCK:${std.enc.hex_32(std.crypto.sha256(ulb.view_of()))}") }
+                                            let u_pyp_p = std.path.join(workdir, "pyproject.toml")
+                                            if (try std.sys.Fs.read(u_pyp_p)) is .Ok(upb) { sha_update_len(mut uh, "PYP:${std.enc.hex_32(std.crypto.sha256(upb.view_of()))}") }
+                                            let u_tox_p = std.path.join(workdir, "tox.ini")
+                                            if (try std.sys.Fs.read(u_tox_p)) is .Ok(utb) { sha_update_len(mut uh, "TOX:${std.enc.hex_32(std.crypto.sha256(utb.view_of()))}") }
                                             let u_norm_ep = normalize_extra_path_for_cache(extra_path.view_of())
                                             let uei: u64 = 0u64
                                             while uei < u_norm_ep.len() { sha_update_len(mut uh, u_norm_ep[uei]); uei += 1u64 }
@@ -7821,7 +7908,7 @@ priv fn execute_single_job(
                                                     if ffi_path_owned_no_symlink(uv_venv_dir, true, true) {
                                                         kv_copy(mut exec_env, step_env)
                                                         kv_set(mut exec_env, "UV_PROJECT_ENVIRONMENT", uv_venv_dir)
-                                                        if cmd_tr_lo.contains(" tox ") || cmd_tr_lo.ends_with(" tox") {
+                                                        if uv_is_tox {
                                                             let tox_root = std.path.join(tc_parent_u, "tox-work")
                                                             let _ = try std.sys.Fs.make_dir_all(tox_root)
                                                             if ffi_path_owned_no_symlink(tox_root, true, true) {

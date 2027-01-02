@@ -2803,12 +2803,13 @@ static bool tr_blob_has_secret(const uint8_t *raw, size_t len, const br_strlist 
             while (ll > 0 && (p[ll - 1] == ' ' || p[ll - 1] == '\t')) ll--;
             if (ll >= 3) {
                 if (memmem(raw, len, p, ll) != NULL) return true;
-                if (ll <= 2048) {
+                if (ll <= 4096) {
                     /* Also match JSON-escaped forms (e.g. JSON.stringify(secret) in $GITHUB_OUTPUT or JSON blobs). */
-                    char jesc[4096];
+                    static const char jhx[16] = "0123456789abcdef";
+                    char jesc[8200];
                     size_t ji = 0;
                     bool has_esc = false;
-                    for (size_t k = 0; k < ll && ji + 2 < sizeof(jesc); k++) {
+                    for (size_t k = 0; k < ll && ji + 6 < sizeof(jesc); k++) {
                         unsigned char ch = (unsigned char)p[k];
                         if (ch == '"' || ch == '\\') {
                             jesc[ji++] = '\\'; jesc[ji++] = (char)ch; has_esc = true;
@@ -2818,6 +2819,9 @@ static bool tr_blob_has_secret(const uint8_t *raw, size_t len, const br_strlist 
                             jesc[ji++] = '\\'; jesc[ji++] = 'b'; has_esc = true;
                         } else if (ch == '\f') {
                             jesc[ji++] = '\\'; jesc[ji++] = 'f'; has_esc = true;
+                        } else if (ch < 0x20U) {
+                            jesc[ji++] = '\\'; jesc[ji++] = 'u'; jesc[ji++] = '0'; jesc[ji++] = '0';
+                            jesc[ji++] = jhx[ch >> 4]; jesc[ji++] = jhx[ch & 15U]; has_esc = true;
                         } else {
                             jesc[ji++] = (char)ch;
                         }

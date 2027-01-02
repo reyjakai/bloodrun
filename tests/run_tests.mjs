@@ -14662,3 +14662,217 @@ jobs:
   const ip = rd1.stdout.indexOf('SH_PRETTIER:');
   assert.ok(ie >= 0 && ip > ie, `pnpm lint shorthand must decompose and preserve leaf order: ${rd1.stdout}`);
 });
+
+test('201. SC11 security fixes: exact LEFTHOOK/HUSKY gating, npm \\u guard, tsc --noEmit false / brace-aware tsconfig, uv token parsing + lock hash, and JSON-escaped secret delta scan', async (t) => {
+  // 1) LEFTHOOK: " 0 " and lowercase lefthook: "0" must NOT skip prepare / hit npm ci cache!
+  const w1 = await mkWork(t);
+  const c1 = await mkWork(t);
+  const prepLog = join(c1, 'prep-runs.txt');
+  const fakeBin1 = await mkWork(t);
+  await mkdir(join(w1, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(w1, '.gitignore'), 'node_modules/\n');
+  await writeFile(join(w1, 'package.json'), JSON.stringify({
+    name: 't201-lh', version: '1.0.0', scripts: { prepare: 'lefthook install' },
+  }));
+  await writeFile(join(w1, 'package-lock.json'), JSON.stringify({
+    name: 't201-lh', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 't201-lh', version: '1.0.0' } },
+  }));
+  await writeFile(join(fakeBin1, 'npm-stub.mjs'), `
+import fs from 'node:fs';
+fs.mkdirSync('node_modules', { recursive: true });
+fs.writeFileSync('node_modules/.ok', '1');
+fs.appendFileSync(${JSON.stringify(prepLog)}, 'RUN\\n');
+`);
+  if (isWin) {
+    await writeFile(join(fakeBin1, 'npm.cmd'), `@echo off\r\nnode "%~dp0npm-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(fakeBin1, 'npm'), `#!/bin/sh\nexec node "$(dirname "$0")/npm-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  const pathSep = isWin ? ';' : ':';
+  const envNpc = { ...process.env, PATH: `${fakeBin1}${pathSep}${process.env.PATH || ''}` };
+  for (const [tag, envYaml] of [
+    ['ws', 'LEFTHOOK: " 0 "'],
+    ['lc', 'lefthook: "0"'],
+  ]) {
+    await writeFile(join(w1, '.github', 'workflows', `lh_${tag}.yml`), `name: Lh${tag}
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    env:
+      ${envYaml}
+    steps:
+      - shell: ${SHELL}
+        run: npm ci
+`);
+  }
+  await initGitRepo(w1);
+  for (const tag of ['ws', 'lc']) {
+    const rA = await runBr(['run', `.github/workflows/lh_${tag}.yml`, '-C', w1, '--cache', '--cache-dir', c1, '--json'], { env: envNpc });
+    assert.equal(rA.code, 0, rA.stderr + rA.stdout);
+    const rB = await runBr(['run', `.github/workflows/lh_${tag}.yml`, '-C', w1, '--cache', '--cache-dir', c1, '--json'], { env: envNpc });
+    assert.equal(rB.code, 0, rB.stderr + rB.stdout);
+    assert.equal(JSON.parse(rB.stdout).workflows[0].jobs[0].steps[0].cached, false, `LEFTHOOK ${tag} must NOT hit npm ci cache`);
+  }
+
+  // \u0070ostinstall in package.json must refuse npm ci cache even with LEFTHOOK=0!
+  const w1u = await mkWork(t);
+  const c1u = await mkWork(t);
+  await mkdir(join(w1u, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(w1u, '.gitignore'), 'node_modules/\n');
+  await writeFile(join(w1u, 'package.json'), '{"name":"t201-u","version":"1.0.0","scripts":{"\\u0070ostinstall":"node -e 0"}}');
+  await writeFile(join(w1u, 'package-lock.json'), JSON.stringify({
+    name: 't201-u', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 't201-u', version: '1.0.0' } },
+  }));
+  await writeFile(join(w1u, '.github', 'workflows', 'u.yml'), `name: U201
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm ci
+`);
+  await initGitRepo(w1u);
+  const ru1 = await runBr(['run', '.github/workflows/u.yml', '-C', w1u, '--cache', '--cache-dir', c1u, '--json'], { env: envNpc });
+  assert.equal(ru1.code, 0, ru1.stderr + ru1.stdout);
+  const ru2 = await runBr(['run', '.github/workflows/u.yml', '-C', w1u, '--cache', '--cache-dir', c1u, '--json'], { env: envNpc });
+  assert.equal(ru2.code, 0, ru2.stderr + ru2.stdout);
+  assert.equal(JSON.parse(ru2.stdout).workflows[0].jobs[0].steps[0].cached, false, '\\u escape in package.json must refuse npm ci cache');
+
+  // 2) tsc --noEmit false and nested dummy "noEmit": true MUST NOT be parallelized as pure read-only!
+  const w2 = await mkWork(t);
+  const c2 = await mkWork(t);
+  const bin2 = join(w2, 'node_modules', '.bin');
+  await mkdir(join(w2, '.github', 'workflows'), { recursive: true });
+  await mkdir(bin2, { recursive: true });
+  await writeFile(join(w2, 'tsc-impl.mjs'), `
+import fs from 'node:fs';
+if (!process.argv.includes('--bad')) {
+  fs.writeFileSync('emitted.txt', 'EMITTED');
+  process.exit(2);
+}
+console.log('SHOULD_NOT_RUN');
+`);
+  await writeFile(join(w2, 'eslint-impl.mjs'), `console.log('ESLINT_RAN');`);
+  if (isWin) {
+    await writeFile(join(bin2, 'tsc.cmd'), `@echo off\r\nnode "%~dp0..\\..\\tsc-impl.mjs" %*\r\n`);
+    await writeFile(join(bin2, 'eslint.cmd'), `@echo off\r\nnode "%~dp0..\\..\\eslint-impl.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(bin2, 'tsc'), `#!/bin/sh\nexec node "$(dirname "$0")/../../tsc-impl.mjs" "$@"\n`, { mode: 0o755 });
+    await writeFile(join(bin2, 'eslint'), `#!/bin/sh\nexec node "$(dirname "$0")/../../eslint-impl.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(w2, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { noEmit: false },
+    dummy: { noEmit: true },
+  }));
+  await writeFile(join(w2, 'package.json'), JSON.stringify({
+    name: 't201-tsc', version: '1.0.0', scripts: { bad1: 'tsc --noEmit false && eslint .', bad2: 'tsc -p tsconfig.json && eslint .' },
+  }));
+  await writeFile(join(w2, '.github', 'workflows', 't201_tsc.yml'), `name: T201Tsc
+on: push
+jobs:
+  a:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm run bad1
+  b:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm run bad2
+`);
+  await initGitRepo(w2);
+  for (const jobId of ['a', 'b']) {
+    const rt = await runBr(['run', '.github/workflows/t201_tsc.yml', '-C', w2, '-j', jobId, '--cache', '--cache-dir', c2, '--json']);
+    assert.notEqual(rt.code, 0);
+    const outLog = JSON.stringify(JSON.parse(rt.stdout).workflows[0].jobs[0].steps[0].log || '');
+    assert.ok(!outLog.includes('ESLINT_RAN'), `job ${jobId} must NOT run eslint concurrently/after failing mutating tsc: ${outLog}`);
+  }
+
+  // 3) uv token parsing + uv.lock hashing
+  const w3 = await mkWork(t);
+  const c3 = await mkWork(t);
+  const bin3 = await mkWork(t);
+  await mkdir(join(w3, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(w3, 'uv.lock'), 'version = 1\n');
+  await writeFile(join(w3, 'pyproject.toml'), '[project]\nname="t201"\nversion="0.1.0"\n');
+  await writeFile(join(bin3, 'uv-stub.mjs'), `
+import fs from 'node:fs';
+fs.appendFileSync(process.env.GITHUB_OUTPUT, 'uve=' + (process.env.UV_PROJECT_ENVIRONMENT || '') + '\\ntox=' + (process.env.TOX_WORK_DIR || '') + '\\n');
+`);
+  if (isWin) {
+    await writeFile(join(bin3, 'uv.cmd'), `@echo off\r\nnode "%~dp0uv-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(bin3, 'uv'), `#!/bin/sh\nexec node "$(dirname "$0")/uv-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(w3, '.github', 'workflows', 't201_uv.yml'), `name: T201Uv
+on: push
+jobs:
+  fake_locked:
+    runs-on: ${RUNS_ON}
+    env:
+      PATH: ${JSON.stringify(bin3 + pathSep + (process.env.PATH || ''))}
+    outputs:
+      uve: \${{ steps.u.outputs.uve }}
+      tox: \${{ steps.u.outputs.tox }}
+    steps:
+      - id: u
+        shell: ${SHELL}
+        run: uv run python -c "print(1)" --locked tox
+  real_locked:
+    runs-on: ${RUNS_ON}
+    env:
+      PATH: ${JSON.stringify(bin3 + pathSep + (process.env.PATH || ''))}
+    outputs:
+      uve: \${{ steps.u.outputs.uve }}
+    steps:
+      - id: u
+        shell: ${SHELL}
+        run: uv run --locked python -c "print(1)"
+`);
+  await initGitRepo(w3);
+  const rFake = await runBr(['run', '.github/workflows/t201_uv.yml', '-C', w3, '-j', 'fake_locked', '--cache', '--cache-dir', c3, '--json']);
+  assert.equal(rFake.code, 0, rFake.stderr + rFake.stdout);
+  const oFake = JSON.parse(rFake.stdout).workflows[0].jobs[0].outputs;
+  assert.equal(oFake.uve || '', '', 'subcommand --locked arg must NOT trigger UV_PROJECT_ENVIRONMENT reuse');
+  assert.equal(oFake.tox || '', '', 'subcommand tox arg must NOT trigger TOX_WORK_DIR reuse');
+
+  const rL1 = await runBr(['run', '.github/workflows/t201_uv.yml', '-C', w3, '-j', 'real_locked', '--cache', '--cache-dir', c3, '--json']);
+  assert.equal(rL1.code, 0, rL1.stderr + rL1.stdout);
+  const u1 = JSON.parse(rL1.stdout).workflows[0].jobs[0].outputs.uve;
+  await writeFile(join(w3, 'uv.lock'), 'version = 2\n');
+  const rL2 = await runBr(['run', '.github/workflows/t201_uv.yml', '-C', w3, '-j', 'real_locked', '--cache', '--cache-dir', c3, '--json']);
+  assert.equal(rL2.code, 0, rL2.stderr + rL2.stdout);
+  const u2 = JSON.parse(rL2.stdout).workflows[0].jobs[0].outputs.uve;
+  assert.ok(u1 && u2 && u1 !== u2, `changing uv.lock must isolate UV_PROJECT_ENVIRONMENT: ${u1} vs ${u2}`);
+
+  // 4) JSON-escaped secret in $GITHUB_OUTPUT must refuse caching (step cache on Win, trace/step cache on Linux)
+  const w4 = await mkWork(t);
+  const c4 = await mkWork(t);
+  await mkdir(join(w4, '.github', 'workflows'), { recursive: true });
+  const jsec = 'SC11_JESC_"QUOTED"_201';
+  await writeFile(join(w4, 'emit_jsec.mjs'), `
+import fs from 'node:fs';
+fs.appendFileSync(process.env.GITHUB_OUTPUT, 'v=' + JSON.stringify(process.env.S || '') + '\\n');
+`);
+  await writeFile(join(w4, '.github', 'workflows', 't201_sec.yml'), `name: T201Sec
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - id: s
+        shell: ${SHELL}
+        env:
+          S: \${{ secrets.S }}
+        run: node emit_jsec.mjs
+`);
+  await initGitRepo(w4);
+  const rs1 = await runBr(['run', '.github/workflows/t201_sec.yml', '-C', w4, '--cache', '--cache-dir', c4, '-s', `S=${jsec}`, '--json']);
+  assert.equal(rs1.code, 0, rs1.stderr + rs1.stdout);
+  const rs2 = await runBr(['run', '.github/workflows/t201_sec.yml', '-C', w4, '--cache', '--cache-dir', c4, '-s', `S=${jsec}`, '--json']);
+  assert.equal(rs2.code, 0, rs2.stderr + rs2.stdout);
+  assert.equal(JSON.parse(rs2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'JSON-escaped secret in GITHUB_OUTPUT must refuse cache');
+});

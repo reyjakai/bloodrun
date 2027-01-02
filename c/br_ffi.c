@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -507,22 +508,58 @@ extern bool br_win_handle_owned_by_current_user(HANDLE h);
 
 #ifndef _WIN32
 static bool br_gid_is_user_private_group(gid_t gid, uid_t uid) {
-    if (gid != getegid()) return false;
+    if (uid == 0 || uid != geteuid() || gid != getegid()) return false;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static bool cached = false;
+    static uid_t c_uid = 0;
+    static gid_t c_gid = 0;
+    static bool c_ok = false;
+    pthread_mutex_lock(&mu);
+    if (cached && c_uid == uid && c_gid == gid) {
+        bool r = c_ok;
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
+    bool ok = false;
     struct passwd pw;
     struct passwd *pwp = NULL;
-    char pwbuf[1024];
-    if (getpwuid_r(uid, &pw, pwbuf, sizeof(pwbuf), &pwp) != 0 || !pwp || !pwp->pw_name) return false;
-    struct group gr;
-    struct group *grp = NULL;
-    char grbuf[4096];
-    if (getgrgid_r(gid, &gr, grbuf, sizeof(grbuf), &grp) != 0 || !grp || !grp->gr_name) return false;
-    if (strcmp(gr.gr_name, pw.pw_name) != 0) return false;
-    if (gr.gr_mem) {
-        for (char **m = gr.gr_mem; *m; m++) {
-            if (strcmp(*m, pw.pw_name) != 0) return false;
+    char pwbuf[4096];
+    char uname[256];
+    if (getpwuid_r(uid, &pw, pwbuf, sizeof(pwbuf), &pwp) == 0 && pwp && pwp->pw_name &&
+        pwp->pw_gid == gid && strlen(pwp->pw_name) < sizeof(uname)) {
+        strcpy(uname, pwp->pw_name);
+        struct group gr;
+        struct group *grp = NULL;
+        char grbuf[16384];
+        if (getgrgid_r(gid, &gr, grbuf, sizeof(grbuf), &grp) == 0 && grp && grp->gr_name &&
+            strcmp(gr.gr_name, uname) == 0) {
+            bool mem_ok = true;
+            if (gr.gr_mem) {
+                for (char **m = gr.gr_mem; *m; m++) {
+                    if (strcmp(*m, uname) != 0) { mem_ok = false; break; }
+                }
+            }
+            if (mem_ok) {
+                bool other_primary = false;
+                setpwent();
+                struct passwd *pe;
+                while ((pe = getpwent()) != NULL) {
+                    if (pe->pw_gid == gid && pe->pw_uid != uid) {
+                        other_primary = true;
+                        break;
+                    }
+                }
+                endpwent();
+                ok = !other_primary;
+            }
         }
     }
-    return true;
+    cached = true;
+    c_uid = uid;
+    c_gid = gid;
+    c_ok = ok;
+    pthread_mutex_unlock(&mu);
+    return ok;
 }
 #endif
 
@@ -552,7 +589,7 @@ int32_t br_ffi_path_owned_no_symlink(const uint8_t *path, size_t plen, int32_t w
     bool ok = false;
     if (fd >= 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_uid == getuid()) {
+        if (fstat(fd, &st) == 0 && st.st_uid == geteuid()) {
             bool kind_ok = want_dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
             if (kind_ok) {
                 if (chmod_0700 == 1) {
