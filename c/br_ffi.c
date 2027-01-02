@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <pwd.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -504,6 +505,27 @@ int32_t br_ffi_chmod(const uint8_t *path, size_t plen, uint32_t mode) {
 extern bool br_win_handle_owned_by_current_user(HANDLE h);
 #endif
 
+#ifndef _WIN32
+static bool br_gid_is_user_private_group(gid_t gid, uid_t uid) {
+    if (gid != getegid()) return false;
+    struct passwd pw;
+    struct passwd *pwp = NULL;
+    char pwbuf[1024];
+    if (getpwuid_r(uid, &pw, pwbuf, sizeof(pwbuf), &pwp) != 0 || !pwp || !pwp->pw_name) return false;
+    struct group gr;
+    struct group *grp = NULL;
+    char grbuf[4096];
+    if (getgrgid_r(gid, &gr, grbuf, sizeof(grbuf), &grp) != 0 || !grp || !grp->gr_name) return false;
+    if (strcmp(gr.gr_name, pw.pw_name) != 0) return false;
+    if (gr.gr_mem) {
+        for (char **m = gr.gr_mem; *m; m++) {
+            if (strcmp(*m, pw.pw_name) != 0) return false;
+        }
+    }
+    return true;
+}
+#endif
+
 int32_t br_ffi_path_owned_no_symlink(const uint8_t *path, size_t plen, int32_t want_dir, int32_t chmod_0700) {
     char *p = dup_slice(path, plen);
     if (!p) return 0;
@@ -536,7 +558,13 @@ int32_t br_ffi_path_owned_no_symlink(const uint8_t *path, size_t plen, int32_t w
                 if (chmod_0700 == 1) {
                     ok = (fchmod(fd, 0700) == 0);
                 } else if (chmod_0700 == 2) {
-                    ok = ((st.st_mode & 0022U) == 0);
+                    if ((st.st_mode & S_IWOTH) != 0) {
+                        ok = false;
+                    } else if ((st.st_mode & S_IWGRP) != 0) {
+                        ok = br_gid_is_user_private_group(st.st_gid, st.st_uid);
+                    } else {
+                        ok = true;
+                    }
                 } else {
                     ok = !(want_dir && (st.st_mode & S_IWOTH) != 0);
                 }

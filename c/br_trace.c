@@ -694,15 +694,18 @@ static bool tr_is_proc_safe_stat(const char *p) {
     if (strcmp(p, "/proc/cpuinfo") == 0 || strcmp(p, "/proc/meminfo") == 0 ||
         strcmp(p, "/proc/stat") == 0 || strcmp(p, "/proc/loadavg") == 0 ||
         strcmp(p, "/proc/uptime") == 0 || strcmp(p, "/proc/version") == 0 ||
+        strcmp(p, "/proc/version_signature") == 0 ||
         strcmp(p, "/proc/filesystems") == 0 || strcmp(p, "/proc/partitions") == 0 ||
         tr_path_prefix_eq(p, "/proc/sys/kernel", 16)) {
         return true;
     }
     if (strcmp(p, "/proc/self/stat") == 0 || strcmp(p, "/proc/self/status") == 0 ||
+        strcmp(p, "/proc/self/statm") == 0 || strcmp(p, "/proc/self/maps") == 0 ||
         strcmp(p, "/proc/self/cgroup") == 0 || strcmp(p, "/proc/self/auxv") == 0 ||
         strcmp(p, "/proc/self/limits") == 0 || strcmp(p, "/proc/self/oom_score_adj") == 0 ||
         strcmp(p, "/proc/self/schedstat") == 0 || strcmp(p, "/proc/self/comm") == 0 ||
-        strcmp(p, "/proc/thread-self/stat") == 0 || strcmp(p, "/proc/thread-self/status") == 0) {
+        strcmp(p, "/proc/thread-self/stat") == 0 || strcmp(p, "/proc/thread-self/status") == 0 ||
+        strcmp(p, "/proc/thread-self/statm") == 0 || strcmp(p, "/proc/thread-self/maps") == 0) {
         return true;
     }
     return false;
@@ -710,6 +713,7 @@ static bool tr_is_proc_safe_stat(const char *p) {
 
 static bool tr_is_proc_sensitive(const char *p) {
     if (!tr_path_prefix_eq(p, "/proc", 5)) return false;
+    if (tr_is_proc_safe_stat(p)) return false;
     const char *s = p + 5;
     if (*s != '/') return false;
     s++;
@@ -719,7 +723,9 @@ static bool tr_is_proc_sensitive(const char *p) {
     if (strcmp(leaf, "environ") == 0 || strcmp(leaf, "cmdline") == 0 ||
         strcmp(leaf, "mem") == 0 || strcmp(leaf, "maps") == 0 ||
         strcmp(leaf, "smaps") == 0 || strcmp(leaf, "mounts") == 0 ||
-        strcmp(leaf, "mountinfo") == 0 || tr_path_prefix_eq(leaf, "fdinfo", 6)) {
+        strcmp(leaf, "mountinfo") == 0 || tr_path_prefix_eq(leaf, "fdinfo", 6) ||
+        tr_path_prefix_eq(leaf, "root", 4) || tr_path_prefix_eq(leaf, "cwd", 3) ||
+        tr_path_prefix_eq(leaf, "map_files", 9)) {
         return true;
     }
     /* Also catch /proc/<pid>/task/<tid>/{environ,cmdline,mem,...} */
@@ -1052,7 +1058,11 @@ static int tr_resolve_at(
 
     /* Fast path for clean absolute paths (no "..", no "//", no "/.") */
     if (raw_path[0] == '/' && strstr(raw_path, "..") == NULL && strstr(raw_path, "//") == NULL) {
-        /* Fail closed on sensitive /proc entries (environ, cmdline, mem, maps, mounts, fdinfo) */
+        /* Instant bypass for safe self/kernel /proc stats (must run before walking /proc/self -> /proc/<tid>) */
+        if (tr_is_proc_safe_stat(raw_path)) {
+            return -1;
+        }
+        /* Fail closed on sensitive /proc entries (environ, cmdline, mem, maps, mounts, fdinfo, root, cwd) */
         if (tr_is_proc_sensitive(raw_path)) {
             tr_set_untraced(c, "PROC_SENSITIVE");
             return -1;
@@ -1183,19 +1193,29 @@ static int tr_resolve_at(
             return -1;
         }
 
+        if (tr_is_proc_sensitive(cur)) {
+            tr_set_untraced(c, "PROC_SENSITIVE");
+            return -1;
+        }
         if (S_ISLNK(st.st_mode)) {
             char target[4096];
             ssize_t tn = readlink(cur, target, sizeof(target) - 1);
             if (tn <= 0) return -1;
             target[tn] = '\0';
-            /* Handle /proc/<pid>/fd/N pointing to deleted files or non-FS kernel objects */
+            /* Handle /proc/<pid>/fd/N pointing to deleted files or non-FS kernel objects, and map /proc/self to tracee tid */
             if (tr_path_prefix_eq(cur, "/proc", 5)) {
-                size_t tln = (size_t)tn;
-                if (tln > 10 && strcmp(target + tln - 10, " (deleted)") == 0) {
-                    tr_set_untraced(c, "DELETED_FD");
-                    return -1;
+                if (strcmp(cur, "/proc/self") == 0 || strcmp(cur, "/proc/thread-self") == 0) {
+                    int n = snprintf(target, sizeof(target), "/proc/%d", (int)tid);
+                    if (n <= 0 || (size_t)n >= sizeof(target)) return -1;
+                    tn = (ssize_t)n;
+                } else {
+                    size_t tln = (size_t)tn;
+                    if (tln > 10 && strcmp(target + tln - 10, " (deleted)") == 0) {
+                        tr_set_untraced(c, "DELETED_FD");
+                        return -1;
+                    }
+                    if (target[0] != '/') return -1;
                 }
-                if (target[0] != '/') return -1;
             } else if (record_intermediates) {
                 tr_record_link(c, cur, target);
             }
