@@ -2049,6 +2049,67 @@ bool br_copy_tree_workspace(const char *src, const char *dst) {
     return true;
 }
 
+bool br_touch_mtime_ns(const char *path, int64_t mtime_ns) {
+    if (!path || !*path || mtime_ns <= 0) return false;
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT) || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+    HANDLE h = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    uint64_t ft100 = (uint64_t)(mtime_ns / 100LL) + 116444736000000000ULL;
+    FILETIME ft;
+    ft.dwLowDateTime = (DWORD)(ft100 & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = (DWORD)(ft100 >> 32);
+    BOOL ok = SetFileTime(h, NULL, &ft, &ft);
+    CloseHandle(h);
+    return ok != 0;
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)(mtime_ns / 1000000000LL);
+    ts[0].tv_nsec = (long)(mtime_ns % 1000000000LL);
+    ts[1] = ts[0];
+    return utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0;
+#endif
+}
+
+bool br_move_dir_fast(const char *src_in, const char *dst_in) {
+    if (!src_in || !*src_in || !dst_in || !*dst_in) return false;
+    char *src = br_strip_trailing_seps(src_in);
+    char *dst = br_strip_trailing_seps(dst_in);
+    if (!src || !dst) { free(src); free(dst); return false; }
+#ifdef _WIN32
+    DWORD sattr = GetFileAttributesA(src);
+    if (sattr == INVALID_FILE_ATTRIBUTES || (sattr & FILE_ATTRIBUTE_REPARSE_POINT) || !(sattr & FILE_ATTRIBUTE_DIRECTORY)) {
+        free(src); free(dst); return false;
+    }
+    if (GetFileAttributesA(dst) != INVALID_FILE_ATTRIBUTES) {
+        free(src); free(dst); return false;
+    }
+    if (MoveFileExA(src, dst, 0)) { free(src); free(dst); return true; }
+    if (GetLastError() != ERROR_NOT_SAME_DEVICE) { free(src); free(dst); return false; }
+    bool ok = br_copy_tree_fast(src, dst, false, false);
+    if (ok) { (void)br_rm_rf(src); } else { (void)br_rm_rf(dst); }
+    free(src); free(dst);
+    return ok;
+#else
+    struct stat sst, dst_st;
+    if (lstat(src, &sst) != 0 || !S_ISDIR(sst.st_mode)) { free(src); free(dst); return false; }
+    if (lstat(dst, &dst_st) == 0) { free(src); free(dst); return false; }
+    if (rename(src, dst) == 0) { free(src); free(dst); return true; }
+    if (errno != EXDEV) { free(src); free(dst); return false; }
+    bool ok = br_copy_tree_fast(src, dst, false, false);
+    if (ok) { (void)br_rm_rf(src); } else { (void)br_rm_rf(dst); }
+    free(src); free(dst);
+    return ok;
+#endif
+}
+
 void br_path_join(char *out, size_t cap, const char *a, const char *b) {
     if (!a || !*a) { snprintf(out, cap, "%s", b ? b : ""); return; }
     if (!b || !*b) { snprintf(out, cap, "%s", a); return; }

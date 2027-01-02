@@ -17,6 +17,8 @@ pub shareable extern service BrCore {
 
     fn copy_tree_fast(src: [u8], dst: [u8], try_hl: i32, skip_git: i32) -> i32 = "br_ffi_copy_tree_fast"
     fn copy_tree_workspace(src: [u8], dst: [u8]) -> i32 = "br_ffi_copy_tree_workspace"
+    fn touch_mtime_ns(path: [u8], mtime_ns: i64) -> i32 = "br_ffi_touch_mtime_ns"
+    fn move_dir_fast(src: [u8], dst: [u8]) -> i32 = "br_ffi_move_dir_fast"
     fn copy_file_fast(src: [u8], dst: [u8], try_hl: i32) -> i32 = "br_ffi_copy_file_fast"
     fn chmod_tree_ro(dir: [u8]) -> i32 = "br_ffi_chmod_tree_ro"
     fn rm_rf(path: [u8]) -> i32 = "br_ffi_rm_rf"
@@ -143,6 +145,17 @@ pub fn ffi_copy_tree_workspace(src: str, dst: str) -> bool needs { BrCore } {
     let sb = std.bytes.of_str(src)
     let db = std.bytes.of_str(dst)
     BrCore.copy_tree_workspace(sb.view_of(), db.view_of()) != 0
+}
+
+pub fn ffi_touch_mtime_ns(path: str, mtime_ns: i64) -> bool needs { BrCore } {
+    let pb = std.bytes.of_str(path)
+    BrCore.touch_mtime_ns(pb.view_of(), mtime_ns) != 0
+}
+
+pub fn ffi_move_dir_fast(src: str, dst: str) -> bool needs { BrCore } {
+    let sb = std.bytes.of_str(src)
+    let db = std.bytes.of_str(dst)
+    BrCore.move_dir_fast(sb.view_of(), db.view_of()) != 0
 }
 
 pub fn ffi_copy_file_fast(src: str, dst: str, try_hl: bool) -> bool needs { BrCore } {

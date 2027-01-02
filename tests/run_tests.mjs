@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdtemp, rm, writeFile, mkdir, readFile, readdir, rename, stat, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile, mkdir, readFile, readdir, rename, stat, symlink, utimes } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createConnection, createServer as createTcpServer } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
@@ -15705,4 +15705,206 @@ jobs:
   assert.equal(j.outputs.cen, 'true');
   assert.equal(j.outputs.path_ok.toLowerCase(), 'true', `expected managed Node ahead of nub on PATH, got ${j.outputs.path_ok}`);
   assert.ok(!existsSync(join(cdir, 'actions')), 'native setup-nub must not clone external composite action');
+});
+
+test('209. Rust cargo target scoping ignores $TARGET/rustup/prose, hardens local target/ reuse with content-verified mtimes and failure discard, and gives pure parallel cargo batches lock-free slots', async (t) => {
+  // Part A: $TARGET, env.TARGET, rustup target, and "target flag" still receive scoped CARGO_TARGET_DIR,
+  // RUSTFLAGS changes isolate CARGO_TARGET_DIR, and TARGET_DIR: ./target suppresses CARGO_TARGET_DIR.
+  const wA = await mkWork(t);
+  const cA = await mkWork(t);
+  await mkdir(join(wA, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wA, 'src'), { recursive: true });
+  await writeFile(join(wA, 'Cargo.toml'), '[package]\nname = "t209a"\nversion = "0.1.0"\nedition = "2021"\n');
+  await writeFile(join(wA, 'src', 'lib.rs'), 'pub fn f() -> u32 { 1 }\n');
+  await initGitRepo(wA);
+
+  const mkWfA = (rustflags, extraEnv) => `name: T209A
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    env:
+      CARGO: cargo
+      TARGET: ''
+      RUSTFLAGS: ${JSON.stringify(rustflags)}
+${extraEnv}    steps:
+      - shell: ${SHELL}
+        run: |
+          ${isWin
+            ? `Write-Output "target flag is: \${{ env.TARGET }}"\n          Write-Output "rustup target add wasm32-wasip1"\n          Write-Output "TARGET=--target x86_64-unknown-linux-gnu" | Out-Null`
+            : `echo "target flag is: \${{ env.TARGET }}"\n          echo "rustup target add wasm32-wasip1"\n          echo "TARGET=--target x86_64-unknown-linux-gnu" > /dev/null`}
+      - shell: ${SHELL}
+        run: |
+          ${isWin
+            ? `# cargo build $TARGET\n          Write-Output "TD:$($env:CARGO_TARGET_DIR)"`
+            : `# cargo build $TARGET\n          printf 'TD:%s\\n' "$CARGO_TARGET_DIR"`}
+`;
+  await writeFile(join(wA, '.github', 'workflows', 't209a1.yml'), mkWfA('-C opt-level=2', ''));
+  const rA1 = await runBr(['run', '.github/workflows/t209a1.yml', '-C', wA, '--cache-dir', cA]);
+  assert.equal(rA1.code, 0, rA1.stderr + rA1.stdout);
+  const mA1 = rA1.stdout.match(/TD:(\S+)/);
+  assert.ok(mA1 && mA1[1].includes('cargo-target'), `expected CARGO_TARGET_DIR with $TARGET/rustup/prose: ${rA1.stdout}`);
+
+  await writeFile(join(wA, '.github', 'workflows', 't209a1.yml'), mkWfA('-C opt-level=3', ''));
+  const rA2 = await runBr(['run', '.github/workflows/t209a1.yml', '-C', wA, '--cache-dir', cA]);
+  assert.equal(rA2.code, 0, rA2.stderr + rA2.stdout);
+  const mA2 = rA2.stdout.match(/TD:(\S+)/);
+  assert.ok(mA2 && mA2[1].includes('cargo-target'), `expected CARGO_TARGET_DIR: ${rA2.stdout}`);
+  assert.notEqual(mA1[1], mA2[1], 'changing RUSTFLAGS must produce a distinct CARGO_TARGET_DIR');
+
+  await writeFile(join(wA, '.github', 'workflows', 't209a_td.yml'), mkWfA('-C opt-level=2', '      TARGET_DIR: ./target\n'));
+  const rATd = await runBr(['run', '.github/workflows/t209a_td.yml', '-C', wA, '--cache-dir', cA]);
+  assert.equal(rATd.code, 0, rATd.stderr + rATd.stdout);
+  assert.ok(/TD:\s*$/m.test(rATd.stdout) || rATd.stdout.includes('TD:\r\n') || rATd.stdout.includes('TD:\n'),
+    `TARGET_DIR: ./target in job env must suppress CARGO_TARGET_DIR: ${rATd.stdout}`);
+
+  // Part B: Content-verified local workspace target/ cache when job references ./target.
+  const wB = await mkWork(t);
+  const cB = await mkWork(t);
+  const binB = await mkWork(t);
+  await mkdir(join(wB, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wB, 'src'), { recursive: true });
+  await writeFile(join(wB, 'Cargo.toml'), '[package]\nname = "t209b"\nversion = "0.1.0"\nedition = "2021"\n');
+  await writeFile(join(wB, 'src', 'lib.rs'), 'pub const V: u32 = 1;\n');
+  await writeFile(join(wB, 'src', 'extra.rs'), 'pub const E: u32 = 1;\n');
+  await writeFile(join(binB, 'cargo-stub.mjs'), `
+import fs from 'node:fs';
+import path from 'node:path';
+const stamp = path.join('target', 'built.stamp');
+const srcStat = fs.statSync(path.join('src', 'lib.rs'));
+const srcTxt = fs.readFileSync(path.join('src', 'lib.rs'), 'utf8').trim();
+const tdEnv = process.env.CARGO_TARGET_DIR || '';
+if (!fs.existsSync(stamp)) {
+  fs.mkdirSync('target', { recursive: true });
+  fs.writeFileSync(stamp, srcTxt);
+  console.log('WS_CARGO:COLD:' + srcTxt + ':TD=' + tdEnv);
+} else {
+  const stampStat = fs.statSync(stamp);
+  if (srcStat.mtimeMs > stampStat.mtimeMs) {
+    fs.writeFileSync(stamp, srcTxt);
+    console.log('WS_CARGO:REBUILD:' + srcTxt + ':TD=' + tdEnv);
+  } else {
+    console.log('WS_CARGO:WARM:' + fs.readFileSync(stamp, 'utf8').trim() + ':TD=' + tdEnv);
+  }
+}
+if (process.env.FAIL_STEP === '1') process.exit(1);
+`);
+  if (isWin) {
+    await writeFile(join(binB, 'cargo.cmd'), `@echo off\r\nnode "%~dp0cargo-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(binB, 'cargo'), `#!/bin/sh\nexec node "$(dirname "$0")/cargo-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  const mkWfB = (rf, ev = 'push', failStep = '0') => `name: T209B
+on: [${ev}]
+jobs:
+  build:
+    runs-on: ${RUNS_ON}
+    env:
+      TARGET_DIR: ./target
+      RUSTFLAGS: ${JSON.stringify(rf)}
+      FAIL_STEP: ${JSON.stringify(failStep)}
+      PATH: ${JSON.stringify(binB + (isWin ? ';' : ':') + (process.env.PATH || ''))}
+    steps:
+      - shell: ${SHELL}
+        run: cargo build --workspace
+      - shell: ${SHELL}
+        run: ${isWin ? `if (-not (Test-Path "$($env:TARGET_DIR)\\built.stamp")) { exit 1 }` : `test -f "$TARGET_DIR/built.stamp"`}
+`;
+  await writeFile(join(wB, '.github', 'workflows', 't209b.yml'), mkWfB('-C debuginfo=1'));
+  await initGitRepo(wB);
+
+  const rB1 = await runBr(['run', '.github/workflows/t209b.yml', '-C', wB, '--cache', '--isolate-jobs', '--cache-dir', cB]);
+  assert.equal(rB1.code, 0, rB1.stderr + rB1.stdout);
+  assert.ok(rB1.stdout.includes('WS_CARGO:COLD:pub const V: u32 = 1;:TD='), `run 1 must be cold with empty CARGO_TARGET_DIR: ${rB1.stdout}`);
+  assert.equal(existsSync(join(wB, 'target')), false, 'isolated workspace cache must never leave target/ in live repo_root');
+
+  const rB2 = await runBr(['run', '.github/workflows/t209b.yml', '-C', wB, '--cache', '--isolate-jobs', '--cache-dir', cB]);
+  assert.equal(rB2.code, 0, rB2.stderr + rB2.stdout);
+  assert.ok(rB2.stdout.includes('WS_CARGO:WARM:pub const V: u32 = 1;'), `run 2 must hydrate cached target/ warm: ${rB2.stdout}`);
+
+  const libP = join(wB, 'src', 'lib.rs');
+  await writeFile(libP, 'pub const V: u32 = 2;\n');
+  const oldDate = new Date(Date.now() - 3600_000);
+  await utimes(libP, oldDate, oldDate);
+  const rB3 = await runBr(['run', '.github/workflows/t209b.yml', '-C', wB, '--cache', '--isolate-jobs', '--cache-dir', cB]);
+  assert.equal(rB3.code, 0, rB3.stderr + rB3.stdout);
+  assert.ok(rB3.stdout.includes('WS_CARGO:REBUILD:pub const V: u32 = 2;'), `backdated edit must trigger rebuild via manifest mtime bump: ${rB3.stdout}`);
+
+  await rm(join(wB, 'src', 'extra.rs'));
+  const rB4 = await runBr(['run', '.github/workflows/t209b.yml', '-C', wB, '--cache', '--isolate-jobs', '--cache-dir', cB]);
+  assert.equal(rB4.code, 0, rB4.stderr + rB4.stdout);
+  assert.ok(rB4.stdout.includes('WS_CARGO:COLD:pub const V: u32 = 2;'), `deleting a file must discard workspace target/ cache: ${rB4.stdout}`);
+
+  await writeFile(join(wB, '.github', 'workflows', 't209b.yml'), mkWfB('-C debuginfo=2'));
+  const rB5 = await runBr(['run', '.github/workflows/t209b.yml', '-C', wB, '--cache', '--isolate-jobs', '--cache-dir', cB]);
+  assert.equal(rB5.code, 0, rB5.stderr + rB5.stdout);
+  assert.ok(rB5.stdout.includes('WS_CARGO:COLD:pub const V: u32 = 2;'), `changing RUSTFLAGS must miss workspace target/ cache: ${rB5.stdout}`);
+
+  // Failing job must discard target/ cache rather than persisting broken artifacts!
+  await writeFile(join(wB, '.github', 'workflows', 't209b.yml'), mkWfB('-C debuginfo=2', 'push', '1'));
+  const rBFail = await runBr(['run', '.github/workflows/t209b.yml', '-C', wB, '--cache', '--isolate-jobs', '--cache-dir', cB]);
+  assert.notEqual(rBFail.code, 0);
+  await writeFile(join(wB, '.github', 'workflows', 't209b.yml'), mkWfB('-C debuginfo=2', 'push', '0'));
+  const rBAfterFail = await runBr(['run', '.github/workflows/t209b.yml', '-C', wB, '--cache', '--isolate-jobs', '--cache-dir', cB]);
+  assert.equal(rBAfterFail.code, 0, rBAfterFail.stderr + rBAfterFail.stdout);
+  assert.ok(rBAfterFail.stdout.includes('WS_CARGO:COLD:pub const V: u32 = 2;'), `failed job must not persist partial target/ cache: ${rBAfterFail.stdout}`);
+
+  // --no-cache must not hydrate cached target/!
+  const rBNoCache = await runBr(['run', '.github/workflows/t209b.yml', '-C', wB, '--no-cache', '--isolate-jobs', '--cache-dir', cB]);
+  assert.equal(rBNoCache.code, 0, rBNoCache.stderr + rBNoCache.stdout);
+  assert.ok(rBNoCache.stdout.includes('WS_CARGO:COLD:pub const V: u32 = 2;'), `--no-cache must not hydrate workspace target/ cache: ${rBNoCache.stdout}`);
+
+  // Part C: Pure parallel cargo test batch skips sibling benchmarks/ and fuzz/ subprojects and assigns distinct lock-free CARGO_TARGET_DIR slots.
+  const wC = await mkWork(t);
+  const cC = await mkWork(t);
+  const binC = await mkWork(t);
+  await mkdir(join(wC, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wC, 'src'), { recursive: true });
+  await mkdir(join(wC, 'benchmarks', 'src'), { recursive: true });
+  await mkdir(join(wC, 'fuzz', 'fuzz_targets'), { recursive: true });
+  await writeFile(join(wC, 'Cargo.toml'), '[package]\nname = "t209c"\nversion = "0.1.0"\nedition = "2021"\n');
+  await writeFile(join(wC, 'src', 'lib.rs'), 'pub fn add(a: u32, b: u32) -> u32 { a + b }\n');
+  await writeFile(join(wC, 'benchmarks', 'Cargo.toml'), '[package]\nname = "b"\nversion = "0.1.0"\n');
+  await writeFile(join(wC, 'benchmarks', 'src', 'main.rs'), 'fn main() { std::fs::write("x", "y").unwrap(); }\n');
+  await writeFile(join(wC, 'fuzz', 'fuzz_targets', 'f.rs'), 'fn f() { std::env::set_var("A", "B"); }\n');
+  await writeFile(join(binC, 'cargo-stub.mjs'), `
+const td = process.env.CARGO_TARGET_DIR || '';
+const args = process.argv.slice(2).join(' ');
+const t0 = Date.now(); while (Date.now() - t0 < 800) {}
+console.log('PAR_SLOT:' + td + '|ARGS:' + args);
+`);
+  if (isWin) {
+    await writeFile(join(binC, 'cargo.cmd'), `@echo off\r\nnode "%~dp0cargo-stub.mjs" %*\r\n`);
+  } else {
+    await writeFile(join(binC, 'cargo'), `#!/bin/sh\nexec node "$(dirname "$0")/cargo-stub.mjs" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(wC, '.github', 'workflows', 't209c.yml'), `name: T209C
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    env:
+      PATH: ${JSON.stringify(binC + (isWin ? ';' : ':') + (process.env.PATH || ''))}
+    steps:
+      - name: s0
+        shell: ${SHELL}
+        run: cargo test --verbose
+      - name: s1
+        shell: ${SHELL}
+        run: cargo test --verbose --no-default-features --features alloc
+`);
+  await initGitRepo(wC);
+  const rC = await runBr(['run', '.github/workflows/t209c.yml', '-C', wC, '--cache-dir', cC]);
+  assert.equal(rC.code, 0, rC.stderr + rC.stdout);
+  const slots = [...rC.stdout.matchAll(/PAR_SLOT:(\S+)\|ARGS:/g)].map((m) => m[1]);
+  assert.equal(slots.length, 2, `expected 2 cargo test outputs: ${rC.stdout}`);
+  assert.notEqual(slots[0], slots[1], `parallel cargo test batch must assign distinct lock-free CARGO_TARGET_DIR slots: ${JSON.stringify(slots)}`);
+  assert.ok(slots[0].includes('cargo-target') && slots[1].includes('p-'), `expected base slot 0 + per-slot p-<hash> for slot 1: ${JSON.stringify(slots)}`);
+
+  await writeFile(join(wC, 'custom.rs'), 'pub fn x() {}\n');
+  const rCBlk = await runBr(['run', '.github/workflows/t209c.yml', '-C', wC, '--cache-dir', cC]);
+  assert.equal(rCBlk.code, 0, rCBlk.stderr + rCBlk.stdout);
+  const blkSlots = [...rCBlk.stdout.matchAll(/PAR_SLOT:(\S+)\|ARGS:/g)].map((m) => m[1]);
+  assert.equal(blkSlots.length, 2);
+  assert.equal(blkSlots[0], blkSlots[1], `root .rs file must disable parallel cargo batch: ${JSON.stringify(blkSlots)}`);
 });

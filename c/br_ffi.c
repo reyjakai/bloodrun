@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "br_core.h"
 
 #include <stdio.h>
@@ -20,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <sched.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
@@ -474,6 +478,21 @@ int32_t br_ffi_rm_rf(const uint8_t *path, size_t plen) {
     return ok ? 1 : 0;
 }
 
+int32_t br_ffi_touch_mtime_ns(const uint8_t *path, size_t plen, int64_t mtime_ns) {
+    char *p = dup_slice(path, plen);
+    bool ok = p ? br_touch_mtime_ns(p, mtime_ns) : false;
+    free(p);
+    return ok ? 1 : 0;
+}
+
+int32_t br_ffi_move_dir_fast(const uint8_t *src, size_t slen, const uint8_t *dst, size_t dlen) {
+    char *s = dup_slice(src, slen);
+    char *d = dup_slice(dst, dlen);
+    bool ok = (s && d) ? br_move_dir_fast(s, d) : false;
+    free(s); free(d);
+    return ok ? 1 : 0;
+}
+
 int32_t br_ffi_chmod(const uint8_t *path, size_t plen, uint32_t mode) {
     char *p = dup_slice(path, plen);
 #ifdef _WIN32
@@ -764,6 +783,15 @@ int32_t br_ffi_cpu_count(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return si.dwNumberOfProcessors > 0 ? (int32_t)si.dwNumberOfProcessors : 4;
+#elif defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int c = CPU_COUNT(&set);
+        if (c > 0) return (int32_t)c;
+    }
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int32_t)n : 4;
 #else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int32_t)n : 4;
@@ -804,6 +832,27 @@ uint64_t br_ffi_acquire_ws_slot(const uint8_t *repo, size_t rlen, const uint8_t 
                     break;
                 }
                 close(fd);
+            }
+        }
+    }
+#else
+    char user_dir[2560];
+    snprintf(user_dir, sizeof(user_dir), "%s\\br-ws-u", tmp_root);
+    (void)CreateDirectoryA(user_dir, NULL);
+    if (br_ffi_path_owned_no_symlink((const uint8_t *)user_dir, strlen(user_dir), 1, 0) != 0) {
+        char ksrc[4096], kh[65];
+        snprintf(ksrc, sizeof(ksrc), "%s::%s", r ? r : "", j ? j : "");
+        br_sha256_hex(ksrc, strlen(ksrc), kh);
+        char tag[13];
+        memcpy(tag, kh, 12); tag[12] = '\0';
+        for (int slot = 0; slot < 16; slot++) {
+            char lock_path[4096];
+            snprintf(lock_path, sizeof(lock_path), "%s\\ws-%s-%d.lock", user_dir, tag, slot);
+            int32_t fd = br_ffi_flock_open((const uint8_t *)lock_path, strlen(lock_path), 0);
+            if (fd >= 0) {
+                snprintf(ws, sizeof(ws), "%s\\ws-%s-%d", user_dir, tag, slot);
+                lock_fd = fd;
+                break;
             }
         }
     }

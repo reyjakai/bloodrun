@@ -630,12 +630,36 @@ priv fn dir_has_pure_cargo_tests_rec(dir: str, depth: i64, mut count: u64) -> bo
     true
 }
 
-priv fn cargo_toml_is_pure_single_crate(path: str) -> bool needs { std.sys.Fs } {
-    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
-    let .Some(txt) = txt_opt else { return false }
+priv fn toml_has_key(lo: str, key: str) -> bool {
+    let n = lo.len()
+    let kn = key.len()
+    if kn == 0u64 || n < kn + 1u64 { return false }
+    let i: u64 = 0u64
+    while i + kn < n {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < kn {
+            if lo.byte(i + j) != key.byte(j) { matched = false; break }
+            j += 1u64
+        }
+        if matched {
+            let prev_ok = if i == 0u64 { true } else { !is_cg_ident_byte(lo.byte(i - 1u64)) }
+            if prev_ok {
+                let p = i + kn
+                while p < n && (lo.byte(p) == 32u8 || lo.byte(p) == 9u8) { p += 1u64 }
+                if p < n && lo.byte(p) == 61u8 { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cargo_toml_is_pure_single_crate(workdir: str) -> bool needs { BrCore } {
+    let .Some(txt) = read_confined_regular_text(workdir, "Cargo.toml", 524288u64) else { return false }
     let lo = std.text.ascii_lower_str(txt)
-    if lo.contains("[workspace]") || lo.contains("proc-macro") || lo.contains("build =") || lo.contains("build=") ||
-       lo.contains("path =") || lo.contains("path=") || lo.contains("git =") || lo.contains("git=") {
+    if lo.contains("[workspace]") || lo.contains(".workspace") || lo.contains("proc-macro") ||
+       toml_has_key(lo, "build") || toml_has_key(lo, "path") || toml_has_key(lo, "git") {
         return false
     }
     true
@@ -674,6 +698,7 @@ priv fn run_parallel_cargo_batch(
     shells: [str],
     tms: [i64],
     tr_deps: [str],
+    slot_target_dirs: [str],
     workdir: str,
     workspace: str,
     ev_path: str,
@@ -693,9 +718,11 @@ priv fn run_parallel_cargo_batch(
         let c0 = cmds[0u64].clone(); let s0 = shells[0u64].clone(); let t0 = tms[0u64]
         let wd0 = workdir.clone(); let ws0 = workspace.clone(); let ev0 = ev_path.clone(); let lp0 = log_pfx.clone(); let cf0 = cancel_file.clone()
         let e0 = kv_clone(cg_env); let p0 = clone_str_vec(cg_ep); let m0 = clone_str_vec(cg_mk)
+        if slot_target_dirs.len() > 0u64 && !slot_target_dirs[0u64].is_empty() { kv_set(mut e0, "CARGO_TARGET_DIR", slot_target_dirs[0u64]) }
         let c1 = cmds[1u64].clone(); let s1 = shells[1u64].clone(); let t1 = tms[1u64]
         let wd1 = workdir.clone(); let ws1 = workspace.clone(); let ev1 = ev_path.clone(); let lp1 = log_pfx.clone(); let cf1 = cancel_file.clone()
         let e1 = kv_clone(cg_env); let p1 = clone_str_vec(cg_ep); let m1 = clone_str_vec(cg_mk)
+        if slot_target_dirs.len() > 1u64 && !slot_target_dirs[1u64].is_empty() { kv_set(mut e1, "CARGO_TARGET_DIR", slot_target_dirs[1u64]) }
         scope {
             let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, td0, e0, p0, m0, t0, lp0, cf0) }
             let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, td1, e1, p1, m1, t1, lp1, cf1) }
@@ -708,12 +735,15 @@ priv fn run_parallel_cargo_batch(
         let c0 = cmds[0u64].clone(); let s0 = shells[0u64].clone(); let t0 = tms[0u64]
         let wd0 = workdir.clone(); let ws0 = workspace.clone(); let ev0 = ev_path.clone(); let lp0 = log_pfx.clone(); let cf0 = cancel_file.clone()
         let e0 = kv_clone(cg_env); let p0 = clone_str_vec(cg_ep); let m0 = clone_str_vec(cg_mk)
+        if slot_target_dirs.len() > 0u64 && !slot_target_dirs[0u64].is_empty() { kv_set(mut e0, "CARGO_TARGET_DIR", slot_target_dirs[0u64]) }
         let c1 = cmds[1u64].clone(); let s1 = shells[1u64].clone(); let t1 = tms[1u64]
         let wd1 = workdir.clone(); let ws1 = workspace.clone(); let ev1 = ev_path.clone(); let lp1 = log_pfx.clone(); let cf1 = cancel_file.clone()
         let e1 = kv_clone(cg_env); let p1 = clone_str_vec(cg_ep); let m1 = clone_str_vec(cg_mk)
+        if slot_target_dirs.len() > 1u64 && !slot_target_dirs[1u64].is_empty() { kv_set(mut e1, "CARGO_TARGET_DIR", slot_target_dirs[1u64]) }
         let c2 = cmds[2u64].clone(); let s2 = shells[2u64].clone(); let t2 = tms[2u64]
         let wd2 = workdir.clone(); let ws2 = workspace.clone(); let ev2 = ev_path.clone(); let lp2 = log_pfx.clone(); let cf2 = cancel_file.clone()
         let e2 = kv_clone(cg_env); let p2 = clone_str_vec(cg_ep); let m2 = clone_str_vec(cg_mk)
+        if slot_target_dirs.len() > 2u64 && !slot_target_dirs[2u64].is_empty() { kv_set(mut e2, "CARGO_TARGET_DIR", slot_target_dirs[2u64]) }
         scope {
             let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, td0, e0, p0, m0, t0, lp0, cf0) }
             let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, td1, e1, p1, m1, t1, lp1, cf1) }
@@ -727,15 +757,19 @@ priv fn run_parallel_cargo_batch(
     let c0 = cmds[0u64].clone(); let s0 = shells[0u64].clone(); let t0 = tms[0u64]
     let wd0 = workdir.clone(); let ws0 = workspace.clone(); let ev0 = ev_path.clone(); let lp0 = log_pfx.clone(); let cf0 = cancel_file.clone()
     let e0 = kv_clone(cg_env); let p0 = clone_str_vec(cg_ep); let m0 = clone_str_vec(cg_mk)
+    if slot_target_dirs.len() > 0u64 && !slot_target_dirs[0u64].is_empty() { kv_set(mut e0, "CARGO_TARGET_DIR", slot_target_dirs[0u64]) }
     let c1 = cmds[1u64].clone(); let s1 = shells[1u64].clone(); let t1 = tms[1u64]
     let wd1 = workdir.clone(); let ws1 = workspace.clone(); let ev1 = ev_path.clone(); let lp1 = log_pfx.clone(); let cf1 = cancel_file.clone()
     let e1 = kv_clone(cg_env); let p1 = clone_str_vec(cg_ep); let m1 = clone_str_vec(cg_mk)
+    if slot_target_dirs.len() > 1u64 && !slot_target_dirs[1u64].is_empty() { kv_set(mut e1, "CARGO_TARGET_DIR", slot_target_dirs[1u64]) }
     let c2 = cmds[2u64].clone(); let s2 = shells[2u64].clone(); let t2 = tms[2u64]
     let wd2 = workdir.clone(); let ws2 = workspace.clone(); let ev2 = ev_path.clone(); let lp2 = log_pfx.clone(); let cf2 = cancel_file.clone()
     let e2 = kv_clone(cg_env); let p2 = clone_str_vec(cg_ep); let m2 = clone_str_vec(cg_mk)
+    if slot_target_dirs.len() > 2u64 && !slot_target_dirs[2u64].is_empty() { kv_set(mut e2, "CARGO_TARGET_DIR", slot_target_dirs[2u64]) }
     let c3 = cmds[3u64].clone(); let s3 = shells[3u64].clone(); let t3 = tms[3u64]
     let wd3 = workdir.clone(); let ws3 = workspace.clone(); let ev3 = ev_path.clone(); let lp3 = log_pfx.clone(); let cf3 = cancel_file.clone()
     let e3 = kv_clone(cg_env); let p3 = clone_str_vec(cg_ep); let m3 = clone_str_vec(cg_mk)
+    if slot_target_dirs.len() > 3u64 && !slot_target_dirs[3u64].is_empty() { kv_set(mut e3, "CARGO_TARGET_DIR", slot_target_dirs[3u64]) }
     scope {
         let tk0 = fork { run_one_cargo_cmd(c0, s0, wd0, ws0, ev0, td0, e0, p0, m0, t0, lp0, cf0) }
         let tk1 = fork { run_one_cargo_cmd(c1, s1, wd1, ws1, ev1, td1, e1, p1, m1, t1, lp1, cf1) }
@@ -1344,30 +1378,151 @@ priv fn is_pure_js_check_ws(workdir: str, workspace: str, need_full_scan: bool) 
     true
 }
 
-priv fn is_pure_cargo_test_batch_ws(workdir: str, workspace: str) -> bool needs { std.sys.Fs } {
-    let ct = std.path.join(workdir, "Cargo.toml")
-    if !file_exists(ct) { return false }
+priv fn is_pure_cargo_test_batch_ws(workdir: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if !file_exists(std.path.join(workdir, "Cargo.toml")) { return false }
     if workdir != workspace && file_exists(std.path.join(workspace, "Cargo.toml")) { return false }
     if file_exists(std.path.join(workdir, "build.rs")) || file_exists(std.path.join(workspace, "build.rs")) { return false }
-    if file_exists(std.path.join(workdir, ".cargo/config")) || file_exists(std.path.join(workdir, ".cargo/config.toml")) ||
-       file_exists(std.path.join(workspace, ".cargo/config")) || file_exists(std.path.join(workspace, ".cargo/config.toml")) {
-        return false
+    let .Some(pdirs) = collect_parent_dirs_confined(workdir, workspace) else { return false }
+    let pdi: u64 = 0u64
+    while pdi < pdirs.len() {
+        if file_exists(std.path.join(pdirs[pdi], ".cargo/config")) || file_exists(std.path.join(pdirs[pdi], ".cargo/config.toml")) {
+            return false
+        }
+        pdi += 1u64
     }
-    if !cargo_toml_is_pure_single_crate(ct) { return false }
+    if !cargo_toml_is_pure_single_crate(workdir) { return false }
+    // Reject any stray root `.rs` files in workdir (e.g. custom build scripts or root modules).
+    let root_entries = std.sys.Fs.list(workdir) catch { _ => return false }
+    let ri: u64 = 0u64
+    while ri < root_entries.len() {
+        let rnm = root_entries[ri].name
+        if rnm.ends_with(".rs") { return false }
+        ri += 1u64
+    }
+    // Single-crate Cargo autodiscovery (without `path =` or `build =`) only compiles `src/`, `tests/`, `benches/`, `examples/`.
+    // Scanning those standard dirs avoids false rejections from unrelated sibling sub-projects (e.g. `benchmarks/`, `fuzz/`).
+    let src_dir = std.path.join(workdir, "src")
+    let .Ok(src_st) = (try std.sys.Fs.lstat(src_dir)) else { return false }
+    if src_st.kind != .Dir { return false }
     let cnt: u64 = 0u64
-    dir_has_pure_cargo_tests_rec(workdir, 0, mut cnt)
+    if !dir_has_pure_cargo_tests_rec(src_dir, 0, mut cnt) { return false }
+    let opt_dirs: [str; 3] = ["tests", "benches", "examples"]
+    let odi: u64 = 0u64
+    while odi < 3u64 {
+        let od = std.path.join(workdir, opt_dirs[odi])
+        let ost_r = try std.sys.Fs.lstat(od)
+        if ost_r is .Ok(ost) {
+            if ost.kind != .Dir { return false }
+            if !dir_has_pure_cargo_tests_rec(od, 0, mut cnt) { return false }
+        }
+        odi += 1u64
+    }
+    true
+}
+
+priv fn is_cargo_compiler_env_key(kl: str) -> bool {
+    if kl == "cargo_target_dir" || kl == "cargo_build_target_dir" { return false }
+    kl.starts_with("cargo_") || kl.starts_with("rustc") || kl == "rustflags" || kl == "rustdocflags" ||
+    kl == "rustup_toolchain" || kl == "cc" || kl == "cxx" || kl == "ar" || kl == "ld" ||
+    kl == "cflags" || kl == "cxxflags" || kl == "cppflags" || kl == "ldflags" ||
+    kl == "target" || kl == "target_flags" || kl == "pkg_config_path" || kl == "pkg_config_allow_cross" ||
+    kl == "openssl_dir" || kl == "openssl_static" || kl == "pcre2_sys_static" ||
+    kl == "profile" || kl == "opt_level"
+}
+
+priv fn cargo_compiler_env_sig(step_env: KvMap) -> str {
+    let kvs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < step_env.items.len() {
+        let kl = std.text.ascii_lower_str(step_env.items[i].key)
+        if is_cargo_compiler_env_key(kl) {
+            kvs.push("${kl}=${step_env.items[i].val}")
+        }
+        i += 1u64
+    }
+    kvs.sort()
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "cargo-env-v1")
+    let j: u64 = 0u64
+    while j < kvs.len() { sha_update_len(mut h, kvs[j]); j += 1u64 }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn cargo_toolchain_file_sig(workdir: str, workspace: str) -> str needs { std.sys.Fs, BrCore } {
+    let h = std.crypto.Sha256.new()
+    sha_update_len(mut h, "cargo-tc-v1")
+    let names: [str; 2] = ["rust-toolchain", "rust-toolchain.toml"]
+    let ni: u64 = 0u64
+    while ni < 2u64 {
+        let nm = names[ni]
+        if file_exists(std.path.join(workdir, nm)) {
+            if read_confined_regular_text(workdir, nm, 65536u64) is .Some(t) {
+                sha_update_len(mut h, "WD:${nm}:${t}")
+            } else {
+                sha_update_len(mut h, "WD:${nm}:UNREADABLE")
+            }
+        }
+        if workspace != workdir && file_exists(std.path.join(workspace, nm)) {
+            if read_confined_regular_text(workspace, nm, 65536u64) is .Some(t) {
+                sha_update_len(mut h, "WS:${nm}:${t}")
+            } else {
+                sha_update_len(mut h, "WS:${nm}:UNREADABLE")
+            }
+        }
+        ni += 1u64
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn cargo_scope_hash(
+    domain: str,
+    plat: str,
+    cache_scope: str,
+    repo_root: str,
+    gh_ctx: KvMap,
+    wf_path: str,
+    cg_ref: str,
+    job_instance_id: str,
+    logical_wd: str,
+    workdir: str,
+    workspace: str,
+    step_env: KvMap,
+    extra_path: [str],
+) -> str needs { std.sys.Fs, BrCore } {
+    let raw_cg_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
+    let ch = std.crypto.Sha256.new()
+    sha_update_len(mut ch, domain)
+    sha_update_len(mut ch, plat)
+    sha_update_len(mut ch, cache_scope)
+    sha_update_len(mut ch, repo_root)
+    sha_update_len(mut ch, raw_cg_repo)
+    sha_update_len(mut ch, wf_path)
+    sha_update_len(mut ch, cg_ref)
+    sha_update_len(mut ch, job_instance_id)
+    sha_update_len(mut ch, logical_wd)
+    let norm_ep = normalize_extra_path_for_cache(extra_path)
+    let epi: u64 = 0u64
+    while epi < norm_ep.len() { sha_update_len(mut ch, norm_ep[epi]); epi += 1u64 }
+    sha_update_len(mut ch, cargo_compiler_env_sig(step_env))
+    sha_update_len(mut ch, cargo_toolchain_file_sig(workdir, workspace))
+    str_own(std.enc.hex_32(ch.finish())[0u64..32u64])
 }
 
 priv fn maybe_scoped_cargo_target_dir(
+    plat: str,
+    cache_scope: str,
     event_name: str,
     cg_ref: str,
     sandbox: bool,
     sandbox_strict: bool,
     cache_dir: str,
     step_env: KvMap,
+    extra_path: [str],
     workdir: str,
+    logical_wd: str,
     workspace: str,
     job: Job,
+    wf_env: KvMap,
     repo_root: str,
     gh_ctx: KvMap,
     wf_path: str,
@@ -1377,20 +1532,8 @@ priv fn maybe_scoped_cargo_target_dir(
     if kv_get_ci(step_env, "CARGO_TARGET_DIR").is_some() || kv_get_ci(step_env, "CARGO_BUILD_TARGET_DIR").is_some() { return "" }
     if !(file_exists(std.path.join(workdir, "Cargo.toml")) || file_exists(std.path.join(workspace, "Cargo.toml"))) { return "" }
     if cargo_config_sets_target_dir(workdir, workspace) { return "" }
-    let jti: u64 = 0u64
-    while jti < job.steps.len() {
-        if str_refs_cargo_target(job.steps[jti].run) { return "" }
-        jti += 1u64
-    }
-    let raw_cg_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
-    let ch = std.crypto.Sha256.new()
-    sha_update_len(mut ch, "cargo-target-v2")
-    sha_update_len(mut ch, repo_root)
-    sha_update_len(mut ch, raw_cg_repo)
-    sha_update_len(mut ch, wf_path)
-    sha_update_len(mut ch, cg_ref)
-    sha_update_len(mut ch, job.instance_id)
-    let cg_scope32 = str_own(std.enc.hex_32(ch.finish())[0u64..32u64])
+    if job_refs_cargo_target(job, wf_env) { return "" }
+    let cg_scope32 = cargo_scope_hash("cargo-target-v3", plat, cache_scope, repo_root, gh_ctx, wf_path, cg_ref, job.instance_id, logical_wd, workdir, workspace, step_env, extra_path)
     let tc_parent = std.path.join(cache_dir, "tool-caches")
     let _ = try std.sys.Fs.make_dir_all(tc_parent)
     if !ffi_path_owned_no_symlink(tc_parent, true, true) { return "" }
@@ -1421,10 +1564,14 @@ priv fn job_uploads_cargo_target(job: Job) -> bool {
     false
 }
 
-// O(1) flock-guarded local `./target` move-in for isolated non-PR push jobs where `CARGO_TARGET_DIR`
-// cannot be injected because a step inspects `./target` (e.g. `burntsushi-ripgrep`, `burntsushi-memchr`).
-// Never sets `CARGO_TARGET_DIR`, never touches `repo_root`, and falls back cleanly on lock contention or EXDEV.
+// O(1) flock-guarded, content-verified local `./target` move-in for isolated non-PR push jobs where
+// `CARGO_TARGET_DIR` cannot be injected because a step inspects `./target` (e.g. `burntsushi-ripgrep`).
+// Keyed by platform, compiler/flag env, rust-toolchain, and workflow/job scope; verifies workspace files
+// via `inc_manifest_prepare_ws` (restoring unchanged mtimes, bumping modified/backdated edits, and
+// discarding on file deletion or workspace path mismatch); never touches `repo_root`.
 priv fn maybe_attach_local_cargo_target(
+    plat: str,
+    eff_use_cache: bool,
     event_name: str,
     cg_ref: str,
     sandbox: bool,
@@ -1433,6 +1580,8 @@ priv fn maybe_attach_local_cargo_target(
     cache_scope: str,
     isolated_ws: str,
     isolated_materialized: bool,
+    repo_idx: RepoIndex,
+    job_start_ns: i64,
     step_env: KvMap,
     extra_path: [str],
     workdir: str,
@@ -1444,38 +1593,24 @@ priv fn maybe_attach_local_cargo_target(
     gh_ctx: KvMap,
     wf_path: str,
     mut lock_fd_out: i32,
-    mut slot_target_out: str,
+    mut slot_dir_out: str,
     mut ws_target_out: str,
-) -> bool needs { std.sys.Fs, BrCore } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
     if lock_fd_out >= 0 { return true }
     let cg_is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
-    if event_name != "push" || cg_is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return false }
-    if isolated_ws.is_empty() || !isolated_materialized { return false }
+    if !eff_use_cache || event_name != "push" || cg_is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() { return false }
+    if isolated_ws.is_empty() || !isolated_materialized || !repo_idx.valid { return false }
     if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return false }
     if kv_get_ci(step_env, "CARGO_TARGET_DIR").is_some() || kv_get_ci(step_env, "CARGO_BUILD_TARGET_DIR").is_some() { return false }
-    if !file_exists(std.path.join(workdir, "Cargo.toml")) { return false }
     if cargo_config_sets_target_dir(workdir, workspace) { return false }
     if job_uploads_cargo_target(job) { return false }
-    let ws_target = std.path.join(workdir, "target")
-    if (try std.sys.Fs.lstat(ws_target)).is_ok() { return false }
-    let wd_norm = norm_cmp_path(workdir)
+    let ws_target = resolve_cargo_ws_target_dir(workdir, workspace)
+    if ws_target.is_empty() || (try std.sys.Fs.lstat(ws_target)).is_ok() { return false }
+    let wt_norm = norm_cmp_path(ws_target)
     let iw_norm = norm_cmp_path(isolated_ws)
-    if iw_norm.is_empty() || (wd_norm != iw_norm && !wd_norm.starts_with("${iw_norm}/")) { return false }
+    if iw_norm.is_empty() || !wt_norm.starts_with("${iw_norm}/") { return false }
 
-    let raw_repo = std.text.ascii_lower_str((kv_get(gh_ctx, "repository") ?? "").trim())
-    let h = std.crypto.Sha256.new()
-    sha_update_len(mut h, "cargo-target-local-v1")
-    sha_update_len(mut h, cache_scope)
-    sha_update_len(mut h, repo_root)
-    sha_update_len(mut h, raw_repo)
-    sha_update_len(mut h, wf_path)
-    sha_update_len(mut h, cg_ref)
-    sha_update_len(mut h, job.instance_id)
-    sha_update_len(mut h, logical_wd)
-    let norm_ep = normalize_extra_path_for_cache(extra_path)
-    let pi: u64 = 0u64
-    while pi < norm_ep.len() { sha_update_len(mut h, norm_ep[pi]); pi += 1u64 }
-    let scope32 = str_own(std.enc.hex_32(h.finish())[0u64..32u64])
+    let scope32 = cargo_scope_hash("cargo-target-local-v2", plat, cache_scope, repo_root, gh_ctx, wf_path, cg_ref, job.instance_id, logical_wd, workdir, workspace, step_env, extra_path)
     let slot_dir = ensure_scoped_tool_cache_subdir(cache_dir, "cargo-target-local", scope32)
     if slot_dir.is_empty() { return false }
 
@@ -1484,43 +1619,48 @@ priv fn maybe_attach_local_cargo_target(
     if lfd < 0 { return false }
 
     let slot_target = std.path.join(slot_dir, "target")
-    if (try std.sys.Fs.lstat(slot_target)) is .Ok(st) {
-        if st.kind == .Dir && ffi_path_owned_no_symlink(slot_target, true, false) {
-            if (try std.sys.Fs.rename(slot_target, ws_target)).is_err() {
-                ffi_flock_release(lfd)
-                return false
+    let man_p = std.path.join(slot_dir, "manifest.txt")
+    if dir_exists(slot_target) && file_exists(man_p) && ffi_path_owned_no_symlink(slot_target, true, false) {
+        if inc_manifest_prepare_ws(man_p, isolated_ws, repo_idx, job_start_ns) {
+            if !ffi_move_dir_fast(slot_target, ws_target) {
+                let _ = ffi_rm_rf(slot_target)
+                let _ = ffi_rm_rf(man_p)
             }
         } else {
             let _ = ffi_rm_rf(slot_target)
+            let _ = ffi_rm_rf(man_p)
         }
     } else {
-        // Fast O(1) same-filesystem probe before committing so EXDEV never taints `tainted_ws`.
-        let p_src = std.path.join(slot_dir, ".fs-probe-${ffi_random_hex(4)}")
-        let p_dst = std.path.join(workdir, ".br-fs-probe-${ffi_random_hex(4)}")
-        let same_fs = ffi_write_file_private(p_src, "1") && (try std.sys.Fs.rename(p_src, p_dst)).is_ok()
-        let _ = ffi_rm_rf(p_src)
-        let _ = ffi_rm_rf(p_dst)
-        if !same_fs {
-            ffi_flock_release(lfd)
-            return false
-        }
+        let _ = ffi_rm_rf(slot_target)
+        let _ = ffi_rm_rf(man_p)
     }
     lock_fd_out = lfd
-    slot_target_out = slot_target
+    slot_dir_out = slot_dir
     ws_target_out = ws_target
     true
 }
 
-priv fn detach_local_cargo_target(mut lock_fd: i32, slot_target: str, ws_target: str) needs { std.sys.Fs, BrCore } {
+priv fn detach_local_cargo_target(
+    mut lock_fd: i32,
+    slot_dir: str,
+    ws_target: str,
+    isolated_ws: str,
+    repo_idx: RepoIndex,
+    save_ok: bool,
+) needs { std.sys.Fs, std.sys.Clock, BrCore } {
     if lock_fd < 0 { return }
-    if !ws_target.is_empty() && !slot_target.is_empty() {
-        if (try std.sys.Fs.lstat(ws_target)) is .Ok(st) {
-            if st.kind == .Dir && ffi_path_owned_no_symlink(ws_target, true, false) {
-                let _ = ffi_rm_rf(slot_target)
-                let _ = try std.sys.Fs.rename(ws_target, slot_target)
+    if !slot_dir.is_empty() {
+        let slot_target = std.path.join(slot_dir, "target")
+        let man_p = std.path.join(slot_dir, "manifest.txt")
+        let _ = ffi_rm_rf(slot_target)
+        let _ = ffi_rm_rf(man_p)
+        if save_ok && !ws_target.is_empty() && dir_exists(ws_target) && ffi_path_owned_no_symlink(ws_target, true, false) {
+            if ffi_move_dir_fast(ws_target, slot_target) {
+                if !inc_manifest_save(man_p, isolated_ws, repo_idx) {
+                    let _ = ffi_rm_rf(slot_target)
+                    let _ = ffi_rm_rf(man_p)
+                }
             }
-        } else {
-            let _ = ffi_rm_rf(slot_target)
         }
     }
     ffi_flock_release(lock_fd)
@@ -1792,6 +1932,209 @@ priv fn maybe_scoped_poetry_venv_dir(
     ensure_scoped_tool_cache_subdir(cache_dir, "poetry-venv", scope32)
 }
 
+priv fn parse_nonneg_i64(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 19u64 { return .None }
+    let acc: i64 = 0
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        if acc > 922337203685477580 { return .None }
+        acc = acc * 10 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn is_special_repo_file_hash(h: str) -> bool {
+    h.starts_with("120000:") || h.starts_with("160000:") || h.starts_with("SYMLINK:") || h.starts_with("SUBMODULE:")
+}
+
+priv fn repo_path_is_manifest_safe(p: str) -> bool {
+    if p.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < p.len() {
+        let b = p.byte(i)
+        if b == 9u8 || b == 10u8 || b == 13u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Content-verified workspace incremental build manifest:
+// - Fails closed (returns false -> discard cached build dir) on missing/corrupt manifest,
+//   different isolated workspace path, changed HEAD after checkout, deleted file, or changed symlink/submodule.
+// - Restores saved mtime_ns on byte-identical unchanged files so compilers skip recompiling them.
+// - Bumps mtime_ns > max(now, save_ts_ns + 2s) on modified/new files (defeating backdated/same-tick edits!).
+// - Preserves fresh mtimes of files written by earlier steps in the current job.
+priv fn inc_manifest_prepare_ws(
+    manifest_path: str,
+    isolated_ws: str,
+    repo_idx: RepoIndex,
+    job_start_ns: i64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if !repo_idx.valid || repo_idx.files.is_empty() || repo_idx.files.len() > 65536u64 { return false }
+    let ws_git = std.path.join(isolated_ws, ".git")
+    if file_exists(ws_git) || dir_exists(ws_git) {
+        let .Some(ws_head) = read_git_head_sha_fast(isolated_ws) else { return false }
+        if !repo_idx.head_sha.is_empty() && ws_head != repo_idx.head_sha { return false }
+    }
+    let .Some(mtxt) = read_safe_regular_text_capped(manifest_path, 16777216u64) else { return false }
+    let lines = mtxt.split("\n")
+    if lines.len() < 4u64 { return false }
+    if lines[0u64].trim() != "V:1" { return false }
+    let ws_line = lines[1u64]
+    if !ws_line.starts_with("WS:") || str_own(ws_line[3u64..ws_line.len()]) != isolated_ws { return false }
+    let ts_line = lines[2u64]
+    if !ts_line.starts_with("TS:") { return false }
+    let .Some(save_ts_ns) = parse_nonneg_i64(str_own(ts_line[3u64..ts_line.len()].trim())) else { return false }
+    if save_ts_ns <= 0 { return false }
+
+    let prev_paths: Vec<str> = []
+    let prev_hashes: Vec<str> = []
+    let prev_mtimes: Vec<i64> = []
+    let li: u64 = 3u64
+    while li < lines.len() {
+        let ln = lines[li]
+        if ln.is_empty() { li += 1u64; continue }
+        let .Ok(t1) = (try ln.find("\t")) else { return false }
+        let rest1 = str_own(ln[t1 + 1u64..ln.len()])
+        let .Ok(t2) = (try rest1.find("\t")) else { return false }
+        let ph = str_own(ln[0u64..t1])
+        let .Some(pm) = parse_nonneg_i64(str_own(rest1[0u64..t2])) else { return false }
+        let pp = str_own(rest1[t2 + 1u64..rest1.len()])
+        if pp.is_empty() || ph.is_empty() { return false }
+        if !prev_paths.is_empty() && pp <= prev_paths[prev_paths.len() - 1u64] { return false }
+        prev_paths.push(pp)
+        prev_hashes.push(ph)
+        prev_mtimes.push(pm)
+        li += 1u64
+    }
+    if prev_paths.is_empty() { return false }
+
+    let cur_paths: Vec<str> = []
+    let cur_hashes: Vec<str> = []
+    let fi: u64 = 0u64
+    while fi < repo_idx.files.len() {
+        let rf = repo_idx.files[fi]
+        if !rf.deleted {
+            if !repo_path_is_manifest_safe(rf.path) { return false }
+            if !cur_paths.is_empty() && rf.path <= cur_paths[cur_paths.len() - 1u64] { return false }
+            cur_paths.push(rf.path.clone())
+            cur_hashes.push(rf.hash.clone())
+        }
+        fi += 1u64
+    }
+    if cur_paths.is_empty() { return false }
+
+    let now_ns = std.time.wall_ns()
+    let min_bump = save_ts_ns + 2000000000
+    let bump_ns = if now_ns > min_bump { now_ns } else { min_bump }
+    let step_mod_cutoff = job_start_ns - 50000000
+
+    let pi: u64 = 0u64
+    let ci: u64 = 0u64
+    while pi < prev_paths.len() && ci < cur_paths.len() {
+        let pp = prev_paths[pi]
+        let cp = cur_paths[ci]
+        if pp < cp {
+            // Previously tracked file was deleted -> fail closed and discard cached build outputs!
+            return false
+        } else if cp < pp {
+            // Newly added file: reject new symlinks/submodules, otherwise bump mtime > save_ts_ns.
+            if is_special_repo_file_hash(cur_hashes[ci]) { return false }
+            let .Some(full) = ffi_resolve_confined(isolated_ws, cp) else { return false }
+            if !ffi_touch_mtime_ns(full, bump_ns) { return false }
+            ci += 1u64
+        } else {
+            let ch = cur_hashes[ci]
+            let ph = prev_hashes[pi]
+            if is_special_repo_file_hash(ch) || is_special_repo_file_hash(ph) {
+                if ch != ph { return false }
+                pi += 1u64; ci += 1u64
+                continue
+            }
+            let .Some(full) = ffi_resolve_confined(isolated_ws, cp) else { return false }
+            let .Ok(st) = (try std.sys.Fs.lstat(full)) else { return false }
+            if st.kind != .File { return false }
+            let cur_mt = st.modified.ns
+            if cur_mt >= step_mod_cutoff {
+                if cur_mt < bump_ns {
+                    if !ffi_touch_mtime_ns(full, bump_ns) { return false }
+                }
+            } else if ch == ph {
+                let pm = prev_mtimes[pi]
+                if pm <= 0 { return false }
+                if cur_mt != pm {
+                    if !ffi_touch_mtime_ns(full, pm) { return false }
+                }
+            } else {
+                if !ffi_touch_mtime_ns(full, bump_ns) { return false }
+            }
+            pi += 1u64
+            ci += 1u64
+        }
+    }
+    if pi < prev_paths.len() { return false }
+    while ci < cur_paths.len() {
+        if is_special_repo_file_hash(cur_hashes[ci]) { return false }
+        let .Some(full) = ffi_resolve_confined(isolated_ws, cur_paths[ci]) else { return false }
+        if !ffi_touch_mtime_ns(full, bump_ns) { return false }
+        ci += 1u64
+    }
+    true
+}
+
+priv fn inc_manifest_save(
+    manifest_path: str,
+    isolated_ws: str,
+    repo_idx: RepoIndex,
+) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
+    if !repo_idx.valid || repo_idx.files.is_empty() || repo_idx.files.len() > 65536u64 { return false }
+    let ws_git = std.path.join(isolated_ws, ".git")
+    if file_exists(ws_git) || dir_exists(ws_git) {
+        let .Some(ws_head) = read_git_head_sha_fast(isolated_ws) else { return false }
+        if !repo_idx.head_sha.is_empty() && ws_head != repo_idx.head_sha { return false }
+    }
+    let sb = std.bytes.Bytes.with_capacity(4096u64)
+    sb.push_str("V:1\nWS:")
+    sb.push_str(isolated_ws)
+    sb.push_str("\nTS:${std.time.wall_ns()}\n")
+    let count: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < repo_idx.files.len() {
+        let rf = repo_idx.files[fi]
+        if !rf.deleted {
+            if !repo_path_is_manifest_safe(rf.path) { return false }
+            if is_special_repo_file_hash(rf.hash) {
+                sb.push_str("${rf.hash}\t0\t${rf.path}\n")
+                count += 1u64
+            } else {
+                let .Some(full) = ffi_resolve_confined(isolated_ws, rf.path) else { return false }
+                let .Ok(st) = (try std.sys.Fs.lstat(full)) else { return false }
+                if st.kind != .File || st.modified.ns <= 0 { return false }
+                sb.push_str("${rf.hash}\t${st.modified.ns}\t${rf.path}\n")
+                count += 1u64
+            }
+        }
+        fi += 1u64
+    }
+    if count == 0u64 { return false }
+    let out_s = sb.to_str() ?? ""
+    if out_s.is_empty() { return false }
+    ffi_write_file_private(manifest_path, out_s)
+}
+
+priv fn resolve_cargo_ws_target_dir(workdir: str, workspace: str) -> str needs { std.sys.Fs } {
+    if !workspace.is_empty() && file_exists(std.path.join(workspace, "Cargo.toml")) {
+        return std.path.join(workspace, "target")
+    }
+    if !workdir.is_empty() && file_exists(std.path.join(workdir, "Cargo.toml")) {
+        return std.path.join(workdir, "target")
+    }
+    ""
+}
+
 priv fn str_invokes_cargo(s: str) -> bool {
     let lo = std.text.ascii_lower_str(s)
     let n = lo.len()
@@ -1837,7 +2180,9 @@ priv fn gopath_inside_workspace(gp: str, workspace: str, repo_root: str) -> bool
 
 priv fn str_refs_cargo_target(s: str) -> bool {
     let lo = std.text.ascii_lower_str(s)
-    if lo.contains("--target-dir") { return true }
+    if lo.contains("--target-dir") {
+        return true
+    }
     let n = lo.len()
     if n < 6u64 { return false }
     let i: u64 = 0u64
@@ -1846,9 +2191,86 @@ priv fn str_refs_cargo_target(s: str) -> bool {
            lo.byte(i + 3u64) == 103u8 && lo.byte(i + 4u64) == 101u8 && lo.byte(i + 5u64) == 116u8 {
             let prev_ok = if i == 0u64 { true } else { !is_cg_ident_byte(lo.byte(i - 1u64)) }
             let next_ok = if i + 6u64 == n { true } else { !is_cg_ident_byte(lo.byte(i + 6u64)) }
-            if prev_ok && next_ok { return true }
+            if prev_ok && next_ok {
+                let prev_b: u8 = if i > 0u64 { lo.byte(i - 1u64) } else { 0u8 }
+                let next_b: u8 = if i + 6u64 < n { lo.byte(i + 6u64) } else { 0u8 }
+                // Explicit path separator next to `target` always refers to a target/ directory.
+                if prev_b == 47u8 || prev_b == 92u8 || next_b == 47u8 || next_b == 92u8 {
+                    return true
+                }
+                // Shell/expression variable references like `$TARGET`, `${TARGET}`, `env.TARGET`, `matrix.target`
+                // refer to target triples unless immediately followed by `}/` or `}\`.
+                if prev_b == 36u8 || prev_b == 123u8 || prev_b == 46u8 {
+                    if next_b == 125u8 && i + 7u64 < n && (lo.byte(i + 7u64) == 47u8 || lo.byte(i + 7u64) == 92u8) {
+                        return true
+                    }
+                    i += 6u64
+                    continue
+                }
+                // Assignment `TARGET=...` (e.g. `TARGET=--target ...`).
+                if next_b == 61u8 {
+                    i += 6u64
+                    continue
+                }
+                // `rustup target <add|list|remove>` subcommand.
+                let pb = i
+                while pb > 0u64 && (lo.byte(pb - 1u64) == 32u8 || lo.byte(pb - 1u64) == 9u8) { pb -= 1u64 }
+                let pstart = pb
+                while pstart > 0u64 && is_cg_ident_byte(lo.byte(pstart - 1u64)) { pstart -= 1u64 }
+                if pb > pstart && str_own(lo[pstart..pb]) == "rustup" {
+                    i += 6u64
+                    continue
+                }
+                // Descriptive prose labels (e.g. `echo "target flag is: ..."`).
+                let nf = i + 6u64
+                while nf < n && (lo.byte(nf) == 32u8 || lo.byte(nf) == 9u8) { nf += 1u64 }
+                let nend = nf
+                while nend < n && is_cg_ident_byte(lo.byte(nend)) { nend += 1u64 }
+                if nend > nf {
+                    let fw = str_own(lo[nf..nend])
+                    if fw == "flag" || fw == "flags" || fw == "triple" || fw == "arch" ||
+                       fw == "cpu" || fw == "os" || fw == "feature" || fw == "features" ||
+                       fw == "runner" || fw == "is" {
+                        i += 6u64
+                        continue
+                    }
+                }
+                return true
+            }
         }
         i += 1u64
+    }
+    false
+}
+
+priv fn env_refs_cargo_target(m: KvMap) -> bool {
+    let i: u64 = 0u64
+    while i < m.items.len() {
+        let kl = std.text.ascii_lower_str(m.items[i].key)
+        if kl == "target_dir" || kl == "cargo_target_dir" || kl == "cargo_build_target_dir" {
+            return true
+        }
+        if str_refs_cargo_target(m.items[i].val) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn job_refs_cargo_target(job: Job, wf_env: KvMap) -> bool {
+    if env_refs_cargo_target(wf_env) || env_refs_cargo_target(job.env) { return true }
+    let jti: u64 = 0u64
+    while jti < job.steps.len() {
+        let st = job.steps[jti]
+        if str_refs_cargo_target(st.run) { return true }
+        if env_refs_cargo_target(st.env) { return true }
+        let wi: u64 = 0u64
+        while wi < st.with.items.len() {
+            if std.text.eq_ignore_ascii_case(st.with.items[wi].key, "path") && str_refs_cargo_target(st.with.items[wi].val) {
+                return true
+            }
+            wi += 1u64
+        }
+        jti += 1u64
     }
     false
 }
@@ -5259,8 +5681,9 @@ priv fn execute_single_job(
     let last_nm_step: u64 = 0u64
     let last_nm_valid: bool = false
     let job_timed_out: bool = false
+    let job_start_ns: i64 = std.time.wall_ns()
     let local_cg_lock_fd: i32 = -1
-    let local_cg_slot_target: str = ""
+    let local_cg_slot_dir: str = ""
     let local_cg_ws_target: str = ""
 
     if !opts.dry_run {
@@ -7881,13 +8304,39 @@ priv fn execute_single_job(
                                     workspace_mutated = true
                                     tainted_ws = true
                                     let cg_env = kv_clone(step_env)
+                                    let cg_slot_tds: Vec<str> = []
                                     if batch_is_cargo {
                                         let cg_ref_b = kv_get(ectx.github, "ref") ?? ""
-                                        let cg_td = maybe_scoped_cargo_target_dir(event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, workdir, workspace, job, repo_root, ectx.github, wf.path)
+                                        let cg_td = maybe_scoped_cargo_target_dir(plat, opts.cache_scope, event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, extra_path.view_of(), workdir, logical_wd, workspace, job, wf.env, repo_root, ectx.github, wf.path)
                                         if !cg_td.is_empty() {
                                             kv_set(mut cg_env, "CARGO_TARGET_DIR", cg_td)
+                                            let csi: u64 = 0u64
+                                            while csi < cg_k {
+                                                if csi == 0u64 {
+                                                    cg_slot_tds.push(cg_td.clone())
+                                                } else {
+                                                    let stag = str_own(sha256_hex_str("${csi}:${cg_cmds[csi]}")[0u64..12u64])
+                                                    let sdir = std.path.join(cg_td, "p-${stag}")
+                                                    let _ = try std.sys.Fs.make_dir_all(sdir)
+                                                    if ffi_path_owned_no_symlink(sdir, true, true) {
+                                                        cg_slot_tds.push(sdir)
+                                                    } else {
+                                                        cg_slot_tds.push(cg_td.clone())
+                                                    }
+                                                }
+                                                csi += 1u64
+                                            }
                                         } else {
-                                            let _ = maybe_attach_local_cargo_target(event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_cg_lock_fd, mut local_cg_slot_target, mut local_cg_ws_target)
+                                            let _ = maybe_attach_local_cargo_target(plat, eff_use_cache, event_name, cg_ref_b, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_cg_lock_fd, mut local_cg_slot_dir, mut local_cg_ws_target)
+                                        }
+                                        let avail_cpus = BrCore.cpu_count().to_u64()
+                                        let per_slot = if avail_cpus >= cg_k { avail_cpus / cg_k } else { 1u64 }
+                                        let per_slot_s = "${per_slot}"
+                                        if kv_get_ci(cg_env, "RUST_TEST_THREADS").is_none() {
+                                            kv_set(mut cg_env, "RUST_TEST_THREADS", per_slot_s)
+                                        }
+                                        if kv_get_ci(cg_env, "CARGO_BUILD_JOBS").is_none() {
+                                            kv_set(mut cg_env, "CARGO_BUILD_JOBS", per_slot_s)
                                         }
                                     }
                                     let cg_ep: Vec<str> = []
@@ -7934,7 +8383,7 @@ priv fn execute_single_job(
                                             }
                                         }
                                     }
-                                    let cg_res = run_parallel_cargo_batch(cg_exec_cmds.view_of(), cg_shells.view_of(), cg_tms.view_of(), cg_tr_deps.view_of(), workdir, workspace, eff_event_path, cg_env, cg_ep.view_of(), cg_mk.view_of(), log_pfx, step_cancel_file)
+                                    let cg_res = run_parallel_cargo_batch(cg_exec_cmds.view_of(), cg_shells.view_of(), cg_tms.view_of(), cg_tr_deps.view_of(), cg_slot_tds.view_of(), workdir, workspace, eff_event_path, cg_env, cg_ep.view_of(), cg_mk.view_of(), log_pfx, step_cancel_file)
                                     let bj: u64 = 0u64
                                     while bj < cg_k {
                                         let bj_dep = if bj < cg_tr_deps.len() { cg_tr_deps[bj].clone() } else { "" }
@@ -8123,7 +8572,8 @@ priv fn execute_single_job(
                                                 let one_r = run_one_cargo_cmd(b_cmds[0u64].clone(), b_shs[0u64].clone(), workdir.clone(), workspace.clone(), eff_event_path.clone(), b_deps[0u64].clone(), kv_clone(step_env), clone_str_vec(ch_ep.view_of()), clone_str_vec(ch_mk.view_of()), b_tms[0u64], log_pfx.clone(), step_cancel_file.clone())
                                                 [one_r]
                                             } else {
-                                                run_parallel_cargo_batch(b_cmds.view_of(), b_shs.view_of(), b_tms.view_of(), b_deps.view_of(), workdir, workspace, eff_event_path, step_env, ch_ep.view_of(), ch_mk.view_of(), log_pfx, step_cancel_file)
+                                                let no_slots: Vec<str> = []
+                                                run_parallel_cargo_batch(b_cmds.view_of(), b_shs.view_of(), b_tms.view_of(), b_deps.view_of(), no_slots.view_of(), workdir, workspace, eff_event_path, step_env, ch_ep.view_of(), ch_mk.view_of(), log_pfx, step_cancel_file)
                                             }
                                             let ri2: u64 = 0u64
                                             while ri2 < chunk {
@@ -8323,14 +8773,15 @@ priv fn execute_single_job(
                                     }
                                     let cg_ref = kv_get(ectx.github, "ref") ?? ""
                                     let cg_is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+                                    let ws_cargo_step: bool = false
                                     if !cp_applied && str_invokes_cargo(cmd_str) {
-                                        let cg_dir = maybe_scoped_cargo_target_dir(event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, workdir, workspace, job, repo_root, ectx.github, wf.path)
+                                        let cg_dir = maybe_scoped_cargo_target_dir(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, step_env, extra_path.view_of(), workdir, logical_wd, workspace, job, wf.env, repo_root, ectx.github, wf.path)
                                         if !cg_dir.is_empty() {
                                             kv_copy(mut exec_env, step_env)
                                             kv_set(mut exec_env, "CARGO_TARGET_DIR", cg_dir)
                                             cargo_env_applied = true
-                                        } else if maybe_attach_local_cargo_target(event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_cg_lock_fd, mut local_cg_slot_target, mut local_cg_ws_target) {
-                                            tainted_ws = true
+                                        } else if maybe_attach_local_cargo_target(plat, eff_use_cache, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, step_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_cg_lock_fd, mut local_cg_slot_dir, mut local_cg_ws_target) {
+                                            ws_cargo_step = true
                                         }
                                     }
                                     if !cp_applied && !cargo_env_applied && !(opts.sandbox || opts.sandbox_strict) && job_rt_created && cmd_has_npm_global_install(cmd_str) {
@@ -8574,7 +9025,7 @@ priv fn execute_single_job(
                                         }
                                     }
                                     let trace_dep_file: str = ""
-                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && local_cg_lock_fd < 0
+                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !ws_cargo_step && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && local_cg_lock_fd < 0
                                     if run_with_trace {
                                         let tr_tmp_dir = std.path.join(cache_dir, ".trace-tmp")
                                         let _ = try std.sys.Fs.make_dir_all(tr_tmp_dir)
@@ -8604,8 +9055,8 @@ priv fn execute_single_job(
                                         ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
-                                    // External working-directory, CARGO_TARGET_DIR, GOMODCACHE, UV_PROJECT_ENVIRONMENT/TOX_WORK_DIR/POETRY_VIRTUALENVS_PATH, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if wd_is_external || cargo_env_applied || npmg_applied || gomod_applied || uv_env_applied || py_tool_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
+                                    // External working-directory, CARGO_TARGET_DIR, workspace target/ cache, GOMODCACHE, UV_PROJECT_ENVIRONMENT/TOX_WORK_DIR/POETRY_VIRTUALENVS_PATH, or ephemeral per-job npm-global prefix must never be step-cached.
+                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || uv_env_applied || py_tool_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)
@@ -8983,7 +9434,8 @@ priv fn execute_single_job(
     }
 
     if local_cg_lock_fd >= 0 {
-        detach_local_cargo_target(mut local_cg_lock_fd, local_cg_slot_target, local_cg_ws_target)
+        let save_cg_ok = job_ok && !job_cancelled && !job_timed_out && !job_hard_fail
+        detach_local_cargo_target(mut local_cg_lock_fd, local_cg_slot_dir, local_cg_ws_target, isolated_ws, repo_idx, save_cg_ok)
     }
 
     if !isolated_ws.is_empty() {
