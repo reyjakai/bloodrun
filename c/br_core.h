@@ -159,6 +159,7 @@ typedef struct {
     const char *cancel_file;
     const char *extra_rw_dir;
     const char *event_path;
+    const char *trace_dep_file;
     br_kvmap   *out_env;
     br_strlist *out_path;
     br_kvmap   *out_outputs;
@@ -215,6 +216,26 @@ typedef struct {
 } br_accel_req;
 
 bool br_is_allowed_host_env(const char *k, const char *v);
+#ifdef __linux__
+#include <sys/types.h>
+void br_trace_middleman_exec(
+    pid_t parent_pid,
+    const char *trace_dep_file,
+    const char *ws_canon,
+    const char *step_dir_canon,
+    const char *runner_temp_canon,
+    const char *event_path_canon,
+    const char *workdir,
+    char *const envp[],
+    const char *exec_prog,
+    char *const exec_argv[]
+);
+#endif
+void br_trace_host_env_sha256(const br_kvmap *overlay, char out[65]);
+char *br_trace_host_env_sig_json(const char *env_json, size_t env_len);
+char *br_trace_lookup_json(const char *req_json, size_t req_len);
+bool  br_trace_restore_manifest(const char *cache_dir, const char *key, const char *restore_ws);
+char *br_trace_save_json(const char *req_json, size_t req_len);
 bool br_accel_is_tsc_cmd(const char *cmd, const char *workdir);
 int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
 int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, char *err, size_t err_cap);
@@ -265,6 +286,10 @@ int32_t  br_ffi_set_sandbox_mask_file(const uint8_t *path, size_t plen);
 int32_t  br_ffi_set_sandbox_cache_dir(const uint8_t *dir, size_t dlen);
 int32_t  br_ffi_set_non_dumpable(void);
 uint64_t br_ffi_host_arch(void);
+uint64_t br_ffi_trace_host_env_sig(const uint8_t *env_json, size_t env_len);
+uint64_t br_ffi_trace_lookup(const uint8_t *req_json, size_t req_len);
+int32_t  br_ffi_trace_restore(const uint8_t *cache_dir, size_t clen, const uint8_t *key, size_t klen, const uint8_t *ws, size_t wlen);
+uint64_t br_ffi_trace_save(const uint8_t *req_json, size_t req_len);
 
 #ifdef __cplusplus
 }

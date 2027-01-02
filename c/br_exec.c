@@ -1592,6 +1592,32 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
     unsigned long sb_ev_flags = 0UL;
 
     bool use_sandbox = req->sandbox || req->sandbox_strict;
+    bool use_trace = (!use_sandbox && req->trace_dep_file && req->trace_dep_file[0] != '\0');
+    pid_t pre_ppid = getpid();
+    char tr_ws_canon[4096] = {0};
+    char tr_step_canon[4096] = {0};
+    char tr_rtemp_canon[4096] = {0};
+    char tr_ev_canon[4096] = {0};
+    if (use_trace) {
+        const char *ws_src = (req->workspace && req->workspace[0]) ? req->workspace : req->workdir;
+        if (ws_src && *ws_src) {
+            if (!realpath(ws_src, tr_ws_canon)) snprintf(tr_ws_canon, sizeof(tr_ws_canon), "%s", ws_src);
+            size_t wl = strlen(tr_ws_canon);
+            while (wl > 1 && tr_ws_canon[wl - 1] == '/') tr_ws_canon[--wl] = '\0';
+        }
+        if (!realpath(step_dir, tr_step_canon)) snprintf(tr_step_canon, sizeof(tr_step_canon), "%s", step_dir);
+        size_t sl = strlen(tr_step_canon);
+        while (sl > 1 && tr_step_canon[sl - 1] == '/') tr_step_canon[--sl] = '\0';
+        const char *rt_env = br_kv_get(&merged_env, "RUNNER_TEMP");
+        if (rt_env && *rt_env) {
+            if (!realpath(rt_env, tr_rtemp_canon)) snprintf(tr_rtemp_canon, sizeof(tr_rtemp_canon), "%s", rt_env);
+            size_t rl = strlen(tr_rtemp_canon);
+            while (rl > 1 && tr_rtemp_canon[rl - 1] == '/') tr_rtemp_canon[--rl] = '\0';
+        }
+        if (req->event_path && req->event_path[0]) {
+            if (!realpath(req->event_path, tr_ev_canon)) snprintf(tr_ev_canon, sizeof(tr_ev_canon), "%s", req->event_path);
+        }
+    }
     if (use_sandbox) {
         char step_canon[4096];
         const char *step_cmp = realpath(step_dir, step_canon) ? step_canon : step_dir;
@@ -2528,6 +2554,32 @@ bool br_exec_run(const br_exec_req *req, br_exec_res *res, char *err, size_t err
         }
         /* chdir AFTER sandbox mount masks are in place (use canonical absolute path in sandbox so fs->pwd crosses overmounts!) */
 #ifdef __linux__
+        if (use_trace) {
+            const char *tr_prog = NULL;
+            char *const *tr_argv = NULL;
+            if (direct_argv_vec) {
+                tr_prog = direct_argv_vec[0]; tr_argv = direct_argv_vec;
+            } else if (pre_exec_prog) {
+                tr_prog = pre_exec_prog; tr_argv = pre_exec_argv;
+            } else if (pre_cargc > 0) {
+                tr_prog = pre_cargv[0]; tr_argv = pre_cargv;
+            }
+            if (tr_prog) {
+                br_trace_middleman_exec(
+                    pre_ppid,
+                    req->trace_dep_file,
+                    tr_ws_canon,
+                    tr_step_canon,
+                    tr_rtemp_canon,
+                    tr_ev_canon,
+                    req->workdir,
+                    envp,
+                    tr_prog,
+                    tr_argv
+                );
+            }
+            _exit(127);
+        }
         if (use_sandbox) {
             if (chdir(sb_wd_canon) != 0) _exit(126);
         } else

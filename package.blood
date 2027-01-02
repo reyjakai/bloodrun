@@ -9,6 +9,7 @@ Package {
             c_sources: [
                 "c/br_util.c",
                 "c/br_exec.c",
+                "c/br_trace.c",
                 "c/br_test_accel.c",
                 "c/br_http.c",
                 "c/br_ffi.c"
@@ -27,6 +28,7 @@ Package {
             c_sources: [
                 "c/br_util.c",
                 "c/br_exec.c",
+                "c/br_trace.c",
                 "c/br_test_accel.c",
                 "c/br_http.c",
                 "c/br_ffi.c"

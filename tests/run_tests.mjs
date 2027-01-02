@@ -13101,3 +13101,191 @@ jobs:
     assert.equal(JSON.parse(rComp.stdout).workflows[0].jobs[0].outputs.v, 'cached-pwsh-ok');
   }
 });
+
+test('194. Kernel-traced exact-dependency step cache hits on unreferenced edits and invalidates on read/ENOENT/readdir/symlink/external/GITHUB_SHA changes', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const extDir = await mkWork(t);
+  const extFile = join(extDir, 'ext.txt');
+  await writeFile(extFile, 'EXT_V1\n');
+  await mkdir(join(work, 'src'), { recursive: true });
+  await mkdir(join(work, 'inputs'), { recursive: true });
+  await mkdir(join(work, 'targets'), { recursive: true });
+  await mkdir(join(work, 'docs'), { recursive: true });
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+
+  await writeFile(join(work, 'docs', 'unrelated.md'), 'doc v1\n');
+  await writeFile(join(work, '.github', 'workflows', 'other.yml'), 'name: Other1\n');
+  await writeFile(join(work, 'src', 'val.txt'), 'VAL_V1');
+  await writeFile(join(work, 'inputs', 'a.txt'), 'a');
+  await writeFile(join(work, 'targets', 't1.txt'), 'T1');
+  await writeFile(join(work, 'targets', 't2.txt'), 'T2');
+  if (!isWin) {
+    await execFileAsync('ln', ['-s', 'targets/t1.txt', join(work, 'link.txt')]);
+  } else {
+    await writeFile(join(work, 'link.txt'), 'T1');
+  }
+
+  await writeFile(join(work, 'package.json'), JSON.stringify({
+    name: 't194-trace',
+    version: '1.0.0',
+    scripts: {
+      build: 'node scripts/build.mjs',
+      verify: 'node scripts/verify.mjs',
+      shacheck: 'node scripts/shacheck.mjs',
+      evcheck: 'node scripts/evcheck.mjs',
+    },
+  }, null, 2));
+  await mkdir(join(work, 'scripts'), { recursive: true });
+  await writeFile(join(work, 'scripts', 'build.mjs'), `
+import fs from 'node:fs';
+const val = fs.readFileSync('src/val.txt', 'utf8').trim();
+const opt = fs.existsSync('optional.cfg') ? fs.readFileSync('optional.cfg', 'utf8').trim() : 'NONE';
+const list = fs.readdirSync('inputs').sort().join(',');
+const linkv = fs.readFileSync('link.txt', 'utf8').trim();
+const extv = fs.readFileSync(process.env.EXT_FILE, 'utf8').trim();
+fs.mkdirSync('dist', { recursive: true });
+for (let i = 0; i < 80; i++) {
+  fs.writeFileSync('dist/f' + i + '.txt', val + '|' + opt + '|' + list + '|' + linkv + '|' + extv + '|' + i);
+}
+console.log('BUILT:' + val + '|' + opt + '|' + list + '|' + linkv + '|' + extv);
+`);
+  await writeFile(join(work, 'scripts', 'verify.mjs'), `
+import fs from 'node:fs';
+const got = fs.readFileSync('dist/f79.txt', 'utf8').trim();
+const want = process.env.WANT_LINE;
+if (got !== want) { console.error('MISMATCH:', got, '!==', want); process.exit(1); }
+console.log('VERIFIED:' + got);
+`);
+  await writeFile(join(work, 'scripts', 'shacheck.mjs'), `
+import fs from 'node:fs';
+const s = process.env.GITHUB_SHA || '';
+console.log('SHA=' + s);
+`);
+  await writeFile(join(work, 'scripts', 'evcheck.mjs'), `
+import fs from 'node:fs';
+const ev = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+console.log('EV_REF=' + (ev.ref || ''));
+`);
+
+  await writeFile(join(work, '.github', 'workflows', 't194.yml'), `name: T194
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    env:
+      EXT_FILE: ${JSON.stringify(extFile)}
+      WANT_LINE: \${{ vars.WANT_LINE || 'VAL_V1|NONE|a.txt|T1|EXT_V1|79' }}
+    steps:
+      - name: prep-taint
+        shell: ${SHELL}
+        run: ${isWin ? `New-Item -ItemType Directory -Force node_modules\\dummy | Out-Null; Set-Content -Path node_modules\\dummy\\x.txt -Value 1` : `mkdir -p node_modules/dummy && echo 1 > node_modules/dummy/x.txt`}
+      - name: build-80
+        shell: ${SHELL}
+        run: npm run build
+      - name: verify-80
+        shell: ${SHELL}
+        run: npm run verify
+`);
+  await writeFile(join(work, '.github', 'workflows', 't194_sha.yml'), `name: T194SHA
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: check-sha
+        shell: ${SHELL}
+        run: npm run shacheck
+`);
+  await writeFile(join(work, '.github', 'workflows', 't194_ev.yml'), `name: T194EV
+on: push
+jobs:
+  ci:
+    runs-on: ${RUNS_ON}
+    steps:
+      - name: check-ev
+        shell: ${SHELL}
+        run: npm run evcheck
+`);
+  await initGitRepo(work);
+
+  const runCi = (wantLine) => runBr([
+    'run', '.github/workflows/t194.yml', '-C', work, '--cache', '--cache-dir', cdir,
+    '--var', `WANT_LINE=${wantLine}`, '--json',
+  ]);
+
+  // Run 1 (cold): executes build-80 and verify-80 even after prep-taint mutates node_modules.
+  const r1 = await runCi('VAL_V1|NONE|a.txt|T1|EXT_V1|79');
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  const s1 = JSON.parse(r1.stdout).workflows[0].jobs[0].steps;
+  assert.equal(s1[1].cached, false);
+  assert.equal(s1[2].cached, false);
+
+  // Edit unreferenced docs/unrelated.md + sibling workflow -> on Linux, BOTH build-80 (>64 files!) and verify-80 HIT traced cache!
+  await writeFile(join(work, 'docs', 'unrelated.md'), 'doc v2\n');
+  await writeFile(join(work, '.github', 'workflows', 'other.yml'), 'name: Other2\n');
+  const r2 = await runCi('VAL_V1|NONE|a.txt|T1|EXT_V1|79');
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  const s2 = JSON.parse(r2.stdout).workflows[0].jobs[0].steps;
+  if (!isWin) {
+    assert.equal(s2[1].cached, true, `build-80 should hit traced cache on unreferenced edit: ${JSON.stringify(s2)}`);
+    assert.equal(s2[2].cached, true, `verify-80 should hit traced cache on unreferenced edit: ${JSON.stringify(s2)}`);
+  }
+
+  // 1) Read file edit (src/val.txt) -> MUST invalidate build-80 AND verify-80!
+  await writeFile(join(work, 'src', 'val.txt'), 'VAL_V2');
+  const r3 = await runCi('VAL_V2|NONE|a.txt|T1|EXT_V1|79');
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  const s3 = JSON.parse(r3.stdout).workflows[0].jobs[0].steps;
+  assert.equal(s3[1].cached, false, 'read file edit must invalidate build-80');
+  assert.equal(s3[2].cached, false, 'artifact change must invalidate verify-80');
+
+  // 2) Previously-missing ENOENT file created (optional.cfg) -> MUST invalidate!
+  await writeFile(join(work, 'optional.cfg'), 'OPT_ON');
+  const r4 = await runCi('VAL_V2|OPT_ON|a.txt|T1|EXT_V1|79');
+  assert.equal(r4.code, 0, r4.stderr + r4.stdout);
+  assert.equal(JSON.parse(r4.stdout).workflows[0].jobs[0].steps[1].cached, false, 'creating probed ENOENT file must invalidate');
+
+  // 3) Directory listing mutation (inputs/b.txt added) -> MUST invalidate!
+  await writeFile(join(work, 'inputs', 'b.txt'), 'b');
+  const r5 = await runCi('VAL_V2|OPT_ON|a.txt,b.txt|T1|EXT_V1|79');
+  assert.equal(r5.code, 0, r5.stderr + r5.stdout);
+  assert.equal(JSON.parse(r5.stdout).workflows[0].jobs[0].steps[1].cached, false, 'adding file to listed dir must invalidate');
+
+  // 4) Symlink target changed (link.txt -> targets/t2.txt) -> MUST invalidate!
+  if (!isWin) {
+    await rm(join(work, 'link.txt'));
+    await execFileAsync('ln', ['-s', 'targets/t2.txt', join(work, 'link.txt')]);
+  } else {
+    await writeFile(join(work, 'link.txt'), 'T2');
+  }
+  const r6 = await runCi('VAL_V2|OPT_ON|a.txt,b.txt|T2|EXT_V1|79');
+  assert.equal(r6.code, 0, r6.stderr + r6.stdout);
+  assert.equal(JSON.parse(r6.stdout).workflows[0].jobs[0].steps[1].cached, false, 'repointing symlink must invalidate');
+
+  // 5) External file outside workspace edited (ext.txt) -> MUST invalidate!
+  await writeFile(extFile, 'EXT_V2\n');
+  const r7 = await runCi('VAL_V2|OPT_ON|a.txt,b.txt|T2|EXT_V2|79');
+  assert.equal(r7.code, 0, r7.stderr + r7.stdout);
+  assert.equal(JSON.parse(r7.stdout).workflows[0].jobs[0].steps[1].cached, false, 'editing external file must invalidate');
+
+  // 6) Script referencing GITHUB_SHA -> MUST invalidate when commit advances HEAD!
+  const rs1 = await runBr(['run', '.github/workflows/t194_sha.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rs1.code, 0, rs1.stderr + rs1.stdout);
+  await writeFile(join(work, 'docs', 'unrelated.md'), 'doc v3\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: work });
+  await execFileAsync('git', ['commit', '-m', 'advance sha'], { cwd: work });
+  const rs2 = await runBr(['run', '.github/workflows/t194_sha.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(rs2.code, 0, rs2.stderr + rs2.stdout);
+  assert.equal(JSON.parse(rs2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'script reading GITHUB_SHA must invalidate on new commit');
+
+  // 7) Script opening GITHUB_EVENT_PATH (without mentioning GITHUB_SHA) -> MUST invalidate when event payload changes!
+  const re1 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(re1.code, 0, re1.stderr + re1.stdout);
+  await writeFile(join(work, 'docs', 'unrelated.md'), 'doc v4\n');
+  await execFileAsync('git', ['add', '-A'], { cwd: work });
+  await execFileAsync('git', ['commit', '-m', 'advance event payload'], { cwd: work });
+  const re2 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdir, '--json']);
+  assert.equal(re2.code, 0, re2.stderr + re2.stdout);
+  assert.equal(JSON.parse(re2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'script opening GITHUB_EVENT_PATH must invalidate on event payload change');
+});

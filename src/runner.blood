@@ -1785,6 +1785,145 @@ priv fn safe_cache_store(
     }
 }
 
+priv fn cmd_may_need_setuid(cmd: str) -> bool {
+    let n = cmd.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b = cmd.byte(i)
+            let is_sep = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 ||
+                         b == 59u8 || b == 124u8 || b == 38u8 || b == 40u8 || b == 41u8 ||
+                         b == 96u8 || b == 34u8 || b == 39u8
+            if !is_sep { break }
+            i += 1u64
+        }
+        let s = i
+        while i < n {
+            let b = cmd.byte(i)
+            let is_sep = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 ||
+                         b == 59u8 || b == 124u8 || b == 38u8 || b == 40u8 || b == 41u8 ||
+                         b == 96u8 || b == 34u8 || b == 39u8
+            if is_sep { break }
+            i += 1u64
+        }
+        if i > s {
+            let tok = cmd[s..i]
+            if tok == "sudo" || tok == "pkexec" || tok == "newgrp" || tok == "su" || tok == "fusermount" ||
+               tok.ends_with("/sudo") || tok.ends_with("/pkexec") || tok.ends_with("/su") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn cmd_is_trace_eligible(cmd: str) -> bool {
+    if cmd_may_need_setuid(cmd) { return false }
+    let toks: Vec<str> = []
+    let n = cmd.len()
+    let i: u64 = 0u64
+    while i < n && toks.len() < 128u64 {
+        while i < n {
+            let b = cmd.byte(i)
+            let is_sep = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 ||
+                         b == 59u8 || b == 124u8 || b == 38u8 || b == 40u8 || b == 41u8 ||
+                         b == 96u8 || b == 34u8 || b == 39u8
+            if !is_sep { break }
+            i += 1u64
+        }
+        let s = i
+        while i < n {
+            let b = cmd.byte(i)
+            let is_sep = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 ||
+                         b == 59u8 || b == 124u8 || b == 38u8 || b == 40u8 || b == 41u8 ||
+                         b == 96u8 || b == 34u8 || b == 39u8
+            if is_sep { break }
+            i += 1u64
+        }
+        if i > s {
+            toks.push(std.text.ascii_lower_str(str_own(cmd[s..i])))
+        }
+    }
+    if toks.is_empty() { return false }
+    // Skip pure dependency-installer commands (heavy filesystem extraction + network; handled by package caches)
+    let ti: u64 = 0u64
+    let saw_build_tool: bool = false
+    while ti < toks.len() {
+        let t = toks[ti]
+        let next = if ti + 1u64 < toks.len() { toks[ti + 1u64] } else { "" }
+        if (t == "npm" || t == "pnpm" || t == "yarn" || t == "bun") &&
+           (next == "install" || next == "i" || next == "ci" || next == "add" || next == "update" || next == "upgrade" ||
+            next == "config" || next == "set" || next == "--version" || next == "-v" || next == "version") {
+            return false
+        }
+        if t == "go" && (next == "version" || next == "env") { return false }
+        if (t == "pip" || t == "pip3") && (next == "install" || next == "download") { return false }
+        if t == "uv" && (next == "sync" || next == "pip") { return false }
+        if t == "bundle" && next == "install" { return false }
+        if t == "composer" && (next == "install" || next == "update") { return false }
+        if t == "dotnet" && next == "restore" { return false }
+        if t == "cargo" && next == "fetch" { return false }
+        if t == "go" && next == "mod" {
+            let n2 = if ti + 2u64 < toks.len() { toks[ti + 2u64] } else { "" }
+            if n2 == "download" || n2 == "tidy" { return false }
+        }
+        if t == "npm" || t == "pnpm" || t == "yarn" || t == "bun" || t == "npx" ||
+           t == "mvn" || t == "./mvnw" || t == "mvnw" || t == "gradle" || t == "./gradlew" || t == "gradlew" ||
+           t == "go" || t == "golangci-lint" || t == "staticcheck" ||
+           t == "cargo" || t == "rustc" || t == "dotnet" ||
+           t == "pytest" || t == "tox" || t == "mypy" || t == "ruff" || t == "flake8" || t == "pylint" || t == "nox" ||
+           t == "make" || t == "cmake" || t == "ninja" || t == "meson" || t == "bazel" || t == "just" || t == "ctest" ||
+           t == "vitest" || t == "jest" || t == "mocha" || t == "ava" || t == "xo" || t == "eslint" ||
+           t == "prettier" || t == "tsc" || t == "rollup" || t == "vite" || t == "webpack" || t == "esbuild" ||
+           t == "tsup" || t == "biome" || t == "oxlint" || t == "nx" || t == "turbo" || t == "lerna" ||
+           t == "rake" || t == "rspec" || t == "phpunit" || t == "mix" || t == "swift" || t == "dart" || t == "flutter" || t == "zig" ||
+           t == "./build.ps1" || t == "./build.sh" || t.ends_with("/mvn") || t.ends_with("/gradle") || t.ends_with("/golangci-lint") ||
+           (t.starts_with("./") && (t.ends_with(".sh") || t.ends_with(".ps1"))) {
+            saw_build_tool = true
+        }
+        if (t == "uv" && next == "run") ||
+           ((t == "python" || t == "python3") && next == "-m") ||
+           (t == "bundle" && next == "exec") || (t == "poetry" && next == "run") || (t == "hatch" && next == "run") {
+            saw_build_tool = true
+        }
+        if t == "node" {
+            let nj = ti + 1u64
+            while nj < toks.len() && nj <= ti + 6u64 {
+                if toks[nj] == "--test" || toks[nj] == "--run" { saw_build_tool = true; break }
+                nj += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    saw_build_tool
+}
+
+priv fn compute_traced_step_key(
+    plat: str,
+    stable_repo_key: str,
+    job_id: str,
+    sname: str,
+    cmd_str: str,
+    shell: str,
+    logical_wd: str,
+    step_env: KvMap,
+    extra_path: [str],
+    host_env_sig: str,
+    excl_sha: bool,
+    excl_detached_ref_name: bool,
+    is_terminal_mode: bool,
+) -> str {
+    let mode_tag = if is_terminal_mode { "T" } else { "N" }
+    let domain = sha256_hex_str("traced-v1\nREPO:${stable_repo_key}\nHENV:${host_env_sig}\nMODE:${mode_tag}")
+    if excl_detached_ref_name && !cmd_str.contains("GITHUB_REF") && (kv_get(step_env, "GITHUB_REF") ?? "") == "HEAD" {
+        // On detached HEAD, GITHUB_REF_NAME holds the commit SHA; exclude from base key (still verified via needs_sha when read!).
+        let norm_env = kv_clone(step_env)
+        kv_set(mut norm_env, "GITHUB_REF_NAME", "HEAD")
+        return cache_compute_key(plat, job_id, sname, cmd_str, shell, logical_wd, norm_env, extra_path, excl_sha, domain)
+    }
+    cache_compute_key(plat, job_id, sname, cmd_str, shell, logical_wd, step_env, extra_path, excl_sha, domain)
+}
+
 priv fn deltas_contain_ws(ws: str, env_d: KvMap, path_d: [str], outs: KvMap) -> bool {
     if ws.is_empty() { return false }
     let i: u64 = 0u64
@@ -5336,12 +5475,106 @@ priv fn execute_single_job(
                     }
                 }
 
+                // Linux kernel-traced exact-dependency step cache (works even when tainted_ws == true,
+                // because it cryptographically verifies every actually-accessed file/dir/symlink/ENOENT live on disk!)
+                let can_traced_cache = plat.starts_with("linux-") &&
+                    step_ok && npm_pre_mat_ok && eff_use_cache && opts.smart_cache &&
+                    !opts.sandbox && !opts.sandbox_strict && !job_outs_use_hashfiles &&
+                    !is_npm_ci && !is_dc_up && !is_dc_down && !dc_peek_skipped && !is_ext_fx &&
+                    !has_live_services && !deferred_services && started_compose.is_empty() &&
+                    deferred_dc_up.is_empty() && job.services.is_empty() &&
+                    cmd_is_trace_eligible(cmd_str) && !cache_dir.is_empty() &&
+                    (isolate_this_run || nworkers <= 1u64) && wd_exists_for_cache
+                let tr_key: str = ""
+                let tr_term_key: str = ""
+                let tr_hit_key: str = ""
+                let tr_res = trace_lookup_empty()
+                if can_traced_cache && !centry.hit {
+                    let tr_excl_sha = kv_get(st.env, "GITHUB_SHA").is_none()
+                    let tr_excl_det_ref = kv_get(st.env, "GITHUB_REF_NAME").is_none()
+                    let tr_henv = ffi_trace_host_env_sig(step_env)
+                    tr_key = compute_traced_step_key(plat, stable_repo_key, job.instance_id, sname, cmd_str, shell, logical_wd, step_env, extra_path.view_of(), tr_henv, tr_excl_sha, tr_excl_det_ref, false)
+                    if is_terminal_step {
+                        tr_term_key = compute_traced_step_key(plat, stable_repo_key, job.instance_id, sname, cmd_str, shell, logical_wd, step_env, extra_path.view_of(), tr_henv, tr_excl_sha, tr_excl_det_ref, true)
+                    }
+                    // If deferred workspace mutations (e.g. cached npm ci or prior artifacts) are pending, materialize isolated_ws before verifying live disk deps.
+                    let tr_mat_ok: bool = true
+                    if !isolated_ws.is_empty() && !isolated_materialized && has_def_ws_for_wd {
+                        tr_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, mut workspace_mutated, repo_root, cache_dir, artifact_dir, eff_persist_arts, job_tmo_min, opts.default_timeout_min, job_deadline_ms, job_cancelled || job_timed_out, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_npm_cmd, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, mut job_post_caches, locks)
+                        if !tr_mat_ok {
+                            step_ok = false
+                            deferred_replay_failed = true
+                            tainted_ws = true
+                            if any_cancel_path_hit(step_cancel_file) { deferred_replay_cancelled = true }
+                            job_err = "deferred setup/service replay failed"
+                        }
+                    }
+                    if tr_mat_ok {
+                        let tr_check_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else { repo_root.clone() }
+                        let tr_wd_ok = logical_wd.is_empty() || logical_wd == "." || dir_exists(std.path.join(tr_check_ws, logical_wd))
+                        if tr_wd_ok {
+                            let tr_restore_ws = if !isolated_ws.is_empty() && isolated_materialized { isolated_ws.clone() } else if isolated_ws.is_empty() { workspace.clone() } else { "" }
+                            let tr_gh_sha = kv_get(step_env, "GITHUB_SHA") ?? ""
+                            tr_res = ffi_trace_lookup(cache_dir, tr_key, tr_check_ws, tr_restore_ws, tr_gh_sha, eff_event_sha)
+                            if tr_res.hit {
+                                tr_hit_key = tr_key.clone()
+                            } else if is_terminal_step && !tr_term_key.is_empty() {
+                                tr_res = ffi_trace_lookup(cache_dir, tr_term_key, tr_check_ws, "", tr_gh_sha, eff_event_sha)
+                                if tr_res.hit { tr_hit_key = tr_term_key.clone() }
+                            }
+                        }
+                    }
+                }
+
                 if !step_ok {
                     // Earlier deferred replay failed/cancelled -> never hit cache or proceed!
                 } else if dc_peek_skipped {
                     step_cached = true
                     step_ms = now_ms_f64() - st0
                     step_ok = true
+                } else if tr_res.hit {
+                    step_cached = true
+                    step_ms = now_ms_f64() - st0
+                    step_ok = tr_res.exit_code == 0
+                    step_cap_log = tr_res.log.clone()
+                    step_cap_summary = tr_res.summary.clone()
+                    if step_ok && tr_res.needs_restore {
+                        if !isolated_ws.is_empty() && !isolated_materialized {
+                            let tr_r_mat_ok = flush_deferred_materialize(isolated_ws, mut isolated_materialized, mut workspace_mutated, repo_root, cache_dir, artifact_dir, eff_persist_arts, job_tmo_min, opts.default_timeout_min, job_deadline_ms, job_cancelled || job_timed_out, eff_use_cache, opts.native_actions, opts.sandbox, opts.sandbox_strict, step_cancel_file, host_path, host_node_env, wf, repo_hash, event_name, job, mut ectx, mut extra_path, mut masks, mut deferred_npm, mut deferred_npm_cmd, mut deferred_arts, mut deferred_locals, mut deferred_dc_up, mut started_compose, mut job_post_nodes, mut job_post_caches, locks)
+                            if !tr_r_mat_ok {
+                                step_ok = false
+                                step_cached = false
+                                deferred_replay_failed = true
+                                if any_cancel_path_hit(step_cancel_file) { deferred_replay_cancelled = true }
+                                job_err = "deferred setup/service replay failed"
+                            }
+                        }
+                        if step_ok {
+                            if !ffi_trace_restore(cache_dir, tr_hit_key, workspace) {
+                                step_ok = false
+                                step_cached = false
+                                job_err = "traced cached artifact restore failed"
+                            } else {
+                                workspace_mutated = true
+                                tainted_ws = true
+                            }
+                        }
+                    } else if step_ok && (tr_res.restored_any || tr_res.is_terminal) {
+                        if tr_res.restored_any { workspace_mutated = true }
+                        tainted_ws = true
+                    }
+                    if step_ok {
+                        kv_copy(mut out_env, tr_res.env_delta)
+                        kv_copy(mut out_outputs, tr_res.outputs)
+                        let pi: u64 = 0u64
+                        while pi < tr_res.path_delta.len() { extra_path_push(mut extra_path, expand_cached_path_delta(cache_dir, tr_res.path_delta[pi]), opts.server_bin_dir); pi += 1u64 }
+                        if !scope_dec.use_full {
+                            let isc: u64 = 0u64
+                            while isc < scope_dec.scopes.len() { vec_push_unique(mut job_scopes, scope_dec.scopes[isc]); isc += 1u64 }
+                        }
+                    } else {
+                        tainted_ws = true
+                    }
                 } else if centry.hit {
                     step_cached = true
                     step_ms = now_ms_f64() - st0
@@ -6886,8 +7119,19 @@ priv fn execute_single_job(
                                             }
                                         }
                                     }
+                                    let trace_dep_file: str = ""
+                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied
+                                    if run_with_trace {
+                                        let tr_tmp_dir = std.path.join(cache_dir, ".trace-tmp")
+                                        let _ = try std.sys.Fs.make_dir_all(tr_tmp_dir)
+                                        if ffi_path_owned_no_symlink(tr_tmp_dir, true, true) {
+                                            trace_dep_file = std.path.join(tr_tmp_dir, "tr-${ffi_random_hex(8)}.dep")
+                                        }
+                                    }
                                     let er = if cp_applied || cargo_env_applied || npmg_applied || gomod_applied {
                                         ffi_exec_run_ws_ev(exec_cmd, shell, workdir, workspace, eff_event_path, exec_env, exec_ep.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
+                                    } else if !trace_dep_file.is_empty() {
+                                        ffi_exec_run_ws_rw_ev_tr(cmd_str, shell, workdir, workspace, "", eff_event_path, trace_dep_file, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     } else {
                                         ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     }
@@ -6936,6 +7180,24 @@ priv fn execute_single_job(
                                         if er.timed_out { step_timed_out_self = true }
                                         if er.timed_out && (clamped_by_deadline || (job_deadline_ms > 0.0 && now_ms_f64() >= job_deadline_ms)) { job_timed_out = true }
                                         job_err = if er.timed_out { "step '${sname}' timed out" } else { "step '${sname}' exited with code ${er.exit_code}" }
+                                    }
+                                    if !trace_dep_file.is_empty() {
+                                        if step_ok && er.ran && er.exit_code == 0 && masks.len() == masks_before &&
+                                           !deltas_contain_ws(workspace, out_env, step_path_delta.view_of(), out_outputs) &&
+                                           !deltas_contain_secret(masks.view_of(), out_env, step_path_delta.view_of(), out_outputs) {
+                                            let tr_norm_paths: Vec<str> = []
+                                            let tnpi: u64 = 0u64
+                                            while tnpi < step_path_delta.len() {
+                                                tr_norm_paths.push(normalize_cached_path_delta(cache_dir, step_path_delta[tnpi]))
+                                                tnpi += 1u64
+                                            }
+                                            let tr_gh_sha_s = kv_get(step_env, "GITHUB_SHA") ?? ""
+                                            let tr_force_ev = cmd_str.contains("GITHUB_EVENT_PATH")
+                                            let tr_masked_log = mask_text_with(step_log, masks.view_of())
+                                            let tr_masked_sum = mask_text_with(step_cap_summary, masks.view_of())
+                                            let _ = ffi_trace_save(cache_dir, tr_key, tr_term_key, is_terminal_step, trace_dep_file, workspace, tr_gh_sha_s, eff_event_sha, tr_force_ev, out_env, tr_norm_paths.view_of(), out_outputs, tr_masked_sum, tr_masked_log, masks.view_of())
+                                        }
+                                        let _ = ffi_rm_rf(trace_dep_file)
                                     }
                                 }
 

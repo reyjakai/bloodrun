@@ -184,6 +184,7 @@ uint64_t br_ffi_exec_run(const uint8_t *req_json, size_t req_len) {
     const char *cf = br_json_str(j, "cancel_file", "");
     const char *erw = br_json_str(j, "extra_rw_dir", "");
     const char *evp = br_json_str(j, "event_path", "");
+    const char *tdf = br_json_str(j, "trace_dep_file", "");
     req.timeout_ms     = safe_d2i64(br_json_num(j, "timeout_ms", 0), 0, 2147483647LL * 1000LL, 0);
     req.sandbox        = br_json_bool(j, "sandbox", false);
     req.sandbox_strict = br_json_bool(j, "sandbox_strict", false);
@@ -192,6 +193,7 @@ uint64_t br_ffi_exec_run(const uint8_t *req_json, size_t req_len) {
     req.cancel_file    = (cf && *cf) ? cf : NULL;
     req.extra_rw_dir   = (erw && *erw) ? erw : NULL;
     req.event_path     = (evp && *evp) ? evp : NULL;
+    req.trace_dep_file = (tdf && *tdf) ? tdf : NULL;
     req.out_env     = &out_env;
     req.out_path    = &out_path;
     req.out_outputs = &out_outputs;
@@ -1045,4 +1047,40 @@ uint64_t br_ffi_rsa_sha256_sign(const uint8_t *pem, size_t pem_len, const uint8_
         br_sb_append_char(&out, b64u[(v >> 6) & 63]);
     }
     return make_ffi_buf(&out);
+}
+
+uint64_t br_ffi_trace_host_env_sig(const uint8_t *env_json, size_t env_len) {
+    char *s = br_trace_host_env_sig_json((const char *)env_json, env_len);
+    uint64_t h = make_ffi_str(s ? s : "");
+    free(s);
+    return h;
+}
+
+uint64_t br_ffi_trace_lookup(const uint8_t *req_json, size_t req_len) {
+    if (req_len > 0 && req_json && memchr(req_json, 0, req_len) != NULL) {
+        return make_ffi_str("{\"hit\":false}");
+    }
+    char *s = br_trace_lookup_json((const char *)req_json, req_len);
+    uint64_t h = make_ffi_str(s ? s : "{\"hit\":false}");
+    free(s);
+    return h;
+}
+
+int32_t br_ffi_trace_restore(const uint8_t *cache_dir, size_t clen, const uint8_t *key, size_t klen, const uint8_t *ws, size_t wlen) {
+    char *cd = dup_slice(cache_dir, clen);
+    char *k  = dup_slice(key, klen);
+    char *w  = dup_slice(ws, wlen);
+    bool ok = (cd && k && w) ? br_trace_restore_manifest(cd, k, w) : false;
+    free(cd); free(k); free(w);
+    return ok ? 1 : 0;
+}
+
+uint64_t br_ffi_trace_save(const uint8_t *req_json, size_t req_len) {
+    if (req_len > 0 && req_json && memchr(req_json, 0, req_len) != NULL) {
+        return make_ffi_str("{\"saved\":false}");
+    }
+    char *s = br_trace_save_json((const char *)req_json, req_len);
+    uint64_t h = make_ffi_str(s ? s : "{\"saved\":false}");
+    free(s);
+    return h;
 }

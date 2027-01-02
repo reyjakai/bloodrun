@@ -44,6 +44,10 @@ pub shareable extern service BrCore {
     fn set_sandbox_cache_dir(dir: [u8]) -> i32 = "br_ffi_set_sandbox_cache_dir"
     fn set_non_dumpable() -> i32 = "br_ffi_set_non_dumpable"
     fn host_arch() -> u64 = "br_ffi_host_arch"
+    fn trace_host_env_sig(env_json: [u8]) -> u64 = "br_ffi_trace_host_env_sig"
+    fn trace_lookup(req_json: [u8]) -> u64 = "br_ffi_trace_lookup"
+    fn trace_restore(cache_dir: [u8], key: [u8], ws: [u8]) -> i32 = "br_ffi_trace_restore"
+    fn trace_save(req_json: [u8]) -> u64 = "br_ffi_trace_save"
 }
 
 pub fn ffi_take_str(h: u64) -> str needs { BrCore } {
@@ -442,6 +446,27 @@ pub fn ffi_exec_run_ws_rw_ev(
     log_prefix: str,
     cancel_file: str,
 ) -> ExecOutput needs { BrCore } {
+    ffi_exec_run_ws_rw_ev_tr(command, shell, workdir, workspace, extra_rw_dir, event_path, "", env, extra_path, masks, timeout_ms, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file)
+}
+
+pub fn ffi_exec_run_ws_rw_ev_tr(
+    command: str,
+    shell: str,
+    workdir: str,
+    workspace: str,
+    extra_rw_dir: str,
+    event_path: str,
+    trace_dep_file: str,
+    env: KvMap,
+    extra_path: [str],
+    masks: [str],
+    timeout_ms: i64,
+    sandbox: bool,
+    sandbox_strict: bool,
+    stream_live: bool,
+    log_prefix: str,
+    cancel_file: str,
+) -> ExecOutput needs { BrCore } {
     let sb = std.bytes.Bytes.new()
     sb.push_str("{\"command\":")
     sb.push_str(std.json.encode<str>(command))
@@ -460,6 +485,10 @@ pub fn ffi_exec_run_ws_rw_ev(
     if !event_path.is_empty() {
         sb.push_str(",\"event_path\":")
         sb.push_str(std.json.encode<str>(event_path))
+    }
+    if !trace_dep_file.is_empty() {
+        sb.push_str(",\"trace_dep_file\":")
+        sb.push_str(std.json.encode<str>(trace_dep_file))
     }
     sb.push_str(",\"env\":")
     sb.push_str(kv_to_json(env))
@@ -683,6 +712,143 @@ pub fn read_safe_regular_text_capped(path: str, max_bytes: u64) -> Option<str> n
     let pb = std.bytes.of_str(path)
     let h = BrCore.read_file_safe_regular(pb.view_of(), max_bytes + 1u64)
     ffi_take_str_strict(h, max_bytes)
+}
+
+pub struct TraceLookupResult {
+    pub hit: bool
+    pub needs_restore: bool
+    pub restored_any: bool
+    pub is_terminal: bool
+    pub exit_code: i64
+    pub env_delta: KvMap
+    pub path_delta: Vec<str>
+    pub outputs: KvMap
+    pub summary: str
+    pub log: str
+}
+
+pub fn trace_lookup_empty() -> TraceLookupResult {
+    TraceLookupResult {
+        hit: false,
+        needs_restore: false,
+        restored_any: false,
+        is_terminal: false,
+        exit_code: 0,
+        env_delta: kv_new(),
+        path_delta: [],
+        outputs: kv_new(),
+        summary: "",
+        log: "",
+    }
+}
+
+pub fn ffi_trace_host_env_sig(env: KvMap) -> str needs { BrCore } {
+    let js = kv_to_json(env)
+    let jb = std.bytes.of_str(js)
+    ffi_take_str(BrCore.trace_host_env_sig(jb.view_of()))
+}
+
+pub fn ffi_trace_lookup(
+    cache_dir: str,
+    key: str,
+    check_ws: str,
+    restore_ws: str,
+    github_sha: str,
+    event_sha: str,
+) -> TraceLookupResult needs { BrCore } {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("{\"cache_dir\":")
+    sb.push_str(std.json.encode<str>(cache_dir))
+    sb.push_str(",\"key\":")
+    sb.push_str(std.json.encode<str>(key))
+    sb.push_str(",\"check_ws\":")
+    sb.push_str(std.json.encode<str>(check_ws))
+    sb.push_str(",\"restore_ws\":")
+    sb.push_str(std.json.encode<str>(restore_ws))
+    sb.push_str(",\"github_sha\":")
+    sb.push_str(std.json.encode<str>(github_sha))
+    sb.push_str(",\"event_sha\":")
+    sb.push_str(std.json.encode<str>(event_sha))
+    sb.push_byte(125u8)
+
+    let resp = ffi_take_str(BrCore.trace_lookup(sb.view_of()))
+    let rb = std.bytes.of_str(resp)
+    let c = std.json.Cursor.new(rb.view_of())
+    let hit = c.bool_or("hit", false) catch { _ => false }
+    if !hit { return trace_lookup_empty() }
+    TraceLookupResult {
+        hit: true,
+        needs_restore: c.bool_or("needs_restore", false) catch { _ => false },
+        restored_any: c.bool_or("restored_any", false) catch { _ => false },
+        is_terminal: c.bool_or("is_terminal", false) catch { _ => false },
+        exit_code: c.i64_or("exit_code", 0) catch { _ => 0 },
+        env_delta: parse_json_kv_field(c, "env_delta"),
+        path_delta: parse_json_str_arr_field(c, "path_delta"),
+        outputs: parse_json_kv_field(c, "outputs"),
+        summary: c.str_or("summary", "") catch { _ => "" },
+        log: c.str_or("log", "") catch { _ => "" },
+    }
+}
+
+pub fn ffi_trace_restore(cache_dir: str, key: str, restore_ws: str) -> bool needs { BrCore } {
+    let cb = std.bytes.of_str(cache_dir)
+    let kb = std.bytes.of_str(key)
+    let wb = std.bytes.of_str(restore_ws)
+    BrCore.trace_restore(cb.view_of(), kb.view_of(), wb.view_of()) != 0
+}
+
+pub fn ffi_trace_save(
+    cache_dir: str,
+    key: str,
+    term_key: str,
+    is_terminal: bool,
+    trace_dep_file: str,
+    workspace: str,
+    github_sha: str,
+    event_sha: str,
+    force_needs_ev: bool,
+    env_delta: KvMap,
+    path_delta: [str],
+    outputs: KvMap,
+    summary: str,
+    log: str,
+    masks: [str],
+) -> bool needs { BrCore } {
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("{\"cache_dir\":")
+    sb.push_str(std.json.encode<str>(cache_dir))
+    sb.push_str(",\"key\":")
+    sb.push_str(std.json.encode<str>(key))
+    sb.push_str(",\"term_key\":")
+    sb.push_str(std.json.encode<str>(term_key))
+    let it_b = if is_terminal { "true" } else { "false" }
+    let fe_b = if force_needs_ev { "true" } else { "false" }
+    sb.push_str(",\"is_terminal\":${it_b},\"force_needs_ev\":${fe_b},\"trace_dep_file\":")
+    sb.push_str(std.json.encode<str>(trace_dep_file))
+    sb.push_str(",\"workspace\":")
+    sb.push_str(std.json.encode<str>(workspace))
+    sb.push_str(",\"github_sha\":")
+    sb.push_str(std.json.encode<str>(github_sha))
+    sb.push_str(",\"event_sha\":")
+    sb.push_str(std.json.encode<str>(event_sha))
+    sb.push_str(",\"env_delta\":")
+    sb.push_str(kv_to_json(env_delta))
+    sb.push_str(",\"path_delta\":")
+    json_push_str_arr(mut sb, path_delta)
+    sb.push_str(",\"outputs\":")
+    sb.push_str(kv_to_json(outputs))
+    sb.push_str(",\"summary\":")
+    sb.push_str(std.json.encode<str>(summary))
+    sb.push_str(",\"log\":")
+    sb.push_str(std.json.encode<str>(log))
+    sb.push_str(",\"masks\":")
+    json_push_str_arr(mut sb, masks)
+    sb.push_byte(125u8)
+
+    let resp = ffi_take_str(BrCore.trace_save(sb.view_of()))
+    let rb = std.bytes.of_str(resp)
+    let c = std.json.Cursor.new(rb.view_of())
+    c.bool_or("saved", false) catch { _ => false }
 }
 
 // Confined O_NOFOLLOW + O_NONBLOCK + S_ISREG + size-capped reader under `root`.

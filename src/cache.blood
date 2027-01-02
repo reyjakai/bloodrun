@@ -496,12 +496,14 @@ priv struct PruneItem {
 pub fn cache_prune_to_quota(cache_dir: str, max_bytes: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, BrCore } {
     if max_bytes == 0u64 { return 0u64 }
     let steps_dir = std.path.join(cache_dir, "steps")
+    let traced_steps_dir = std.path.join(cache_dir, "traced-steps")
     let blobs_dir = std.path.join(cache_dir, "blobs")
     // Acquire the same `.cas-put.lock` used by local & Remote CAS writes so concurrent puts never race pruning!
     let lock_fd = ffi_flock_acquire(std.path.join(cache_dir, ".cas-put.lock"), 2000)
     if lock_fd < 0 { return 0u64 }
     let sb_stats = CacheStats { entries: 0u64, bytes: 0u64 }
     if std.sys.Fs.exists(steps_dir) catch { _ => false } { dir_stats_rec(steps_dir, mut sb_stats, 0) }
+    if std.sys.Fs.exists(traced_steps_dir) catch { _ => false } { dir_stats_rec(traced_steps_dir, mut sb_stats, 0) }
     if std.sys.Fs.exists(blobs_dir) catch { _ => false } { dir_stats_rec(blobs_dir, mut sb_stats, 0) }
     if sb_stats.bytes <= max_bytes {
         let _ = BrCore.release_ws_slot(lock_fd)
@@ -512,12 +514,16 @@ pub fn cache_prune_to_quota(cache_dir: str, max_bytes: u64) -> u64 needs { std.s
     let items: Vec<PruneItem> = []
     let blob_refcnt = Map.new<str, u64>()
     let blob_sizes = Map.new<str, u64>()
-    let entries = std.sys.Fs.list(steps_dir) catch { _ => [] }
+    let scan_dirs: Vec<str> = [steps_dir, traced_steps_dir]
+    let sdi: u64 = 0u64
+    while sdi < scan_dirs.len() {
+    let cur_sdir = scan_dirs[sdi]
+    let entries = std.sys.Fs.list(cur_sdir) catch { _ => [] }
     let i: u64 = 0u64
     while i < entries.len() {
         let nm = entries[i].name
         if nm.ends_with(".json") && !nm.ends_with(".tmp") {
-            let p = std.path.join(steps_dir, nm)
+            let p = std.path.join(cur_sdir, nm)
             if (try std.sys.Fs.lstat(p)) is .Ok(st) {
                 if st.kind == .File {
                     let sblobs: Vec<str> = []
@@ -550,6 +556,8 @@ pub fn cache_prune_to_quota(cache_dir: str, max_bytes: u64) -> u64 needs { std.s
             }
         }
         i += 1u64
+    }
+    sdi += 1u64
     }
     // Phase 1: Reap expired (>60s) unreferenced/orphaned blobs FIRST and record freshness of all remaining blobs
     // so Phase 2 ONLY counts truly reclaimable blobs and never destroys `<60s` live steps whose blobs cannot be deleted yet!
