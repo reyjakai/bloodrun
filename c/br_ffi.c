@@ -284,9 +284,10 @@ static uint64_t run_accel_common(const uint8_t *req_json, size_t req_len, bool i
     req.masks       = &masks;
     req.timeout_ms  = safe_d2i64(br_json_num(j, "timeout_ms", 0), 0, 2147483647LL * 1000LL, 0);
     req.use_cache   = br_json_bool(j, "use_cache", false);
-    req.shard_tests    = (int)safe_d2i64(br_json_num(j, "shard_tests", 0), -1, 64, 0);
-    req.no_subshard    = br_json_bool(j, "no_subshard", false);
-    req.sandbox        = br_json_bool(j, "sandbox", false);
+    req.shard_tests         = (int)safe_d2i64(br_json_num(j, "shard_tests", 0), -1, 64, 0);
+    req.no_subshard         = br_json_bool(j, "no_subshard", false);
+    req.prefer_kernel_trace = br_json_bool(j, "prefer_kernel_trace", false);
+    req.sandbox             = br_json_bool(j, "sandbox", false);
     req.sandbox_strict = br_json_bool(j, "sandbox_strict", false);
     req.stream_live    = br_json_bool(j, "stream_live", false);
     req.log_prefix     = br_json_str(j, "log_prefix", "");

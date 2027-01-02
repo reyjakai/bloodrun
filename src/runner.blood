@@ -10257,9 +10257,30 @@ priv fn execute_single_job(
                                                 b_tms.push(tms)
                                                 ci += 1u64
                                             }
+                                            let ch_skip_trace0: bool = false
                                             let b_res: Vec<ExecOutput> = if chunk == 1u64 {
-                                                let one_r = run_one_cargo_cmd(b_cmds[0u64].clone(), b_shs[0u64].clone(), workdir.clone(), workspace.clone(), eff_event_path.clone(), b_deps[0u64].clone(), kv_clone(step_env), clone_str_vec(ch_ep.view_of()), clone_str_vec(ch_mk.view_of()), b_tms[0u64], log_pfx.clone(), step_cancel_file.clone())
-                                                [one_r]
+                                                let ch_acc = AccelOutput { handled: false, ok: false, timed_out: false, ms: 0.0, err: "", out_env: kv_new(), out_path: [], out_outputs: kv_new(), out_state: kv_new(), out_masks: [], out_summary: "", out_log: "" }
+                                                if b_preps[0u64].is_none() && eff_use_cache && opts.smart_cache && !cache_dir.is_empty() {
+                                                    let leaf_jid = "${job.instance_id}::chain[${miss_idxs[mi]}]"
+                                                    ch_acc = ffi_accel_tsc(leaf_jid, b_cmds[0u64], b_shs[0u64], workspace, workdir, logical_wd, cache_dir, step_env, ch_ep.view_of(), ch_mk.view_of(), b_tms[0u64], true, opts.shard_tests, opts.no_subshard, opts.sandbox, opts.sandbox_strict, false, log_pfx, step_cancel_file, eff_event_path)
+                                                    if !ch_acc.handled {
+                                                        let es_nw_ch: u64 = if wf.jobs.len() <= 1u64 { 1u64 } else { nworkers }
+                                                        ch_acc = accel_try_eslint(plat, stable_repo_key, leaf_jid, b_cmds[0u64], b_shs[0u64], workspace, workdir, logical_wd, cache_dir, step_env, ch_ep.view_of(), ch_mk.view_of(), b_tms[0u64], opts.sandbox, opts.sandbox_strict, step_cancel_file, eff_event_path, false, log_pfx, es_nw_ch)
+                                                    }
+                                                }
+                                                if ch_acc.handled {
+                                                    ch_skip_trace0 = true
+                                                    let eo_acc = ExecOutput {
+                                                        ran: true, exit_code: if ch_acc.ok { 0 } else { 1 }, timed_out: ch_acc.timed_out,
+                                                        elapsed_ms: ch_acc.ms, err: ch_acc.err, out_env: ch_acc.out_env, out_path: ch_acc.out_path,
+                                                        out_outputs: ch_acc.out_outputs, out_state: ch_acc.out_state, out_masks: ch_acc.out_masks,
+                                                        out_summary: ch_acc.out_summary, out_log: ch_acc.out_log,
+                                                    }
+                                                    [eo_acc]
+                                                } else {
+                                                    let one_r = run_one_cargo_cmd(b_cmds[0u64].clone(), b_shs[0u64].clone(), workdir.clone(), workspace.clone(), eff_event_path.clone(), b_deps[0u64].clone(), kv_clone(step_env), clone_str_vec(ch_ep.view_of()), clone_str_vec(ch_mk.view_of()), b_tms[0u64], log_pfx.clone(), step_cancel_file.clone())
+                                                    [one_r]
+                                                }
                                             } else {
                                                 let no_slots: Vec<str> = []
                                                 run_parallel_cargo_batch(b_cmds.view_of(), b_shs.view_of(), b_tms.view_of(), b_deps.view_of(), no_slots.view_of(), workdir, workspace, eff_event_path, step_env, ch_ep.view_of(), ch_mk.view_of(), log_pfx, step_cancel_file)
@@ -10278,7 +10299,7 @@ priv fn execute_single_job(
                                                 ch_err[idx_m] = if !rr.err.is_empty() { rr.err.clone() } else { "step '${sname}' exited with code ${rr.exit_code}" }
                                                 let rmi2: u64 = 0u64
                                                 while rmi2 < rr.out_masks.len() { masks.push(rr.out_masks[rmi2].clone()); rmi2 += 1u64 }
-                                                if r_ok && !b_deps[ri2].is_empty() && !ch_keys[idx_m].is_empty() &&
+                                                if r_ok && !(ri2 == 0u64 && ch_skip_trace0) && !b_deps[ri2].is_empty() && !ch_keys[idx_m].is_empty() &&
                                                    rr.out_masks.is_empty() && rr.out_env.items.is_empty() && rr.out_path.is_empty() {
                                                     let mlog = mask_text_with(rr.out_log, masks.view_of())
                                                     let msum = mask_text_with(rr.out_summary, masks.view_of())
@@ -10360,7 +10381,8 @@ priv fn execute_single_job(
                                         ar = accel_try_vitest_related(plat, stable_repo_key, job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, repo_idx, workspace_mutated, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, step_cancel_file, eff_event_path, stream_live, log_pfx)
                                     }
                                     if !ar.handled {
-                                        ar = ffi_accel_node_test(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, eff_use_cache, opts.shard_tests, opts.no_subshard, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file, eff_event_path)
+                                        let prefer_ktr = can_traced_cache && !tr_key.is_empty()
+                                        ar = ffi_accel_node_test(job.instance_id, cmd_str, shell, workspace, workdir, logical_wd, cache_dir, step_env, extra_path.view_of(), masks.view_of(), tms, eff_use_cache, opts.shard_tests, opts.no_subshard, prefer_ktr, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file, eff_event_path)
                                     }
                                     if ar.handled {
                                         accel_handled = true
@@ -11567,7 +11589,8 @@ pub fn run_workflow_loaded(
     let t0 = now_ms_f64()
     let opts = clone_run_opts(opts_in)
     let cpus = BrCore.cpu_count().to_i64()
-    if opts.shard_tests < 0 {
+    let auto_shard_tests = opts.shard_tests < 0
+    if auto_shard_tests {
         let auto_s = (cpus / 2) + 1
         opts.shard_tests = if auto_s < 2 { 2 } else if auto_s > 6 { 6 } else { auto_s }
     } else if opts.shard_tests > 1024 {
@@ -11781,6 +11804,10 @@ pub fn run_workflow_loaded(
         let nworkers_i = if opts.workers > 0 { opts.workers } else { cpus }
         let nworkers: u64 = if nworkers_i < 1 { 1u64 } else { nworkers_i.to_u64() }
         if nworkers > remaining { nworkers = remaining }
+        if auto_shard_tests && nworkers > 1u64 {
+            let jb = if cpus >= nworkers.to_i64() { cpus / nworkers.to_i64() } else { 1 }
+            opts.shard_tests = if jb < 1 { 1 } else if jb > 6 { 6 } else { jb }
+        }
         let has_host_nm = has_host_node_modules(repo_root, 0)
         // Auto-isolate when any selected job uses `actions/checkout` with a subdir `path:` (prevents infinite self-copy into live repo_root!)
         let needs_checkout_iso: bool = false

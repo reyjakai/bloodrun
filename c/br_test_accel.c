@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "br_core.h"
 
 #include <ctype.h>
@@ -12,6 +15,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 extern char **environ;
@@ -478,16 +484,206 @@ static bool read_pkg_script(const char *workdir, const char *script_name, char *
  * so relative paths stay 100% portable across isolated workspaces & concurrent jobs!
  * ============================================================================ */
 
-static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_args, size_t cap) {
+static bool accel_is_symlink_or_reparse(const char *path);
+static bool accel_has_symlink_component(const char *workspace, const char *rel);
+
+static bool strip_jsonc_comments(const char *src, size_t len, br_strbuf *out) {
+    br_strbuf p1; br_sb_init(&p1);
+    bool in_str = false;
+    for (size_t i = 0; i < len; ) {
+        char c = src[i];
+        if (in_str) {
+            br_sb_append_char(&p1, c);
+            if (c == '\\' && i + 1 < len) {
+                br_sb_append_char(&p1, src[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (c == '"') in_str = false;
+            i++;
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            br_sb_append_char(&p1, c);
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && src[i + 1] == '/') {
+            i += 2;
+            while (i < len && src[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && src[i + 1] == '*') {
+            i += 2;
+            bool closed = false;
+            while (i + 1 < len) {
+                if (src[i] == '*' && src[i + 1] == '/') { i += 2; closed = true; break; }
+                i++;
+            }
+            if (!closed) { br_sb_free(&p1); return false; }
+            br_sb_append_char(&p1, ' ');
+            continue;
+        }
+        br_sb_append_char(&p1, c);
+        i++;
+    }
+    if (in_str) { br_sb_free(&p1); return false; }
+
+    /* Pass 2: strip trailing commas before `}` or `]` outside strings */
+    const char *d = p1.data ? p1.data : "";
+    size_t n = p1.len;
+    in_str = false;
+    for (size_t i = 0; i < n; ) {
+        char c = d[i];
+        if (in_str) {
+            br_sb_append_char(out, c);
+            if (c == '\\' && i + 1 < n) {
+                br_sb_append_char(out, d[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (c == '"') in_str = false;
+            i++;
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            br_sb_append_char(out, c);
+            i++;
+            continue;
+        }
+        if (c == ',') {
+            size_t j = i + 1;
+            while (j < n && (d[j] == ' ' || d[j] == '\t' || d[j] == '\r' || d[j] == '\n')) j++;
+            if (j < n && (d[j] == '}' || d[j] == ']')) {
+                i++;
+                continue;
+            }
+        }
+        br_sb_append_char(out, c);
+        i++;
+    }
+    br_sb_free(&p1);
+    return true;
+}
+
+static bool tsconfig_inspect_noemit_chain(const char *workdir, const char *base_dir,
+                                          const char *cfg_rel, int depth,
+                                          bool *out_noemit, br_strbuf *out_chain_h) {
+    if (!workdir || !base_dir || !cfg_rel || !*cfg_rel || depth > 4) return false;
+    /* Require relative path (never follow absolute paths or drive letters outside workdir) */
+    if (cfg_rel[0] == '/' || cfg_rel[0] == '\\' ||
+        (isalpha((unsigned char)cfg_rel[0]) && cfg_rel[1] == ':')) {
+        return false;
+    }
+    char cand[4096];
+    br_path_join(cand, sizeof(cand), base_dir, cfg_rel);
+    if (br_dir_exists(cand)) {
+        char cand2[4096];
+        br_path_join(cand2, sizeof(cand2), cand, "tsconfig.json");
+        snprintf(cand, sizeof(cand), "%s", cand2);
+    } else if (!br_file_exists(cand)) {
+        size_t cl = strlen(cand);
+        if (cl < 5 || br_strcasecmp(cand + cl - 5, ".json") != 0) {
+            if (cl + 5 < sizeof(cand)) {
+                snprintf(cand + cl, sizeof(cand) - cl, ".json");
+            }
+        }
+    }
+    if (!br_file_exists(cand) || accel_is_symlink_or_reparse(cand)) return false;
+
+    char wd_c[4096] = {0}, cand_c[4096] = {0};
+    if (!canon_path_for_prefix(workdir, wd_c, sizeof(wd_c))) return false;
+    if (!canon_path_for_prefix(cand, cand_c, sizeof(cand_c))) return false;
+    if (!path_is_same_or_inside(cand_c, wd_c)) return false;
+    size_t wlen = strlen(wd_c);
+    if (cand_c[wlen] != '/' || cand_c[wlen + 1] == '\0') return false;
+    const char *rel_wd = cand_c + wlen + 1;
+    if (accel_has_symlink_component(workdir, rel_wd)) return false;
+
+    char h[65] = {0};
+    if (!br_sha256_file(cand, h)) return false;
+    if (out_chain_h) {
+        br_sb_append_str(out_chain_h, rel_wd);
+        br_sb_append_char(out_chain_h, '=');
+        br_sb_append_str(out_chain_h, h);
+        br_sb_append_char(out_chain_h, '\n');
+    }
+
+    size_t rlen = 0;
+    char *raw = br_read_file_safe_regular(cand, 512 * 1024, &rlen);
+    if (!raw) return false;
+    br_strbuf clean; br_sb_init(&clean);
+    bool sok = strip_jsonc_comments(raw, rlen, &clean);
+    free(raw);
+    if (!sok) { br_sb_free(&clean); return false; }
+    br_jval *jv = br_json_parse(clean.data ? clean.data : "", clean.len);
+    br_sb_free(&clean);
+    if (!jv || jv->type != BR_J_OBJ) { br_json_free(jv); return false; }
+
+    /* Follow relative `./` or `../` extends chain first so child overrides parent */
+    const br_jval *ext = br_json_get(jv, "extends");
+    if (ext) {
+        if (ext->type != BR_J_STR || !ext->sval ||
+            !(strncmp(ext->sval, "./", 2) == 0 || strncmp(ext->sval, "../", 3) == 0)) {
+            br_json_free(jv);
+            return false;
+        }
+        char pdir[4096];
+        snprintf(pdir, sizeof(pdir), "%s", cand);
+        char *sl = strrchr(pdir, '/');
+#ifdef _WIN32
+        char *bsl = strrchr(pdir, '\\');
+        if (bsl && (!sl || bsl > sl)) sl = bsl;
+#endif
+        if (!sl) { br_json_free(jv); return false; }
+        *sl = '\0';
+        if (!tsconfig_inspect_noemit_chain(workdir, pdir, ext->sval, depth + 1, out_noemit, out_chain_h)) {
+            br_json_free(jv);
+            return false;
+        }
+    }
+
+    const br_jval *co = br_json_get(jv, "compilerOptions");
+    if (co) {
+        if (co->type != BR_J_OBJ) { br_json_free(jv); return false; }
+        const br_jval *pl = br_json_get(co, "plugins");
+        if (pl && pl->type != BR_J_NULL && !(pl->type == BR_J_ARR && pl->len == 0)) {
+            br_json_free(jv);
+            return false;
+        }
+        const br_jval *tbf = br_json_get(co, "tsBuildInfoFile");
+        if (tbf && tbf->type != BR_J_NULL) { br_json_free(jv); return false; }
+        static const char *forbid_true[] = { "incremental", "composite", "emitDeclarationOnly", "watch", NULL };
+        for (int fi = 0; forbid_true[fi]; fi++) {
+            const br_jval *fv = br_json_get(co, forbid_true[fi]);
+            if (fv && fv->type == BR_J_BOOL && fv->bval) { br_json_free(jv); return false; }
+        }
+        const br_jval *ne = br_json_get(co, "noEmit");
+        if (ne) {
+            if (ne->type != BR_J_BOOL) { br_json_free(jv); return false; }
+            if (out_noemit) *out_noemit = ne->bval;
+        }
+    }
+    br_json_free(jv);
+    return true;
+}
+
+static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_args, size_t cap,
+                             br_strbuf *out_chain_h) {
     if (!is_safe_accel_cmd(cmd)) return false;
     char resolved[2048];
     const char *c = cmd;
     while (*c == ' ' || *c == '\t') c++;
 
-    if (strncmp(c, "npm run ", 8) == 0) {
-        const char *sn = c + 8;
+    const char *sn = NULL;
+    if (strncmp(c, "npm run ", 8) == 0) sn = c + 8;
+    else if (strncmp(c, "pnpm run ", 9) == 0) sn = c + 9;
+    else if (strncmp(c, "yarn run ", 9) == 0) sn = c + 9;
+    if (sn) {
         while (*sn == ' ' || *sn == '\t') sn++;
-        if (!*sn) return false;
+        if (!*sn || strlen(sn) >= 200) return false;
         for (const char *p = sn; *p; p++) {
             if (*p == ' ' || *p == '\t') return false;
         }
@@ -498,17 +694,28 @@ static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_arg
     }
 
     const char *args = NULL;
-    if (strncmp(c, "npm exec -- tsc ", 16) == 0) args = c + 16;
-    else if (strncmp(c, "npx tsc ", 8) == 0) args = c + 8;
-    else if (strncmp(c, "npx --no-install tsc ", 21) == 0) args = c + 21;
-    else if (strncmp(c, "tsc ", 4) == 0) args = c + 4;
-    else return false;
+    static const char *prefixes[] = {
+        "npm exec -- tsc", "pnpm exec -- tsc", "pnpm exec tsc",
+        "npx --no-install tsc", "npx tsc", "yarn tsc", "tsc", NULL
+    };
+    for (int pi = 0; prefixes[pi]; pi++) {
+        size_t plen = strlen(prefixes[pi]);
+        if (strncmp(c, prefixes[pi], plen) == 0 &&
+            (c[plen] == '\0' || c[plen] == ' ' || c[plen] == '\t')) {
+            args = c + plen;
+            while (*args == ' ' || *args == '\t') args++;
+            break;
+        }
+    }
+    if (!args) return false;
 
-    /* Tokenize and require exact `--noEmit` while rejecting emitting/incompatible flags */
+    /* Tokenize and check `--noEmit` or tsconfig `"noEmit": true`, rejecting emitting/incompatible flags */
     br_strlist toks; br_sl_init(&toks);
-    if (!split_ws_tokens(args, &toks) || toks.len == 0) { br_sl_free(&toks); return false; }
+    if (!split_ws_tokens(args, &toks)) { br_sl_free(&toks); return false; }
     bool has_no_emit = false;
+    bool has_positional = false;
     bool safe = true;
+    char proj_cfg[1024] = "tsconfig.json";
     for (size_t i = 0; i < toks.len; i++) {
         const char *t = toks.items[i];
         /* Reject TypeScript `@file` response files (can expand arbitrary forbidden flags at runtime!) */
@@ -517,8 +724,18 @@ static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_arg
         const char *opt = NULL;
         if (t[0] == '-' && t[1] == '-') opt = t + 2;
         else if (t[0] == '-' && t[1] != '\0') opt = t + 1;
-        if (!opt) continue;
-        if (br_strcasecmp(opt, "noEmit") == 0) {
+        if (!opt) {
+            has_positional = true;
+            continue;
+        }
+        if (br_strcasecmp(opt, "p") == 0 || br_strcasecmp(opt, "project") == 0) {
+            if (i + 1 >= toks.len) { safe = false; break; }
+            snprintf(proj_cfg, sizeof(proj_cfg), "%s", toks.items[++i]);
+        } else if (br_strncasecmp(opt, "project=", 8) == 0) {
+            snprintf(proj_cfg, sizeof(proj_cfg), "%s", opt + 8);
+        } else if (br_strncasecmp(opt, "p=", 2) == 0) {
+            snprintf(proj_cfg, sizeof(proj_cfg), "%s", opt + 2);
+        } else if (br_strcasecmp(opt, "noEmit") == 0) {
             if (i + 1 < toks.len && br_strcasecmp(toks.items[i + 1], "false") == 0) {
                 safe = false;
                 break;
@@ -547,7 +764,34 @@ static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_arg
         }
     }
     br_sl_free(&toks);
-    if (!has_no_emit || !safe || strlen(args) >= cap) return false;
+    if (!safe || strlen(args) >= cap) return false;
+
+    if (!has_positional) {
+        char check_p[4096];
+        bool has_cfg_file = false;
+        if (br_resolve_confined_path(workdir, proj_cfg, check_p, sizeof(check_p))) {
+            if (br_file_exists(check_p)) has_cfg_file = true;
+            else if (br_dir_exists(check_p)) {
+                char cp2[4096];
+                br_path_join(cp2, sizeof(cp2), check_p, "tsconfig.json");
+                if (br_file_exists(cp2)) has_cfg_file = true;
+            }
+        }
+        if (!has_no_emit) {
+            bool cfg_noemit = false;
+            if (!has_cfg_file || !tsconfig_inspect_noemit_chain(workdir, workdir, proj_cfg, 0, &cfg_noemit, out_chain_h) || !cfg_noemit) {
+                return false;
+            }
+        } else if (has_cfg_file) {
+            bool cfg_noemit = false;
+            if (!tsconfig_inspect_noemit_chain(workdir, workdir, proj_cfg, 0, &cfg_noemit, out_chain_h)) {
+                return false;
+            }
+        }
+    } else if (!has_no_emit) {
+        return false;
+    }
+
     snprintf(out_args, cap, "%s", args);
     return true;
 }
@@ -555,7 +799,7 @@ static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_arg
 bool br_accel_is_tsc_cmd(const char *cmd, const char *workdir) {
     if (!cmd || !workdir) return false;
     char tsc_args[2048];
-    if (!extract_tsc_args(cmd, workdir, tsc_args, sizeof(tsc_args))) return false;
+    if (!extract_tsc_args(cmd, workdir, tsc_args, sizeof(tsc_args), NULL)) return false;
     char tsc_bin[4096];
 #ifdef _WIN32
     br_path_join(tsc_bin, sizeof(tsc_bin), workdir, "node_modules\\.bin\\tsc.cmd");
@@ -571,7 +815,11 @@ int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, 
     if (!is_shell_compat(req->shell)) return 0;
     if (err && err_cap > 0) err[0] = '\0';
     char tsc_args[2048];
-    if (!extract_tsc_args(req->cmd, req->workdir, tsc_args, sizeof(tsc_args))) return 0;
+    br_strbuf chain_h; br_sb_init(&chain_h);
+    if (!extract_tsc_args(req->cmd, req->workdir, tsc_args, sizeof(tsc_args), &chain_h)) {
+        br_sb_free(&chain_h);
+        return 0;
+    }
 
     char tsc_bin[4096];
 #ifdef _WIN32
@@ -580,7 +828,7 @@ int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, 
 #else
     br_path_join(tsc_bin, sizeof(tsc_bin), req->workdir, "node_modules/.bin/tsc");
 #endif
-    if (!br_file_exists(tsc_bin)) return 0;
+    if (!br_file_exists(tsc_bin)) { br_sb_free(&chain_h); return 0; }
 
     char ts_key[65];
     char ts_pkg[4096], ts_ver_h[65] = {0}, tsconfig_p[4096], tsconfig_h[65] = {0}, base_ts_p[4096], base_ts_h[65] = {0}, custom_ts_h[65] = {0};
@@ -626,10 +874,12 @@ int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, 
         br_sl_free(&atoks);
     }
     br_strbuf key_extra; br_sb_init(&key_extra);
-    br_sb_append_fmt(&key_extra, "%s::%s::%s::%s::%s::%s",
+    br_sb_append_fmt(&key_extra, "%s::%s::%s::%s::%s::%s::%s",
                      req->job_id ? req->job_id : "",
-                     ts_ver_h, tsconfig_h, base_ts_h, custom_ts_h, tsc_args);
-    compute_accel_env_hash("tsbuild-v3", req->workspace, req->workdir, req->logical_wd,
+                     ts_ver_h, tsconfig_h, base_ts_h, custom_ts_h,
+                     chain_h.data ? chain_h.data : "", tsc_args);
+    br_sb_free(&chain_h);
+    compute_accel_env_hash("tsbuild-v4", req->workspace, req->workdir, req->logical_wd,
                            key_extra.data ? key_extra.data : "", req->env, req->extra_path,
                            req->sandbox, req->sandbox_strict, NULL, ts_key);
     br_sb_free(&key_extra);
@@ -651,12 +901,15 @@ int br_accel_tsc_try_run(const br_accel_req *req, bool *out_ok, double *out_ms, 
     br_strbuf full_cmd; br_sb_init(&full_cmd);
 #ifdef _WIN32
     bool win_bash = req->shell && (br_strcasecmp(req->shell, "bash") == 0 || br_strcasecmp(req->shell, "sh") == 0);
-    if (win_bash) br_sb_append_fmt(&full_cmd, "./node_modules/.bin/tsc --incremental --tsBuildInfoFile %s ", local_name);
-    else br_sb_append_fmt(&full_cmd, "node_modules\\.bin\\tsc.cmd --incremental --tsBuildInfoFile %s ", local_name);
+    if (win_bash) br_sb_append_fmt(&full_cmd, "./node_modules/.bin/tsc --incremental --tsBuildInfoFile %s", local_name);
+    else br_sb_append_fmt(&full_cmd, "node_modules\\.bin\\tsc.cmd --incremental --tsBuildInfoFile %s", local_name);
 #else
-    br_sb_append_fmt(&full_cmd, "./node_modules/.bin/tsc --incremental --tsBuildInfoFile %s ", local_name);
+    br_sb_append_fmt(&full_cmd, "./node_modules/.bin/tsc --incremental --tsBuildInfoFile %s", local_name);
 #endif
-    br_sb_append_str(&full_cmd, tsc_args);
+    if (tsc_args[0]) {
+        br_sb_append_char(&full_cmd, ' ');
+        br_sb_append_str(&full_cmd, tsc_args);
+    }
 
     br_exec_req ereq;
     memset(&ereq, 0, sizeof(ereq));
@@ -1698,6 +1951,7 @@ static bool is_allowed_node_test_flag_noarg(const char *t) {
     return strcmp(t, "--test-only") == 0 ||
            strcmp(t, "--test-force-exit") == 0 ||
            strcmp(t, "--no-warnings") == 0 ||
+           strcmp(t, "--enable-source-maps") == 0 ||
            strcmp(t, "--experimental-strip-types") == 0 ||
            strncmp(t, "--test-concurrency=", 19) == 0 ||
            strncmp(t, "--test-reporter=", 16) == 0 ||
@@ -1715,22 +1969,43 @@ static bool is_allowed_node_test_flag_with_val(const char *t) {
            strcmp(t, "--test-skip-pattern") == 0;
 }
 
-/* Parse `npm test` or `node --test [safe allowlisted flags...] <files/globs...>` */
-static bool parse_node_test_cmd(const char *cmd, const char *workdir,
+/* Parse `npm|pnpm|yarn test`, `npm|pnpm|yarn run <script>` (when allow_script_unwrap), or `node --test [safe flags...] <files/globs...>` */
+static bool parse_node_test_cmd(const char *cmd, const char *workdir, bool allow_script_unwrap,
                                 br_strbuf *out_flags, br_strlist *out_files,
-                                bool *out_from_npm, char *out_npm_script, size_t npm_script_cap) {
+                                bool *out_from_npm, char *out_npm_script, size_t npm_script_cap,
+                                char *out_npm_event, size_t npm_event_cap) {
     if (out_from_npm) *out_from_npm = false;
     if (out_npm_script && npm_script_cap > 0) out_npm_script[0] = '\0';
+    if (out_npm_event && npm_event_cap > 0) out_npm_event[0] = '\0';
     if (!is_safe_accel_cmd(cmd)) return false;
     char resolved[2048];
     const char *c = cmd;
     while (*c == ' ' || *c == '\t') c++;
 
-    if (strcmp(c, "npm test") == 0 || strcmp(c, "npm run test") == 0) {
-        if (!read_pkg_script(workdir, "test", resolved, sizeof(resolved))) return false;
+    const char *sn = NULL;
+    if (strcmp(c, "npm test") == 0 || strcmp(c, "pnpm test") == 0 || strcmp(c, "yarn test") == 0) {
+        sn = "test";
+    } else if (allow_script_unwrap && strncmp(c, "npm run ", 8) == 0) {
+        sn = c + 8;
+    } else if (allow_script_unwrap && strncmp(c, "pnpm run ", 9) == 0) {
+        sn = c + 9;
+    } else if (allow_script_unwrap && strncmp(c, "yarn run ", 9) == 0) {
+        sn = c + 9;
+    }
+    if (sn) {
+        while (*sn == ' ' || *sn == '\t') sn++;
+        size_t slen = strlen(sn);
+        while (slen > 0 && (sn[slen - 1] == ' ' || sn[slen - 1] == '\t')) slen--;
+        if (slen == 0 || slen >= 200) return false;
+        char ev[200];
+        memcpy(ev, sn, slen);
+        ev[slen] = '\0';
+        if (!is_safe_test_token(ev)) return false;
+        if (!read_pkg_script(workdir, ev, resolved, sizeof(resolved))) return false;
         if (!is_safe_accel_cmd(resolved)) return false;
         if (out_from_npm) *out_from_npm = true;
         if (out_npm_script && npm_script_cap > 0) snprintf(out_npm_script, npm_script_cap, "%s", resolved);
+        if (out_npm_event && npm_event_cap > 0) snprintf(out_npm_event, npm_event_cap, "%s", ev);
         c = resolved;
         while (*c == ' ' || *c == '\t') c++;
     }
@@ -1782,7 +2057,7 @@ static bool parse_node_test_cmd(const char *cmd, const char *workdir,
         br_sl_push(out_files, raw_files.items[i]);
     }
     br_sl_free(&raw_files);
-    return out_files->len >= 2;
+    return out_files->len >= 1;
 }
 
 typedef struct {
@@ -1822,11 +2097,53 @@ static size_t get_file_size_bytes(const char *path) {
 #endif
 }
 
+/* Fast static pre-scan for node:test hooks/suites (`describe`, `suite`, `before`, `after`, `beforeEach`, `afterEach`)
+ * so large suite-based test files skip wasted speculative sub-sharding + serial retry on cold runs! */
+static bool file_likely_uses_hooks(const char *path) {
+    size_t len = 0;
+    char *raw = br_read_file_safe_regular(path, 512 * 1024, &len);
+    if (!raw) return false;
+    static const char *hooks[] = { "describe", "suite", "beforeEach", "afterEach", "before", "after", NULL };
+    bool found = false;
+    for (size_t i = 0; i < len && !found; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c != 'd' && c != 's' && c != 'b' && c != 'a') continue;
+        if (i > 0) {
+            unsigned char prev = (unsigned char)raw[i - 1];
+            if (isalnum(prev) || prev == '_' || prev == '$' || prev == '.') continue;
+        }
+        for (int hi = 0; hooks[hi]; hi++) {
+            size_t hl = strlen(hooks[hi]);
+            if (i + hl < len && memcmp(raw + i, hooks[hi], hl) == 0) {
+                size_t j = i + hl;
+                while (j < len && (raw[j] == ' ' || raw[j] == '\t')) j++;
+                if (j < len && (raw[j] == '(' || raw[j] == '.')) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    free(raw);
+    return found;
+}
+
 static int detect_auto_shards(void) {
 #ifdef _WIN32
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     int cpus = (int)si.dwNumberOfProcessors;
+#elif defined(__linux__)
+    int cpus = 0;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        cpus = CPU_COUNT(&set);
+    }
+    if (cpus <= 0) {
+        long n_l = sysconf(_SC_NPROCESSORS_ONLN);
+        cpus = (n_l > 0) ? (int)n_l : 4;
+    }
 #else
     long n_l = sysconf(_SC_NPROCESSORS_ONLN);
     int cpus = (n_l > 0) ? (int)n_l : 4;
@@ -1902,10 +2219,15 @@ static bool accel_has_symlink_component(const char *workspace, const char *rel) 
     return false;
 }
 
-/* Check per-file test cache: verifies EVERY recorded file ('F'), dir ('D'), and negative ('M') dep! */
+#define BR_MAX_CACHED_TEST_LOG (1024U * 1024U)
+
+/* Check per-file test cache: verifies EVERY recorded file ('F'), dir ('D'), and negative ('M') dep,
+ * and restores the exact masked test stdout log for byte-identical replay on cache hit! */
 static bool lookup_test_file_cache(const char *cache_dir, const char *workspace,
                                    const char *test_file_rel, const char key[65],
-                                   double *out_hist_ms, bool *out_no_subshard) {
+                                   const br_strlist *masks,
+                                   double *out_hist_ms, bool *out_no_subshard, char **out_log) {
+    if (out_log) *out_log = NULL;
     char path[4096];
     test_cache_path(cache_dir, key, path, sizeof(path));
     if (!br_file_exists(path)) return false;
@@ -1922,6 +2244,8 @@ static bool lookup_test_file_cache(const char *cache_dir, const char *workspace,
     if (!br_json_bool(jv, "ok", false)) { br_json_free(jv); return false; }
     const br_jval *deps = br_json_get(jv, "deps");
     if (!deps || deps->type != BR_J_ARR || deps->len == 0) { br_json_free(jv); return false; }
+    const br_jval *log_v = br_json_get(jv, "log");
+    if (!log_v || log_v->type != BR_J_STR || !log_v->sval) { br_json_free(jv); return false; }
 
     bool all_match = true;
     bool self_file_changed = false;
@@ -1959,14 +2283,37 @@ static bool lookup_test_file_cache(const char *cache_dir, const char *workspace,
     }
     /* Re-probe sub-sharding if the test file itself was edited (e.g. hooks removed)! */
     if (out_no_subshard) *out_no_subshard = (cached_no_sub && !self_file_changed);
+    if (all_match && out_log) {
+        if (masks && masks->len > 0 && log_v->slen > 0) {
+            br_strbuf mb; br_sb_init(&mb);
+            br_mask_string(log_v->sval, log_v->slen, masks, &mb);
+            *out_log = br_sb_take(&mb);
+        } else {
+            *out_log = br_strndup(log_v->sval, log_v->slen);
+        }
+    }
     br_json_free(jv);
     return all_match;
 }
 
 static void save_test_file_cache_multi(const char *cache_dir, const char *workspace, const char *workdir,
                                        const char *test_file_rel, const char key[65], double ms,
-                                       bool no_subshard, const char *const *dep_logs, size_t n_logs) {
+                                       bool no_subshard, const char *log_text, const br_strlist *masks,
+                                       const char *const *dep_logs, size_t n_logs) {
     if (!dep_logs || n_logs == 0) return;
+
+    const char *raw_log = log_text ? log_text : "";
+    size_t raw_log_len = strlen(raw_log);
+    /* Fail closed if log exceeds 1 MiB so cached replay is always 100% byte-identical, never truncated */
+    if (raw_log_len > BR_MAX_CACHED_TEST_LOG) return;
+
+    br_strbuf masked_log; br_sb_init(&masked_log);
+    if (masks && masks->len > 0 && raw_log_len > 0) {
+        br_mask_string(raw_log, raw_log_len, masks, &masked_log);
+        if (masked_log.len > BR_MAX_CACHED_TEST_LOG) { br_sb_free(&masked_log); return; }
+    } else if (raw_log_len > 0) {
+        br_sb_append(&masked_log, raw_log, raw_log_len);
+    }
 
     bool all_ok = true, saw_untraced = false;
     br_strlist entries; br_sl_init(&entries);
@@ -2000,6 +2347,7 @@ static void save_test_file_cache_multi(const char *cache_dir, const char *worksp
 
     if (!all_ok || saw_untraced) {
         br_sl_free(&entries);
+        br_sb_free(&masked_log);
         return;
     }
 
@@ -2028,12 +2376,15 @@ static void save_test_file_cache_multi(const char *cache_dir, const char *worksp
         }
     }
 
-    if (entries.len == 0) { br_sl_free(&entries); return; }
+    if (entries.len == 0) { br_sl_free(&entries); br_sb_free(&masked_log); return; }
     if (entries.len > 1) qsort(entries.items, entries.len, sizeof(char *), cmp_str_accel);
 
     br_strbuf js; br_sb_init(&js);
-    br_sb_append_fmt(&js, "{\"ok\":true,\"ms\":%.2f,\"no_subshard\":%s,\"deps\":[",
+    br_sb_append_fmt(&js, "{\"ok\":true,\"ms\":%.2f,\"no_subshard\":%s,\"log\":",
                      ms, no_subshard ? "true" : "false");
+    br_sb_append_json_str(&js, masked_log.data ? masked_log.data : "", masked_log.len);
+    br_sb_free(&masked_log);
+    br_sb_append_str(&js, ",\"deps\":[");
     size_t written = 0;
     bool abort_cache = false;
     for (size_t i = 0; i < entries.len; i++) {
@@ -2110,9 +2461,10 @@ static void save_test_file_cache_multi(const char *cache_dir, const char *worksp
 
 static void save_test_file_cache(const char *cache_dir, const char *workspace, const char *workdir,
                                  const char *test_file_rel, const char key[65], double ms,
-                                 bool no_subshard, const char *dep_log_path) {
+                                 bool no_subshard, const char *log_text, const br_strlist *masks,
+                                 const char *dep_log_path) {
     const char *arr[1] = { dep_log_path };
-    save_test_file_cache_multi(cache_dir, workspace, workdir, test_file_rel, key, ms, no_subshard, arr, 1);
+    save_test_file_cache_multi(cache_dir, workspace, workdir, test_file_rel, key, ms, no_subshard, log_text, masks, arr, 1);
 }
 
 typedef struct {
@@ -2605,10 +2957,29 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
     br_strlist files; br_sl_init(&files);
     bool from_npm = false;
     char npm_script[2048] = {0};
-    if (!parse_node_test_cmd(req->cmd, req->workdir, &flags, &files, &from_npm, npm_script, sizeof(npm_script))) {
+    char npm_event[200] = {0};
+    if (!parse_node_test_cmd(req->cmd, req->workdir, !req->prefer_kernel_trace, &flags, &files, &from_npm, npm_script, sizeof(npm_script), npm_event, sizeof(npm_event))) {
         br_sb_free(&flags);
         br_sl_free(&files);
         return 0;
+    }
+    if (files.len == 1) {
+        bool single_subshardable = (req_shards >= 2) && !req->no_subshard && !flags_disallow_subshard(flags.data ? flags.data : "");
+        if (single_subshardable && req->prefer_kernel_trace) {
+            char full_one[4096] = {0};
+            size_t one_bytes = 0;
+            if (br_resolve_confined_path(req->workdir, files.items[0], full_one, sizeof(full_one))) {
+                one_bytes = get_file_size_bytes(full_one);
+            }
+            if (one_bytes < 16384 || (full_one[0] && file_likely_uses_hooks(full_one))) {
+                single_subshardable = false;
+            }
+        }
+        if ((!effective_cache || req->prefer_kernel_trace) && !single_subshardable) {
+            br_sb_free(&flags);
+            br_sl_free(&files);
+            return 0;
+        }
     }
 
     /* When unwrapping `npm test` / `npm run test`, synthesize node_modules/.bin PATH and npm lifecycle env vars */
@@ -2660,7 +3031,7 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
 #  define BR_NPM_GET(m, k) br_kv_get((m), (k))
 #  define BR_NPM_SET(m, k, v) br_kv_set((m), (k), (v))
 #endif
-        if (!BR_NPM_GET(&npm_env, "npm_lifecycle_event")) BR_NPM_SET(&npm_env, "npm_lifecycle_event", "test");
+        if (!BR_NPM_GET(&npm_env, "npm_lifecycle_event")) BR_NPM_SET(&npm_env, "npm_lifecycle_event", npm_event[0] ? npm_event : "test");
         if (npm_script[0] && !BR_NPM_GET(&npm_env, "npm_lifecycle_script")) BR_NPM_SET(&npm_env, "npm_lifecycle_script", npm_script);
         if (!BR_NPM_GET(&npm_env, "INIT_CWD")) BR_NPM_SET(&npm_env, "INIT_CWD", req->workdir);
         if (!BR_NPM_GET(&npm_env, "npm_package_json")) BR_NPM_SET(&npm_env, "npm_package_json", pkg_json_p);
@@ -2696,12 +3067,13 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
     br_strbuf key_tag_extra; br_sb_init(&key_tag_extra);
     if (from_npm) {
         br_sb_append_str(&key_tag_extra, "npm:");
+        if (npm_event[0]) { br_sb_append_str(&key_tag_extra, npm_event); br_sb_append_char(&key_tag_extra, ':'); }
         if (npm_script[0]) br_sb_append_str(&key_tag_extra, npm_script);
         br_sb_append_char(&key_tag_extra, ':');
     }
     if (flags.data) br_sb_append_str(&key_tag_extra, flags.data);
     /* Hash portable req->env & req->extra_path (never ephemeral isolated-ws INIT_CWD/npm_package_json/node_modules/.bin paths!) */
-    compute_accel_env_hash("node-test-v2", req->workspace, req->workdir, req->logical_wd,
+    compute_accel_env_hash("node-test-v3", req->workspace, req->workdir, req->logical_wd,
                            key_tag_extra.data ? key_tag_extra.data : "", req->env, req->extra_path,
                            req->sandbox, req->sandbox_strict, &locked_nm_roots, base_env_hash);
     br_sb_free(&key_tag_extra);
@@ -2717,9 +3089,11 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
     size_t cached_cnt = 0, missed_cnt = 0;
     for (size_t i = 0; i < files.len; i++) {
         items[i].file = files.items[i];
-        char full_tf[4096];
+        char full_tf[4096] = {0};
         if (br_resolve_confined_path(req->workdir, items[i].file, full_tf, sizeof(full_tf))) {
             items[i].file_bytes = get_file_size_bytes(full_tf);
+        } else {
+            full_tf[0] = '\0';
         }
         /* Cold-run LPT heuristic: estimate runtime from file byte size before history exists! */
         items[i].hist_ms = 200.0 + (double)items[i].file_bytes * 0.30;
@@ -2728,12 +3102,19 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
         snprintf(ksrc, sizeof(ksrc), "%s::%s", base_env_hash, items[i].file);
         br_sha256_hex(ksrc, strlen(ksrc), items[i].key);
 
+        char *cached_log = NULL;
         if (effective_cache && lookup_test_file_cache(req->cache_dir, req->workspace, items[i].file,
-                                                     items[i].key, &items[i].hist_ms, &items[i].no_subshard)) {
+                                                     items[i].key, req->masks,
+                                                     &items[i].hist_ms, &items[i].no_subshard, &cached_log)) {
             items[i].cached = true;
             items[i].ok = true;
+            items[i].log = cached_log;
             cached_cnt++;
         } else {
+            free(cached_log);
+            if (!items[i].no_subshard && full_tf[0] && items[i].file_bytes >= 16384 && file_likely_uses_hooks(full_tf)) {
+                items[i].no_subshard = true;
+            }
             missed[missed_cnt++] = &items[i];
         }
     }
@@ -2960,7 +3341,8 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
                     /* Learn no_subshard=true if sub-sharding failed or saw top-level hooks! */
                     bool learn_no_sub = (it->sub_tot >= 2);
                     save_test_file_cache(req->cache_dir, req->workspace, req->workdir,
-                                         it->file, it->key, retry_tk.run_ms, learn_no_sub, retry_tk.dep_log);
+                                         it->file, it->key, retry_tk.run_ms, learn_no_sub,
+                                         it->log, req->masks, retry_tk.dep_log);
                 }
                 if (retry_tk.dep_log[0]) br_rm_rf(retry_tk.dep_log);
                 shard_task_free_outs(&retry_tk);
@@ -2976,7 +3358,8 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
                 it->log = br_sb_take(&comb_log);
                 if (it->ok && effective_cache && n_dlogs == (size_t)it->sub_tot && !it->emitted_side_effects) {
                     save_test_file_cache_multi(req->cache_dir, req->workspace, req->workdir,
-                                               it->file, it->key, sum_ms, it->no_subshard, dlogs, n_dlogs);
+                                               it->file, it->key, sum_ms, it->no_subshard,
+                                               it->log, req->masks, dlogs, n_dlogs);
                 }
             }
         }
@@ -2996,19 +3379,19 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
         if (!items[i].ok) {
             all_ok = false;
             if (!err[0] && items[i].err[0]) snprintf(err, err_cap, "%s", items[i].err);
-            if (req->stream_live && !items[i].streamed_live && items[i].log && items[i].log[0]) {
+        }
+        if (req->stream_live && !items[i].streamed_live && items[i].log && items[i].log[0] && (!items[i].ok || items[i].cached)) {
 #ifdef _WIN32
-                _lock_file(stdout);
-                fwrite(items[i].log, 1, strlen(items[i].log), stdout);
-                fflush(stdout);
-                _unlock_file(stdout);
+            _lock_file(stdout);
+            fwrite(items[i].log, 1, strlen(items[i].log), stdout);
+            fflush(stdout);
+            _unlock_file(stdout);
 #else
-                flockfile(stdout);
-                fwrite(items[i].log, 1, strlen(items[i].log), stdout);
-                fflush(stdout);
-                funlockfile(stdout);
+            flockfile(stdout);
+            fwrite(items[i].log, 1, strlen(items[i].log), stdout);
+            fflush(stdout);
+            funlockfile(stdout);
 #endif
-            }
         }
         if (items[i].log && req->out_log) {
             br_sb_append_str(req->out_log, items[i].log);

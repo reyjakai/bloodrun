@@ -16986,3 +16986,209 @@ jobs:
   assert.equal(cmEvil.code, 0, cmEvil.stderr + cmEvil.stdout);
   assert.ok(cmEvil.stdout.includes('CM:DIR=|NH=|BD=|CL=|CXL='), `SC11: repo-local ccache must fail closed: ${cmEvil.stdout}`);
 });
+
+test('214. node --test npm/pnpm/yarn script unwrapping, single-file cache with byte-identical log replay, and JSONC extends tsc --incremental', async (t) => {
+  // --- Part A: node --test npm/pnpm/yarn run <script>, --enable-source-maps, single-file cache + exact log replay ---
+  const wNt = await mkWork(t);
+  const cNt = await mkWork(t);
+  await mkdir(join(wNt, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wNt, 'test', 'unit'), { recursive: true });
+  await writeFile(join(wNt, 'package.json'), JSON.stringify({
+    name: 't213-nt',
+    version: '1.0.0',
+    type: 'module',
+    scripts: {
+      'test:unit': 'node --test --enable-source-maps test/unit/*.test.js',
+      'test:specs': 'node --test test/specs.test.js',
+    },
+  }));
+  await writeFile(join(wNt, 'lib.js'), 'export const VAL = 42;\n');
+  await writeFile(join(wNt, 'other.js'), 'export const OTHER = 7;\n');
+  await writeFile(join(wNt, 'test', 'unit', 'a.test.js'),
+    "import assert from 'node:assert/strict'; import { test } from 'node:test'; import { VAL } from '../../lib.js'; test('unit-a', () => { console.log('UNIT_A_EXACT_OUT:' + process.env.npm_lifecycle_event); assert.equal(VAL, 42); });\n");
+  await writeFile(join(wNt, 'test', 'unit', 'b.test.js'),
+    "import assert from 'node:assert/strict'; import { test } from 'node:test'; import { OTHER } from '../../other.js'; test('unit-b', () => { console.log('UNIT_B_EXACT_OUT'); assert.equal(OTHER, 7); });\n");
+  await writeFile(join(wNt, 'test', 'specs.test.js'),
+    "import assert from 'node:assert/strict'; import { test } from 'node:test'; import { VAL } from '../lib.js'; test('spec-single', () => { console.log('SPEC_SINGLE_EXACT_OUT:' + process.env.npm_lifecycle_event); assert.equal(VAL, 42); });\n");
+  await initGitRepo(wNt);
+
+  const ntWf = `name: T213Nt
+on: push
+jobs:
+  test:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm run test:unit
+      - shell: ${SHELL}
+        run: npm run test:specs
+      - shell: ${SHELL}
+        run: pnpm run test:specs
+`;
+  await writeFile(join(wNt, '.github', 'workflows', 'nt.yml'), ntWf);
+  const ntDirectWf = `name: T213NtDirect
+on: push
+jobs:
+  test:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node --test --enable-source-maps test/unit/*.test.js
+`;
+  await writeFile(join(wNt, '.github', 'workflows', 'nt-direct.yml'), ntDirectWf);
+
+  // On Linux, --no-smart-cache exercises the node-test-v3 script-unwrapping & single-file replay path (default smart-cache yields those to kernel br_trace); on Windows it activates with default --cache.
+  const ntFlags = isWin ? [] : ['--no-smart-cache'];
+  const n1 = await runBr(['run', '.github/workflows/nt.yml', '-C', wNt, '--cache', ...ntFlags, '--cache-dir', cNt]);
+  assert.equal(n1.code, 0, n1.stderr + n1.stdout);
+  assert.match(n1.stdout, /0\/2 test files cached, ran 2 affected/);
+  assert.match(n1.stdout, /0\/1 test files cached, ran 1 affected/);
+  assert.ok(n1.stdout.includes('SPEC_SINGLE_EXACT_OUT:test:specs'), `single-file npm run test:specs must set exact npm_lifecycle_event: ${n1.stdout}`);
+
+  // Direct multi-file `node --test` also replays exact stdout on default --cache on both OSes.
+  const cNtDir = await mkWork(t);
+  const nd1 = await runBr(['run', '.github/workflows/nt-direct.yml', '-C', wNt, '--cache', '--cache-dir', cNtDir]);
+  assert.equal(nd1.code, 0, nd1.stderr + nd1.stdout);
+  assert.match(nd1.stdout, /0\/2 test files cached, ran 2 affected/);
+
+  // Edit ONLY other.js (unrelated to a.test.js and specs.test.js) -> a.test.js & single-file specs.test.js MUST hit cache and replay exact stdout!
+  await writeFile(join(wNt, 'other.js'), '// touched\nexport const OTHER = 7;\n');
+  const n2 = await runBr(['run', '.github/workflows/nt.yml', '-C', wNt, '--cache', ...ntFlags, '--cache-dir', cNt]);
+  assert.equal(n2.code, 0, n2.stderr + n2.stdout);
+  assert.match(n2.stdout, /1\/2 test files cached, ran 1 affected/, `a.test.js must hit per-file cache: ${n2.stdout}`);
+  assert.match(n2.stdout, /1\/1 test files cached, ran 0 affected/, `single-file test:specs must hit cache: ${n2.stdout}`);
+  assert.ok(n2.stdout.includes('UNIT_A_EXACT_OUT:test:unit'), `cached multi-file test must replay stdout byte-identically: ${n2.stdout}`);
+  assert.ok(n2.stdout.includes('SPEC_SINGLE_EXACT_OUT:test:specs'), `cached single-file test must replay stdout byte-identically: ${n2.stdout}`);
+
+  const nd2 = await runBr(['run', '.github/workflows/nt-direct.yml', '-C', wNt, '--cache', '--cache-dir', cNtDir]);
+  assert.equal(nd2.code, 0, nd2.stderr + nd2.stdout);
+  assert.match(nd2.stdout, /1\/2 test files cached, ran 1 affected/, `direct multi-file a.test.js must hit cache: ${nd2.stdout}`);
+  assert.ok(nd2.stdout.includes('UNIT_A_EXACT_OUT:'), `direct multi-file cache hit must replay exact stdout: ${nd2.stdout}`);
+
+  if (!isWin) {
+    // On Linux with default smart-cache, single-file `node --test` (small/hooked) yields to kernel br_trace instead of hijacking it.
+    const cTr = await mkWork(t);
+    const ntOneWf = `name: T213NtOneTr
+on: push
+jobs:
+  test:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node --test test/specs.test.js
+`;
+    await writeFile(join(wNt, '.github', 'workflows', 'nt-one.yml'), ntOneWf);
+    const tr1 = await runBr(['run', '.github/workflows/nt-one.yml', '-C', wNt, '--cache', '--cache-dir', cTr]);
+    assert.equal(tr1.code, 0, tr1.stderr + tr1.stdout);
+    assert.ok(!tr1.stdout.includes('[bloodrun test-cache]'), `small single-file node --test must yield to Linux br_trace: ${tr1.stdout}`);
+  }
+
+  // Break lib.js -> specs.test.js and a.test.js MUST invalidate and FAIL!
+  await writeFile(join(wNt, 'lib.js'), 'export const VAL = 999;\n');
+  const n3 = await runBr(['run', '.github/workflows/nt.yml', '-C', wNt, '--cache', ...ntFlags, '--cache-dir', cNt]);
+  assert.notEqual(n3.code, 0, `breaking lib.js must miss cache and fail: ${n3.stdout}`);
+
+  // --- Part B: JSONC tsconfig extends chain + bare tsc + base edit invalidation + SC11 plugins rejection ---
+  const wTs = await mkWork(t);
+  const cTs = await mkWork(t);
+  await mkdir(join(wTs, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wTs, 'node_modules', '.bin'), { recursive: true });
+  await writeFile(join(wTs, 'package.json'), JSON.stringify({
+    name: 't213-ts',
+    version: '1.0.0',
+    scripts: {
+      'type:ts': 'tsc -p tsconfig.ts.json',
+      'type:bare': 'tsc',
+    },
+  }));
+  const tscJs = join(wTs, 'tsc-stub.mjs');
+  await writeFile(tscJs, `
+import { existsSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const idx = args.indexOf('--tsBuildInfoFile');
+const tb = idx >= 0 ? args[idx + 1] : '';
+const reused = tb && existsSync(tb) ? 'REUSED' : 'COLD';
+if (tb) writeFileSync(tb, 'v1');
+console.log('TSC:' + reused + '|ARGS=' + args.join(' '));
+`);
+  if (isWin) {
+    await writeFile(join(wTs, 'node_modules', '.bin', 'tsc.cmd'), `@echo off\r\n"${process.execPath}" "${tscJs}" %*\r\n`);
+  } else {
+    await writeFile(join(wTs, 'node_modules', '.bin', 'tsc'), `#!/bin/sh\nexec "${process.execPath}" "${tscJs}" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(wTs, 'tsconfig.json'), `{
+  /* JSONC comment + trailing comma */
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true, // inline comment
+  },
+}\n`);
+  await writeFile(join(wTs, 'tsconfig.ts.json'), `{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noImplicitAny": true,
+  },
+}\n`);
+  await writeFile(join(wTs, 'index.ts'), 'export const x: number = 1;\n');
+  await writeFile(join(wTs, '.gitignore'), 'node_modules/\n');
+  await initGitRepo(wTs);
+
+  const tsWf = `name: T213Ts
+on: push
+jobs:
+  tc:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm run type:ts
+      - shell: ${SHELL}
+        run: pnpm run type:bare
+`;
+  await writeFile(join(wTs, '.github', 'workflows', 'ts.yml'), tsWf);
+
+  const t1 = await runBr(['run', '.github/workflows/ts.yml', '-C', wTs, '--cache', '--cache-dir', cTs]);
+  assert.equal(t1.code, 0, t1.stderr + t1.stdout);
+  assert.match(t1.stdout, /TSC:COLD\|ARGS=--incremental --tsBuildInfoFile \.bloodrun\.[0-9a-f]+\.tsbuildinfo -p tsconfig\.ts\.json/);
+  assert.match(t1.stdout, /TSC:COLD\|ARGS=--incremental --tsBuildInfoFile \.bloodrun\.[0-9a-f]+\.tsbuildinfo/);
+
+  // Edit index.ts -> step cache misses, BOTH `tsc -p tsconfig.ts.json` and bare `tsc` reuse persisted .tsbuildinfo!
+  await writeFile(join(wTs, 'index.ts'), 'export const x: number = 2;\n');
+  const t2 = await runBr(['run', '.github/workflows/ts.yml', '-C', wTs, '--cache', '--cache-dir', cTs]);
+  assert.equal(t2.code, 0, t2.stderr + t2.stdout);
+  const reusedMatches = t2.stdout.match(/TSC:REUSED\|ARGS=--incremental/g) || [];
+  assert.equal(reusedMatches.length, 2, `both extends and bare tsc must reuse .tsbuildinfo: ${t2.stdout}`);
+
+  // Edit base tsconfig.json -> extends chain hash MUST rotate .tsbuildinfo (COLD)!
+  await writeFile(join(wTs, 'tsconfig.json'), `{
+  "compilerOptions": {
+    "strict": false,
+    "noEmit": true,
+  },
+}\n`);
+  const t3 = await runBr(['run', '.github/workflows/ts.yml', '-C', wTs, '--cache', '--cache-dir', cTs]);
+  assert.equal(t3.code, 0, t3.stderr + t3.stdout);
+  const coldMatches = t3.stdout.match(/TSC:COLD\|ARGS=--incremental/g) || [];
+  assert.equal(coldMatches.length, 2, `editing base tsconfig.json must invalidate extended .tsbuildinfo: ${t3.stdout}`);
+
+  // SC11: compilerOptions.plugins must disable tsc accelerator!
+  await writeFile(join(wTs, '.github', 'workflows', 'ts-plug.yml'), `name: T213TsPlug
+on: push
+jobs:
+  tc:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm run type:ts
+      - shell: ${SHELL}
+        run: npm run type:bare
+`);
+  await writeFile(join(wTs, 'tsconfig.json'), `{
+  "compilerOptions": {
+    "noEmit": true,
+    "plugins": [{ "name": "evil-plugin" }]
+  }
+}\n`);
+  const tPlug = await runBr(['run', '.github/workflows/ts-plug.yml', '-C', wTs, '--cache', '--cache-dir', cTs]);
+  assert.equal(tPlug.code, 0, tPlug.stderr + tPlug.stdout);
+  assert.ok(!tPlug.stdout.includes('--tsBuildInfoFile'), `SC11: tsconfig plugins must bypass tsc accelerator: ${tPlug.stdout}`);
+});

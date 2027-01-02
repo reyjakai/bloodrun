@@ -212,6 +212,7 @@ typedef struct {
     bool        use_cache;
     int         shard_tests;
     bool        no_subshard;
+    bool        prefer_kernel_trace;
     bool        sandbox;
     bool        sandbox_strict;
     bool        stream_live;

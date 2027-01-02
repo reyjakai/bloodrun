@@ -647,6 +647,7 @@ priv fn ffi_accel_call(
     use_cache: bool,
     shard_tests: i64,
     no_subshard: bool,
+    prefer_kernel_trace: bool,
     sandbox: bool,
     sandbox_strict: bool,
     stream_live: bool,
@@ -677,10 +678,11 @@ priv fn ffi_accel_call(
     json_push_str_arr(mut sb, masks)
     let uc = if use_cache { "true" } else { "false" }
     let ns = if no_subshard { "true" } else { "false" }
+    let pkt = if prefer_kernel_trace { "true" } else { "false" }
     let sbx = if sandbox { "true" } else { "false" }
     let sbs = if sandbox_strict { "true" } else { "false" }
     let sl = if stream_live { "true" } else { "false" }
-    sb.push_str(",\"timeout_ms\":${timeout_ms},\"use_cache\":${uc},\"shard_tests\":${shard_tests},\"no_subshard\":${ns},\"sandbox\":${sbx},\"sandbox_strict\":${sbs},\"stream_live\":${sl},\"log_prefix\":")
+    sb.push_str(",\"timeout_ms\":${timeout_ms},\"use_cache\":${uc},\"shard_tests\":${shard_tests},\"no_subshard\":${ns},\"prefer_kernel_trace\":${pkt},\"sandbox\":${sbx},\"sandbox_strict\":${sbs},\"stream_live\":${sl},\"log_prefix\":")
     sb.push_str(std.json.encode<str>(log_prefix))
     if !cancel_file.is_empty() {
         sb.push_str(",\"cancel_file\":")
@@ -719,17 +721,17 @@ pub fn ffi_accel_tsc(
     stream_live: bool, log_prefix: str, cancel_file: str, event_path: str,
 ) -> AccelOutput needs { BrCore } {
     ffi_accel_call(true, job_id, cmd, shell, workspace, workdir, logical_wd, cache_dir, env, extra_path, masks,
-                   timeout_ms, use_cache, shard_tests, no_subshard, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file, event_path)
+                   timeout_ms, use_cache, shard_tests, no_subshard, false, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file, event_path)
 }
 
 pub fn ffi_accel_node_test(
     job_id: str, cmd: str, shell: str, workspace: str, workdir: str, logical_wd: str,
     cache_dir: str, env: KvMap, extra_path: [str], masks: [str], timeout_ms: i64,
-    use_cache: bool, shard_tests: i64, no_subshard: bool, sandbox: bool, sandbox_strict: bool,
+    use_cache: bool, shard_tests: i64, no_subshard: bool, prefer_kernel_trace: bool, sandbox: bool, sandbox_strict: bool,
     stream_live: bool, log_prefix: str, cancel_file: str, event_path: str,
 ) -> AccelOutput needs { BrCore } {
     ffi_accel_call(false, job_id, cmd, shell, workspace, workdir, logical_wd, cache_dir, env, extra_path, masks,
-                   timeout_ms, use_cache, shard_tests, no_subshard, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file, event_path)
+                   timeout_ms, use_cache, shard_tests, no_subshard, prefer_kernel_trace, sandbox, sandbox_strict, stream_live, log_prefix, cancel_file, event_path)
 }
 
 pub fn ffi_http_req(url: str, method: str, auth: str, body: str, timeout_ms: i64) -> HttpOutput needs { BrCore } {
