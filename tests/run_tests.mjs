@@ -18187,6 +18187,8 @@ test('218. Unlocked npm install HTTP/2 ETag 304 fast-path revalidation and live 
   let etagA = '"a-v1"';
   const etagB = '"b-v1"';
   let lastModHeader = '';
+  let packTimeA = null;
+  let packTimeB = null;
   let getPackumentCount = 0;
   let head304Count = 0;
 
@@ -18213,7 +18215,9 @@ test('218. Unlocked npm install HTTP/2 ETag 304 fast-path revalidation and live 
       if (publishA2) {
         vers['1.1.0'] = { name: 'pkg-a', version: '1.1.0', dist: { tarball: `${base}/pkg-a/-/pkg-a-1.1.0.tgz`, integrity: shaA2 } };
       }
-      const doc = JSON.stringify({ name: 'pkg-a', 'dist-tags': { latest: publishA2 ? '1.1.0' : '1.0.0' }, versions: vers });
+      const docObj = { name: 'pkg-a', 'dist-tags': { latest: publishA2 ? '1.1.0' : '1.0.0' }, versions: vers };
+      if (packTimeA) docObj.time = packTimeA;
+      const doc = JSON.stringify(docObj);
       res.writeHead(200, { 'content-type': 'application/json', etag: etagA, 'cache-control': 'no-store', ...lmHdr });
       return res.end(doc);
     }
@@ -18224,10 +18228,12 @@ test('218. Unlocked npm install HTTP/2 ETag 304 fast-path revalidation and live 
         return res.end();
       }
       getPackumentCount++;
-      const doc = JSON.stringify({
+      const docObjB = {
         name: '@sc/pkg-b', 'dist-tags': { latest: '1.0.0' },
         versions: { '1.0.0': { name: '@sc/pkg-b', version: '1.0.0', dist: { tarball: `${base}/@sc/pkg-b/-/pkg-b-1.0.0.tgz`, integrity: shaB1 } } },
-      });
+      };
+      if (packTimeB) docObjB.time = packTimeB;
+      const doc = JSON.stringify(docObjB);
       res.writeHead(200, { 'content-type': 'application/json', etag: etagB, 'cache-control': 'no-store', ...lmHdr });
       return res.end(doc);
     }
@@ -18336,4 +18342,61 @@ jobs:
   assert.equal(JSON.parse(r6b.stdout).workflows[0].jobs[0].steps[0].cached, true);
   assert.equal(head304Count, 2, 'min-release-age=7 old packages must hit HEAD 304 fast-path');
   assert.equal(getPackumentCount, 0, 'min-release-age=7 old packages must NOT run npm GETs');
+
+  // Run 7 (min-release-age=7 with recent 2d-old quarantined version AND full `time` metadata):
+  // MUST save .etags with exact valid_until_ms (~5d ahead), hit HEAD 304 with 0 GETs,
+  // and cleanly miss once valid_until_ms expires OR clock rolls backwards!
+  const cdirAgeQ = await mkWork(t);
+  const nowQ = Date.now();
+  const tOld = new Date(nowQ - 30 * 86400_000).toISOString();
+  const tQuar = new Date(nowQ - 2 * 86400_000).toISOString();
+  lastModHeader = new Date(nowQ - 2 * 86400_000).toUTCString();
+  packTimeA = { created: tOld, modified: tQuar, '1.0.0': tOld, '1.1.0': tQuar };
+  packTimeB = { created: tOld, modified: tQuar, '1.0.0': tOld };
+  const r7a = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdirAgeQ, '--json']);
+  assert.equal(r7a.code, 0, r7a.stderr + r7a.stdout);
+  const ageQFiles = await readdir(join(cdirAgeQ, 'npm-unlock-v1'));
+  const etagQName = ageQFiles.find((f) => f.endsWith('.etags'));
+  assert.ok(etagQName, `min-release-age=7 with quarantined version time map must save .etags: ${ageQFiles}`);
+  const etagQPath = join(cdirAgeQ, 'npm-unlock-v1', etagQName);
+  const etagQMan = JSON.parse(await readFile(etagQPath, 'utf8'));
+  const wantExpiry = Date.parse(tQuar) + 7 * 86400_000 - 60_000;
+  assert.ok(Math.abs(etagQMan.valid_until_ms - wantExpiry) < 5000, `expected valid_until_ms near ${wantExpiry}, got ${etagQMan.valid_until_ms}`);
+
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r7b = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdirAgeQ, '--json']);
+  assert.equal(r7b.code, 0, r7b.stderr + r7b.stdout);
+  assert.equal(JSON.parse(r7b.stdout).workflows[0].jobs[0].steps[0].cached, true);
+  assert.equal(head304Count, 2, 'quarantined min-release-age package must hit HEAD 304 before expiry');
+  assert.equal(getPackumentCount, 0, 'quarantined min-release-age HEAD 304 hit must NOT issue GETs');
+
+  // Run 7c: simulate quarantine expiry (valid_until_ms in the past) -> MUST bypass 304 fast-path!
+  await writeFile(etagQPath, JSON.stringify({ ...etagQMan, valid_until_ms: Date.now() - 1000 }));
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r7c = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdirAgeQ, '--json']);
+  assert.equal(r7c.code, 0, r7c.stderr + r7c.stdout);
+  assert.equal(head304Count, 0, 'expired valid_until_ms must NOT send HEAD 304');
+  assert.ok(getPackumentCount > 0, 'expired valid_until_ms must fall back to npm probe GETs');
+
+  // Run 7d: simulate backwards clock jump (created_ms in the future) -> MUST bypass 304 fast-path!
+  await writeFile(etagQPath, JSON.stringify({ ...etagQMan, created_ms: Date.now() + 60_000 }));
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r7d = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdirAgeQ, '--json']);
+  assert.equal(r7d.code, 0, r7d.stderr + r7d.stdout);
+  assert.equal(head304Count, 0, 'future created_ms (clock rollback) must NOT send HEAD 304');
+  assert.ok(getPackumentCount > 0, 'future created_ms must fall back to npm probe GETs');
+
+  // Run 8: version inside the 60s quarantine expiry boundary (6d 23h 59m 30s ago) -> MUST fail closed (no .etags)!
+  const cdirAgeBnd = await mkWork(t);
+  const tBnd = new Date(Date.now() - (7 * 86400_000 - 30_000)).toISOString();
+  lastModHeader = new Date(Date.parse(tBnd)).toUTCString();
+  packTimeA = { created: tOld, modified: tBnd, '1.0.0': tOld, '1.1.0': tBnd };
+  packTimeB = { created: tOld, modified: tBnd, '1.0.0': tOld };
+  const r8 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdirAgeBnd, '--json']);
+  assert.equal(r8.code, 0, r8.stderr + r8.stdout);
+  const ageBndFiles = await readdir(join(cdirAgeBnd, 'npm-unlock-v1'));
+  assert.equal(ageBndFiles.some((f) => f.endsWith('.etags')), false, `boundary-window quarantined version must fail closed and NOT save .etags: ${ageBndFiles}`);
 });
