@@ -1638,6 +1638,143 @@ priv fn provision_uv_toolchain(
     result_opt
 }
 
+// Hermetic SHA-256-verified PowerShell 7.7.1 auto-provisioning on Linux (x64/arm64) for `shell: pwsh`,
+// matching GitHub Actions ubuntu-latest runners which pre-install `pwsh`.
+priv fn provision_pwsh_toolchain(
+    cache_dir: str,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if !(std.os.target() is .Linux) || cache_dir.is_empty() { return .None }
+    let cmd_m = std.sys.command("uname")
+    cmd_m.args.push("-m")
+    let .Ok(out_m) = (try std.sys.Process.run_status(cmd_m)) else { return .None }
+    let m = out_m.stdout.trim()
+    let asset: str = ""
+    let want_sha: str = ""
+    if m == "x86_64" || m == "amd64" {
+        asset = "powershell-7.7.1-linux-x64.tar.gz"
+        want_sha = "a65a8c81e51dbc4d4f492c737b0a0c635444107748bfb470b04819932dde79eb"
+    } else if m == "aarch64" || m == "arm64" {
+        asset = "powershell-7.7.1-linux-arm64.tar.gz"
+        want_sha = "e406d329edfec0a7c14b97acfce69c58365a4c709c8b682f1b4f71c0988d8ea1"
+    } else {
+        return .None
+    }
+
+    let tc_root = std.path.join(cache_dir, "toolchains")
+    let dest = std.path.join(tc_root, "pwsh-7.7.1")
+    let pwsh_exe = std.path.join(dest, "pwsh")
+    let ready = std.path.join(dest, ".bloodrun-tc-ready")
+    if is_trusted_tc_ready(dest, ready, pwsh_exe) { return .Some(dest) }
+
+    let lk_key = "pwsh-tc:7.7.1"
+    let claim: i64 = 1
+    while claim == 1 {
+        claim = std.sync.Shared.with_mutex(locks) { mut st =>
+            if is_trusted_tc_ready(dest, ready, pwsh_exe) { 0 }
+            else if st.cache_inflight.contains(lk_key) { 1 }
+            else { st.cache_inflight.push(lk_key.clone()); 2 }
+        }
+        if claim == 1 { let _ = BrCore.sleep_ms(50) }
+    }
+    if claim == 0 {
+        return if is_trusted_tc_ready(dest, ready, pwsh_exe) { .Some(dest) } else { .None }
+    }
+
+    let result_opt: Option<str> = .None
+    if ensure_trusted_tc_root(tc_root) {
+        let rnd = ffi_random_hex(4)
+        let tmp_arc = std.path.join(tc_root, ".pwsh-dl-${rnd}.tar.gz")
+        let stage = std.path.join(tc_root, ".pwsh-stage-${rnd}")
+        let _ = ffi_rm_rf(tmp_arc)
+        let _ = ffi_rm_rf(stage)
+        let url = "https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/${asset}"
+        let dl_cmd = std.sys.command("curl")
+        dl_cmd.args.push("-fsSLg")
+        dl_cmd.args.push("--proto")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--proto-redir")
+        dl_cmd.args.push("=https")
+        dl_cmd.args.push("--max-filesize")
+        dl_cmd.args.push("125829120")
+        dl_cmd.args.push("--max-time")
+        dl_cmd.args.push("120")
+        dl_cmd.args.push("-o")
+        dl_cmd.args.push(tmp_arc.clone())
+        dl_cmd.args.push(url)
+        let dl_ok = if (try std.sys.Process.run_status(dl_cmd)) is .Ok(o) {
+            o.status == (std.sys.Exit.Code { code: 0u8 })
+        } else { false }
+        if dl_ok && file_exists(tmp_arc) {
+            let sz_ok = if (try std.sys.Fs.lstat(tmp_arc)) is .Ok(meta) {
+                meta.kind == .File && meta.len > 0u64 && meta.len <= 125829120u64
+            } else { false }
+            let sha_ok: bool = if sz_ok {
+                if (try std.sys.Fs.read(tmp_arc)) is .Ok(raw) {
+                    let got_sha = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+                    std.text.eq_ignore_ascii_case(got_sha, want_sha)
+                } else { false }
+            } else { false }
+            if sha_ok {
+                let _ = try std.sys.Fs.make_dir_all(stage)
+                if ffi_path_owned_no_symlink(stage, true, true) {
+                    let tar_cmd = std.sys.command("tar")
+                    tar_cmd.args.push("-xzf")
+                    tar_cmd.args.push(tmp_arc.clone())
+                    tar_cmd.args.push("--no-same-owner")
+                    tar_cmd.args.push("--no-same-permissions")
+                    tar_cmd.args.push("-C")
+                    tar_cmd.args.push(stage.clone())
+                    let ex_ok = if (try std.sys.Process.run_status(tar_cmd)) is .Ok(o) {
+                        o.status == (std.sys.Exit.Code { code: 0u8 })
+                    } else { false }
+                    let stage_pwsh = std.path.join(stage, "pwsh")
+                    if ex_ok && file_exists(stage_pwsh) {
+                        let _ = ffi_chmod(stage_pwsh, 0o755u32)
+                        let one: Vec<u8> = [49u8]
+                        let _ = try std.sys.Fs.write(std.path.join(stage, ".bloodrun-tc-ready"), one)
+                        if (try std.sys.Fs.rename(stage, dest)).is_ok() || is_trusted_tc_ready(dest, ready, pwsh_exe) {
+                            let _ = ffi_rm_rf(stage)
+                            result_opt = .Some(dest)
+                        } else {
+                            let _ = ffi_rm_rf(stage)
+                        }
+                    } else {
+                        let _ = ffi_rm_rf(stage)
+                    }
+                } else {
+                    let _ = ffi_rm_rf(stage)
+                }
+            }
+        }
+        let _ = ffi_rm_rf(tmp_arc)
+    }
+
+    std.sync.Shared.with_mutex(locks) { mut st =>
+        st.cache_inflight = vec_remove_str(st.cache_inflight.view_of(), lk_key)
+    }
+    result_opt
+}
+
+pub fn ensure_pwsh_on_path(
+    shell: str,
+    extra_path: [str],
+    host_path: str,
+    cache_dir: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    locks: std.sync.Shared<std.sync.Mutex<RuntimeLocks>>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, BrCore } {
+    if !(std.os.target() is .Linux) || sandbox || sandbox_strict || cache_dir.is_empty() { return .None }
+    let sh_t = shell.trim()
+    let wants_pwsh = std.text.eq_ignore_ascii_case(sh_t, "pwsh") ||
+        starts_with_ascii_ci(sh_t, "pwsh ") ||
+        starts_with_ascii_ci(sh_t, "pwsh\t")
+    if !wants_pwsh { return .None }
+    if has_exe_on_paths("pwsh", extra_path, host_path) { return .None }
+    provision_pwsh_toolchain(cache_dir, locks)
+}
+
 // Hermetic SHA-256-verified Yarn 1.22.22 auto-provisioning (cross-OS npm tarball).
 priv fn provision_yarn_toolchain(
     cache_dir: str,
@@ -6268,6 +6405,9 @@ pub fn action_run_external_with_remote(
                             step_ok = false
                             last_err = "composite action '${uses}' run step is missing required 'shell' attribute"
                         } else {
+                            if ensure_pwsh_on_path(eff_sshell, cur_path.view_of(), host_path, cache_dir, sandbox, sandbox_strict, locks) is .Some(pwsh_dir) {
+                                cur_path.push(pwsh_dir)
+                            }
                             let cmd_r = try expr_interpolate(srun, step_ctx_sub)
                             if cmd_r is .Ok(cmd_str) {
                                 // Singleflight RO-hardlink `npm ci` coalescing inside composite actions (skipped in strict sandbox!)

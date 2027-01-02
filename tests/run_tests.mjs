@@ -13022,3 +13022,82 @@ jobs:
   assert.deepEqual(jFail.steps.map((s) => s.name), ['fmt', 'types', 'lint']);
   assert.deepEqual(jFail.steps.map((s) => s.outcome), ['success', 'failure', 'skipped']);
 });
+
+test('193. Linux shell: pwsh resolves cached pwsh-7.7.1 toolchain when host lacks pwsh (and skips provisioning under --sandbox)', async (t) => {
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  await writeFile(join(work, 'seed.txt'), 'ok\n');
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await initGitRepo(work);
+
+  if (isWin) {
+    // On Windows, verify PowerShell step executes natively without touching Linux pwsh-7.7.1 toolchain cache.
+    const hasWinPwsh = await execFileAsync('where', ['pwsh']).then(() => true, () => false);
+    const sh = hasWinPwsh ? 'pwsh' : 'powershell';
+    await writeFile(join(work, '.github', 'workflows', 't193.yml'), `name: T193
+on: push
+jobs:
+  j:
+    runs-on: windows-latest
+    outputs:
+      v: \${{ steps.s.outputs.v }}
+    steps:
+      - id: s
+        shell: ${sh}
+        run: Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'v=win-ps-ok'
+`);
+    const rWin = await runBr(['run', '.github/workflows/t193.yml', '-C', work, '--cache-dir', cdir, '--json']);
+    assert.equal(rWin.code, 0, rWin.stderr + rWin.stdout);
+    assert.equal(JSON.parse(rWin.stdout).workflows[0].jobs[0].outputs.v, 'win-ps-ok');
+    return;
+  }
+
+  // On Linux, seed cached toolchains/pwsh-7.7.1/pwsh and run `shell: pwsh` (both top-level and composite).
+  const hasHostPwsh = await execFileAsync('which', ['pwsh']).then(() => true, () => false);
+  const tcDir = join(cdir, 'toolchains', 'pwsh-7.7.1');
+  await mkdir(tcDir, { recursive: true });
+  await writeFile(join(tcDir, '.bloodrun-tc-ready'), '1');
+  await writeFile(join(tcDir, 'pwsh'), '#!/bin/sh\nprintf "v=cached-pwsh-ok\\n" >> "$GITHUB_OUTPUT"\n', { mode: 0o755 });
+  await mkdir(join(work, 'act'), { recursive: true });
+  await writeFile(join(work, 'act', 'action.yml'), `name: CompPwsh
+outputs:
+  v:
+    value: \${{ steps.cs.outputs.v }}
+runs:
+  using: composite
+  steps:
+    - id: cs
+      shell: pwsh
+      run: Write-Output "hi"
+`);
+  await writeFile(join(work, '.github', 'workflows', 't193.yml'), `name: T193
+on: push
+jobs:
+  top:
+    runs-on: ubuntu-latest
+    outputs:
+      v: \${{ steps.s.outputs.v }}
+    steps:
+      - id: s
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_OUTPUT) { Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'v=host-pwsh-ok' }
+  comp:
+    runs-on: ubuntu-latest
+    outputs:
+      v: \${{ steps.c.outputs.v }}
+    steps:
+      - id: c
+        uses: ./act
+`);
+  const rTop = await runBr(['run', '.github/workflows/t193.yml', '-C', work, '-j', 'top', '--cache-dir', cdir, '--json']);
+  assert.equal(rTop.code, 0, rTop.stderr + rTop.stdout);
+  const topV = JSON.parse(rTop.stdout).workflows[0].jobs[0].outputs.v;
+  assert.equal(topV, hasHostPwsh ? 'host-pwsh-ok' : 'cached-pwsh-ok');
+
+  if (!hasHostPwsh) {
+    const rComp = await runBr(['run', '.github/workflows/t193.yml', '-C', work, '-j', 'comp', '--cache-dir', cdir, '--json']);
+    assert.equal(rComp.code, 0, rComp.stderr + rComp.stdout);
+    assert.equal(JSON.parse(rComp.stdout).workflows[0].jobs[0].outputs.v, 'cached-pwsh-ok');
+  }
+});

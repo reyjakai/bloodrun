@@ -4724,6 +4724,9 @@ priv fn execute_single_job(
                 continue
             }
             shell = sh_v.clone()
+            if ensure_pwsh_on_path(shell, extra_path.view_of(), host_path, cache_dir, opts.sandbox, opts.sandbox_strict, locks) is .Some(pwsh_dir) {
+                extra_path_push(mut extra_path, pwsh_dir, opts.server_bin_dir)
+            }
         }
         let out_env = kv_new()
         let out_outputs = kv_new()

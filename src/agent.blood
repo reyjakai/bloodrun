@@ -1272,6 +1272,9 @@ priv fn execute_acquired_job(
                         slog = "step '${sname}' run expression error: ${message}\n"
                     } else {
                     let eff_shell = if sh_r is .Ok(v) { v } else { "" }
+                    if ensure_pwsh_on_path(eff_shell, extra_path.view_of(), host_path, cache_dir, sandbox, sandbox, locks) is .Some(pwsh_dir) {
+                        extra_path.push(pwsh_dir)
+                    }
                     let cmd = if cmd_r is .Ok(v) { v } else { "" }
                     let ckey: str = ""
                     let ce = cache_entry_empty()
