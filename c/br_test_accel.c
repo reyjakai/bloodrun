@@ -323,6 +323,7 @@ static void compute_accel_env_hash(const char *tag, const char *workspace, const
     if (logical_wd) br_sha256_update(&ctx, logical_wd, strlen(logical_wd) + 1);
     if (extra_key) br_sha256_update(&ctx, extra_key, strlen(extra_key) + 1);
 
+    bool is_node_test_v4 = tag && strcmp(tag, "node-test-v4") == 0;
     /* Walk workdir up through ALL intermediate monorepo parent directories to workspace (inclusive) */
     static const char *lock_files[] = {
         "package-lock.json", "npm-shrinkwrap.json", "yarn.lock",
@@ -344,14 +345,16 @@ static void compute_accel_env_hash(const char *tag, const char *workspace, const
         char depth_tag[32];
         snprintf(depth_tag, sizeof(depth_tag), "LD:%d:", depth);
         bool dir_has_lock = false;
-        for (int l = 0; lock_files[l]; l++) {
-            char lp[4096], lh[65];
-            br_path_join(lp, sizeof(lp), cur, lock_files[l]);
-            if (br_sha256_file(lp, lh)) {
-                dir_has_lock = true;
-                br_sha256_update(&ctx, depth_tag, strlen(depth_tag));
-                br_sha256_update(&ctx, lock_files[l], strlen(lock_files[l]) + 1);
-                br_sha256_update(&ctx, lh, 64);
+        if (!is_node_test_v4) {
+            for (int l = 0; lock_files[l]; l++) {
+                char lp[4096], lh[65];
+                br_path_join(lp, sizeof(lp), cur, lock_files[l]);
+                if (br_sha256_file(lp, lh)) {
+                    dir_has_lock = true;
+                    br_sha256_update(&ctx, depth_tag, strlen(depth_tag));
+                    br_sha256_update(&ctx, lock_files[l], strlen(lock_files[l]) + 1);
+                    br_sha256_update(&ctx, lh, 64);
+                }
             }
         }
         bool dir_has_patches = false;
@@ -380,14 +383,16 @@ static void compute_accel_env_hash(const char *tag, const char *workspace, const
     }
     if (!visited_ws && ws_c[0]) {
         bool ws_has_lock = false;
-        for (int l = 0; lock_files[l]; l++) {
-            char lp[4096], lh[65];
-            br_path_join(lp, sizeof(lp), ws_c, lock_files[l]);
-            if (br_sha256_file(lp, lh)) {
-                ws_has_lock = true;
-                br_sha256_update(&ctx, "LD:ws:", 6);
-                br_sha256_update(&ctx, lock_files[l], strlen(lock_files[l]) + 1);
-                br_sha256_update(&ctx, lh, 64);
+        if (!is_node_test_v4) {
+            for (int l = 0; lock_files[l]; l++) {
+                char lp[4096], lh[65];
+                br_path_join(lp, sizeof(lp), ws_c, lock_files[l]);
+                if (br_sha256_file(lp, lh)) {
+                    ws_has_lock = true;
+                    br_sha256_update(&ctx, "LD:ws:", 6);
+                    br_sha256_update(&ctx, lock_files[l], strlen(lock_files[l]) + 1);
+                    br_sha256_update(&ctx, lh, 64);
+                }
             }
         }
         char pp[4096], ph[65];
@@ -419,7 +424,7 @@ static void compute_accel_env_hash(const char *tag, const char *workspace, const
         if (sorted) {
             memcpy(sorted, env->items, env->len * sizeof(br_kv));
             qsort(sorted, env->len, sizeof(br_kv), cmp_kv_accel);
-            bool is_tsc = tag && strcmp(tag, "tsbuild-v3") == 0;
+            bool is_tsc = tag && strncmp(tag, "tsbuild-", 8) == 0;
             for (size_t i = 0; i < env->len; i++) {
                 if (strcmp(sorted[i].key, "GITHUB_WORKSPACE") == 0) continue;
                 if (strcmp(sorted[i].key, "RUNNER_TOOL_CACHE") == 0) continue;
@@ -670,6 +675,19 @@ static bool tsconfig_inspect_noemit_chain(const char *workdir, const char *base_
     return true;
 }
 
+static bool is_pnpm_builtin_subcmd_c(const char *s, size_t len) {
+    static const char *builtins[] = {
+        "install", "i", "add", "remove", "rm", "update", "up", "run", "exec", "dlx",
+        "store", "env", "config", "publish", "pack", "init", "create", "link", "unlink",
+        "list", "ls", "why", "outdated", "audit", "prune", "rebuild", "setup", "server",
+        "start", "stop", "restart", "test", "help", "patch", "deploy", NULL
+    };
+    for (int i = 0; builtins[i]; i++) {
+        if (strlen(builtins[i]) == len && br_strncasecmp(s, builtins[i], len) == 0) return true;
+    }
+    return false;
+}
+
 static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_args, size_t cap,
                              br_strbuf *out_chain_h) {
     if (!is_safe_accel_cmd(cmd)) return false;
@@ -681,13 +699,29 @@ static bool extract_tsc_args(const char *cmd, const char *workdir, char *out_arg
     if (strncmp(c, "npm run ", 8) == 0) sn = c + 8;
     else if (strncmp(c, "pnpm run ", 9) == 0) sn = c + 9;
     else if (strncmp(c, "yarn run ", 9) == 0) sn = c + 9;
+    else if (strncmp(c, "pnpm ", 5) == 0) {
+        const char *cand = c + 5;
+        while (*cand == ' ' || *cand == '\t') cand++;
+        size_t clen = strlen(cand);
+        while (clen > 0 && (cand[clen - 1] == ' ' || cand[clen - 1] == '\t')) clen--;
+        bool single_tok = clen > 0 && clen < 200 && cand[0] != '-';
+        for (size_t ci = 0; ci < clen && single_tok; ci++) {
+            if (cand[ci] == ' ' || cand[ci] == '\t') single_tok = false;
+        }
+        if (single_tok && !is_pnpm_builtin_subcmd_c(cand, clen)) sn = cand;
+    }
     if (sn) {
         while (*sn == ' ' || *sn == '\t') sn++;
-        if (!*sn || strlen(sn) >= 200) return false;
-        for (const char *p = sn; *p; p++) {
-            if (*p == ' ' || *p == '\t') return false;
+        size_t slen = strlen(sn);
+        while (slen > 0 && (sn[slen - 1] == ' ' || sn[slen - 1] == '\t')) slen--;
+        if (slen == 0 || slen >= 200) return false;
+        char ev[200];
+        memcpy(ev, sn, slen);
+        ev[slen] = '\0';
+        for (size_t pi = 0; pi < slen; pi++) {
+            if (ev[pi] == ' ' || ev[pi] == '\t') return false;
         }
-        if (!read_pkg_script(workdir, sn, resolved, sizeof(resolved))) return false;
+        if (!read_pkg_script(workdir, ev, resolved, sizeof(resolved))) return false;
         if (!is_safe_accel_cmd(resolved)) return false;
         c = resolved;
         while (*c == ' ' || *c == '\t') c++;
@@ -1969,8 +2003,8 @@ static bool is_allowed_node_test_flag_with_val(const char *t) {
            strcmp(t, "--test-skip-pattern") == 0;
 }
 
-/* Parse `npm|pnpm|yarn test`, `npm|pnpm|yarn run <script>` (when allow_script_unwrap), or `node --test [safe flags...] <files/globs...>` */
-static bool parse_node_test_cmd(const char *cmd, const char *workdir, bool allow_script_unwrap,
+/* Parse `npm|pnpm|yarn test`, `npm|pnpm|yarn run <script>`, bare `pnpm <script>`, or `node --test [safe flags...] <files/globs...>` */
+static bool parse_node_test_cmd(const char *cmd, const char *workdir,
                                 br_strbuf *out_flags, br_strlist *out_files,
                                 bool *out_from_npm, char *out_npm_script, size_t npm_script_cap,
                                 char *out_npm_event, size_t npm_event_cap) {
@@ -1985,12 +2019,22 @@ static bool parse_node_test_cmd(const char *cmd, const char *workdir, bool allow
     const char *sn = NULL;
     if (strcmp(c, "npm test") == 0 || strcmp(c, "pnpm test") == 0 || strcmp(c, "yarn test") == 0) {
         sn = "test";
-    } else if (allow_script_unwrap && strncmp(c, "npm run ", 8) == 0) {
+    } else if (strncmp(c, "npm run ", 8) == 0) {
         sn = c + 8;
-    } else if (allow_script_unwrap && strncmp(c, "pnpm run ", 9) == 0) {
+    } else if (strncmp(c, "pnpm run ", 9) == 0) {
         sn = c + 9;
-    } else if (allow_script_unwrap && strncmp(c, "yarn run ", 9) == 0) {
+    } else if (strncmp(c, "yarn run ", 9) == 0) {
         sn = c + 9;
+    } else if (strncmp(c, "pnpm ", 5) == 0) {
+        const char *cand = c + 5;
+        while (*cand == ' ' || *cand == '\t') cand++;
+        size_t clen = strlen(cand);
+        while (clen > 0 && (cand[clen - 1] == ' ' || cand[clen - 1] == '\t')) clen--;
+        bool single_tok = clen > 0 && clen < 200 && cand[0] != '-';
+        for (size_t ci = 0; ci < clen && single_tok; ci++) {
+            if (cand[ci] == ' ' || cand[ci] == '\t') single_tok = false;
+        }
+        if (single_tok && !is_pnpm_builtin_subcmd_c(cand, clen)) sn = cand;
     }
     if (sn) {
         while (*sn == ' ' || *sn == '\t') sn++;
@@ -2357,8 +2401,8 @@ static void save_test_file_cache_multi(const char *cache_dir, const char *worksp
     size_t wlen = strlen(ws_pfx);
     while (wlen > 1 && ws_pfx[wlen - 1] == '/') ws_pfx[--wlen] = '\0';
 
-    const char *always_files[3] = { test_file_rel, "package.json", "package-lock.json" };
-    for (int a = 0; a < 3; a++) {
+    const char *always_files[2] = { test_file_rel, "package.json" };
+    for (int a = 0; a < 2; a++) {
         char full[4096];
         if (!br_resolve_confined_path(workdir, always_files[a], full, sizeof(full)) || !br_file_exists(full)) continue;
         char full_norm[4096];
@@ -2958,7 +3002,7 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
     bool from_npm = false;
     char npm_script[2048] = {0};
     char npm_event[200] = {0};
-    if (!parse_node_test_cmd(req->cmd, req->workdir, !req->prefer_kernel_trace, &flags, &files, &from_npm, npm_script, sizeof(npm_script), npm_event, sizeof(npm_event))) {
+    if (!parse_node_test_cmd(req->cmd, req->workdir, &flags, &files, &from_npm, npm_script, sizeof(npm_script), npm_event, sizeof(npm_event))) {
         br_sb_free(&flags);
         br_sl_free(&files);
         return 0;
@@ -3072,10 +3116,12 @@ int br_accel_node_test_try_run(const br_accel_req *req, bool *out_ok, double *ou
         br_sb_append_char(&key_tag_extra, ':');
     }
     if (flags.data) br_sb_append_str(&key_tag_extra, flags.data);
-    /* Hash portable req->env & req->extra_path (never ephemeral isolated-ws INIT_CWD/npm_package_json/node_modules/.bin paths!) */
-    compute_accel_env_hash("node-test-v3", req->workspace, req->workdir, req->logical_wd,
+    /* Hash portable req->env & req->extra_path (never ephemeral isolated-ws INIT_CWD/npm_package_json/node_modules/.bin paths!).
+     * Pass NULL for out_locked_nm_roots so BR_DEP_TRACER_MJS traces every actually-accessed node_modules/ file individually
+     * instead of invalidating all tests on unrelated lockfile (e.g. Dependabot devDep) bumps. */
+    compute_accel_env_hash("node-test-v4", req->workspace, req->workdir, req->logical_wd,
                            key_tag_extra.data ? key_tag_extra.data : "", req->env, req->extra_path,
-                           req->sandbox, req->sandbox_strict, &locked_nm_roots, base_env_hash);
+                           req->sandbox, req->sandbox_strict, NULL, base_env_hash);
     br_sb_free(&key_tag_extra);
     const char *locked_nm_str = locked_nm_roots.data ? locked_nm_roots.data : "";
 

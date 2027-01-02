@@ -161,7 +161,7 @@ priv fn is_clean_setup_with_ok(uses: str, with_map: KvMap) -> bool {
         if k.is_empty() { return false }
         if uses_matches(uses, "actions/setup-go") {
             if k == "cache" {
-                if !v.is_empty() && v != "false" && v != "true" { return false }
+                if !v.is_empty() && v != "false" { return false }
             } else if k != "go-version" && k != "go-version-file" && k != "architecture" && k != "check-latest" &&
                       k != "stable" && k != "cache-dependency-path" && k != "token" {
                 return false
@@ -181,7 +181,7 @@ priv fn is_clean_setup_with_ok(uses: str, with_map: KvMap) -> bool {
             }
         } else if uses_matches(uses, "actions/setup-dotnet") {
             if k == "cache" {
-                if !v.is_empty() && v != "false" && v != "true" { return false }
+                if !v.is_empty() && v != "false" { return false }
             } else if k != "dotnet-version" && k != "global-json-file" && k != "dotnet-quality" &&
                       k != "include-prerelease" && k != "cache-dependency-path" {
                 return false
@@ -2565,6 +2565,7 @@ priv fn maybe_attach_local_dotnet_build(
     mut lock_fd_out: i32,
     mut slot_dir_out: str,
     mut proj_dirs_out: Vec<str>,
+    mut moved_in_out: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
     if lock_fd_out >= 0 { return true }
     let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
@@ -2640,6 +2641,7 @@ priv fn maybe_attach_local_dotnet_build(
     let items_dir = std.path.join(slot_dir, "items")
     let man_p = std.path.join(slot_dir, "manifest.txt")
     if dir_exists(items_dir) && file_exists(man_p) && ffi_path_owned_no_symlink(items_dir, true, false) {
+        moved_in_out = true
         if inc_manifest_prepare_ws(man_p, isolated_ws, repo_idx, job_start_ns) {
             let move_ok: bool = true
             let mi: u64 = 0u64
@@ -3057,6 +3059,7 @@ priv fn maybe_attach_local_maven_target(
     mut lock_fd_out: i32,
     mut slot_dir_out: str,
     mut mod_dirs_out: Vec<str>,
+    mut moved_in_out: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, BrCore } {
     if lock_fd_out >= 0 { return true }
     let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
@@ -3133,6 +3136,7 @@ priv fn maybe_attach_local_maven_target(
     let items_dir = std.path.join(slot_dir, "items")
     let man_p = std.path.join(slot_dir, "manifest.txt")
     if dir_exists(items_dir) && file_exists(man_p) && ffi_path_owned_no_symlink(items_dir, true, false) {
+        moved_in_out = true
         if inc_manifest_prepare_ws(man_p, isolated_ws, repo_idx, job_start_ns) {
             let move_ok: bool = true
             let mi: u64 = 0u64
@@ -7800,9 +7804,11 @@ priv fn execute_single_job(
     let local_dn_lock_fd: i32 = -1
     let local_dn_slot_dir: str = ""
     let local_dn_proj_dirs: Vec<str> = []
+    let local_dn_moved_in: bool = false
     let local_mv_lock_fd: i32 = -1
     let local_mv_slot_dir: str = ""
     let local_mv_mod_dirs: Vec<str> = []
+    let local_mv_moved_in: bool = false
 
     if !opts.dry_run {
         if (try std.sys.Fs.make_dir_all(job_rt_dir)).is_ok() {
@@ -11342,7 +11348,7 @@ priv fn execute_single_job(
                                         }
                                     }
                                     let has_exec_env: bool = cp_applied || cargo_env_applied || npmg_applied || gomod_applied || pnpm_store_applied || uv_env_applied || py_tool_applied
-                                    let allow_inc_env = !can_traced_cache || has_exec_env || is_windows_target() || local_cg_lock_fd >= 0 || local_dn_lock_fd >= 0 || local_mv_lock_fd >= 0
+                                    let allow_inc_env = !can_traced_cache || has_exec_env || is_windows_target() || ws_cargo_step || local_cg_lock_fd >= 0 || local_dn_moved_in || local_mv_moved_in
                                     let gocache_applied: bool = false
                                     if !cp_applied && !cargo_env_applied && !npmg_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied &&
                                        eff_use_cache && allow_inc_env && cmd_is_go_build_step(cmd_str, workdir, workspace) {
@@ -11370,14 +11376,14 @@ priv fn execute_single_job(
                                             nuget_applied = true
                                         }
                                         let dn_env = if has_exec_env { exec_env } else { step_env }
-                                        if maybe_attach_local_dotnet_build(plat, eff_use_cache, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, dn_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_dn_lock_fd, mut local_dn_slot_dir, mut local_dn_proj_dirs) {
+                                        if maybe_attach_local_dotnet_build(plat, eff_use_cache, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, dn_env, extra_path.view_of(), workdir, workspace, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_dn_lock_fd, mut local_dn_slot_dir, mut local_dn_proj_dirs, mut local_dn_moved_in) {
                                             ws_dotnet_step = true
                                         }
                                     }
                                     let ws_maven_step: bool = false
                                     if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !nuget_applied && !ws_dotnet_step &&
                                        eff_use_cache && !wd_is_external && cmd_is_maven_step(cmd_str) {
-                                        if maybe_attach_local_maven_target(plat, eff_use_cache, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, step_env, extra_path.view_of(), workdir, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_mv_lock_fd, mut local_mv_slot_dir, mut local_mv_mod_dirs) {
+                                        if maybe_attach_local_maven_target(plat, eff_use_cache, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, opts.cache_scope, isolated_ws, isolated_materialized, repo_idx, job_start_ns, step_env, extra_path.view_of(), workdir, logical_wd, job, eff_job_name, repo_root, ectx.github, wf.path, mut local_mv_lock_fd, mut local_mv_slot_dir, mut local_mv_mod_dirs, mut local_mv_moved_in) {
                                             ws_maven_step = true
                                         }
                                     }
@@ -11403,7 +11409,7 @@ priv fn execute_single_job(
                                         npm_sub_applied = maybe_apply_npm_subinstall_cache(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, job_rt_created, job_rt_dir, step_env, extra_path.view_of(), host_path, workdir, workspace, job, eff_job_name, repo_root, mut exec_env, mut has_exec_env, mut exec_ep)
                                     }
                                     let trace_dep_file: str = ""
-                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !has_exec_env && !ws_cargo_step && !ws_dotnet_step && !ws_maven_step && local_cg_lock_fd < 0 && local_dn_lock_fd < 0 && local_mv_lock_fd < 0
+                                    let run_with_trace = can_traced_cache && !tr_key.is_empty() && !has_exec_env && !ws_cargo_step && local_cg_lock_fd < 0 && !local_dn_moved_in && !local_mv_moved_in
                                     if run_with_trace {
                                         let tr_tmp_dir = std.path.join(cache_dir, ".trace-tmp")
                                         let _ = try std.sys.Fs.make_dir_all(tr_tmp_dir)
@@ -11433,8 +11439,8 @@ priv fn execute_single_job(
                                         ffi_exec_run_ws_ev(cmd_str, shell, workdir, workspace, eff_event_path, step_env, extra_path.view_of(), masks.view_of(), tms, opts.sandbox, opts.sandbox_strict, stream_live, log_pfx, step_cancel_file)
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
-                                    // External working-directory, compiler/tool env caches, workspace build caches, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || gocache_applied || uv_env_applied || py_tool_applied || py_cache_applied || nuget_applied || ws_dotnet_step || ws_maven_step || gradle_home_applied || ccache_applied || npm_sub_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
+                                    // External working-directory, compiler/tool env caches, moved-in workspace build caches, or ephemeral per-job npm-global prefix must never be step-cached.
+                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || gocache_applied || uv_env_applied || py_tool_applied || py_cache_applied || nuget_applied || local_dn_moved_in || local_mv_moved_in || gradle_home_applied || ccache_applied || npm_sub_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)

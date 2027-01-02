@@ -16918,12 +16918,18 @@ test('213. Maven multi-module target/ cache, Gradle build cache/daemon, and SC11
   await writeFile(join(wMv, 'mod-b', 'src', 'main', 'java', 'B.java'), 'class B { int v = 1; }\n');
   await writeFile(join(wMv, 'mod-b', 'src', 'main', 'java', 'Extra.java'), 'class Extra {}\n');
   await mkStub(bMv, 'mvn', `
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const aSrc = join('mod-a', 'src', 'main', 'java', 'A.java');
+const bSrc = join('mod-b', 'src', 'main', 'java', 'B.java');
 const aCls = join('mod-a', 'target', 'classes', 'A.class');
 const bCls = join('mod-b', 'target', 'classes', 'B.class');
+readFileSync('pom.xml', 'utf8');
+readFileSync(join('mod-a', 'pom.xml'), 'utf8');
+readFileSync(join('mod-b', 'pom.xml'), 'utf8');
+readdirSync(join('mod-b', 'src', 'main', 'java'));
 const body = readFileSync(aSrc, 'utf8').trim();
+const bBody = readFileSync(bSrc, 'utf8').trim();
 let mode = 'COLD';
 if (existsSync(aCls) && existsSync(bCls)) {
   const sm = statSync(aSrc).mtimeMs;
@@ -16933,7 +16939,7 @@ if (existsSync(aCls) && existsSync(bCls)) {
 mkdirSync(join('mod-a', 'target', 'classes'), { recursive: true });
 mkdirSync(join('mod-b', 'target', 'classes'), { recursive: true });
 writeFileSync(aCls, body);
-writeFileSync(bCls, 'ok');
+writeFileSync(bCls, bBody);
 console.log('MVN:' + mode + ':' + body);
 if (process.env.FORCE_FAIL === '1') process.exit(1);
 `);
@@ -16956,9 +16962,14 @@ jobs:
   assert.equal(m1.code, 0, m1.stderr + m1.stdout);
   assert.ok(m1.stdout.includes('MVN:COLD:class A { int v = 1; }'), `run 1 must be cold: ${m1.stdout}`);
 
+  const mHit = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv, '--json']);
+  assert.equal(mHit.code, 0, mHit.stderr + mHit.stdout);
+  assert.equal(JSON.parse(mHit.stdout).workflows[0].jobs[0].steps[0].cached, true, `identical run 2 must hit exact-input step/trace cache: ${mHit.stdout}`);
+
+  await writeFile(join(wMv, 'mod-b', 'src', 'main', 'java', 'B.java'), 'class B { int v = 2; }\n');
   const m2 = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
   assert.equal(m2.code, 0, m2.stderr + m2.stdout);
-  assert.ok(m2.stdout.includes('MVN:WARM:class A { int v = 1; }'), `run 2 must hydrate multi-module target/ warm (allowing <resource><directory>): ${m2.stdout}`);
+  assert.ok(m2.stdout.includes('MVN:WARM:class A { int v = 1; }'), `run 2 after sibling module edit must hydrate multi-module target/ warm (allowing <resource><directory>): ${m2.stdout}`);
 
   const aJava = join(wMv, 'mod-a', 'src', 'main', 'java', 'A.java');
   await writeFile(aJava, 'class A { int v = 2; }\n');
@@ -16981,6 +16992,7 @@ jobs:
   await writeFile(join(wMv, '.github', 'workflows', 'mv.yml'), mkMvWf('mvn -X compile -B --file pom.xml', '1'));
   const mFail = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
   assert.notEqual(mFail.code, 0);
+  await writeFile(join(wMv, 'mod-b', 'src', 'main', 'java', 'B.java'), 'class B { int v = 3; }\n');
   await writeFile(join(wMv, '.github', 'workflows', 'mv.yml'), mkMvWf());
   const mAfterFail = await runBr(['run', '.github/workflows/mv.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv]);
   assert.equal(mAfterFail.code, 0, mAfterFail.stderr + mAfterFail.stdout);
@@ -18603,4 +18615,211 @@ jobs:
   const rSc = await runBr(['run', '.github/workflows/sc11.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
   assert.equal(rSc.code, 0, rSc.stderr + rSc.stdout);
   assert.ok(rSc.stdout.includes('LOCAL_NPM_SHIM_CALLED'), `SC11 must never shadow workspace-local npm: ${rSc.stdout}`);
+});
+
+test('220. Default --cache multi-file npm/pnpm/yarn run & bare pnpm node --test/tsc unwrapping, and non-tainting cold Maven/dotnet build-cache coexistence with step/trace cache', async (t) => {
+  // --- Part A: Default --cache (incl. Linux with br_trace enabled) unwraps multi-file npm/pnpm/yarn run & bare pnpm <script> ---
+  const wNt = await mkWork(t);
+  const cNt = await mkWork(t);
+  await mkdir(join(wNt, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wNt, 'test', 'unit'), { recursive: true });
+  await mkdir(join(wNt, 'node_modules', 'used-pkg'), { recursive: true });
+  await mkdir(join(wNt, 'node_modules', 'unused-pkg'), { recursive: true });
+  await writeFile(join(wNt, 'node_modules', 'used-pkg', 'package.json'), JSON.stringify({ name: 'used-pkg', version: '1.0.0', type: 'module', main: 'index.js' }));
+  await writeFile(join(wNt, 'node_modules', 'used-pkg', 'index.js'), 'export const U = 100;\n');
+  await writeFile(join(wNt, 'node_modules', 'unused-pkg', 'package.json'), JSON.stringify({ name: 'unused-pkg', version: '1.0.0', type: 'module', main: 'index.js' }));
+  await writeFile(join(wNt, 'node_modules', 'unused-pkg', 'index.js'), 'export const Z = 1;\n');
+  await writeFile(join(wNt, 'package-lock.json'), JSON.stringify({ name: 't219-nt', lockfileVersion: 3, packages: { 'node_modules/unused-pkg': { version: '1.0.0' } } }));
+  await writeFile(join(wNt, 'package.json'), JSON.stringify({
+    name: 't219-nt',
+    version: '1.0.0',
+    type: 'module',
+    scripts: {
+      'test:unit': 'node --test --test-reporter=spec test/unit/*.test.js',
+      'test:specs': 'node --test test/specs.test.js',
+      'test:hooked': 'node --test test/unit/*.test.js',
+      'pretest:hooked': 'echo PRE_HOOK_RAN',
+    },
+  }));
+  await writeFile(join(wNt, 'a.js'), 'export const A = 10;\n');
+  await writeFile(join(wNt, 'b.js'), 'export const B = 20;\n');
+  await writeFile(join(wNt, 'test', 'unit', 'a.test.js'),
+    "import assert from 'node:assert/strict'; import { test } from 'node:test'; import { A } from '../../a.js'; import { U } from 'used-pkg'; test('ua', () => { console.log('T219_A:' + process.env.npm_lifecycle_event); assert.equal(A + U, 110); });\n");
+  await writeFile(join(wNt, 'test', 'unit', 'b.test.js'),
+    "import assert from 'node:assert/strict'; import { test } from 'node:test'; import { B } from '../../b.js'; test('ub', () => { console.log('T219_B:' + process.env.npm_lifecycle_event); assert.equal(B, 20); });\n");
+  await writeFile(join(wNt, 'test', 'specs.test.js'),
+    "import assert from 'node:assert/strict'; import { test } from 'node:test'; import { A } from '../a.js'; test('sp', () => { console.log('T219_SP'); assert.equal(A, 10); });\n");
+  await initGitRepo(wNt);
+
+  await writeFile(join(wNt, '.github', 'workflows', 'nt.yml'), `name: T219Nt
+on: push
+jobs:
+  test:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm run test:unit
+      - shell: ${SHELL}
+        run: pnpm test:unit
+`);
+  const r1 = await runBr(['run', '.github/workflows/nt.yml', '-C', wNt, '--cache', '--cache-dir', cNt]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.match(r1.stdout, /0\/2 test files cached, ran 2 affected/, `npm run test:unit must unwrap on default --cache: ${r1.stdout}`);
+  assert.match(r1.stdout, /2\/2 test files cached, ran 0 affected/, `bare pnpm test:unit must unwrap and hit cache from step 1: ${r1.stdout}`);
+  assert.ok(r1.stdout.includes('T219_A:test:unit'), `npm_lifecycle_event must be preserved: ${r1.stdout}`);
+
+  await writeFile(join(wNt, 'b.js'), '// edited\nexport const B = 20;\n');
+  const r2 = await runBr(['run', '.github/workflows/nt.yml', '-C', wNt, '--cache', '--cache-dir', cNt]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.match(r2.stdout, /1\/2 test files cached, ran 1 affected/, `partial edit must cache untouched test file on default --cache: ${r2.stdout}`);
+  assert.match(r2.stdout, /2\/2 test files cached, ran 0 affected/, `bare pnpm test:unit must hit both cached files: ${r2.stdout}`);
+  assert.ok(r2.stdout.includes('T219_A:test:unit'), `cached test file must replay stdout byte-identically: ${r2.stdout}`);
+
+  await writeFile(join(wNt, 'a.js'), 'export const A = 999;\n');
+  const r3 = await runBr(['run', '.github/workflows/nt.yml', '-C', wNt, '--cache', '--cache-dir', cNt]);
+  assert.notEqual(r3.code, 0, `breaking a.js must invalidate cache and fail: ${r3.stdout}`);
+  await writeFile(join(wNt, 'a.js'), 'export const A = 10;\n');
+
+  // Lockfile + unused node_modules bump MUST keep both tests cached; modifying imported node_modules/used-pkg MUST invalidate ONLY a.test.js!
+  await writeFile(join(wNt, 'package-lock.json'), JSON.stringify({ name: 't219-nt', lockfileVersion: 3, packages: { 'node_modules/unused-pkg': { version: '2.0.0' } } }));
+  await writeFile(join(wNt, 'node_modules', 'unused-pkg', 'index.js'), 'export const Z = 2;\n');
+  const rLock = await runBr(['run', '.github/workflows/nt.yml', '-C', wNt, '--cache', '--cache-dir', cNt]);
+  assert.equal(rLock.code, 0, rLock.stderr + rLock.stdout);
+  assert.match(rLock.stdout, /2\/2 test files cached, ran 0 affected/, `unrelated lockfile + unused node_modules bump must stay cached: ${rLock.stdout}`);
+
+  await writeFile(join(wNt, 'node_modules', 'used-pkg', 'index.js'), 'export const U = 999;\n');
+  const rUsed = await runBr(['run', '.github/workflows/nt.yml', '-C', wNt, '--cache', '--cache-dir', cNt]);
+  assert.notEqual(rUsed.code, 0, `breaking imported node_modules/used-pkg must invalidate a.test.js and fail: ${rUsed.stdout}`);
+  assert.match(rUsed.stdout, /1\/2 test files cached, ran 1 affected/, `only a.test.js (importing used-pkg) must miss while b.test.js stays cached: ${rUsed.stdout}`);
+  await writeFile(join(wNt, 'node_modules', 'used-pkg', 'index.js'), 'export const U = 100;\n');
+
+  await writeFile(join(wNt, '.github', 'workflows', 'hooked.yml'), `name: T219Hooked
+on: push
+jobs:
+  test:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm run test:hooked
+`);
+  const rh = await runBr(['run', '.github/workflows/hooked.yml', '-C', wNt, '--cache', '--cache-dir', cNt]);
+  assert.equal(rh.code, 0, rh.stderr + rh.stdout);
+  assert.ok(rh.stdout.includes('PRE_HOOK_RAN'), `pretest:hooked must run (not unwrapped): ${rh.stdout}`);
+  assert.ok(!rh.stdout.includes('[bloodrun test-cache]'), `hooked script must fail closed out of node --test accel: ${rh.stdout}`);
+
+  if (!isWin) {
+    const cTr = await mkWork(t);
+    await writeFile(join(wNt, '.github', 'workflows', 'single.yml'), `name: T219Single
+on: push
+jobs:
+  test:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: npm run test:specs
+`);
+    const rs = await runBr(['run', '.github/workflows/single.yml', '-C', wNt, '--cache', '--cache-dir', cTr]);
+    assert.equal(rs.code, 0, rs.stderr + rs.stdout);
+    assert.ok(!rs.stdout.includes('[bloodrun test-cache]'), `single-file small npm run test:specs must still yield to Linux br_trace: ${rs.stdout}`);
+  }
+
+  // --- Part B: Bare `pnpm <script>` unwraps to `tsc --noEmit --incremental` ---
+  const wTs = await mkWork(t);
+  const cTs = await mkWork(t);
+  await mkdir(join(wTs, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wTs, 'node_modules', '.bin'), { recursive: true });
+  await writeFile(join(wTs, 'package.json'), JSON.stringify({
+    name: 't219-ts',
+    version: '1.0.0',
+    scripts: { typecheck: 'tsc --noEmit' },
+  }));
+  await writeFile(join(wTs, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true } }));
+  const tscStub = join(wTs, 'tsc-stub.mjs');
+  await writeFile(tscStub, `
+import { existsSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const i = args.indexOf('--tsBuildInfoFile');
+const bi = i >= 0 ? args[i + 1] : '';
+const reused = !!(bi && existsSync(bi));
+if (bi) writeFileSync(bi, 'bi-v1');
+console.log('TSC_T219:' + (reused ? 'REUSED' : 'COLD') + '|INC=' + args.includes('--incremental'));
+`);
+  if (isWin) {
+    await writeFile(join(wTs, 'node_modules', '.bin', 'tsc.cmd'), `@echo off\r\n"${process.execPath}" "${tscStub}" %*\r\n`);
+  } else {
+    await writeFile(join(wTs, 'node_modules', '.bin', 'tsc'), `#!/bin/sh\nexec "${process.execPath}" "${tscStub}" "$@"\n`, { mode: 0o755 });
+  }
+  await initGitRepo(wTs);
+  await writeFile(join(wTs, '.github', 'workflows', 'ts.yml'), `name: T219Ts
+on: push
+jobs:
+  tc:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: pnpm typecheck
+`);
+  const t1 = await runBr(['run', '.github/workflows/ts.yml', '-C', wTs, '--cache', '--cache-dir', cTs]);
+  assert.equal(t1.code, 0, t1.stderr + t1.stdout);
+  assert.ok(t1.stdout.includes('TSC_T219:COLD|INC=true'), `bare pnpm typecheck must accelerate tsc --incremental: ${t1.stdout}`);
+  await writeFile(join(wTs, 'dummy.ts'), 'export const x = 1;\n');
+  const t2 = await runBr(['run', '.github/workflows/ts.yml', '-C', wTs, '--cache', '--cache-dir', cTs]);
+  assert.equal(t2.code, 0, t2.stderr + t2.stdout);
+  assert.ok(t2.stdout.includes('TSC_T219:REUSED|INC=true'), `bare pnpm typecheck must reuse tsbuildinfo: ${t2.stdout}`);
+
+  // --- Part C: Cold Maven local target/ attach does NOT taint Run A, preserving terminal step-cache hits on sibling edits while still reusing target/ on Java source edits ---
+  const wMv = await mkWork(t);
+  const cMv = await mkWork(t);
+  const mvnBin = await mkWork(t);
+  await mkdir(join(wMv, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(wMv, 'src'), { recursive: true });
+  await writeFile(join(wMv, 'pom.xml'), '<project><modelVersion>4.0.0</modelVersion><artifactId>t219</artifactId></project>\n');
+  await writeFile(join(wMv, 'src', 'App.java'), 'class App { int v = 1; }\n');
+  await writeFile(join(wMv, '.github', 'workflows', 'other.yml'), 'name: Other\non: push\njobs:\n  o:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo v1\n');
+  const mvnStub = join(mvnBin, 'mvn-stub.mjs');
+  await writeFile(mvnStub, `
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+const warm = existsSync('target/classes/stamp.txt');
+mkdirSync('target/classes', { recursive: true });
+for (let i = 0; i < 80; i++) writeFileSync('target/classes/C' + i + '.class', 'cls');
+writeFileSync('target/classes/stamp.txt', 'ok');
+console.log('MVN_T219:' + (warm ? 'WARM_TARGET' : 'COLD_TARGET'));
+`);
+  if (isWin) {
+    await writeFile(join(mvnBin, 'mvn.cmd'), `@echo off\r\n"${process.execPath}" "${mvnStub}" %*\r\n`);
+  } else {
+    await writeFile(join(mvnBin, 'mvn'), `#!/bin/sh\nexec "${process.execPath}" "${mvnStub}" "$@"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(wMv, '.github', 'workflows', 'mvn.yml'), `name: T219Mvn
+on: push
+jobs:
+  build:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: mvn verify -B --file pom.xml
+`);
+  await initGitRepo(wMv);
+  const pathKey = Object.keys(process.env).find(k => k.toLowerCase() === 'path') || 'PATH';
+  const sep = isWin ? ';' : ':';
+  const mvnEnv = { ...process.env, [pathKey]: `${mvnBin}${sep}${process.env[pathKey] || ''}` };
+
+  // Run 1 (cold): runs mvn, saves BOTH term_ckey AND maven-target slot!
+  const m1 = await runBr(['run', '.github/workflows/mvn.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv, '--json'], { env: mvnEnv });
+  assert.equal(m1.code, 0, m1.stderr + m1.stdout);
+  const mj1 = JSON.parse(m1.stdout).workflows[0].jobs[0];
+  assert.equal(mj1.steps[0].cached, false);
+
+  // Run 2 (edit ONLY unrelated sibling workflow other.yml): MUST hit terminal excl-hash step cache (NOT re-run mvn)!
+  await writeFile(join(wMv, '.github', 'workflows', 'other.yml'), 'name: Other\non: push\njobs:\n  o:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo v2\n');
+  const m2 = await runBr(['run', '.github/workflows/mvn.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv, '--json'], { env: mvnEnv });
+  assert.equal(m2.code, 0, m2.stderr + m2.stdout);
+  const mj2 = JSON.parse(m2.stdout).workflows[0].jobs[0];
+  assert.equal(mj2.steps[0].cached, true, `sibling workflow edit must hit terminal step cache despite cold Maven target/ attach: ${m2.stdout}`);
+
+  // Run 3 (edit Java source src/App.java): MUST miss step cache AND move in cached target/ (WARM_TARGET)!
+  await writeFile(join(wMv, 'src', 'App.java'), 'class App { int v = 2; }\n');
+  const m3 = await runBr(['run', '.github/workflows/mvn.yml', '-C', wMv, '--cache', '--isolate-jobs', '--cache-dir', cMv], { env: mvnEnv });
+  assert.equal(m3.code, 0, m3.stderr + m3.stdout);
+  assert.ok(m3.stdout.includes('MVN_T219:WARM_TARGET'), `Java source edit must miss step cache and reuse cached Maven target/: ${m3.stdout}`);
 });
