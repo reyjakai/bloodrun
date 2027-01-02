@@ -13282,15 +13282,16 @@ jobs:
   // 7) Script opening GITHUB_EVENT_PATH (without mentioning GITHUB_SHA) -> MUST flag needs_event_sha:true,
   // hit when event payload is unchanged across unrelated commits, and invalidate when event_sha differs!
   const cdirEv = await mkWork(t);
-  const re1 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdirEv, '--json']);
+  const evOpts = isWin ? {} : { env: { ...process.env, BR_TRACE_DEBUG: '1' } };
+  const re1 = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdirEv, '--json'], evOpts);
   assert.equal(re1.code, 0, re1.stderr + re1.stdout);
   await writeFile(join(work, 'docs', 'unrelated.md'), 'doc v4\n');
   await execFileAsync('git', ['add', '-A'], { cwd: work });
   await execFileAsync('git', ['commit', '-m', 'advance unrelated commit'], { cwd: work });
-  const re1b = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdirEv, '--json']);
+  const re1b = await runBr(['run', '.github/workflows/t194_ev.yml', '-C', work, '--cache', '--cache-dir', cdirEv, '--json'], evOpts);
   assert.equal(re1b.code, 0, re1b.stderr + re1b.stdout);
   if (!isWin) {
-    assert.equal(JSON.parse(re1b.stdout).workflows[0].jobs[0].steps[0].cached, true, 'unchanged event payload + unrelated doc commit should hit traced cache');
+    assert.equal(JSON.parse(re1b.stdout).workflows[0].jobs[0].steps[0].cached, true, `unchanged event payload + unrelated doc commit should hit traced cache | stderr1=${re1.stderr} | stderr2=${re1b.stderr}`);
     const trDir = join(cdirEv, 'traced-steps');
     const trFiles = (await readdir(trDir)).filter((f) => f.endsWith('.json'));
     assert.ok(trFiles.length >= 1, 'expected traced-steps manifest for evcheck');
@@ -14103,9 +14104,13 @@ jobs:
   assert.equal(JSON.parse(rpHook.stdout).workflows[0].jobs[0].steps[1].cached, false, '.pnpmfile.cjs must disable pnpm lockfile cache');
 
   // 4) Linux br_trace: 0600 -> 0644 mode change MUST invalidate cache (0757U mask)!
+  // Run via `npm run checkmode` after tainting `node_modules` so this explicitly exercises br_trace (not content-addressed centry).
   const twork = await mkWork(t);
   const tcdir = await mkWork(t);
   await mkdir(join(twork, '.github', 'workflows'), { recursive: true });
+  await writeFile(join(twork, 'package.json'), JSON.stringify({
+    name: 't199-trace', version: '1.0.0', scripts: { checkmode: 'node check_mode.mjs', secout: 'node secout.mjs' },
+  }));
   await writeFile(join(twork, 'secret_mode.txt'), 'MODE_OK\n', { mode: 0o600 });
   await writeFile(join(twork, 'check_mode.mjs'), `
 import fs from 'node:fs';
@@ -14114,23 +14119,35 @@ if ((st.mode & 0o777) !== 0o600) process.exit(5);
 fs.readFileSync('secret_mode.txt', 'utf8');
 console.log('MODE_600');
 `);
+  await writeFile(join(twork, 'secout.mjs'), `
+import fs from 'node:fs';
+fs.readFileSync('package.json', 'utf8');
+fs.appendFileSync(process.env.GITHUB_OUTPUT, 'val=' + JSON.stringify(process.env.MY_SEC || '') + '\\n');
+`);
   await writeFile(join(twork, '.github', 'workflows', 't199_mode.yml'), `name: T199Mode
 on: push
 jobs:
   j:
     runs-on: ubuntu-latest
     steps:
-      - run: node check_mode.mjs
+      - name: prep-taint
+        shell: bash
+        run: mkdir -p node_modules/x && echo 1 > node_modules/x/a
+      - run: npm run checkmode
 `);
   await initGitRepo(twork);
+  await chmod(join(twork, 'secret_mode.txt'), 0o600);
   const rm1 = await runBr(['run', '.github/workflows/t199_mode.yml', '-C', twork, '--cache', '--cache-dir', tcdir, '--json']);
   assert.equal(rm1.code, 0, rm1.stderr + rm1.stdout);
+  const trDir199 = join(tcdir, 'traced-steps');
+  assert.ok(existsSync(trDir199) && (await readdir(trDir199)).some((f) => f.endsWith('.json')), 'expected traced-steps manifest for checkmode');
   await chmod(join(twork, 'secret_mode.txt'), 0o644);
   const rm2 = await runBr(['run', '.github/workflows/t199_mode.yml', '-C', twork, '--cache', '--cache-dir', tcdir, '--json']);
   assert.notEqual(rm2.code, 0, '0600 -> 0644 permission change must invalidate br_trace cache');
-  assert.equal(JSON.parse(rm2.stdout).workflows[0].jobs[0].steps[0].cached, false);
+  assert.equal(JSON.parse(rm2.stdout).workflows[0].jobs[0].steps[1].cached, false);
 
   // 5) Linux br_trace: secret written into $GITHUB_OUTPUT (including JSON-escaped quotes) MUST refuse manifest save!
+  const tcdirSec = await mkWork(t);
   const secVal = 'SC10_OUT_"SECRET"_199';
   await writeFile(join(twork, '.github', 'workflows', 't199_secout.yml'), `name: T199SecOut
 on: push
@@ -14138,13 +14155,20 @@ jobs:
   j:
     runs-on: ubuntu-latest
     steps:
+      - name: prep-taint
+        shell: bash
+        run: mkdir -p node_modules/x && echo 1 > node_modules/x/a
       - id: s
         shell: bash
-        run: printf 'val=%s\\n' \${{ toJSON(secrets.MY_SEC) }} >> "$GITHUB_OUTPUT"
+        run: npm run secout
+        env:
+          MY_SEC: \${{ secrets.MY_SEC }}
 `);
-  const rs1 = await runBr(['run', '.github/workflows/t199_secout.yml', '-C', twork, '--cache', '--cache-dir', tcdir, '-s', `MY_SEC=${secVal}`, '--json']);
+  const rs1 = await runBr(['run', '.github/workflows/t199_secout.yml', '-C', twork, '--cache', '--cache-dir', tcdirSec, '-s', `MY_SEC=${secVal}`, '--json']);
   assert.equal(rs1.code, 0, rs1.stderr + rs1.stdout);
-  const rs2 = await runBr(['run', '.github/workflows/t199_secout.yml', '-C', twork, '--cache', '--cache-dir', tcdir, '-s', `MY_SEC=${secVal}`, '--json']);
+  const trSecDir = join(tcdirSec, 'traced-steps');
+  assert.ok(!existsSync(trSecDir) || !(await readdir(trSecDir)).some((f) => f.endsWith('.json')), 'secret in step outputs must refuse trace cache manifest save');
+  const rs2 = await runBr(['run', '.github/workflows/t199_secout.yml', '-C', twork, '--cache', '--cache-dir', tcdirSec, '-s', `MY_SEC=${secVal}`, '--json']);
   assert.equal(rs2.code, 0, rs2.stderr + rs2.stdout);
-  assert.equal(JSON.parse(rs2.stdout).workflows[0].jobs[0].steps[0].cached, false, 'secret in step outputs must refuse trace cache manifest save');
+  assert.equal(JSON.parse(rs2.stdout).workflows[0].jobs[0].steps[1].cached, false, 'secret in step outputs must not hit trace cache');
 });
