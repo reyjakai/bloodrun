@@ -3584,7 +3584,7 @@ priv fn stop_job_services(containers: [str], net_name: str) needs { std.sys.Proc
     let i: u64 = 0u64
     while i < containers.len() {
         let cmd = std.sys.command("docker")
-        cmd.timeout_ns = 30000000000u64
+        cmd.timeout_ns = 60000000000u64
         cmd.args.push("rm")
         cmd.args.push("-f")
         cmd.args.push("-v")
@@ -3594,7 +3594,7 @@ priv fn stop_job_services(containers: [str], net_name: str) needs { std.sys.Proc
     }
     if !net_name.is_empty() {
         let ncmd = std.sys.command("docker")
-        ncmd.timeout_ns = 30000000000u64
+        ncmd.timeout_ns = 60000000000u64
         ncmd.args.push("network")
         ncmd.args.push("rm")
         ncmd.args.push(net_name.clone())
@@ -4041,38 +4041,46 @@ priv fn start_job_services(
         }
         let cid_out = dr.out_log.trim()
         kv_set(mut ectx.job, "services.${sv.name}.id", if !cid_out.is_empty() { str_own(cid_out) } else { cname.clone() })
+        if any_cancel_path_hit(cancel_file) {
+            return .Err("__BLOODRUN_CANCELLED__")
+        }
         // Inspect published ports so `${{ job.services.<name>.ports.<port> }}` resolves accurately!
-        let pcmd = std.sys.command("docker")
-        pcmd.timeout_ns = 15000000000u64
-        pcmd.args.push("port")
-        pcmd.args.push(cname.clone())
-        if (try std.sys.Process.run_status(pcmd)) is .Ok(po) {
-            if po.status == (std.sys.Exit.Code { code: 0u8 }) {
-                let plines = po.stdout.lines()
-                let pli: u64 = 0u64
-                while pli < plines.len() {
-                    let ln = plines[pli].trim()
-                    // format: `5432/tcp -> 0.0.0.0:32768`
-                    if (try ln.find("->")) is .Ok(arr) {
-                        let lhs = ln[0u64..arr].trim()
-                        let rhs = ln[arr + 2u64..ln.len()].trim()
-                        let cport = if (try lhs.find("/")) is .Ok(sl) { str_own(lhs[0u64..sl]) } else { str_own(lhs) }
-                        let hport: str = ""
-                        let ri = rhs.len()
-                        while ri > 0u64 {
-                            ri -= 1u64
-                            if rhs.byte(ri) == 58u8 {
-                                hport = str_own(rhs[ri + 1u64..rhs.len()].trim())
-                                break
+        if !sv.ports.is_empty() {
+            let pcmd = std.sys.command("docker")
+            pcmd.timeout_ns = 15000000000u64
+            pcmd.args.push("port")
+            pcmd.args.push(cname.clone())
+            if (try std.sys.Process.run_status(pcmd)) is .Ok(po) {
+                if po.status == (std.sys.Exit.Code { code: 0u8 }) {
+                    let plines = po.stdout.lines()
+                    let pli: u64 = 0u64
+                    while pli < plines.len() {
+                        let ln = plines[pli].trim()
+                        // format: `5432/tcp -> 0.0.0.0:32768`
+                        if (try ln.find("->")) is .Ok(arr) {
+                            let lhs = ln[0u64..arr].trim()
+                            let rhs = ln[arr + 2u64..ln.len()].trim()
+                            let cport = if (try lhs.find("/")) is .Ok(sl) { str_own(lhs[0u64..sl]) } else { str_own(lhs) }
+                            let hport: str = ""
+                            let ri = rhs.len()
+                            while ri > 0u64 {
+                                ri -= 1u64
+                                if rhs.byte(ri) == 58u8 {
+                                    hport = str_own(rhs[ri + 1u64..rhs.len()].trim())
+                                    break
+                                }
+                            }
+                            if !cport.is_empty() && !hport.is_empty() && kv_get(ectx.job, "services.${sv.name}.ports.${cport}").is_none() {
+                                kv_set(mut ectx.job, "services.${sv.name}.ports.${cport}", hport)
                             }
                         }
-                        if !cport.is_empty() && !hport.is_empty() && kv_get(ectx.job, "services.${sv.name}.ports.${cport}").is_none() {
-                            kv_set(mut ectx.job, "services.${sv.name}.ports.${cport}", hport)
-                        }
+                        pli += 1u64
                     }
-                    pli += 1u64
                 }
             }
+        }
+        if any_cancel_path_hit(cancel_file) {
+            return .Err("__BLOODRUN_CANCELLED__")
         }
         // Wait for healthcheck (explicit `--health-cmd` OR image-native `HEALTHCHECK`!), respecting cancel_file
         let check_hc = has_hc

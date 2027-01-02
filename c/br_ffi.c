@@ -1304,6 +1304,7 @@ void br_install_signal_handlers(void) {
     sa.sa_flags = SA_RESTART;
     (void)sigaction(SIGTERM, &sa, NULL);
     (void)sigaction(SIGINT, &sa, NULL);
+    (void)signal(SIGPIPE, SIG_IGN);
 }
 
 bool br_signal_stopped(void) {
@@ -1643,10 +1644,11 @@ static bool br_find_docker_unix_sock(char *out, size_t cap) {
 }
 
 static bool br_docker_local_http(const char *sock_path, const char *method, const char *uri,
-                                 int *out_status, br_strbuf *out_body) {
+                                 int timeout_sec, int *out_status, br_strbuf *out_body) {
     if (out_status) *out_status = 0;
     if (out_body) br_sb_clear(out_body);
     if (!sock_path || !*sock_path) return false;
+    if (timeout_sec < 1) timeout_sec = 2;
 
     struct sockaddr_un sun;
     memset(&sun, 0, sizeof(sun));
@@ -1663,7 +1665,7 @@ static bool br_docker_local_http(const char *sock_path, const char *method, cons
     if (fd < 0) return false;
 
     struct timeval tv;
-    tv.tv_sec = 2;
+    tv.tv_sec = timeout_sec;
     tv.tv_usec = 0;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -1753,7 +1755,8 @@ static bool br_find_docker_unix_sock(char *out, size_t cap) {
 }
 
 static bool br_docker_local_http(const char *pipe_path, const char *method, const char *uri,
-                                 int *out_status, br_strbuf *out_body) {
+                                 int timeout_sec, int *out_status, br_strbuf *out_body) {
+    (void)timeout_sec;
     if (out_status) *out_status = 0;
     if (out_body) br_sb_clear(out_body);
     if (!pipe_path || !*pipe_path) return false;
@@ -1820,7 +1823,7 @@ static int br_reap_dead_docker_resources(void) {
     if (br_docker_local_http(
             sock_path, "GET",
             "/containers/json?all=1&filters=%7B%22label%22%3A%5B%22bloodrun.managed%3D1%22%5D%7D",
-            &status, &body) && status == 200 && body.data && body.len > 0) {
+            10, &status, &body) && status == 200 && body.data && body.len > 0) {
         br_jval *arr = br_json_parse(body.data, body.len);
         if (arr && arr->type == BR_J_ARR) {
             for (size_t i = 0; i < arr->len; i++) {
@@ -1834,7 +1837,7 @@ static int br_reap_dead_docker_resources(void) {
                     char del_uri[256];
                     snprintf(del_uri, sizeof(del_uri), "/containers/%s?force=1&v=1", id);
                     int dst = 0;
-                    if (br_docker_local_http(sock_path, "DELETE", del_uri, &dst, NULL) && (dst == 204 || dst == 200)) {
+                    if (br_docker_local_http(sock_path, "DELETE", del_uri, 45, &dst, NULL) && (dst == 204 || dst == 200)) {
                         reaped++;
                     }
                 }
@@ -1847,7 +1850,7 @@ static int br_reap_dead_docker_resources(void) {
     if (br_docker_local_http(
             sock_path, "GET",
             "/networks?filters=%7B%22label%22%3A%5B%22bloodrun.managed%3D1%22%5D%7D",
-            &status, &body) && status == 200 && body.data && body.len > 0) {
+            10, &status, &body) && status == 200 && body.data && body.len > 0) {
         br_jval *arr = br_json_parse(body.data, body.len);
         if (arr && arr->type == BR_J_ARR) {
             for (size_t i = 0; i < arr->len; i++) {
@@ -1861,7 +1864,7 @@ static int br_reap_dead_docker_resources(void) {
                     char del_uri[256];
                     snprintf(del_uri, sizeof(del_uri), "/networks/%s", id);
                     int dst = 0;
-                    if (br_docker_local_http(sock_path, "DELETE", del_uri, &dst, NULL) && (dst == 204 || dst == 200)) {
+                    if (br_docker_local_http(sock_path, "DELETE", del_uri, 30, &dst, NULL) && (dst == 204 || dst == 200)) {
                         reaped++;
                     }
                 }

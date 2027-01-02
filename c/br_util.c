@@ -684,7 +684,8 @@ bool br_write_file_private(const char *path, const void *data, size_t len) {
         close(fd);
         return false;
     }
-    if (fchmod(fd, 0600) != 0 || ftruncate(fd, 0) != 0) {
+    if (((st.st_mode & 07777) != 0600 && fchmod(fd, 0600) != 0) ||
+        (st.st_size != 0 && ftruncate(fd, 0) != 0)) {
         close(fd);
         return false;
     }

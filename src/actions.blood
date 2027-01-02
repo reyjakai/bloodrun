@@ -7193,7 +7193,7 @@ priv fn run_docker_action(
     let er = ffi_exec_run_ex(dargv_jb.to_str() ?? "[]", "argv-direct", workspace, docker_host_env, [], masks, timeout_ms, false, false, stream_live, log_prefix, cancel_file)
     if er.timed_out || any_cancel_path_hit(cancel_file) || !er.ran || er.exit_code != 0 {
         let rm_argv = "[\"docker\",\"rm\",\"-f\",\"-v\",${std.json.encode<str>(cname)}]"
-        let _ = ffi_exec_run_cleanup(rm_argv, "argv-direct", workspace, kv_new(), [], [], 30000, false, false)
+        let _ = ffi_exec_run_cleanup(rm_argv, "argv-direct", workspace, kv_new(), [], [], 60000, false, false)
     }
     let d_env = er.out_env
     let d_out = er.out_outputs

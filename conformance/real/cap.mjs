@@ -89,22 +89,22 @@ export function cleanupRunTag(runTag, env, isWin) {
       'ps', '-aq',
       '--filter', 'label=bloodrun.managed=1',
       '--filter', 'label=bloodrun.run-tag=' + runTag,
-    ], { encoding: 'utf8', timeout: 10000, env });
+    ], { encoding: 'utf8', timeout: 15000, env });
     if (psRes.status === 0 && psRes.stdout) {
       const cids = psRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       if (cids.length > 0) {
-        spawnSync('docker', ['rm', '-f', '-v', ...cids], { encoding: 'utf8', timeout: 30000, env });
+        spawnSync('docker', ['rm', '-f', '-v', ...cids], { encoding: 'utf8', timeout: 60000, env });
       }
     }
     const netRes = spawnSync('docker', [
       'network', 'ls', '-q',
       '--filter', 'label=bloodrun.managed=1',
       '--filter', 'label=bloodrun.run-tag=' + runTag,
-    ], { encoding: 'utf8', timeout: 10000, env });
+    ], { encoding: 'utf8', timeout: 15000, env });
     if (netRes.status === 0 && netRes.stdout) {
       const nids = netRes.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       if (nids.length > 0) {
-        spawnSync('docker', ['network', 'rm', ...nids], { encoding: 'utf8', timeout: 30000, env });
+        spawnSync('docker', ['network', 'rm', ...nids], { encoding: 'utf8', timeout: 60000, env });
       }
     }
   }
@@ -221,9 +221,13 @@ export function runCapped(bin, args, o, cap, isWin) {
       const ms = Math.round(performance.now() - t0);
       if (isWin) { try { stdout = fs.readFileSync(o.outFile, 'utf8'); stderr = fs.readFileSync(o.errFile, 'utf8'); } catch {} }
       if (errStr) stderr = errStr;
-      // Ensure no orphaned child processes linger in the systemd scope after exit, then remove labeled resources.
-      if (unitName && (timedOut || memKilled)) {
-        spawnSync('systemctl', ['--user', 'kill', '--kill-who=all', '--signal=SIGKILL', unitName], { timeout: 5000, stdio: 'ignore' });
+      // Ensure no orphaned child processes linger in the systemd scope or process group after exit, then remove labeled resources.
+      if (timedOut || memKilled) {
+        if (unitName) {
+          spawnSync('systemctl', ['--user', 'kill', '--kill-who=all', '--signal=SIGKILL', unitName], { timeout: 5000, stdio: 'ignore' });
+        } else if (!isWin && !useScope && ch.pid) {
+          try { process.kill(-ch.pid, 'SIGKILL'); } catch {}
+        }
       }
       cleanupRunTag(runTag, childEnv, isWin);
       resolve({ status, stdout, stderr, ms, timedOut, memKilled });
