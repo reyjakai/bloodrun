@@ -3563,6 +3563,294 @@ priv fn maybe_apply_ccache_cc(
     true
 }
 
+priv fn str_has_npm_install_or_ci(s: str) -> bool {
+    let norm = std.text.ascii_lower_str(s).replace("\t", " ").replace("\r", " ").replace("\n", " ").replace(";", " ").replace("&", " ").replace("|", " ").replace("(", " ").replace(")", " ")
+    let raw = norm.split(" ")
+    let toks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() { toks.push(str_own(t)) }
+        i += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti + 1u64 < toks.len() {
+        let tb = toks[ti]
+        let is_npm = tb == "npm" || tb == "npm.cmd" || tb.ends_with("/npm") || tb.ends_with("\\npm") || tb.ends_with("\\npm.cmd")
+        if is_npm {
+            let nxt = toks[ti + 1u64]
+            if nxt == "install" || nxt == "ci" { return true }
+            if nxt == "i" && (ti + 2u64 >= toks.len() || toks[ti + 2u64].starts_with("-")) { return true }
+        }
+        ti += 1u64
+    }
+    false
+}
+
+priv fn pkg_json_read_scripts(dir: str) -> KvMap needs { std.sys.Fs, BrCore } {
+    let out = kv_new()
+    let .Some(ptxt) = read_confined_regular_text(dir, "package.json", 524288u64) else { return out }
+    let raw = std.bytes.of_str(ptxt)
+    let c = std.json.Cursor.new(raw.view_of())
+    let .Ok(.Some(sc)) = (try c.get_field("scripts")) else { return out }
+    let .Ok(sk) = (try sc.kind()) else { return out }
+    if sk != .Object { return out }
+    let cm = sc
+    while out.items.len() < 256u64 {
+        let .Ok(opt_f) = (try cm.next_field()) else { break }
+        let .Some(f) = opt_f else { break }
+        let k = decode_json_key_raw(f.key_raw)
+        if k.is_empty() || k.len() > 256u64 { continue }
+        if (try f.value.as_str()) is .Ok(v) {
+            kv_set(mut out, k, v)
+        }
+    }
+    out
+}
+
+priv fn script_sub_cd_dirs(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let norm = body.replace("\t", " ").replace("\r", " ").replace("\n", " ").replace(";", " ").replace("&", " ").replace("|", " ").replace("(", " ").replace(")", " ")
+    let raw = norm.split(" ")
+    let toks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() { toks.push(str_own(t)) }
+        i += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti + 1u64 < toks.len() {
+        if toks[ti] == "cd" {
+            let d = strip_outer_quotes(toks[ti + 1u64])
+            if !d.is_empty() && !d.starts_with("-") && !d.starts_with("/") && !d.starts_with("\\") &&
+               !d.contains("..") && !d.contains("$") && !d.contains("*") && !d.contains("?") && !d.contains("`") {
+                vec_push_unique(mut out, d)
+            }
+        }
+        ti += 1u64
+    }
+    out
+}
+
+priv fn queue_npm_script_with_hooks(scripts: KvMap, name: str, mut q: Vec<str>, mut seen: Vec<str>) {
+    let cands: [str; 3] = [name.clone(), "pre${name}", "post${name}"]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let cn = cands[ci].clone()
+        if kv_get(scripts, cn).is_some() && !seen.contains(cn) && seen.len() < 32u64 {
+            seen.push(cn.clone())
+            q.push(cn)
+        }
+        ci += 1u64
+    }
+}
+
+priv fn step_may_invoke_nested_npm_install(cmd_str: str, workdir: str, workspace: str) -> bool needs { std.sys.Fs, BrCore } {
+    if !file_exists(std.path.join(workdir, "package.json")) && !file_exists(std.path.join(workspace, "package.json")) {
+        return false
+    }
+    if str_has_npm_install_or_ci(cmd_str) { return true }
+    let scripts = pkg_json_read_scripts(workdir)
+    if scripts.items.is_empty() { return false }
+
+    let q: Vec<str> = []
+    let seen: Vec<str> = []
+    let norm = cmd_str.replace("\t", " ").replace("\r", " ").replace("\n", " ").replace(";", " ").replace("&", " ").replace("|", " ")
+    let raw = norm.split(" ")
+    let toks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() { toks.push(str_own(t)) }
+        i += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti + 1u64 < toks.len() {
+        let tlo = std.text.ascii_lower_str(toks[ti])
+        if tlo == "npm" || tlo == "npm.cmd" {
+            let sub = std.text.ascii_lower_str(toks[ti + 1u64])
+            if sub == "test" || sub == "t" {
+                queue_npm_script_with_hooks(scripts, "test", mut q, mut seen)
+            } else if sub == "run" || sub == "run-script" {
+                let k = ti + 2u64
+                while k < toks.len() && toks[k].starts_with("-") { k += 1u64 }
+                if k < toks.len() {
+                    let sn = strip_outer_quotes(toks[k])
+                    if !sn.is_empty() { queue_npm_script_with_hooks(scripts, sn, mut q, mut seen) }
+                }
+            }
+        }
+        ti += 1u64
+    }
+
+    let qi: u64 = 0u64
+    while qi < q.len() {
+        let sn = q[qi]
+        qi += 1u64
+        let .Some(body) = kv_get(scripts, sn) else { continue }
+        if str_has_npm_install_or_ci(body) { return true }
+        let cds = script_sub_cd_dirs(body)
+        let ci: u64 = 0u64
+        while ci < cds.len() {
+            if ffi_resolve_confined(workdir, cds[ci]) is .Some(sub_abs) {
+                let sub_sc = pkg_json_read_scripts(sub_abs)
+                let si2: u64 = 0u64
+                while si2 < sub_sc.items.len() {
+                    if str_has_npm_install_or_ci(sub_sc.items[si2].val) { return true }
+                    si2 += 1u64
+                }
+            }
+            ci += 1u64
+        }
+        let bnorm = body.replace("\t", " ").replace("\r", " ").replace("\n", " ").replace(";", " ").replace("&", " ").replace("|", " ")
+        let braw = bnorm.split(" ")
+        let btoks: Vec<str> = []
+        let bi: u64 = 0u64
+        while bi < braw.len() {
+            let bt = braw[bi].trim()
+            if !bt.is_empty() { btoks.push(str_own(bt)) }
+            bi += 1u64
+        }
+        let has_nra = body.contains("npm-run-all") || body.contains("run-p") || body.contains("run-s")
+        let bti: u64 = 0u64
+        while bti < btoks.len() {
+            let bt = strip_outer_quotes(btoks[bti])
+            let bt_lo = std.text.ascii_lower_str(bt)
+            if (bt_lo == "npm" || bt_lo == "npm.cmd") && bti + 1u64 < btoks.len() {
+                let sb = std.text.ascii_lower_str(btoks[bti + 1u64])
+                if sb == "test" || sb == "t" {
+                    queue_npm_script_with_hooks(scripts, "test", mut q, mut seen)
+                } else if sb == "run" || sb == "run-script" {
+                    let k2 = bti + 2u64
+                    while k2 < btoks.len() && btoks[k2].starts_with("-") { k2 += 1u64 }
+                    if k2 < btoks.len() {
+                        let sn2 = strip_outer_quotes(btoks[k2])
+                        if !sn2.is_empty() { queue_npm_script_with_hooks(scripts, sn2, mut q, mut seen) }
+                    }
+                }
+            } else if has_nra && !bt.starts_with("-") {
+                if bt.ends_with(":**") || bt.ends_with(":*") {
+                    let cut_len = if bt.ends_with(":**") { bt.len() - 2u64 } else { bt.len() - 1u64 }
+                    let pfx = str_own(bt[0u64..cut_len])
+                    let mi: u64 = 0u64
+                    while mi < scripts.items.len() {
+                        if scripts.items[mi].key.starts_with(pfx) {
+                            queue_npm_script_with_hooks(scripts, scripts.items[mi].key, mut q, mut seen)
+                        }
+                        mi += 1u64
+                    }
+                } else if kv_get(scripts, bt).is_some() {
+                    queue_npm_script_with_hooks(scripts, bt, mut q, mut seen)
+                }
+            }
+            bti += 1u64
+        }
+    }
+    false
+}
+
+// SC11-safe ephemeral `npm` sub-install cache wrapper for non-sandboxed push steps that invoke nested
+// `npm install` / `npm ci` inside scripts (e.g. example/integration test suites with local `file:*.tgz` deps).
+priv fn maybe_apply_npm_subinstall_cache(
+    plat: str,
+    cache_scope: str,
+    event_name: str,
+    cg_ref: str,
+    sandbox: bool,
+    sandbox_strict: bool,
+    cache_dir: str,
+    job_rt_created: bool,
+    job_rt_dir: str,
+    step_env: KvMap,
+    extra_path: [str],
+    host_path: str,
+    workdir: str,
+    workspace: str,
+    job: Job,
+    eff_job_name: str,
+    repo_root: str,
+    mut exec_env: KvMap,
+    mut has_exec_env: bool,
+    mut exec_ep: Vec<str>,
+) -> bool needs { std.sys.Fs, BrCore } {
+    let is_pr = event_name == "pull_request" || event_name == "pull_request_target" || cg_ref.starts_with("refs/pull/")
+    if event_name != "push" || is_pr || sandbox || sandbox_strict || cache_dir.is_empty() || repo_root.is_empty() || !job_rt_created || job_rt_dir.is_empty() {
+        return false
+    }
+    if !job.environment.is_empty() || is_deploy_named(job.id, eff_job_name, "") { return false }
+    let blocked: [str; 15] = [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_OPTIONS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
+        "NPM_CONFIG_USERCONFIG", "NPM_CONFIG_GLOBALCONFIG", "NPM_CONFIG_PREFIX",
+        "NPM_CONFIG_OFFLINE", "NPM_CONFIG_PREFER_OFFLINE", "NPM_CONFIG_BEFORE",
+        "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    ]
+    let bi: u64 = 0u64
+    while bi < 15u64 {
+        if (kv_get_ci(step_env, blocked[bi]) ?? "").trim().len() > 0u64 { return false }
+        bi += 1u64
+    }
+    let base_path = kv_get_ci(step_env, "PATH") ?? host_path
+    let .Some(real_npm) = find_external_exe_in_step_paths("npm", extra_path, base_path, workspace, workdir, repo_root) else {
+        return false
+    }
+    let .Some(real_node) = find_external_exe_in_step_paths("node", extra_path, base_path, workspace, workdir, repo_root) else {
+        return false
+    }
+    if !ffi_path_owned_no_symlink(job_rt_dir, true, true) { return false }
+    let sbin = std.path.join(job_rt_dir, "npm-sub-bin")
+    if (try std.sys.Fs.make_dir_all(sbin)).is_err() { return false }
+    let _ = ffi_chmod(sbin, 0o700u32)
+    if !ffi_path_owned_no_symlink(sbin, true, true) { return false }
+
+    let tc_parent = std.path.join(cache_dir, "tool-caches")
+    if (try std.sys.Fs.make_dir_all(tc_parent)).is_err() { return false }
+    if !ffi_path_owned_no_symlink(tc_parent, true, true) { return false }
+    let sub_cdir = std.path.join(tc_parent, "npm-sub-v1")
+    if (try std.sys.Fs.make_dir_all(sub_cdir)).is_err() { return false }
+    if !ffi_path_owned_no_symlink(sub_cdir, true, true) { return false }
+
+    let helper_p = std.path.join(sbin, "br-npm-subcache.cjs")
+    if !file_exists(helper_p) {
+        if !ffi_write_file_private(helper_p, npm_subinstall_helper_script()) { return false }
+    }
+    let real_npm_sh: str = ""
+    if is_windows_target() {
+        let cmd_p = std.path.join(sbin, "npm.cmd")
+        if !file_exists(cmd_p) {
+            let cmd_body = "@echo off\r\nif \"%BR_SUB_ACTIVE%\"==\"1\" goto :real\r\nif /I \"%~1\"==\"install\" goto :sub\r\nif /I \"%~1\"==\"i\" goto :sub\r\nif /I \"%~1\"==\"ci\" goto :sub\r\n:real\r\ncall \"%BR_SUB_REAL_NPM%\" %*\r\nexit /b %ERRORLEVEL%\r\n:sub\r\n\"%BR_SUB_NODE%\" \"%BR_SUB_HELPER%\" %*\r\nexit /b %ERRORLEVEL%\r\n"
+            if !ffi_write_file_private(cmd_p, cmd_body) { return false }
+        }
+        if (try std.path.parent(real_npm)) is .Ok(np) {
+            let cand_sh = std.path.join(np, "npm")
+            if file_exists(cand_sh) { real_npm_sh = cand_sh }
+        }
+        let sh_p = std.path.join(sbin, "npm")
+        if !file_exists(sh_p) {
+            let sh_body = "#!/bin/sh\nif [ \"$${BR_SUB_ACTIVE-}\" != \"1\" ]; then\n  case \"$${1-}\" in\n    install|i|ci) exec \"$$BR_SUB_NODE\" \"$$BR_SUB_HELPER\" \"$$@\" ;;\n  esac\nfi\nif [ -n \"$${BR_SUB_REAL_NPM_SH-}\" ] && [ -f \"$$BR_SUB_REAL_NPM_SH\" ]; then\n  exec \"$$BR_SUB_REAL_NPM_SH\" \"$$@\"\nfi\nexec cmd.exe //d //c \"$$BR_SUB_REAL_NPM\" \"$$@\"\n"
+            let _ = ffi_write_file_private(sh_p, sh_body)
+            let _ = ffi_chmod(sh_p, 0o700u32)
+        }
+    } else {
+        let sh_p = std.path.join(sbin, "npm")
+        if !file_exists(sh_p) {
+            let sh_body = "#!/bin/sh\nif [ \"$${BR_SUB_ACTIVE-}\" != \"1\" ]; then\n  case \"$${1-}\" in\n    install|i|ci) exec \"$$BR_SUB_NODE\" \"$$BR_SUB_HELPER\" \"$$@\" ;;\n  esac\nfi\nexec \"$$BR_SUB_REAL_NPM\" \"$$@\"\n"
+            if !ffi_write_file_private(sh_p, sh_body) { return false }
+            let _ = ffi_chmod(sh_p, 0o700u32)
+        }
+    }
+    if !has_exec_env { kv_copy(mut exec_env, step_env); has_exec_env = true }
+    kv_set(mut exec_env, "BR_SUB_NODE", real_node)
+    kv_set(mut exec_env, "BR_SUB_REAL_NPM", real_npm)
+    if !real_npm_sh.is_empty() { kv_set(mut exec_env, "BR_SUB_REAL_NPM_SH", real_npm_sh) }
+    kv_set(mut exec_env, "BR_SUB_HELPER", helper_p)
+    kv_set(mut exec_env, "BR_SUB_WORKSPACE", workspace)
+    kv_set(mut exec_env, "BR_SUB_CACHE_DIR", sub_cdir)
+    kv_set(mut exec_env, "BR_SUB_SCOPE", "${plat}|${cache_scope}")
+    exec_ep.push(sbin)
+    true
+}
+
 priv fn parse_nonneg_i64(s: str) -> Option<i64> {
     if s.is_empty() || s.len() > 19u64 { return .None }
     let acc: i64 = 0
@@ -11108,6 +11396,12 @@ priv fn execute_single_job(
                                        eff_use_cache && !wd_is_external && cmd_is_cc_build_step(cmd_str, workdir, workspace) {
                                         ccache_applied = maybe_apply_ccache_cc(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, job_rt_created, job_rt_dir, step_env, extra_path.view_of(), host_path, workdir, workspace, job, eff_job_name, repo_root, ectx.github, wf.path, mut exec_env, mut has_exec_env, mut exec_ep)
                                     }
+                                    let npm_sub_applied: bool = false
+                                    if !cp_applied && !cargo_env_applied && !npmg_applied && !gomod_applied && !pnpm_store_applied && !uv_env_applied && !py_tool_applied && !gocache_applied && !py_cache_applied && !nuget_applied && !ws_dotnet_step && !ws_maven_step && !gradle_home_applied && !ccache_applied &&
+                                       !is_npm_ci && npm_unlock_sig.is_empty() && pnpm_ws_inst_key.is_empty() &&
+                                       eff_use_cache && !wd_is_external && step_may_invoke_nested_npm_install(cmd_str, workdir, workspace) {
+                                        npm_sub_applied = maybe_apply_npm_subinstall_cache(plat, opts.cache_scope, event_name, cg_ref, opts.sandbox, opts.sandbox_strict, cache_dir, job_rt_created, job_rt_dir, step_env, extra_path.view_of(), host_path, workdir, workspace, job, eff_job_name, repo_root, mut exec_env, mut has_exec_env, mut exec_ep)
+                                    }
                                     let trace_dep_file: str = ""
                                     let run_with_trace = can_traced_cache && !tr_key.is_empty() && !has_exec_env && !ws_cargo_step && !ws_dotnet_step && !ws_maven_step && local_cg_lock_fd < 0 && local_dn_lock_fd < 0 && local_mv_lock_fd < 0
                                     if run_with_trace {
@@ -11140,7 +11434,7 @@ priv fn execute_single_job(
                                     }
                                     if !is_npm_ci { workspace_mutated = true }
                                     // External working-directory, compiler/tool env caches, workspace build caches, or ephemeral per-job npm-global prefix must never be step-cached.
-                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || gocache_applied || uv_env_applied || py_tool_applied || py_cache_applied || nuget_applied || ws_dotnet_step || ws_maven_step || gradle_home_applied || ccache_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
+                                    if wd_is_external || cargo_env_applied || ws_cargo_step || npmg_applied || gomod_applied || gocache_applied || uv_env_applied || py_tool_applied || py_cache_applied || nuget_applied || ws_dotnet_step || ws_maven_step || gradle_home_applied || ccache_applied || npm_sub_applied || (pnpm_store_applied && !is_npm_ci) { tainted_ws = true }
                                     if is_ext_fx && !is_dc_up && !is_dc_down { tainted_ws = true }
                                     step_ms = er.elapsed_ms
                                     kv_copy(mut out_env, er.out_env)

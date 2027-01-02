@@ -18400,3 +18400,207 @@ jobs:
   const ageBndFiles = await readdir(join(cdirAgeBnd, 'npm-unlock-v1'));
   assert.equal(ageBndFiles.some((f) => f.endsWith('.etags')), false, `boundary-window quarantined version must fail closed and NOT save .etags: ${ageBndFiles}`);
 });
+
+test('219. Sub-process npm install ETag-304 cache wrapper with local file:*.tgz refresh, live publish invalidation, PR/SC11 guards', async (t) => {
+  const { createServer } = await import('node:http');
+  const { createHash } = await import('node:crypto');
+  const { gzipSync } = await import('node:zlib');
+
+  const makeMultiTarball = (files) => {
+    const chunks = [];
+    for (const { name, content, mode = 0o644 } of files) {
+      const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+      const hdr = Buffer.alloc(512, 0);
+      hdr.write(name, 0, Math.min(name.length, 100), 'utf8');
+      hdr.write(mode.toString(8).padStart(7, '0') + '\0', 100, 'ascii');
+      hdr.write('0000000\0', 108, 'ascii');
+      hdr.write('0000000\0', 116, 'ascii');
+      hdr.write(buf.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii');
+      hdr.write('00000000000\0', 136, 'ascii');
+      hdr.fill(0x20, 148, 156);
+      hdr.write('0', 156, 'ascii');
+      hdr.write('ustar\0', 257, 'ascii');
+      hdr.write('00', 263, 'ascii');
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += hdr[i];
+      hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+      const pad = Buffer.alloc((512 - (buf.length % 512)) % 512, 0);
+      chunks.push(hdr, buf, pad);
+    }
+    chunks.push(Buffer.alloc(1024, 0));
+    return gzipSync(Buffer.concat(chunks));
+  };
+
+  const tgzA1 = makeMultiTarball([{ name: 'package/package.json', content: JSON.stringify({ name: 'pkg-sub', version: '1.0.0' }) }]);
+  const tgzA2 = makeMultiTarball([{ name: 'package/package.json', content: JSON.stringify({ name: 'pkg-sub', version: '1.1.0' }) }]);
+  const sha = (b) => 'sha512-' + createHash('sha512').update(b).digest('base64');
+  const shaA1 = sha(tgzA1), shaA2 = sha(tgzA2);
+
+  let publishA2 = false;
+  let etagA = '"sub-a-v1"';
+  let getPackumentCount = 0;
+  let head304Count = 0;
+
+  const srv = createServer((req, res) => {
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const u = req.url || '/';
+    if (u === '/pkg-sub/-/pkg-sub-1.0.0.tgz') { res.writeHead(200, { 'content-type': 'application/octet-stream' }); return res.end(tgzA1); }
+    if (u === '/pkg-sub/-/pkg-sub-1.1.0.tgz') { res.writeHead(200, { 'content-type': 'application/octet-stream' }); return res.end(tgzA2); }
+    if (u === '/pkg-sub') {
+      if (req.method === 'HEAD') {
+        if (req.headers['if-none-match'] === etagA) { head304Count++; res.writeHead(304, { etag: etagA }); return res.end(); }
+        res.writeHead(200, { 'content-type': 'application/json', etag: etagA, 'cache-control': 'no-store' });
+        return res.end();
+      }
+      getPackumentCount++;
+      const vers = { '1.0.0': { name: 'pkg-sub', version: '1.0.0', dist: { tarball: `${base}/pkg-sub/-/pkg-sub-1.0.0.tgz`, integrity: shaA1 } } };
+      if (publishA2) vers['1.1.0'] = { name: 'pkg-sub', version: '1.1.0', dist: { tarball: `${base}/pkg-sub/-/pkg-sub-1.1.0.tgz`, integrity: shaA2 } };
+      res.writeHead(200, { 'content-type': 'application/json', etag: etagA, 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ name: 'pkg-sub', 'dist-tags': { latest: publishA2 ? '1.1.0' : '1.0.0' }, versions: vers }));
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => srv.close(() => resolve())));
+  const regUrl = `http://127.0.0.1:${srv.address().port}`;
+
+  const work = await mkWork(t);
+  const cdir = await mkWork(t);
+  const npmCache = await mkWork(t);
+  await mkdir(join(work, '.github', 'workflows'), { recursive: true });
+  await mkdir(join(work, 'sub-a'), { recursive: true });
+
+  const writeLocalTgz = async (codeTag, pkgVer = '1.0.0') => {
+    const tgz = makeMultiTarball([
+      { name: 'package/package.json', content: JSON.stringify({ name: 'local-pkg', version: pkgVer, main: 'index.js', bin: { 'local-cli': './cli.js' } }) },
+      { name: 'package/index.js', content: `module.exports = ${JSON.stringify(codeTag)};\n` },
+      { name: 'package/cli.js', content: `#!/usr/bin/env node\nconsole.log(${JSON.stringify('CLI:' + codeTag)});\n`, mode: 0o755 },
+    ]);
+    await writeFile(join(work, 'local.tgz'), tgz);
+  };
+  await writeLocalTgz('CODE_V1', '1.0.0');
+
+  // Root package.json mirrors nested script indirection (root script -> sub-a -> pretest npm install --no-package-lock)
+  await writeFile(join(work, 'package.json'), JSON.stringify({
+    name: 't219-root',
+    version: '1.0.0',
+    scripts: {
+      'sub:a:test': 'cd sub-a && npm test',
+      'test:sub': 'npm run sub:a:test',
+    },
+  }, null, 2));
+  await writeFile(join(work, 'sub-a', 'package.json'), JSON.stringify({
+    name: 't219-sub-a',
+    version: '1.0.0',
+    dependencies: { 'pkg-sub': '^1.0.0', 'local-pkg': 'file:../local.tgz' },
+    scripts: {
+      pretest: 'node -e "require(\'fs\').rmSync(\'node_modules\',{recursive:true,force:true})" && npm install --no-package-lock',
+      test: 'node -e "const fs=require(\'fs\'),cp=require(\'child_process\');const a=JSON.parse(fs.readFileSync(\'node_modules/pkg-sub/package.json\',\'utf8\')).version;const l=require(\'local-pkg\');const lv=JSON.parse(fs.readFileSync(\'node_modules/local-pkg/package.json\',\'utf8\')).version;const cli=cp.execFileSync(process.execPath,[\'node_modules/local-pkg/cli.js\'],{encoding:\'utf8\'}).trim();console.log(\'SUB_RES:\'+a+\':\'+l+\':\'+lv+\':\'+cli+\':H=\'+(process.env.BR_SUB_HELPER?1:0));"',
+    },
+  }, null, 2));
+  await writeFile(join(work, '.github', 'workflows', 'ci.yml'), `name: T219NpmSub
+on: [push, pull_request]
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    env:
+      NPM_CONFIG_REGISTRY: ${JSON.stringify(regUrl)}
+      NPM_CONFIG_CACHE: ${JSON.stringify(npmCache)}
+      NPM_CONFIG_AUDIT: "false"
+      NPM_CONFIG_FUND: "false"
+    steps:
+      - name: Run sub tests
+        shell: ${SHELL}
+        run: npm run test:sub
+`);
+  await initGitRepo(work);
+
+  // Run 1 (cold): runs real npm install in sub-a, saves npm-sub-v1 slot + manifest
+  const r1 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r1.code, 0, r1.stderr + r1.stdout);
+  assert.ok(r1.stdout.includes('SUB_RES:1.0.0:CODE_V1:1.0.0:CLI:CODE_V1:H=1'), `Run 1 output mismatch: ${r1.stdout}`);
+  const subDir = join(cdir, 'tool-caches', 'npm-sub-v1');
+  const subEntries = await readdir(subDir);
+  assert.ok(subEntries.some((f) => f.endsWith('.json')), `Run 1 must write npm-sub-v1 manifest: ${subEntries}`);
+
+  // Run 2 (warm, identical local.tgz + registry): MUST hit ETag 304 with ZERO GETs!
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r2 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r2.code, 0, r2.stderr + r2.stdout);
+  assert.ok(r2.stdout.includes('SUB_RES:1.0.0:CODE_V1:1.0.0:CLI:CODE_V1:H=1'), `Run 2 output mismatch: ${r2.stdout}`);
+  assert.equal(head304Count, 1, `Run 2 must revalidate pkg-sub via HEAD 304, got ${head304Count}`);
+  assert.equal(getPackumentCount, 0, `Run 2 hit must NOT issue GET packument requests, got ${getPackumentCount}`);
+
+  // Run 3 (new code bytes inside local.tgz, same package.json version/deps/bin):
+  // MUST STILL hit ETag 304 with 0 GETs AND extract the fresh local.tgz code!
+  await writeLocalTgz('CODE_V2', '1.0.0');
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r3 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r3.code, 0, r3.stderr + r3.stdout);
+  assert.ok(r3.stdout.includes('SUB_RES:1.0.0:CODE_V2:1.0.0:CLI:CODE_V2:H=1'), `Run 3 must pick up refreshed local.tgz code CODE_V2: ${r3.stdout}`);
+  assert.equal(head304Count, 1, `Run 3 must hit ETag 304 for registry dep, got ${head304Count}`);
+  assert.equal(getPackumentCount, 0, `Run 3 local.tgz code refresh must NOT issue GETs, got ${getPackumentCount}`);
+
+  // Run 4 (live registry publishes pkg-sub@1.1.0): MUST miss HEAD 304, install 1.1.0, and publish new immutable slot!
+  publishA2 = true;
+  etagA = '"sub-a-v2"';
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r4 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r4.code, 0, r4.stderr + r4.stdout);
+  assert.ok(r4.stdout.includes('SUB_RES:1.1.0:CODE_V2:1.0.0:CLI:CODE_V2:H=1'), `Run 4 must install newly published pkg-sub@1.1.0: ${r4.stdout}`);
+  assert.ok(getPackumentCount > 0, 'Run 4 live publish must fall back to real npm GETs');
+
+  // Run 5 (warm at 1.1.0): MUST hit HEAD 304 with 0 GETs and return 1.1.0 (not stale 1.0.0 slot)!
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r5 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r5.code, 0, r5.stderr + r5.stdout);
+  assert.ok(r5.stdout.includes('SUB_RES:1.1.0:CODE_V2:1.0.0:CLI:CODE_V2:H=1'), `Run 5 must restore new 1.1.0 slot: ${r5.stdout}`);
+  assert.equal(head304Count, 1, `Run 5 must hit HEAD 304 at 1.1.0, got ${head304Count}`);
+  assert.equal(getPackumentCount, 0, `Run 5 must NOT issue GETs, got ${getPackumentCount}`);
+
+  // Run 6 (local.tgz package.json version bump 1.0.0 -> 2.0.0): MUST rotate sub_sig and miss cache!
+  await writeLocalTgz('CODE_V3', '2.0.0');
+  getPackumentCount = 0;
+  head304Count = 0;
+  const r6 = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(r6.code, 0, r6.stderr + r6.stdout);
+  assert.ok(r6.stdout.includes('SUB_RES:1.1.0:CODE_V3:2.0.0:CLI:CODE_V3:H=1'), `Run 6 must see 2.0.0 local.tgz: ${r6.stdout}`);
+  assert.equal(head304Count, 0, 'Run 6 metadata change must rotate sub_sig (no 304 hit)');
+  assert.ok(getPackumentCount > 0, 'Run 6 metadata change must run real npm');
+
+  // Run 7 (pull_request event): MUST NOT inject npm-sub-bin wrapper!
+  getPackumentCount = 0;
+  head304Count = 0;
+  const rPr = await runBr(['run', '.github/workflows/ci.yml', '-C', work, '--event', 'pull_request', '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(rPr.code, 0, rPr.stderr + rPr.stdout);
+  assert.ok(rPr.stdout.includes(':H=0'), `PR must NOT inject BR_SUB_HELPER: ${rPr.stdout}`);
+  assert.equal(head304Count, 0);
+  assert.ok(getPackumentCount > 0);
+
+  // Run 8 (SC11 guard: repo-local npm wrapper on PATH must NEVER be shadowed!)
+  await mkdir(join(work, 'local-bin'), { recursive: true });
+  if (isWin) {
+    await writeFile(join(work, 'local-bin', 'npm.cmd'), '@echo off\r\necho LOCAL_NPM_SHIM_CALLED\r\n');
+  } else {
+    await writeFile(join(work, 'local-bin', 'npm'), '#!/bin/sh\necho LOCAL_NPM_SHIM_CALLED\n', { mode: 0o755 });
+  }
+  await writeFile(join(work, '.github', 'workflows', 'sc11.yml'), `name: T219SC11
+on: push
+jobs:
+  j:
+    runs-on: ${RUNS_ON}
+    steps:
+      - shell: ${SHELL}
+        run: node -e "const fs=require('fs'),p=require('path');fs.appendFileSync(process.env.GITHUB_PATH,p.join(process.env.GITHUB_WORKSPACE,'local-bin')+'\\n')"
+      - shell: ${SHELL}
+        run: npm run test:sub
+`);
+  const rSc = await runBr(['run', '.github/workflows/sc11.yml', '-C', work, '--cache', '--isolate-jobs', '--cache-dir', cdir]);
+  assert.equal(rSc.code, 0, rSc.stderr + rSc.stdout);
+  assert.ok(rSc.stdout.includes('LOCAL_NPM_SHIM_CALLED'), `SC11 must never shadow workspace-local npm: ${rSc.stdout}`);
+});
